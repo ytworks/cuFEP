@@ -344,3 +344,16 @@ kcal/mol。各 1 回。「MC なし」は記録(957a9cf)の準備・電荷・pre
   5 ns では、非対称な端の向きの比が定まっていない辺がある。
 - `4g~4l` の MC ありは標準誤差が 0.12 から 0.24 に増え、複合体の独立サンプル最少は 300 から 88 に減った。
 - 時間(各 run の `timing.json`、追跡しない)はオーナーに報告した。このファイルには書かない。
+
+### 2026-11-29: GPU テスト(先頭のコミット、GPU 0)
+- 6c09bbe で 87 件のうち 84 件が通過、3 件が失敗。失敗は、`perturbed` の場合を cuPotential で流す 3 件
+  (エネルギー評価の照合 1 件、末端回転 2 件)で、どれも cuPotential の Context の上で OpenMM の最小化を呼ぶ所。OpenMM の
+  最小化は、力が非常に大きい点に来ると CPU の Context に切り替えるが、プラグインには CPU 用のカーネルがない。脚の最小化は
+  この制約のために最初から標準 OpenMM で行っており(`src/cufep/rbfe/leg.py`、`src/cufep/sampling/equilibrate.py`)、
+  本体はこの経路を通らない。テストだけが通っていた。
+- 確かめたこと: 開始構造での力は有限で、標準 OpenMM と cuPotential で一致する(`ligand` と `perturbed` の両方。エネルギーの
+  差は 0.09 kJ/mol、力の最大成分は同じ原子で同じ値)。標準 OpenMM の Context では同じ最小化が終わる。
+- テストを、脚と同じく標準 OpenMM で最小化してから各バックエンドの Context に渡す形に直した。直したあと 87 件すべて通過。
+  `perturbed` の場合について、cuPotential が cold な core 原子の電荷の λ を受け取り、各状態のエネルギー差が標準 OpenMM の
+  厳密な Ewald 和と一致すること、エネルギー評価が各状態の直接設定と一致すること、replica exchange と末端回転が動くことを
+  両バックエンドで確かめた。

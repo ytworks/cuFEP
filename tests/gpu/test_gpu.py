@@ -890,6 +890,26 @@ def hybrid_leg(request):
     return hybrid, schedule, box
 
 
+def minimised_on_stock_openmm(system, positions, box, state) -> np.ndarray:
+    """``positions`` minimised in ``state`` on stock OpenMM, as a leg minimises (:mod:`cufep.rbfe.leg`,
+    :mod:`cufep.sampling.equilibrate`): OpenMM's minimiser moves to a Context of the CPU platform where a force is
+    very large, and the cuPotential plugin has no kernels there. With the perturbed region of REST2 the minimisation
+    of the System of these tests in a Context of the plugin ended so (the forces of the start are finite and those of
+    stock OpenMM)."""
+    import openmm.unit as u
+
+    from cufep.sampling.states import set_state
+
+    be = get_backend("openmm")
+    integ = be.make_integrator(300 * u.kelvin, 1 / u.picosecond, 2 * u.femtoseconds, seed=3)
+    ctx = be.make_context(be.prepare_system(system), integ, 0)
+    ctx.setPeriodicBoxVectors(*[mm.Vec3(*r) for r in box])
+    ctx.setPositions(positions)
+    set_state(ctx, state)
+    mm.LocalEnergyMinimizer.minimize(ctx, 10.0, 100)
+    return np.asarray(ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.nanometer))
+
+
 @needs_plugin
 def test_hybrid_backends_agree_at_every_state(hybrid_leg):
     """The states of a hybrid System: each backend gives the differences between the windows that a tight Ewald
@@ -914,10 +934,9 @@ def test_hybrid_state_energies_match_setting_each_state(hybrid_leg, backend):
     integ = be.make_integrator(300 * u.kelvin, 1 / u.picosecond, 2 * u.femtoseconds, seed=3)
     ctx = be.make_context(be.prepare_system(hybrid.system), integ, 0)
     ctx.setPeriodicBoxVectors(*[mm.Vec3(*r) for r in box])
-    ctx.setPositions(hybrid.positions)
     k = len(schedule.states) // 2
+    ctx.setPositions(minimised_on_stock_openmm(hybrid.system, hybrid.positions, box, schedule.states[k]))
     set_state(ctx, schedule.states[k])
-    mm.LocalEnergyMinimizer.minimize(ctx, 10.0, 100)
     ctx.setVelocitiesToTemperature(300 * u.kelvin, 5)
     integ.step(250)
     red = make_state_evaluator(ctx, schedule.states, 300.0, None).reduced_potentials(restore=schedule.states[k])[0]
@@ -989,7 +1008,7 @@ def test_a_terminal_flip_on_a_backend_has_the_energy_change_of_a_tight_ewald_sum
                 np.asarray(st.getVelocities(asNumpy=True).value_in_unit(u.nanometer / u.picosecond), dtype=float))
 
     ctx, integ = context(get_backend(backend), hybrid.system)
-    mm.LocalEnergyMinimizer.minimize(ctx, 10.0, 100)
+    ctx.setPositions(minimised_on_stock_openmm(hybrid.system, hybrid.positions, box, state))
     ctx.setVelocitiesToTemperature(300 * u.kelvin, 5)
     integ.step(250)
     x, v = arrays(ctx)
