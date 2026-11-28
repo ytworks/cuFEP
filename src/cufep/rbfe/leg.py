@@ -155,7 +155,8 @@ def build_leg(rcfg, edge_dir: Path, leg: str, log=None) -> HybridLeg:
     hybrid = make_hybrid_system(mm.XmlSerializer.deserialize(a["system_xml"]), a["positions"], a["ligand"],
                                 mm.XmlSerializer.deserialize(b["system_xml"]), b["positions"], b["ligand"],
                                 end["core_map"], softcore_alpha=rcfg.alchemy.softcore_alpha, rest2=rest2_on,
-                                rest2_atoms=hot_atoms, dummy_bonded_terms=rcfg.alchemy.dummy_bonded_terms)
+                                rest2_atoms=hot_atoms, dummy_bonded_terms=rcfg.alchemy.dummy_bonded_terms,
+                                rest2_region="perturbed" if rest2.region == "perturbed" else "ligand")
     unique_b = sorted(j for j in b["ligand"] if j not in set(end["core_map"].values()))
     topology = hybrid_topology(a["topology"], b["topology"], unique_b)
     xml = mm.XmlSerializer.serialize(hybrid.system)
@@ -507,9 +508,11 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
     rest2_scale = rest2.scale if rest2.scale > 1.0 else 1.0
     log(f"hybrid: {len(hybrid.core)} core atoms, {len(hybrid.unique_old)} unique to "
         f"{built.info['ligand_a']}, {len(hybrid.unique_new)} unique to {built.info['ligand_b']}; "
-        + (f"REST2 on the ligand and {len(built.hot_atoms)} atoms of {len(built.hot_residues)} residues "
-           f"({' '.join(built.hot_residues)}), {rest2_scale:g} times the temperature in the middle"
-           if rest2_scale > 1.0 else "REST2 off"))
+        + ("REST2 off" if rest2_scale <= 1.0 else
+           (f"REST2 on the {len(hybrid.rest2_ligand_atoms)} of the {len(hybrid.ligand_atoms)} atoms of the ligand "
+            "that the transformation changes" if rest2.region == "perturbed" else
+            f"REST2 on the ligand and {len(built.hot_atoms)} atoms of {len(built.hot_residues)} residues "
+            f"({' '.join(built.hot_residues)})") + f", {rest2_scale:g} times the temperature in the middle"))
 
     # ---- 1. pre-equilibration of the hybrid System at lambda 0 ---------------------------------
     eq, _recorded = pre_equilibrated(run, prep, hybrid.system, barostat, built.membrane_info)
@@ -667,7 +670,8 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                   "prepared_systems_sha256": record_digest(built.info.get("made_from")),
                   "rest2": {"scale": float(rest2_scale), "hot_protein_atoms": len(built.hot_atoms),
                             "hot_residues": built.hot_residues, "torsion_terms_scaled": hybrid.rest2_torsions,
-                            "scale_of_window": [float(st.rest2_scale) for st in schedule.states]}}
+                            "scale_of_window": [float(st.rest2_scale) for st in schedule.states],
+                            **rest2_ligand_record(hybrid)}}
     result = hybrid_leg_result(leg_dir, rcfg, run_record, built, samples=samples, schedule=schedule)
     run.timed("analysis", t_analysis)
     finish_leg(run, result, backend_name, n_atoms, {"edge": job.edge})
@@ -676,6 +680,18 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         f"min overlap {a['min_overlap']:.3f}, fewest independent samples in a window "
         f"{a['effective_samples_per_state']:.0f}, round trips {a['round_trips']}")
     return result
+
+
+def rest2_ligand_record(hybrid) -> dict:
+    """With the perturbed region of REST2, the hot atoms of the ligand of a leg as numbers: how many of its atoms
+    are hot, which core atoms (atoms of the hybrid System), and the largest difference of the charge of a cold atom
+    between the two ligands (the charge does not decide which atoms are hot, cufep.rbfe.hybrid.perturbed_atoms)."""
+    if not hybrid.rest2 or hybrid.rest2_region != "perturbed":
+        return {}
+    hot = set(hybrid.rest2_ligand_atoms)
+    return {"region": "perturbed", "hot_ligand_atoms": len(hot), "ligand_atoms": len(hybrid.ligand_atoms),
+            "hot_core_atoms": sorted(int(i) for i in hot & set(hybrid.core)),
+            "largest_charge_change_of_a_cold_atom_e": float(hybrid.rest2_cold_charge_change)}
 
 
 def flip_numbers(samples: dict, start: int, conditions: dict | None = None) -> dict | None:

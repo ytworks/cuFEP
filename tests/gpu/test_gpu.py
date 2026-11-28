@@ -870,19 +870,22 @@ def test_a_leg_whose_ghosts_run_out_stops_and_no_worker_is_restarted(tmp_path, g
 
 
 # ---- relative transformations (cufep.rbfe) ------------------------------------------------------------------
-@pytest.fixture(scope="module", params=[False, True], ids=["plain", "rest2"])
+@pytest.fixture(scope="module", params=[False, True, "perturbed"], ids=["plain", "rest2", "rest2-perturbed"])
 def hybrid_leg(request):
     """Toluene into phenol in a 3.2 nm box of water (large enough for the plugin), the hybrid System of the two;
-    with REST2 a dozen water atoms are hot too."""
+    with REST2 a dozen water atoms are hot too, or, with the perturbed region, a part of the ligand alone is hot
+    (the charges of its cold atoms under a lambda of their own)."""
     from conftest import build_hybrid_edge
 
     from cufep.rbfe.hybrid import make_hybrid_system
 
     system_a, pos_a, ligand_a, system_b, pos_b, ligand_b, core, box = build_hybrid_edge(box_nm=3.2)
-    rest2 = request.param
-    hot = list(range(len(ligand_a), len(ligand_a) + 12)) if rest2 else []
+    rest2 = bool(request.param)
+    perturbed = request.param == "perturbed"
+    hot = list(range(len(ligand_a), len(ligand_a) + 12)) if rest2 and not perturbed else []
     hybrid = make_hybrid_system(system_a, pos_a, ligand_a, system_b, pos_b, ligand_b, core, rest2=rest2,
-                                rest2_atoms=hot)
+                                rest2_atoms=hot, rest2_region="perturbed" if perturbed else "ligand")
+    assert (set(hybrid.rest2_ligand_atoms) != set(hybrid.ligand_atoms)) == (perturbed or not rest2)
     schedule = fixed_schedule(["morph"], {"morph": 8}, rest2_scale=3.0 if rest2 else 1.0)
     return hybrid, schedule, box
 
@@ -890,7 +893,8 @@ def hybrid_leg(request):
 @needs_plugin
 def test_hybrid_backends_agree_at_every_state(hybrid_leg):
     """The states of a hybrid System: each backend gives the differences between the windows that a tight Ewald
-    sum gives (the plugin carries the charges of the ligand as offsets under five global parameters)."""
+    sum gives (the plugin carries the charges of the ligand as offsets under five global parameters, six with the
+    perturbed region of REST2)."""
     hybrid, schedule, box = hybrid_leg
     assert_backends_give_the_energies_of_a_tight_ewald_sum(hybrid.system, schedule.states, hybrid.positions, box,
                                                            pressure=1.0)

@@ -158,7 +158,8 @@ last in 6 edges); the 21 A2A edges have 47: 15 terminal and 32 dual ones. None i
 How the energy is carried (cuFEP's own; the energies are those of the rules): the NonbondedForce, which the
 cuPotential plugin replaces, holds only the charges of the ligand, as particle parameter offsets under the
 three electrostatic lambdas and REST2 (`spikes/m36`: the plugin gives the differences between states within
-0.037 kT of a System with the charges written in). The Lennard-Jones of the ligand with its surroundings is a
+0.037 kT of a System with the charges written in; with `sampling.rest2.region: perturbed` there is a fourth
+lambda, that of the charges of the core atoms outside the hot region). The Lennard-Jones of the ligand with its surroundings is a
 CustomNonbondedForce on the stock kernels, as in the ABFE, and every pair inside the ligand is computed
 explicitly, without cutoff, as the ABFE computes them (`docs/protocol.md`, "Interactions inside the ligand").
 
@@ -202,6 +203,29 @@ the minimised input pose (the settings of `sampling.pre_equilibration` of the AB
 Hamiltonian replica exchange with REST2 on the whole hybrid ligand and the pocket (the settings of
 `sampling.rest2` of the ABFE): 1 ns of equilibration and 5 ns of production per window, the defaults of
 OpenFE's relative protocol. One calculation per edge (`sampling.repeats: 1`).
+
+REST2 on the atoms that a transformation changes (`sampling.rest2.region: perturbed`, not the default; item 4 of
+the plan of 2026-11-28, issue #27). The hot region is then a part of the hybrid ligand, the same in both legs, and
+no residue of the protein (`sampling.rest2.residues` is refused with it). A hot region that is a part of the ligand
+is in the literature: Wang, Berne and Friesner (PNAS 2012, 109, 1937, Methods) write that "a proper choice of hot
+region would include the ligand and the protein residues surrounding the ligand" and that for the two systems of
+the paper "only the residue Val111 or the P1 pyridine ring was included in the hot region"; Liao et al. (J. Chem.
+Theory Comput. 2024, doi:10.1021/acs.jctc.4c00954) write that "the REST2 hot atoms are by default limited to the
+alchemical ligand atoms only". Neither gives a rule for which atoms those are, so the rule is cuFEP's own
+(`perturbed_atoms` in `src/cufep/rbfe/hybrid.py`): the unique atoms of both ligands, and the core atoms that
+
+- are in a bonded term (a bond or a constraint, an angle, a torsion) with a unique atom,
+- are in a bond, an angle or a torsion among core atoms that the two ligands do not both have with the same
+  parameters, or
+- have other Lennard-Jones parameters in the two ligands.
+
+The charge of an atom does not decide: charges are assigned to a ligand as a whole, the charge of nearly every core
+atom differs a little between two ligands, and a level for "differs" would be a number without a source. The result
+of a leg gives the number of hot atoms, the hot core atoms and the largest difference of the charge of a cold atom
+(`rest2` in `result.json`). The scaling is that of the other regions (Wang, Friesner and Berne 2011): a pair of two
+hot atoms carries s, a pair of a hot and a cold atom sqrt(s), a pair of two cold atoms 1, and a proper torsion
+carries s if its four atoms are hot; the first and the last window are not scaled. If the rule finds every atom of
+the ligand, the System is that of `region: ligand`.
 
 Grand canonical moves of water (`sampling.gcmc`, on by default in the complex leg; the owner's decision of
 2026-11-28): the moves of the ABFE (`docs/protocol.md`, `src/cufep/sampling/gcmc.py`), water inserted into and
@@ -399,6 +423,6 @@ output:
 | `sampling.production_ns`, `equilibration_ns` | 5 ns, 1 ns per window | OpenFE's relative protocol |
 | `sampling.gcmc.enabled` | true (the complex leg) | the owner's decision of 2026-11-28; the moves and their other settings are those of the ABFE, with their basis (`docs/configuration.md`), where they are off by default |
 | `sampling.terminal_flip.enabled`, `interval_ps` | false; 2.5 ps | off until the owner decides (plan of 2026-11-28, issue #27); one attempt per replica and iteration of the default length, as SOMD2 attempts one move per cycle of its replica exchange |
-| `sampling.rest2` | the ABFE's: 1.5 in the middle of a leg, the ligand and the pocket | REST2 (Wang, Friesner and Berne 2011) for relative binding free energies: Wang, Berne and Friesner, PNAS 2012, 109, 1937; the scale and the region are those of the ABFE (`docs/configuration.md`) |
+| `sampling.rest2` | the ABFE's: 1.5 in the middle of a leg, the ligand and the pocket | REST2 (Wang, Friesner and Berne 2011) for relative binding free energies: Wang, Berne and Friesner, PNAS 2012, 109, 1937; the scale and the region are those of the ABFE (`docs/configuration.md`). A relative run has a third region, `perturbed` (the atoms of the ligand that the transformation changes; "Sampling" above), which is not the default: the owner decides the default (plan of 2026-11-28, issue #27) |
 | `analysis.lrc` | none | OpenFE's `use_dispersion_correction: False` for the hybrid |
 | the constant of the dG (no setting) | the mean of the experimental values, else the mean of the network | the dG of the public benchmark (Ross et al. 2023) and of the OpenFE benchmark (Baumann et al. 2026) are referenced to the mean of the experimental values; cinnabar gives estimates of mean 0 |

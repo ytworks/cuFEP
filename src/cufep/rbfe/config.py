@@ -24,6 +24,7 @@ from cufep.config.schema import (
     LegLengths,
     OutputConfig,
     PrecalculationLengths,
+    Rest2Config,
     SamplingConfig,
     _of_leg,
     _Section,
@@ -228,10 +229,21 @@ class TerminalFlipConfig(_Section):
     interval_ps: float = Field(default=2.5, gt=0.0)
 
 
+class RbfeRest2Config(Rest2Config):
+    """REST2 of a relative calculation: the settings of the ABFE, and a third region.
+
+    ``region: perturbed`` heats, in both legs, only the atoms of the hybrid ligand that the transformation changes
+    (:func:`cufep.rbfe.hybrid.perturbed_atoms`) and no residue of the protein; ``ligand`` and ``pocket`` heat the
+    whole hybrid ligand, ``pocket`` (the default) also the residues around it in the complex leg."""
+
+    region: Literal["ligand", "pocket", "perturbed"] = "pocket"
+
+
 class RbfeSampling(SamplingConfig):
     #: per lambda window, used for the estimate: 5 ns, the default of OpenFE's relative protocol; one number or
     #: {complex: ..., solvent: ...}
     production_ns: float | LegLengths = 5.0
+    rest2: RbfeRest2Config = Field(default_factory=RbfeRest2Config)
     gcmc: RbfeGcmcConfig = Field(default_factory=RbfeGcmcConfig)
     terminal_flip: TerminalFlipConfig = Field(default_factory=TerminalFlipConfig)
 
@@ -290,6 +302,11 @@ class RbfeConfig(CommonConfig):
                             f"its first windows; with {schedule.adaptive.start_configurations} there is no such "
                             "start for given windows")
         problems += gcmc_problems(self)
+        rest2 = self.sampling.rest2
+        if rest2.region == "perturbed" and rest2.residues:
+            problems.append("sampling.rest2.region: perturbed heats atoms of the ligand only, and "
+                            f"sampling.rest2.residues names {len(rest2.residues)} residue(s) of the protein; "
+                            "residues are added to the regions ligand and pocket")
         if problems:
             raise ValueError("; ".join(problems))
         return self

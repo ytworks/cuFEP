@@ -1489,3 +1489,59 @@ def test_the_md_of_a_leg_is_counted_only_where_its_record_tells_it(tmp_path):
     for record in ({"start_configurations": "x", "start_md_ps": 10.0, "windows": "those this leg had"},
                    {**chosen, "start_configurations_made_again": {"start_md_ps": 10.0}}, {"windows": "given"}, None):
         assert md(record) == {"lambda_windows": None, "replica_exchange": pytest.approx(exchange), "total": None}
+
+
+def test_a_leg_with_the_perturbed_region_of_rest2_heats_the_same_atoms_in_both_legs_and_no_protein(
+        tmp_path, monkeypatch, deterministic_cpu):
+    """Item 4 of the plan of 2026-11-28 (issue #27). ``sampling.rest2.region: perturbed``: both legs of an edge heat
+    the same atoms of the hybrid ligand, those the transformation changes, and the complex leg no residue of the
+    protein (the pocket region, the default, heats residues there and the whole ligand). The result of a leg gives
+    the hot atoms as numbers, and its samples record the region: a run with another region does not go on from
+    them."""
+    from cufep.rbfe import leg as leg_module
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.leg import EdgeLegJob, build_leg, run_hybrid_leg_safe
+    from cufep.rbfe.prep import prepare_edge
+
+    monkeypatch.setattr(leg_module, "MINIMIZE_STEPS", 100)
+    monkeypatch.setattr(leg_module, "START_MD_PS", 0.2)
+    out_dir = tmp_path / "run"
+    ligands = _ligands(tmp_path, out_dir)
+    data = _config(tmp_path, out_dir, "fixed").model_dump(mode="json")
+    # a pocket wide enough to reach the peptide of the test, 0.6 nm from the ligand
+    rest2 = {**data["sampling"]["rest2"], "pocket_cutoff_nm": 1.0}
+    pocket = RbfeConfig.model_validate({**data, "sampling": {**data["sampling"], "rest2": rest2}})
+    rcfg = RbfeConfig.model_validate(
+        {**data, "sampling": {**data["sampling"], "rest2": {**rest2, "region": "perturbed"}}})
+    edge_dir = out_dir / "edges" / "toluene~phenol"
+    prepare_edge(rcfg, ligands[0], ligands[1], _protein(), edge_dir, "cube", print)
+
+    hot_of_leg = {}
+    for leg in ("solvent", "complex"):
+        built = build_leg(rcfg, edge_dir, leg)
+        atoms = list(built.hybrid.ligand_atoms)
+        hot_of_leg[leg] = [atoms.index(i) for i in built.hybrid.rest2_ligand_atoms]
+        assert built.hot_atoms == [] and built.hot_residues == []
+        assert 0 < len(hot_of_leg[leg]) < len(atoms)
+        whole = build_leg(pocket, edge_dir, leg)
+        assert set(whole.hybrid.rest2_ligand_atoms) == set(whole.hybrid.ligand_atoms)
+        assert bool(whole.hot_atoms) == (leg == "complex")
+    # the mapping of the run puts the methyl carbon on the oxygen: that atom (0) changes its Lennard-Jones and its
+    # bond, the ring carbon that carries it (1) and its two neighbours (2, 6) are in the terms of it and of the unique
+    # hydrogens (7 to 9 of toluene, and that of the hydroxyl group, the last atom of the hybrid ligand)
+    assert hot_of_leg["solvent"] == hot_of_leg["complex"] == [0, 1, 2, 6, 7, 8, 9, 15]
+
+    def job(config) -> EdgeLegJob:
+        return EdgeLegJob(edge="toluene~phenol", leg="solvent", repeat=0, edge_dir=str(edge_dir), devices=[None],
+                          config=config.model_dump(mode="json"), production_ns=config.sampling.production("solvent"),
+                          inline=True)
+
+    result = run_hybrid_leg_safe(job(rcfg))
+    assert "error" not in result, result
+    record = result["rest2"]
+    assert record["region"] == "perturbed" and record["hot_protein_atoms"] == 0
+    assert (record["hot_ligand_atoms"], record["ligand_atoms"]) == (8, 16)
+    assert len(record["hot_core_atoms"]) == 4 and record["largest_charge_change_of_a_cold_atom_e"] > 0.0
+    assert max(record["scale_of_window"]) == pytest.approx(1.5)
+    refused = run_hybrid_leg_safe(job(pocket))
+    assert "sampling.rest2" in refused["error"]

@@ -77,6 +77,16 @@ three electrostatic lambdas are lambda sqrt(s) (the ABFE folds sqrt(s) into lamb
 way) and the base charges of the ligand carry an offset under rest2_dq; the Lennard-Jones of the ligand
 with the environment carries sqrt(s) per hot atom; the pairs inside the ligand and the proper torsions of
 the hot region carry s.
+
+``rest2_region="perturbed"`` heats a part of the ligand only, and no atom of the environment
+(:func:`perturbed_atoms` for the atoms). A pair of two hot atoms carries s, a pair of a hot and a cold atom
+sqrt(s), a pair of two cold atoms 1, and a proper torsion carries s if its four atoms are hot, as in the
+whole-ligand region. The charge of a cold core atom is q_A + ``lambda_electrostatics_core_cold`` (q_B - q_A),
+under a lambda that does not carry sqrt(s); the Lennard-Jones pairs inside the ligand are in three forces
+(two hot atoms: group 5; one: group 6, "cufep_ligand_lj_mixed"; none: group 4, "cufep_ligand_lj_cold"), and
+the core proper torsions that are not all hot join the improper ones in group 4. Group 0 is then, in each half
+of lambda, an exact quadratic in lambda for each power of sqrt(s) up to the second. If the rule finds every
+atom of the ligand, the System is that of the whole-ligand region.
 """
 from __future__ import annotations
 
@@ -107,6 +117,9 @@ LAMBDA_BONDS = "lambda_bonds"
 LAMBDA_ANGLES = "lambda_angles"
 LAMBDA_TORSIONS = "lambda_torsions"
 ELECTROSTATIC_LAMBDAS = (LAMBDA_ELECTROSTATICS_CORE, LAMBDA_ELECTROSTATICS_DELETE, LAMBDA_ELECTROSTATICS_INSERT)
+#: the lambda of the charges of core atoms outside the hot region of REST2 (``rest2_region="perturbed"``): that of
+#: the core without sqrt(s)
+LAMBDA_ELECTROSTATICS_CORE_COLD = "lambda_electrostatics_core_cold"
 STERIC_LAMBDAS = (LAMBDA_STERICS_CORE, LAMBDA_STERICS_INSERT, LAMBDA_STERICS_DELETE)
 BONDED_LAMBDAS = (LAMBDA_BONDS, LAMBDA_ANGLES, LAMBDA_TORSIONS)
 
@@ -115,10 +128,13 @@ SOFTCORE_ALPHA = 0.85
 #: groups of the hybrid System beyond those of the ABFE (cufep.alchemy.factory)
 HYBRID_GROUP = 4          # core bonds, angles and improper torsions (not scaled by REST2)
 HYBRID_HOT_GROUP = 5      # Lennard-Jones inside the ligand and core proper torsions (times s with REST2)
+HYBRID_MIXED_GROUP = 6    # Lennard-Jones inside the ligand of a hot and a cold atom (times sqrt(s) with REST2)
 
 HYBRID_LJ_FORCE_NAME = "cufep_hybrid_lj"
 LIGAND_COULOMB_FORCE_NAME = "cufep_ligand_coulomb"
 LIGAND_LJ_FORCE_NAME = "cufep_ligand_lj"
+LIGAND_LJ_MIXED_FORCE_NAME = "cufep_ligand_lj_mixed"
+LIGAND_LJ_COLD_FORCE_NAME = "cufep_ligand_lj_cold"
 CORE_BOND_FORCE_NAME = "cufep_core_bonds"
 CORE_ANGLE_FORCE_NAME = "cufep_core_angles"
 CORE_TORSION_FORCE_NAME = "cufep_core_torsions"
@@ -163,9 +179,25 @@ _CHARGE = "q{k}0{dq} + q{k}c*" + LAMBDA_ELECTROSTATICS_CORE + " + q{k}d*" + LAMB
     + " + q{k}i*" + LAMBDA_ELECTROSTATICS_INSERT
 
 
-def ligand_coulomb_energy(rest2: bool) -> str:
+def ligand_coulomb_energy(rest2: bool, partial: bool = False) -> str:
     """Coulomb energy of a pair inside the ligand: ``product`` 1 for the product of the two charges, 0
-    for the charge product of an exception, both as offsets under the electrostatic lambdas."""
+    for the charge product of an exception, both as offsets under the electrostatic lambdas.
+
+    ``partial``: REST2 with cold atoms in the ligand, a pair with the flags ``hot1`` and ``hot2``. The charge of a
+    hot atom carries sqrt(s) as in the whole-ligand region (the lambdas carry it, the base charge has rest2_dq);
+    that of a cold atom, a core atom, is under ``lambda_electrostatics_core_cold``. The charge product of an
+    exception carries sqrt(s) once for each hot atom."""
+    if partial:
+        core = ("({hot}*" + LAMBDA_ELECTROSTATICS_CORE + " + (1-{hot})*" + LAMBDA_ELECTROSTATICS_CORE_COLD + ")")
+        charge = ("q{k}0*(1+hot{k}*rest2_dq) + q{k}c*" + core.format(hot="hot{k}") + " + q{k}d*"
+                  + LAMBDA_ELECTROSTATICS_DELETE + " + q{k}i*" + LAMBDA_ELECTROSTATICS_INSERT)
+        qq = ("(qq0*(1+one_hot*rest2_dq) + qqc*" + core.format(hot="one_hot") + " + qqd*"
+              + LAMBDA_ELECTROSTATICS_DELETE + " + qqi*" + LAMBDA_ELECTROSTATICS_INSERT + ")*(1+hot1*hot2*rest2_dq)")
+        return (f"{ONE_4PI_EPS0!r}*(product*q1*q2 + (1-product)*qq)/r;"
+                f"qq = {qq};"
+                "one_hot = max(hot1, hot2);"
+                f"q1 = {charge.format(k=1)};"
+                f"q2 = {charge.format(k=2)}")
     dq = "*(1+rest2_dq)" if rest2 else ""
     qq = ("(qq0" + dq + " + qqc*" + LAMBDA_ELECTROSTATICS_CORE + " + qqd*" + LAMBDA_ELECTROSTATICS_DELETE
           + " + qqi*" + LAMBDA_ELECTROSTATICS_INSERT + ")" + dq)
@@ -213,6 +245,11 @@ class HybridSystem:
     #: the number of angle terms that go to zero there, and of dihedrals added there to anchor a dummy
     angles_off_at_an_end: int = 0
     torsions_added_at_an_end: int = 0
+    #: REST2: the hot atoms of the ligand: all of them, or with rest2_region "perturbed" those of
+    #: :func:`perturbed_atoms`; and the largest difference of the charge (e) of a cold atom between the ligands
+    rest2_region: str = "ligand"
+    rest2_ligand_atoms: tuple[int, ...] = ()
+    rest2_cold_charge_change: float = 0.0
 
     @property
     def ligand_atoms(self) -> tuple[int, ...]:
@@ -266,17 +303,50 @@ def _same_environment_term(what: str, key, in_a, in_b) -> None:
         raise AlchemyError(f"the environment {what} {key} has other parameters in B than in A: {in_b} and {in_a}")
 
 
+def _differ(a, b) -> bool:
+    """Whether two sets of parameters of a term differ (at 12 digits, as the key of a torsion term)."""
+    return any(round(float(x), 12) != round(float(y), 12) for x, y in zip(a, b))
+
+
+def perturbed_atoms(core: set[int], unique: set[int], terms_with_unique, core_terms_that_differ,
+                    lennard_jones_a: dict, lennard_jones_b: dict) -> set[int]:
+    """The hot atoms of ``rest2_region="perturbed"``: the atoms of the ligand that the transformation changes.
+
+    The rule is cuFEP's own (the sources name a part of the ligand or "the alchemical ligand atoms" and give no
+    rule, ``docs/rbfe.md``): the unique atoms of both ligands, and the core atoms
+
+    * in a bonded term (a bond or a constraint, an angle, a torsion) with a unique atom,
+    * in a bond, an angle or a torsion among core atoms that the two ligands do not both have with the same
+      parameters,
+    * whose Lennard-Jones parameters differ between the ligands.
+
+    The charge of an atom does not decide: charges are assigned to a ligand as a whole, and those of nearly every
+    core atom differ a little between two ligands. ``terms_with_unique`` and ``core_terms_that_differ`` are the
+    atoms of those terms; ``lennard_jones_*`` (sigma, epsilon) of the core atoms at each end.
+    """
+    hot = set(unique)
+    for atoms in (*terms_with_unique, *core_terms_that_differ):
+        hot.update(i for i in atoms if i in core)
+    hot.update(i for i in core if _differ(lennard_jones_a[i], lennard_jones_b[i]))
+    return hot
+
+
 def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.System, positions_b, ligand_b,
                        core_map: dict[int, int], softcore_alpha: float = SOFTCORE_ALPHA, rest2: bool = False,
-                       rest2_atoms=(), dummy_bonded_terms: str = "all") -> HybridSystem:
+                       rest2_atoms=(), dummy_bonded_terms: str = "all", rest2_region: str = "ligand") -> HybridSystem:
     """The hybrid System of two end states.
 
     ``system_a`` and ``system_b`` hold the same environment, atom for atom in the same order, and the
     ligands ``ligand_a`` and ``ligand_b`` (atom indices of each System); ``core_map`` maps atoms of ligand A
     to atoms of ligand B (indices of the Systems). ``positions_*`` are in nm; the hybrid has the positions
     of A and, for the unique new atoms, those of B. ``rest2_atoms`` are environment atoms (indices of A,
-    which are those of the hybrid) of the hot region; the ligand is always in it.
+    which are those of the hybrid) of the hot region; with ``rest2_region`` "ligand" the whole ligand is in it,
+    with "perturbed" the atoms of :func:`perturbed_atoms` and no atom of the environment.
     """
+    if rest2_region not in ("ligand", "perturbed"):
+        raise AlchemyError(f"rest2_region is ligand or perturbed, not {rest2_region!r}")
+    if rest2_region == "perturbed" and len(tuple(rest2_atoms)):
+        raise AlchemyError("the perturbed region of REST2 has no atoms of the environment")
     lig_a, lig_b = sorted(int(i) for i in ligand_a), sorted(int(i) for i in ligand_b)
     set_a, set_b = set(lig_a), set(lig_b)
     core_map = {int(i): int(j) for i, j in core_map.items()}
@@ -364,6 +434,10 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
         return "env"
 
     bonds_hybrid: set[tuple[int, int]] = set(lengths)
+    #: for the perturbed region of REST2: the atoms of the angles and torsions with a unique atom, and of the bonds,
+    #: angles and torsions among core atoms that the two ligands do not both have with the same parameters
+    of_unique: list[tuple] = []
+    differing: list[tuple] = []
 
     # ---- bonds ---------------------------------------------------------------------------
     standard_bonds = mm.HarmonicBondForce()
@@ -391,6 +465,8 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
                 r0_b, k_b = bonds_b.get(key, (r0, 0.0))
                 core_bonds.addBond(key[0], key[1], [r0, kk, r0_b, k_b])
                 done.add(key)
+                if _differ((r0, kk), (r0_b, k_b)):
+                    differing.append(key)
             else:
                 standard_bonds.addBond(key[0], key[1], r0, kk)
                 if which == "env":
@@ -402,6 +478,7 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
             standard_bonds.addBond(key[0], key[1], r0, kk)
         elif which == "core" and key not in done:
             core_bonds.addBond(key[0], key[1], [r0, 0.0, r0, kk])
+            differing.append(key)
         elif which == "env":
             _same_environment_term("bond", key, env_bonds.pop(key, None), (r0, kk))
     if env_bonds:
@@ -502,6 +579,8 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
                 t0_b, k_b = angles_b.get(key, (t0, 0.0))
                 core_angles.addAngle(*key, [t0, kk, t0_b, k_b])
                 done.add(key)
+                if _differ((t0, kk), (t0_b, k_b)):
+                    differing.append(key)
             else:
                 if which == "old" and key in angles_off["old"]:
                     core_angles.addAngle(*key, [t0, kk, t0, 0.0])      # of A alone: off at the end of B
@@ -509,15 +588,19 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
                     standard_angles.addAngle(*key, t0, kk)
                 if which == "env":
                     env_angles[key] = (t0, kk)
+                else:
+                    of_unique.append(key)
     for key, (t0, kk) in angles_b.items():
         which = kind(key)
         if which == "new":
+            of_unique.append(key)
             if key in angles_off["new"]:
                 core_angles.addAngle(*key, [t0, 0.0, t0, kk])
             else:
                 standard_angles.addAngle(*key, t0, kk)
         elif which == "core" and key not in done:
             core_angles.addAngle(*key, [t0, 0.0, t0, kk])
+            differing.append(key)
         elif which == "env":
             _same_environment_term("angle", key, env_angles.pop(key, None), (t0, kk))
     if env_angles:
@@ -571,11 +654,16 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
             if kind(atoms) == "env":
                 raise AlchemyError(f"the environment torsion {atoms} differs between A and B")
             core_torsions.append((atoms, [per, phase, kk, 0.0, 0.0, 0.0]))
+            if kk != 0.0:
+                differing.append(atoms)
     for key in sorted(new_terms):
         for atoms, per, phase, kk in new_terms[key][len(old_terms.get(key, ())):]:
             if kind(atoms) == "env":
                 raise AlchemyError(f"the environment torsion {atoms} differs between A and B")
             core_torsions.append((atoms, [0.0, 0.0, 0.0, per, phase, kk]))
+            if kk != 0.0:
+                differing.append(atoms)
+    of_unique += [atoms for atoms, _per, _phase, kk in (*old_unique, *new_unique) if kk != 0.0]
 
     # ---- NonbondedForce: charges through offsets, no ligand Lennard-Jones ------------------------
     nb = mm.NonbondedForce()
@@ -611,9 +699,22 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
             nb.addParticle(0.0, sb, 0.0)
         else:
             nb.addParticle(*particles_a[h])
+    # ---- REST2: the hot atoms of the ligand ----------------------------------------------------
+    hot_ligand = ligand_set
+    if rest2 and rest2_region == "perturbed":
+        of_unique += [pair for pair in bonds_hybrid if kind(pair) in ("old", "new")]
+        hot_ligand = perturbed_atoms(core_set, old_set | new_set, of_unique, differing,
+                                     {h: params_a[h][1:] for h in core}, {h: params_b[h][1:] for h in core})
+    #: cold atoms in the ligand: only then the System differs from that of the whole-ligand region
+    partial = hot_ligand != ligand_set
+    cold_charge_change = max((abs(charge[h][1]) for h in ligand_set - hot_ligand), default=0.0)
+    if partial:
+        nb.addGlobalParameter(LAMBDA_ELECTROSTATICS_CORE_COLD, 0.0)
     for h in ligand:
         _q0, dc, dd, di = charge[h]
-        for name, d in zip(ELECTROSTATIC_LAMBDAS, (dc, dd, di)):
+        names = ELECTROSTATIC_LAMBDAS if h in hot_ligand else (LAMBDA_ELECTROSTATICS_CORE_COLD,
+                                                               *ELECTROSTATIC_LAMBDAS[1:])
+        for name, d in zip(names, (dc, dd, di)):
             if d != 0.0:
                 nb.addParticleParameterOffset(name, h, d, 0.0, 0.0)
     for (i, j), (qq, s, e) in exceptions_a.items():
@@ -630,22 +731,35 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
             nb.addException(i, j, 0.0, 0.3, 0.0)
 
     # ---- pairs inside the ligand -------------------------------------------------------------
-    coulomb = mm.CustomBondForce(ligand_coulomb_energy(rest2))
+    coulomb = mm.CustomBondForce(ligand_coulomb_energy(rest2, partial))
     coulomb.setName(LIGAND_COULOMB_FORCE_NAME)
-    for name in ("product", "q10", "q1c", "q1d", "q1i", "q20", "q2c", "q2d", "q2i", "qq0", "qqc", "qqd", "qqi"):
+    for name in ("product", "q10", "q1c", "q1d", "q1i", "q20", "q2c", "q2d", "q2i", "qq0", "qqc", "qqd", "qqi",
+                 *(("hot1", "hot2") if partial else ())):
         coulomb.addPerBondParameter(name)
-    lj = mm.CustomBondForce(("(1+rest2_ds)*" if rest2 else "") + LIGAND_LJ_ENERGY)
-    lj.setName(LIGAND_LJ_FORCE_NAME)
-    for name in ("sigmaA", "epsilonA", "sigmaB", "epsilonB", "unique_old", "unique_new"):
-        lj.addPerBondParameter(name)
-    for name in ELECTROSTATIC_LAMBDAS:
+    for name in ELECTROSTATIC_LAMBDAS + ((LAMBDA_ELECTROSTATICS_CORE_COLD,) if partial else ()):
         coulomb.addGlobalParameter(name, 0.0)
-    lj.addGlobalParameter("softcore_alpha", float(softcore_alpha))
-    for name in STERIC_LAMBDAS:
-        lj.addGlobalParameter(name, 0.0)
     if rest2:
         coulomb.addGlobalParameter(REST2_DQ, 0.0)
-        lj.addGlobalParameter(REST2_DS, 0.0)
+
+    def ligand_lj(factor: str, name: str, parameter: str | None) -> mm.CustomBondForce:
+        force = mm.CustomBondForce(factor + LIGAND_LJ_ENERGY)
+        force.setName(name)
+        for p in ("sigmaA", "epsilonA", "sigmaB", "epsilonB", "unique_old", "unique_new"):
+            force.addPerBondParameter(p)
+        force.addGlobalParameter("softcore_alpha", float(softcore_alpha))
+        for p in STERIC_LAMBDAS:
+            force.addGlobalParameter(p, 0.0)
+        if parameter is not None:
+            force.addGlobalParameter(parameter, 0.0)
+        return force
+
+    # the pairs of two hot atoms (every pair, with the whole ligand hot); with cold atoms in the ligand also the
+    # pairs of a hot and a cold atom, which carry sqrt(s), and those of two cold atoms, which carry nothing
+    lj = ligand_lj("(1+rest2_ds)*" if rest2 else "", LIGAND_LJ_FORCE_NAME, REST2_DS if rest2 else None)
+    lj_of_hot_atoms = {2: lj}
+    if partial:
+        lj_of_hot_atoms[1] = ligand_lj("(1+rest2_dq)*", LIGAND_LJ_MIXED_FORCE_NAME, REST2_DQ)
+        lj_of_hot_atoms[0] = ligand_lj("", LIGAND_LJ_COLD_FORCE_NAME, None)
 
     def lj_end(h: int, end: str):
         """sigma and epsilon of a ligand atom at one end (a unique atom: its sigma, epsilon 0, as OpenFE)."""
@@ -705,13 +819,15 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
                     sig_a, eps_a = 0.5 * (sai + saj), math.sqrt(eai * eaj)
                     sig_b, eps_b = 0.5 * (sbi + sbj), math.sqrt(ebi * ebj)
                 flags = (1.0, 0.0) if old else (0.0, 1.0)
+            hot_i, hot_j = i in hot_ligand, j in hot_ligand
             if any(v != 0.0 for v in coulomb_terms[1:]):
-                coulomb.addBond(i, j, coulomb_terms)
+                coulomb.addBond(i, j, coulomb_terms + ([float(hot_i), float(hot_j)] if partial else []))
             if eps_a != 0.0 or eps_b != 0.0:
-                lj.addBond(i, j, [sig_a, eps_a, sig_b, eps_b, *flags])
+                lj_of_hot_atoms[hot_i + hot_j].addBond(i, j, [sig_a, eps_a, sig_b, eps_b, *flags])
     periodic = nb_a.getExceptionsUsePeriodicBoundaryConditions()
     coulomb.setUsesPeriodicBoundaryConditions(periodic)
-    lj.setUsesPeriodicBoundaryConditions(periodic)
+    for force in lj_of_hot_atoms.values():
+        force.setUsesPeriodicBoundaryConditions(periodic)
 
     # ---- REST2: hot environment atoms and environment exceptions --------------------------------
     hot_env = tuple(sorted({int(i) for i in rest2_atoms}))
@@ -719,13 +835,13 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
         raise AlchemyError("rest2_atoms given without rest2")
     if any(i in ligand_set or i < 0 or i >= n_a for i in hot_env):
         raise AlchemyError("rest2_atoms must be environment atoms")
-    region = ligand_set | set(hot_env)
+    region = hot_ligand | set(hot_env)
     if rest2:
         nb.addGlobalParameter(REST2_DQ, 0.0)
         nb.addGlobalParameter(REST2_DS, 0.0)
         for h in ligand:
             q0 = charge[h][0]
-            if q0 != 0.0:
+            if q0 != 0.0 and h in hot_ligand:
                 nb.addParticleParameterOffset(REST2_DQ, h, q0, 0.0, 0.0)
         for h in hot_env:
             q, _s, e = particles_a[h]
@@ -789,6 +905,10 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
         out.addForce(force)
     lj.setForceGroup(HYBRID_HOT_GROUP)
     out.addForce(lj)
+    for hot_atoms, group in ((1, HYBRID_MIXED_GROUP), (0, HYBRID_GROUP)):
+        if hot_atoms in lj_of_hot_atoms and lj_of_hot_atoms[hot_atoms].getNumBonds():
+            lj_of_hot_atoms[hot_atoms].setForceGroup(group)
+            out.addForce(lj_of_hot_atoms[hot_atoms])
 
     def proper(atoms) -> bool:
         i, j, m, n = atoms
@@ -809,7 +929,9 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     if rest2:
         propers.addGlobalParameter(REST2_DS, 0.0)
     for atoms, values in core_torsions:
-        (propers if proper(atoms) else impropers).addTorsion(*atoms, values)
+        # a proper torsion carries s if its four atoms are hot, as those of the PeriodicTorsionForce
+        # (_move_hot_torsions); the whole ligand is hot unless the region is the perturbed one
+        (propers if proper(atoms) and set(atoms) <= region else impropers).addTorsion(*atoms, values)
     impropers.setForceGroup(HYBRID_GROUP)
     propers.setForceGroup(HYBRID_HOT_GROUP)
     out.addForce(impropers)
@@ -832,7 +954,10 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
                         torsions_off_at_an_end=sum(atoms in torsions_off["old"] for atoms, *_rest in old_unique)
                         + sum(atoms in torsions_off["new"] for atoms, *_rest in new_unique),
                         angles_off_at_an_end=len(angles_off["old"]) + len(angles_off["new"]),
-                        torsions_added_at_an_end=len(torsions_added["old"]) + len(torsions_added["new"]))
+                        torsions_added_at_an_end=len(torsions_added["old"]) + len(torsions_added["new"]),
+                        rest2_region=rest2_region if rest2 else "ligand",
+                        rest2_ligand_atoms=tuple(sorted(hot_ligand)) if rest2 else (),
+                        rest2_cold_charge_change=float(cold_charge_change))
 
 
 def _copy_virtual_site(site):

@@ -246,3 +246,41 @@ kcal/mol。実験の ΔΔG は −1.00。窓は両脚とも記録の 9 窓、開
 - テストが確かめる内容を、機械によらないものにした: 与えた窓に渡される walk の構造が precalculation のものとビット単位で
   同じ、状態が同じ、MD のステップ数が同じ。窓の MD のあとの構造は、pool のあり・なし(同じ計算を同じ順序で行う)でだけ
   比べる。
+
+### 2026-11-29: 項目 4 の実装(REST2 を、変換で変わる原子だけに)
+- 設定: `sampling.rest2.region: perturbed`(相対計算だけの値。既定は `pocket` のまま)。hot にするのは hybrid リガンドの
+  一部で、両方の脚で同じ原子。受容体の残基は加えない(`sampling.rest2.residues` と一緒には指定できず、読み込みで断る)。
+- 出典に書かれていること: Liao et al.(J. Chem. Theory Comput. 2024, doi:10.1021/acs.jctc.4c00954)は "Also the standard
+  setup in FEP+, the REST2 hot atoms are by default limited to the alchemical ligand atoms only." と書くだけで、どの原子が
+  それに当たるかの規則も、大きさの上限もない。Wang, Berne, Friesner(PNAS 2012, 109, 1937、Methods)は "a proper choice of
+  hot region would include the ligand and the protein residues surrounding the ligand"、その論文の 2 つの系では "only the
+  residue Val111 or the P1 pyridine ring was included in the hot region" と書く(本文はここまで。詳細は SI で、読めていない)。
+  どちらにも原子の決め方はないので、**規則は cuFEP 独自**(`src/cufep/rbfe/hybrid.py` の `perturbed_atoms`):
+  - 両リガンドの固有原子
+  - core 原子のうち、固有原子と同じ結合項(結合または拘束、角度、二面角)に入っているもの
+  - core 原子のうち、両リガンドが同じパラメータで持っていない core の結合・角度・二面角に入っているもの
+  - core 原子のうち、LJ パラメータが両リガンドで違うもの
+- 電荷は基準にしない。電荷は分子ごとに付くので、ほぼすべての core 原子でわずかに変わり、「変わった」とみなす水準は
+  出典のない数字になる。代わりに、cold のまま残した原子の電荷差の最大値を結果に出す。記録の 43 辺では最大 0.043 e。
+- スケーリングはこれまでの領域と同じ(Wang, Friesner, Berne 2011): hot 同士の対は s、hot と cold の対は √s、cold 同士は
+  1、4 原子とも hot の proper torsion は s。両端の窓はスケールしない。実装: cold な core 原子の電荷は √s を持たない
+  λ(`lambda_electrostatics_core_cold`)の下に置く。リガンド内の LJ は hot の数で 3 つの力に分ける(新しい群 6 が √s)。
+  エネルギー評価の主群は、λ の半区間ごとに「x の 2 次式 × √s の 0・1・2 乗」の 9 係数になる(評価は 12 回から 15 回)。
+  規則がリガンドの全原子を hot にした場合は、`region: ligand` と同じ System になる。
+- 記録の 43 辺での数(`spikes/m48_perturbed_region_of_a_run.py`、溶媒の脚の hybrid): hot 原子は TYK2 で hybrid リガンドの
+  6〜51 %(2〜24 原子)、A2A で 24〜81 %(9〜31 原子)。全原子が hot になる辺は 0。s を掛ける proper torsion の項は、
+  TYK2 で 0〜90(リガンド全体なら 96〜154)、A2A で 12〜79(同 76〜105)。`jmc_23~jmc_27` は固有原子がなく、hot は
+  LJ の変わる 2 原子だけで、ねじれは 1 つもスケールされない。A2A の 5 辺(4a~4o、4a~4q、4b~4e、4c~4n、4g~4n)は
+  hot な core 原子が 23 個ある。
+- テスト(CPU、Reference): REST2 ありの System の各状態のエネルギーが、REST2 なしの System を hot 原子の数ごとに
+  分けて係数を掛け直した値と 2e-3 kJ/mol で一致(トルエン→フェノール、トルエン→4-メチルピリジン、λ の両半区間、
+  スケール 3 通り。同じ照合を、これまでの「リガンド全体」の領域にも行って通った)。両端は REST2 なしと同じ。安いエネルギー
+  評価は各状態を直接設定した値と一致。規則は 2 つの変換で、化学から決まる原子の集合と一致。脚のテストで、両脚の hot
+  原子が同じで蛋白質の原子が 0、結果に数が出て、別の領域の run はその samples から続けられない。コードに入れた 5 つの
+  誤り(混合 LJ の係数、cold 電荷の λ、評価の 2 か所、cold 原子の基底電荷)は、どれもテストが 1 件以上落ちて見つけた。
+- 最初に書いたテストの期待値の誤り 2 つ(コードは変えていない): (1) 4-メチルピリジンの例で、環の反対側の原子まで hot に
+  なると書いたが、力場の二面角の型は中央の結合で決まり、端の原子が変わっても同じなので、hot は変わる原子の両隣とその隣
+  まで。(2) 照合用の System に元の System のセルを与えておらず、Ewald の格子が違って 0.28 kJ/mol ずれた。
+- 既定(`pocket`)は記録と同じ System と条件を作る(`spikes/m39`、TYK2 2 辺と A2A 1 辺、差 0)。
+- まだ流していないもの: unit テスト全体、GPU テスト(両バックエンドの一致に `perturbed` の場合を足した)、検証 run。
+  run の間は GPU 0〜5 が埋まっている。

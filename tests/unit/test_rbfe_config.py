@@ -38,6 +38,8 @@ def test_documented_defaults_are_the_defaults_of_the_code(repo):
     # review of PR #17: nine windows to start with and at most two
     ({"lambda_schedule": {"adaptive": {"max_windows": 2}}}, "max_windows"),
     ({"lambda_schedule": {"adaptive": {"initial_windows": 12, "candidates": 11}}}, "initial_windows"),
+    # the perturbed region of REST2 heats atoms of the ligand only
+    ({"sampling": {"rest2": {"region": "perturbed", "residues": ["B:960"]}}}, "heats atoms of the ligand only"),
 ])
 def test_settings_a_relative_run_cannot_take_are_refused_when_read(more, message):
     with pytest.raises(ValueError, match=message):
@@ -151,3 +153,16 @@ def test_the_windows_and_the_production_of_a_relative_run_are_given_for_both_leg
     RbfeConfig.model_validate(_minimal(lambda_schedule={"adaptive": {"start_configurations": "sequential"}}))
     with pytest.raises(ValueError, match="start_configurations"):
         RbfeConfig.model_validate(_minimal(lambda_schedule={"start_configurations": "walk"}))
+
+
+def test_the_perturbed_region_of_rest2_is_of_a_relative_run_and_its_default_is_the_record_of_the_abfe():
+    """``sampling.rest2.region: perturbed`` is a region of a relative run alone; without it the REST2 settings of a
+    relative run are those of the ABFE, which is what the samples of the legs made before the region record."""
+    from cufep.config.schema import Rest2Config
+
+    assert RbfeConfig.model_validate(_minimal()).sampling.rest2.model_dump(mode="json") \
+        == Rest2Config().model_dump(mode="json")
+    rcfg = RbfeConfig.model_validate(_minimal(sampling={"rest2": {"region": "perturbed"}}))
+    assert rcfg.sampling.rest2.region == "perturbed"
+    with pytest.raises(ValueError):
+        Rest2Config(region="perturbed")
