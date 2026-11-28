@@ -315,7 +315,8 @@ def perturbed_atoms(core: set[int], unique: set[int], terms_with_unique, core_te
     The rule is cuFEP's own (the sources name a part of the ligand or "the alchemical ligand atoms" and give no
     rule, ``docs/rbfe.md``): the unique atoms of both ligands, and the core atoms
 
-    * in a bonded term (a bond or a constraint, an angle, a torsion) with a unique atom,
+    * in a bonded term (a bond or a constraint, an angle, a torsion) with a unique atom, the dihedral that anchors
+      a dummy with ``dummy_bonded_terms="separated"`` among them,
     * in a bond, an angle or a torsion among core atoms that the two ligands do not both have with the same
       parameters,
     * whose Lennard-Jones parameters differ between the ligands.
@@ -645,6 +646,9 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
         core_torsions.append((atoms, [per, phase, kk, 0.0, 0.0, 0.0]))
     for atoms, per, phase, kk in torsions_added["old"]:
         core_torsions.append((atoms, [0.0, 0.0, 0.0, per, phase, kk]))
+    # they are bonded terms with a unique atom, also where the force field has no torsion through their atoms
+    # (review of 72f9e0e: the rule of the perturbed region of REST2 did not read them)
+    of_unique += [atoms for atoms, *_rest in (*torsions_added["new"], *torsions_added["old"])]
     # a term both ends have (as many times as both have it) is standard; the others go from one end to the other
     for key in sorted(old_terms.keys() & new_terms.keys()):
         for atoms, per, phase, kk in new_terms[key][:len(old_terms[key])]:

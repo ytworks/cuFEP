@@ -558,3 +558,39 @@ def test_the_ends_and_the_evaluator_with_the_perturbed_region(edge):
         assert energies[1] == pytest.approx(energies[0], abs=1e-6)
     _check_the_evaluator(edge, True, region="perturbed")
     _check_the_evaluator(build_hybrid_edge("Cc1ccncc1", PYRIDINE_MAP), True, region="perturbed")
+
+
+def test_the_dihedral_that_anchors_a_dummy_is_a_term_of_its_unique_atom_for_the_perturbed_region(edge):
+    """Review of 72f9e0e. With ``dummy_bonded_terms="separated"`` a dummy on a bridge with two or three core atoms
+    is anchored by an added dihedral D-X-R-Q, a bonded term with a unique atom: its core atoms are hot by the rule
+    of the perturbed region, also where the force field has no torsion with a force constant through D and Q. The
+    added dihedrals were not among the terms the rule read, and such an atom Q stayed cold with its dihedral
+    unscaled. Here the force-field torsions through a unique atom and an anchor atom are given the force constant
+    zero in both ligands, so that only the added dihedral joins them."""
+    from cufep.rbfe.hybrid import make_hybrid_system
+
+    system_a, pos_a, ligand_a, system_b, pos_b, ligand_b, core, _box = edge
+    first = _hybrid(edge, rest2=True, rest2_region="perturbed", dummy_bonded_terms="separated")
+    anchors = {j["anchor"] for j in first.junctions if j["anchor"] is not None}
+    assert anchors and anchors <= set(first.core)                # toluene -> phenol: a dual junction at each end
+    unique = set(first.unique_old) | set(first.unique_new)
+
+    def without_those_torsions(system, to_hybrid):
+        def zero(force):
+            for k in range(force.getNumTorsions()):
+                *atoms, periodicity, phase, _kk = force.getTorsionParameters(k)
+                mine = {to_hybrid[i] for i in atoms}
+                if mine & unique and mine & anchors:
+                    force.setTorsionParameters(k, *atoms, periodicity, phase, 0.0)
+        return _copy_with(system, mm.PeriodicTorsionForce, zero)
+
+    hybrid = make_hybrid_system(without_those_torsions(system_a, first.a_to_hybrid), pos_a, ligand_a,
+                                without_those_torsions(system_b, first.b_to_hybrid), pos_b, ligand_b, core,
+                                rest2=True, rest2_region="perturbed", dummy_bonded_terms="separated")
+    assert {j["anchor"] for j in hybrid.junctions if j["anchor"] is not None} == anchors
+    assert anchors <= set(hybrid.rest2_ligand_atoms)
+    # without the added dihedrals (every term of the dummies kept) those atoms are in no term of a unique atom
+    kept = make_hybrid_system(without_those_torsions(system_a, first.a_to_hybrid), pos_a, ligand_a,
+                              without_those_torsions(system_b, first.b_to_hybrid), pos_b, ligand_b, core,
+                              rest2=True, rest2_region="perturbed")
+    assert not anchors & set(kept.rest2_ligand_atoms)

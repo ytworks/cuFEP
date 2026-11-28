@@ -214,7 +214,8 @@ Theory Comput. 2024, doi:10.1021/acs.jctc.4c00954) write that "the REST2 hot ato
 alchemical ligand atoms only". Neither gives a rule for which atoms those are, so the rule is cuFEP's own
 (`perturbed_atoms` in `src/cufep/rbfe/hybrid.py`): the unique atoms of both ligands, and the core atoms that
 
-- are in a bonded term (a bond or a constraint, an angle, a torsion) with a unique atom,
+- are in a bonded term (a bond or a constraint, an angle, a torsion) with a unique atom, the dihedral that
+  anchors a dummy with `alchemy.dummy_bonded_terms: separated` among them,
 - are in a bond, an angle or a torsion among core atoms that the two ligands do not both have with the same
   parameters, or
 - have other Lennard-Jones parameters in the two ligands.
