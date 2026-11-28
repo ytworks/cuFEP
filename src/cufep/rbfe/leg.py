@@ -772,7 +772,10 @@ def hybrid_leg_result(leg_dir: Path, analysis, run_record: dict, built: HybridLe
         result["hybrid"] = {"ligand_a": built.info["ligand_a"], "ligand_b": built.info["ligand_b"],
                             "core_atoms": len(h.core), "unique_old_atoms": len(h.unique_old),
                             "unique_new_atoms": len(h.unique_new), "lomap_score": built.info.get("lomap_score"),
-                            # with alchemy.dummy_bonded_terms: separated, the junctions and the torsion terms
-                            # that go to zero at an end (cufep.rbfe.junctions)
-                            "junctions": list(h.junctions), "torsions_off_at_an_end": h.torsions_off_at_an_end}
+                            # with alchemy.dummy_bonded_terms: separated, the junctions, the torsion and angle
+                            # terms that go to zero at an end and the dihedrals added there
+                            # (cufep.rbfe.junctions)
+                            "junctions": list(h.junctions), "torsions_off_at_an_end": h.torsions_off_at_an_end,
+                            "angles_off_at_an_end": h.angles_off_at_an_end,
+                            "torsions_added_at_an_end": h.torsions_added_at_an_end}
     return result

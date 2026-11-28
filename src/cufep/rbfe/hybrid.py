@@ -23,10 +23,10 @@ Bonded terms (OpenFE's rules)
       ``lambda_torsions``;
     * every term with a unique atom, and every environment term, stays on at full strength throughout:
       the unique atoms are dummies that keep their bonded terms at the end where they do not interact,
-      in both legs alike. With ``dummy_bonded_terms="separated"`` the torsions between dummies and physical
-      atoms that the rule of Fleck, Wieder and Boresch (2021) removes at a junction go to zero towards the
-      end at which their unique atoms are dummies, as a core torsion of one end does
-      (:mod:`cufep.rbfe.junctions`; terminal junctions only so far).
+      in both legs alike. With ``dummy_bonded_terms="separated"`` the angles and torsions between dummies and
+      physical atoms that the rule of Fleck, Wieder and Boresch (2021) removes at a junction go to zero towards
+      the end at which their unique atoms are dummies, as a core term of one end does, and a dummy on a bridge
+      with two or three core atoms gets one dihedral that is on at that end only (:mod:`cufep.rbfe.junctions`).
 
 Nonbonded terms (OpenFE's rules)
     * charges: core q_A + lambda_electrostatics_core (q_B - q_A); unique old q_A (1 -
@@ -210,6 +210,9 @@ class HybridSystem:
     #: the number of torsion terms that go to zero towards the end at which their unique atoms are dummies
     junctions: tuple = ()
     torsions_off_at_an_end: int = 0
+    #: the number of angle terms that go to zero there, and of dihedrals added there to anchor a dummy
+    angles_off_at_an_end: int = 0
+    torsions_added_at_an_end: int = 0
 
     @property
     def ligand_atoms(self) -> tuple[int, ...]:
@@ -404,6 +407,74 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     if env_bonds:
         raise AlchemyError(f"the environment bond {next(iter(env_bonds))} is in A but not in B")
 
+    def angle_key(a, b, c):
+        return (a, b, c) if a < c else (c, b, a)
+
+    # ---- junctions: what the dummies keep of their bonded terms at each end (cufep.rbfe.junctions) ----------
+    # With "separated" an angle or a torsion between dummies and physical atoms that the rule deletes goes to force
+    # constant zero towards the end at which its unique atoms are dummies, and a dihedral the rule adds to anchor a
+    # dummy is on at that end only, through the forces that carry the core terms of one end; with "all" every term
+    # of the force field is kept and none is added
+    if dummy_bonded_terms not in ("all", "separated"):
+        raise AlchemyError(f"dummy_bonded_terms is all or separated, not {dummy_bonded_terms!r}")
+    junctions: list = []
+    #: the angles (their keys) of unique atoms that are off at the end at which those atoms are dummies
+    angles_off: dict[str, set] = {"old": set(), "new": set()}
+    #: the atoms of the torsions of unique atoms that are off at the end at which they are dummies
+    torsions_off: dict[str, set] = {"old": set(), "new": set()}
+    #: dihedrals that anchor a dummy at the end at which it is one: (atoms, periodicity, phase, k)
+    torsions_added: dict[str, list] = {"old": [], "new": []}
+    if dummy_bonded_terms == "separated":
+        from cufep.rbfe.junctions import end_terms
+
+        def terms_of(system, forces, to_h, members, unique: str) -> tuple:
+            """Of one ligand, in atoms of the hybrid: its bonded pairs (bonds and constraints), its angle terms with
+            a unique atom (their atoms), the equilibrium angles among its core atoms, the atoms of its torsions with a
+            unique atom."""
+            pairs = set()
+            if "HarmonicBondForce" in forces:
+                f = forces["HarmonicBondForce"]
+                for k in range(f.getNumBonds()):
+                    i, j, _r0, _kk = f.getBondParameters(k)
+                    pairs.add(_pair(to_h[i], to_h[j]))
+            for k in range(system.getNumConstraints()):
+                i, j, _d = system.getConstraintParameters(k)
+                pairs.add(_pair(to_h[i], to_h[j]))
+            with_unique, among_core, torsion_atoms = [], {}, []
+            if "HarmonicAngleForce" in forces:
+                f = forces["HarmonicAngleForce"]
+                for k in range(f.getNumAngles()):
+                    i, j, m, t0, kk = f.getAngleParameters(k)
+                    key = angle_key(to_h[i], to_h[j], to_h[m])
+                    which = kind(key)
+                    if which == unique:
+                        with_unique.append(key)
+                    elif which == "core":
+                        among_core[key] = t0.value_in_unit(_RAD)
+            if "PeriodicTorsionForce" in forces:
+                f = forces["PeriodicTorsionForce"]
+                for k in range(f.getNumTorsions()):
+                    i, j, m, n, _per, _phase, _kk = f.getTorsionParameters(k)
+                    atoms = (to_h[i], to_h[j], to_h[m], to_h[n])
+                    if kind(atoms) == unique and atoms not in torsion_atoms:
+                        torsion_atoms.append(atoms)
+            return {p for p in pairs if p[0] in members and p[1] in members}, with_unique, among_core, torsion_atoms
+
+        of_a = terms_of(system_a, forces_a, a_to_h, core_set | old_set, "old")
+        of_b = terms_of(system_b, forces_b, b_to_h, core_set | new_set, "new")
+        # at the end of A the atoms unique to B are the dummies, and their terms are those of B
+        # the input structure: the atoms of A where A has them, the unique atoms of B where B has them
+        input_a, input_b = np.asarray(positions_a, dtype=float), np.asarray(positions_b, dtype=float)
+        where = {h: input_a[h] for h in lig_a}
+        where.update({h: input_b[h_to_b[h]] for h in unique_new})
+        ends_of = (("new", "A", of_b, new_set), ("old", "B", of_a, old_set))
+        for name, end, mine, dummies in ends_of:
+            found = end_terms(end, mine[0], core_set, dummies, mine[1], mine[3], where)
+            junctions += found.junctions
+            angles_off[name] = {mine[1][k] for k in found.angles_off}
+            torsions_off[name] = {mine[3][k] for k in found.torsions_off}
+            torsions_added[name] = list(found.torsions_added)
+
     # ---- angles --------------------------------------------------------------------------
     standard_angles = mm.HarmonicAngleForce()
     core_angles = mm.CustomAngleForce(CORE_ANGLE_ENERGY)
@@ -411,9 +482,6 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     for p in ("theta0_1", "K_1", "theta0_2", "K_2"):
         core_angles.addPerAngleParameter(p)
     core_angles.addGlobalParameter(LAMBDA_ANGLES, 0.0)
-
-    def angle_key(a, b, c):
-        return (a, b, c) if a < c else (c, b, a)
 
     angles_b = {}
     if "HarmonicAngleForce" in forces_b:
@@ -435,13 +503,19 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
                 core_angles.addAngle(*key, [t0, kk, t0_b, k_b])
                 done.add(key)
             else:
-                standard_angles.addAngle(*key, t0, kk)
+                if which == "old" and key in angles_off["old"]:
+                    core_angles.addAngle(*key, [t0, kk, t0, 0.0])      # of A alone: off at the end of B
+                else:
+                    standard_angles.addAngle(*key, t0, kk)
                 if which == "env":
                     env_angles[key] = (t0, kk)
     for key, (t0, kk) in angles_b.items():
         which = kind(key)
         if which == "new":
-            standard_angles.addAngle(*key, t0, kk)
+            if key in angles_off["new"]:
+                core_angles.addAngle(*key, [t0, 0.0, t0, kk])
+            else:
+                standard_angles.addAngle(*key, t0, kk)
         elif which == "core" and key not in done:
             core_angles.addAngle(*key, [t0, 0.0, t0, kk])
         elif which == "env":
@@ -473,45 +547,21 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
         if "PeriodicTorsionForce" in forces_a else ([], {})
     new_unique, new_terms = torsion_terms(forces_b["PeriodicTorsionForce"], b_to_h, "new") \
         if "PeriodicTorsionForce" in forces_b else ([], {})
-    # the bonded terms between dummies and physical atoms that are kept at each end (cufep.rbfe.junctions): with
-    # "separated" the torsions the rule removes go to zero towards the end at which their unique atoms are dummies
-    if dummy_bonded_terms not in ("all", "separated"):
-        raise AlchemyError(f"dummy_bonded_terms is all or separated, not {dummy_bonded_terms!r}")
-    junctions: list = []
-    off_at_a: set[int] = set()               # positions in new_unique: terms of B alone, off at the end of A
-    off_at_b: set[int] = set()               # positions in old_unique
-    if dummy_bonded_terms == "separated":
-        from cufep.rbfe.junctions import junctions_of, removed_torsions
-
-        def ligand_bonds(system, forces, to_h, members) -> set:
-            """The bonded pairs of a ligand (bonds and constraints of its System), atoms of the hybrid."""
-            pairs = set()
-            if "HarmonicBondForce" in forces:
-                f = forces["HarmonicBondForce"]
-                for k in range(f.getNumBonds()):
-                    i, j, _r0, _kk = f.getBondParameters(k)
-                    pairs.add(_pair(to_h[i], to_h[j]))
-            for k in range(system.getNumConstraints()):
-                i, j, _d = system.getConstraintParameters(k)
-                pairs.add(_pair(to_h[i], to_h[j]))
-            return {p for p in pairs if p[0] in members and p[1] in members}
-
-        # at the end of A the atoms unique to B are the dummies, and their terms are those of B
-        at_a = junctions_of("A", ligand_bonds(system_b, forces_b, b_to_h, core_set | new_set), core_set, new_set)
-        at_b = junctions_of("B", ligand_bonds(system_a, forces_a, a_to_h, core_set | old_set), core_set, old_set)
-        junctions = at_a + at_b
-        off_at_a = set(removed_torsions(at_a, [term[0] for term in new_unique]))
-        off_at_b = set(removed_torsions(at_b, [term[0] for term in old_unique]))
-    for k, (atoms, per, phase, kk) in enumerate(old_unique):
-        if k in off_at_b:
+    for atoms, per, phase, kk in old_unique:
+        if atoms in torsions_off["old"]:
             core_torsions.append((atoms, [per, phase, kk, 0.0, 0.0, 0.0]))
         else:
             standard_torsions.addTorsion(*atoms, per, phase, kk)
-    for k, (atoms, per, phase, kk) in enumerate(new_unique):
-        if k in off_at_a:
+    for atoms, per, phase, kk in new_unique:
+        if atoms in torsions_off["new"]:
             core_torsions.append((atoms, [0.0, 0.0, 0.0, per, phase, kk]))
         else:
             standard_torsions.addTorsion(*atoms, per, phase, kk)
+    # the dihedrals that anchor dummies: on at the end at which their unique atoms are dummies, off at the other
+    for atoms, per, phase, kk in torsions_added["new"]:
+        core_torsions.append((atoms, [per, phase, kk, 0.0, 0.0, 0.0]))
+    for atoms, per, phase, kk in torsions_added["old"]:
+        core_torsions.append((atoms, [0.0, 0.0, 0.0, per, phase, kk]))
     # a term both ends have (as many times as both have it) is standard; the others go from one end to the other
     for key in sorted(old_terms.keys() & new_terms.keys()):
         for atoms, per, phase, kk in new_terms[key][:len(old_terms[key])]:
@@ -779,7 +829,10 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
                         parameters_a=params_a, parameters_b=params_b, softcore_alpha=float(softcore_alpha),
                         rest2=bool(rest2), rest2_atoms=hot_env, rest2_torsions=n_rest2_torsions,
                         bonds=frozenset(bonds_hybrid), junctions=tuple(j.to_dict() for j in junctions),
-                        torsions_off_at_an_end=len(off_at_a) + len(off_at_b))
+                        torsions_off_at_an_end=sum(atoms in torsions_off["old"] for atoms, *_rest in old_unique)
+                        + sum(atoms in torsions_off["new"] for atoms, *_rest in new_unique),
+                        angles_off_at_an_end=len(angles_off["old"]) + len(angles_off["new"]),
+                        torsions_added_at_an_end=len(torsions_added["old"]) + len(torsions_added["new"]))
 
 
 def _copy_virtual_site(site):
