@@ -108,6 +108,15 @@ Open items:
 
 ## Change Log
 
+### 2026-11-29 — [amendment] RBFE: what the test of the start of given windows holds
+- What: the entry of 2026-11-28 on the start of given lambda windows says the two starts are equal to the bit. The
+  walk configurations the windows are handed are, with their states and their number of MD steps; the
+  configurations after the MD of the windows are so in the image and not on the CI runner, where the test failed
+  (1 of 899). The test no longer compares them between a precalculation and given windows.
+- Why: a precalculation records energies between its MD steps, which on some machines changes the last digits of
+  the MD; a verdict must not depend on the machine.
+- Refs: `tests/unit/test_schedule.py`; `docs/rbfe.md` ("Lambda windows"); the plan's record
+
 ### 2026-11-29 — [progress] First verification runs of the relative accuracy plan (issue #27)
 - What: TYK2 ejm_55~ejm_54 (experiment -1.32 kcal/mol), the same MD per leg, two calculations each: the windows of
   the record +0.72 ± 0.28 and +0.68 ± 0.23, 11 evenly spaced windows +0.54 ± 0.34 and +0.49 ± 0.30. A2A 4m~4n

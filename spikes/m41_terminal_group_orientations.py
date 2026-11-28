@@ -29,7 +29,10 @@ def dihedral(p: np.ndarray) -> np.ndarray:
     return np.degrees(np.arctan2((np.cross(b1, v) * w).sum(1), (v * w).sum(1)))
 
 
-def main(run_dir: str, out: str | None = None) -> None:
+def orientations(run_dir: str, log=print) -> list[dict]:
+    """One row per terminal group and leg of the edges of a run (the module docstring); ``input_dihedral`` is the
+    dihedral in the prepared input structure and ``fraction_input_orientation`` the share of the frames within 90
+    degrees of it."""
     from stored_frames import stored_frames
 
     from cufep.rbfe.config import RbfeConfig
@@ -67,15 +70,23 @@ def main(run_dir: str, out: str | None = None) -> None:
                 n = min(i for i in neighbours[g.pivot] if i in g.mobile and i in in_a and heavy(i))
                 phi = dihedral(frames[:, [where[x], where[g.anchor], where[g.pivot], where[n]]].astype(float))
                 turned = np.abs((phi - phi[0] + 180.0) % 360.0 - 180.0) > 90.0
+                start = dihedral(np.asarray(hybrid.positions, dtype=float)[None, [x, g.anchor, g.pivot, n]])[0]
+                as_input = np.abs((phi - start + 180.0) % 360.0 - 180.0) <= 90.0
                 row = {"edge": edge_dir.name, "leg": leg, "anchor": g.anchor, "pivot": g.pivot,
                        "mobile_atoms": len(g.mobile), "frames": int(len(phi)), "first_dihedral": float(phi[0]),
                        "fraction_other_orientation": float(turned.mean()),
+                       "input_dihedral": float(start), "fraction_input_orientation": float(as_input.mean()),
                        "changes_between_frames": int((turned[1:] != turned[:-1]).sum())}
                 rows.append(row)
-                print(f"{row['edge']} {leg}: {row['frames']} frames, dihedral of the first "
+                log(f"{row['edge']} {leg}: {row['frames']} frames, dihedral of the first "
                       f"{row['first_dihedral']:.0f}, "
                       f"other orientation in {100 * row['fraction_other_orientation']:.1f} %, "
                       f"{row['changes_between_frames']} changes between frames", flush=True)
+    return rows
+
+
+def main(run_dir: str, out: str | None = None) -> None:
+    rows = orientations(run_dir)
     if out:
         Path(out).write_text(json.dumps(rows, indent=1))
 

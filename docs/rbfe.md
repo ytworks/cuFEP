@@ -185,7 +185,8 @@ end of the pre-equilibration (`adaptive.walk_ps` in each), then in each window t
 precalculation (`adaptive.equilibration_ps` and `adaptive.window_ps`), on the backend of the leg and with its water
 moves, without a minimisation and without recording energies. Given windows and windows that a precalculation
 chose then differ in their lambda values alone, which is what a comparison of the two needs (cuFEP's own; a unit
-test holds the two starts equal to the bit). The result of a leg gives its MD after the pre-equilibration in ps
+test holds that the given windows are handed the configurations of the same walk, to the bit, in the same states,
+and integrate as many steps). The result of a leg gives its MD after the pre-equilibration in ps
 (`md_ps`: what made its windows, and its replica exchange), so that a leg with given windows can be given the MD
 of one whose precalculation chose them, with `sampling.production_ns` (one number, or one for each leg); where the
 record of the start configurations does not tell what made the windows (a leg that kept windows it had), the
