@@ -5,6 +5,47 @@ Frozen history: entries are inserted at the marker and never edited or deleted.
 
 <!-- ARCHIVE-INSERT-POINT -->
 
+### 2026-11-28 — [progress] Relative benchmarks of TYK2 and A2A merged (PR #21)
+- What: `cufep benchmark run|plan|report NAME --protocol rbfe` with the tables against experiment, FEP+ and OpenFE,
+  grand canonical moves of water in the RBFE complex leg (on by default), the REST2 fix of core proper torsions,
+  and the checks of kept results (`rbfe analyze --write`, the results a run combines). The eight reviews (33
+  findings) were each reproduced first, fixed with a test, pushed and answered; merged on the owner's order.
+- Verified: head of the code 957a9cf: unit 860 passed (local and CI), GPU 70 passed; both full sets run with its
+  image (the two entries below); the tests that read the records after they were replaced (61 passed).
+- Refs: `docs/plans/2026-11-27-rbfe-benchmarks.md` (record of the reviews and the runs); `docs/rbfe.md`
+
+### 2026-11-28 — [progress] RBFE benchmark of A2A run again with the image of 957a9cf
+- What: the full A2A set by relative calculations again (as TYK2, the entry below): 21/21 edges, dG RMSE after
+  centring on the 17 compounds 1.51 [0.79, 1.98] kcal/mol (FEP+ 1.08), Kendall tau 0.69 (0.59), edge RMSE 1.66, on
+  the 10 edges of the published map 2.16 (FEP+ 1.42); no leg NOT RELIABLE, two edges with a window below 50
+  independent samples (4c~4d, 4h~4r), one edge on stock OpenMM. Against the run of cd15025 the ddG differ by 0.59
+  RMS and at most 1.70 kcal/mol, one calculation each. Both records are now runs of the fixed mover.
+- Refs: `benchmarks/results/a2a_rbfe/`, `benchmarks/results/README.md`; `docs/plans/2026-11-27-rbfe-benchmarks.md`
+
+### 2026-11-28 — [progress] RBFE benchmark of TYK2 run again with the image of 957a9cf
+- What: the full TYK2 set by relative calculations again (the owner's decision: the record was sampled before the
+  fix of the velocities of an inserted water): 22/22 edges, dG RMSE after centring 0.72 [0.42, 0.89] kcal/mol (FEP+
+  0.47, OpenFE 0.59), Kendall tau 0.65, edge RMSE 0.89 (OpenFE 0.61); no leg NOT RELIABLE, two edges with a window
+  below 50 independent samples, 5 edges on stock OpenMM. Against the run of faa65e0 the ddG differ by 0.44 RMS and
+  at most 1.08 kcal/mol, one calculation each. The A2A set is running with the same image.
+- Refs: `benchmarks/results/tyk2_rbfe/`, `benchmarks/results/README.md`; `docs/plans/2026-11-27-rbfe-benchmarks.md`
+
+### 2026-11-28 — [amendment] RBFE: what the checks of kept results read is held to its shape
+- What: after an independent review of the fixes of the seventh and eighth review of PR #21: without a readable
+  summary a run holds every edge with a leg it does not sample to `edges.csv` (with --leg the edge it runs too);
+  a leg result, the record of a prepared edge and the summary are read by one reader each, which names a file
+  of another shape or counts the summary as not readable; a table that is not text is no record.
+- Why: a complex result moved away passed with --leg solvent; records of another shape raised errors of their own.
+- Refs: `docs/plans/2026-11-27-rbfe-benchmarks.md` (record); `docs/rbfe.md`
+
+### 2026-11-28 — [amendment] Seventh review of PR #21: one finding fixed (P2), one completed
+- What: a run reads every leg result it will combine without sampling it before it writes (a truncated result of
+  a solvent leg passed, and the run failed when it combined the results); a result that cannot be read is named.
+  Where the summary cannot be read, the tables are held by their values (ddG, dG and standard errors), by
+  `rbfe analyze --write` and by a run: a mean of two repeats was replaced by the value of one.
+- Why: the owner's review 6095905516; each reproduced as a test that failed before the fix.
+- Refs: `docs/plans/2026-11-27-rbfe-benchmarks.md` (record); `docs/rbfe.md`
+
 ### 2026-11-28 — [amendment] Sixth review of PR #21: four findings fixed (one P1)
 - What: the check of a run on the results it combines without sampling them holds each leg to the summary by
   itself (with --leg solvent a complex leg whose record was gone was combined once the solvent leg had finished),
