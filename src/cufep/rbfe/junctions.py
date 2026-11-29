@@ -69,8 +69,10 @@ What ``alchemy.dummy_bonded_terms: separated`` does (:func:`end_terms`)
     the added dihedral is on at that end and goes to zero towards the other; at the end at which the atoms are
     physical every term is that of the force field. Choices the paper leaves free are cuFEP's own: core atoms are
     taken in the order of their number of bonds (most first, so a heavy atom before a hydrogen and a chain before
-    its end), then their number; R is the first core atom on the bridge that has a further core atom, Q the first
-    of those; at a terminal junction the dihedrals are kept through the first atom two bonds from the bridge.
+    its end), then their number; of the pairs R (a core atom on the bridge), Q (a further core atom on R) the
+    dihedral is anchored to the one whose Q is first in that order, then whose R is (so to an atom of the chain
+    rather than to a hydrogen of a group that turns on the bond X-R, with which the dummy would turn); at a
+    terminal junction the dihedrals are kept through the first atom two bonds from the bridge.
     Junctions that are left as they are and named in the record: more than three core atoms on the bridge, dummies
     bonded to more than one core atom (a ring that closes at one end), and a bridge whose core atoms have no
     further core atom to anchor a dihedral.
@@ -191,9 +193,9 @@ def end_terms(end: str, bonds, core, dummies, angles=(), torsions=(), positions=
             junction = Junction(end, bridge, on_bridge, physical, kind, separated=True,
                                 kept_through=beyond[0] if beyond else None, removed_through=tuple(sorted(beyond[1:])))
         elif kind in ("dual", "triple"):
-            # the first core atom on the bridge with a further core atom, and the first of those
-            anchored = [(r, in_order(neighbours[r] & core - {bridge})) for r in physical]
-            anchored = [(r, further[0]) for r, further in anchored if further]
+            # of the pairs R, Q the one whose Q is first in the order (most bonds, then number), then whose R is
+            anchored = sorted(((r, q) for r in physical for q in neighbours[r] & core - {bridge}),
+                              key=lambda pair: (-len(neighbours[pair[1]]), pair[1], -len(neighbours[pair[0]]), pair[0]))
             if not anchored or positions is None:
                 why = "no input structure" if anchored else "no core atom two bonds from the bridge for a dihedral"
                 junction = Junction(end, bridge, on_bridge, physical, f"{kind}, {why}", separated=False)

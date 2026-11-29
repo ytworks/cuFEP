@@ -473,3 +473,23 @@ def test_a_dihedral_between_dummies_on_two_bridges_bonded_to_each_other_goes_off
     # with one of the two junctions left as it is, the term between them stays, like its other terms
     left = end_terms("A", bonds, core, {5, 6}, [(1, 0, 5), (2, 0, 5), (0, 1, 6)], torsions)
     assert not any(j.separated for j in left.junctions) and left.torsions_off == []
+
+
+def test_a_dummy_is_anchored_to_an_atom_of_the_chain_rather_than_to_a_hydrogen_of_a_group_that_turns():
+    """The dihedral D-X-R-Q that anchors a dummy takes, of the pairs R, Q the bridge offers, the one whose Q has the
+    most bonds. Found on TYK2 ejm_55 -> ejm_54 (O-CH3 becomes NH-CH2-CH3): the hydrogen that appears on the bridge
+    (the oxygen that becomes the nitrogen) was anchored through the carbon with the most bonds, the methyl carbon,
+    to one of its hydrogens, so the dummy turned with the methyl group, and where it becomes physical its place in
+    the plane of the carbonyl group was tied to a hydrogen of a turning group; the carbonyl carbon on the other
+    side offers the nitrogen beyond it. Here X (0) holds R1 (1, with three hydrogens 3, 4, 6) and R2 (2, with the
+    chain atom 5, which has two more atoms)."""
+    bonds = {(0, 1), (0, 2), (1, 3), (1, 4), (1, 6), (2, 5), (5, 8), (5, 9), (0, 10)}
+    core = {0, 1, 2, 3, 4, 5, 6, 8, 9}
+    where = {0: (0.0, 0.0, 0.0), 1: (0.14, 0.0, 0.0), 2: (-0.07, 0.12, 0.0), 3: (0.18, 0.1, 0.0), 5: (-0.2, 0.13, 0.02),
+             10: (-0.06, -0.09, 0.04)}
+    found = end_terms("A", bonds, core, {10}, [(1, 0, 10), (2, 0, 10)], [(3, 1, 0, 10), (5, 2, 0, 10)], where)
+    (junction,) = found.junctions
+    assert (junction.kind, junction.core_neighbours) == ("dual", (1, 2))
+    assert (junction.kept_through, junction.anchor) == (2, 5)
+    assert [term[0] for term in found.torsions_added] == [(5, 2, 0, 10)]
+    assert found.angles_off == [0]                                     # R1-X-D; the angle to R2 is the one kept

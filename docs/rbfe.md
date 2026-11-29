@@ -135,8 +135,11 @@ at terminal and dual ones). With `separated`:
   cuFEP's application of the paper's condition;
 - a deleted term goes to zero towards the end at which its unique atoms are dummies, the added dihedral is on at
   that end only, and at the other end every term is that of the force field. Choices the paper leaves free are
-  cuFEP's own: core atoms in the order of their number of bonds (most first), then their number; R the first core
-  atom on the bridge that has a further core atom, Q the first of those;
+  cuFEP's own: core atoms in the order of their number of bonds (most first), then their number; of the pairs R
+  (a core atom on the bridge), Q (a further core atom on R) the one whose Q is first in that order, then whose R
+  is, so that a dummy is anchored to an atom of the chain rather than to a hydrogen of a group that turns on the
+  bond X-R (on TYK2 ejm_55 -> ejm_54 the hydrogen that appears on the nitrogen was anchored to a hydrogen of the
+  methyl group beside it until this order was taken);
 - left as they are and named in the result of the leg (`hybrid.junctions`): more than three core atoms on the
   bridge, dummies bonded to more than one core atom (a ring that closes at one end), and a bridge whose core atoms
   have no further core atom for a dihedral.
