@@ -186,7 +186,7 @@ def edge_ligands(edge_dir: Path, leg: str) -> tuple:
     return mol_a, mol_b, mapping
 
 
-def ligand_flip_groups(edge_dir: Path, leg: str) -> tuple[list, list]:
+def ligand_flip_groups(edge_dir: Path, leg: str, opposite_substituent_stays: bool = False) -> tuple[list, list]:
     """The terminal groups that terminal flip moves turn in a leg of a prepared edge, from its two ligands and its
     atom mapping alone (no System is built): ``(groups, record)`` of
     :func:`cufep.sampling.terminal_flip.hybrid_flip_groups` on the graph of the two ligands
@@ -197,10 +197,11 @@ def ligand_flip_groups(edge_dir: Path, leg: str) -> tuple[list, list]:
 
     mol_a, mol_b, mapping = edge_ligands(edge_dir, leg)
     to_a, to_b, bonds, with_hydrogen = ligand_graph(mol_a, mol_b, mapping)
-    return hybrid_flip_groups(mol_a, mol_b, mapping, to_a, to_b, bonds, with_hydrogen)
+    return hybrid_flip_groups(mol_a, mol_b, mapping, to_a, to_b, bonds, with_hydrogen, opposite_substituent_stays)
 
 
-def hybrid_flips(edge_dir: Path, built: HybridLeg, leg: str) -> tuple[list, list]:
+def hybrid_flips(edge_dir: Path, built: HybridLeg, leg: str,
+                 opposite_substituent_stays: bool = False) -> tuple[list, list]:
     """The terminal groups of the hybrid ligand of a leg that terminal flip moves turn
     (:class:`cufep.sampling.terminal_flip.FlipGroup`, atoms of the hybrid System), and the record of every terminal
     group of either ligand with what was decided of it (:func:`cufep.sampling.terminal_flip.hybrid_flip_groups`):
@@ -217,7 +218,7 @@ def hybrid_flips(edge_dir: Path, built: HybridLeg, leg: str) -> tuple[list, list
     constraints = [(i, j) for i, j, _d in (system.getConstraintParameters(k) for k in range(system.getNumConstraints()))
                    if i in ligand or j in ligand]
     bonds = [(i, j) for i, j in hybrid.bonds if i in ligand and j in ligand]
-    return hybrid_flip_groups(mol_a, mol_b, mapping, to_a, to_b, bonds, constraints)
+    return hybrid_flip_groups(mol_a, mol_b, mapping, to_a, to_b, bonds, constraints, opposite_substituent_stays)
 
 
 def flip_settings(rcfg, edge_dir: Path | None, leg: str | None) -> dict | None:
@@ -225,16 +226,18 @@ def flip_settings(rcfg, edge_dir: Path | None, leg: str | None) -> dict | None:
     and the interval, where the moves are on and the hybrid ligand of the leg has a group they turn; None where
     they are off or there is no such group. A leg without a group is sampled as without the setting, so its samples
     are those of a calculation without it and are kept as such."""
-    from cufep.sampling.terminal_flip import FLIP_RULE
+    from cufep.sampling.terminal_flip import rule_of
 
     flip = rcfg.sampling.terminal_flip
     if not flip.enabled or edge_dir is None or leg is None:
         return None
-    groups = ligand_flip_groups(edge_dir, leg)[0]
+    groups = ligand_flip_groups(edge_dir, leg, flip.opposite_substituent_stays)[0]
     if not groups:
         return None
     # the groups in the numbers of the ligands: the atoms of A as its record has them, the unique atoms of B after them
-    return {"rule": FLIP_RULE, "interval_ps": float(flip.interval_ps), "groups": [g.to_dict() for g in groups]}
+    # (with sampling.terminal_flip.opposite_substituent_stays a group that has the second move is there twice, and
+    # the rule is named with it: a leg in which no group has it is sampled, and recorded, as without the setting)
+    return {"rule": rule_of(groups), "interval_ps": float(flip.interval_ps), "groups": [g.to_dict() for g in groups]}
 
 
 def hybrid_flip_spec(rcfg, edge_dir: Path, built: HybridLeg, leg: str, log=print):
@@ -245,8 +248,9 @@ def hybrid_flip_spec(rcfg, edge_dir: Path, built: HybridLeg, leg: str, log=print
 
     if not rcfg.sampling.terminal_flip.enabled:
         return None
-    groups, record = hybrid_flips(edge_dir, built, leg)
-    if len(groups) != len(ligand_flip_groups(edge_dir, leg)[0]):
+    stays = rcfg.sampling.terminal_flip.opposite_substituent_stays
+    groups, record = hybrid_flips(edge_dir, built, leg, stays)
+    if len(groups) != len(ligand_flip_groups(edge_dir, leg, stays)[0]):
         raise WorkflowError("the terminal groups of the hybrid System are not those of the two ligands (a constraint "
                             "of the System holds an atom of a group to one that does not turn with it); "
                             "sampling.terminal_flip cannot be used with this edge")
@@ -255,9 +259,14 @@ def hybrid_flip_spec(rcfg, edge_dir: Path, built: HybridLeg, leg: str, log=print
         log("terminal flip moves: no terminal aromatic group of the hybrid ligand is turned"
             + (f" ({'; '.join(left)})" if left else " (it has none)") + "; the leg is sampled without the moves")
         return None
-    log(f"terminal flip moves: {len(groups)} group(s) of {[len(g.mobile) for g in groups]} atoms, half a turn about "
-        f"the bond of atoms {[(g.anchor, g.pivot) for g in groups]}, one attempt per replica every "
-        f"{rcfg.sampling.terminal_flip.interval_ps:g} ps" + (f"; left: {'; '.join(left)}" if left else ""))
+    plain = [g for g in groups if not g.second]
+    log(f"terminal flip moves: {len(plain)} group(s) of {[len(g.mobile) for g in plain]} atoms, half a turn about "
+        f"the bond of atoms {[(g.anchor, g.pivot) for g in plain]}, one attempt per replica every "
+        f"{rcfg.sampling.terminal_flip.interval_ps:g} ps"
+        + (f"; {len(groups) - len(plain)} of them also with the substituent opposite the pivot left where it is "
+           f"({[len(g.second) for g in groups if g.second]} atoms beyond the bond of atoms "
+           f"{[g.second_axis for g in groups if g.second]})" if len(groups) > len(plain) else "")
+        + (f"; left: {'; '.join(left)}" if left else ""))
     return FlipSpec(groups=groups, temperature_K=rcfg.thermodynamics.temperature_K,
                     interval_ps=rcfg.sampling.terminal_flip.interval_ps)
 

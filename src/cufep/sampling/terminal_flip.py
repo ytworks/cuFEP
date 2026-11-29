@@ -46,6 +46,22 @@ The move (:class:`FlipMover`)
     both configurations, so it is accepted with min(1, exp(-(U' - U)/kT)), U the potential energy of the Context
     in the replica's state (lambda and REST2 as they are set): detailed balance in that state. A rejected move
     leaves positions and velocities as they were. Two evaluations of the energy per attempt.
+
+A second move, in which the substituent opposite the pivot stays (``sampling.terminal_flip.opposite_substituent_stays``)
+    cuFEP's own, not in SOMD2's implementation, and off unless it is asked for. Half a turn of the whole group carries
+    a hydrogen that is off the axis to the mirrored side: the hydrogen of a hydroxyl group in the para position, whose
+    oxygen lies on the axis, loses its hydrogen bond, and such a move is never accepted (found on the A2A edges with a
+    4-hydroxyphenyl or a 3-chloro-4-hydroxyphenyl ring: 0 to 2 of 3880 moves in the complex leg). Where the pivot is
+    in one ring, a ring of six atoms, and the ring atom opposite it (Y) carries one atom outside the ring (X) with
+    atoms beyond it, the group gets a second move: after the half turn of the group, the atoms beyond X are turned by
+    half a turn about the line through Y and X as they then lie. Both turns are rigid, so bond lengths, the angles at
+    X and constrained bonds are kept; the bond Y-X lies near the axis of the first turn, so the atoms beyond X end
+    close to where they were while the ring has turned under them. The velocities of X and of the atoms beyond it
+    are turned by both rotations (X keeps its place on the second axis), so that the kinetic energy is what it was
+    and a constrained bond from X has no velocity along it. Done twice the move gives the configuration and the
+    velocities it started from (the second axis is the first one turned), so it is proposed with the same
+    probability from both and accepted by the same criterion. The two moves of a group are two entries of the list
+    one is chosen from. Left out: a substituent held by a constraint to the ring.
 """
 from __future__ import annotations
 
@@ -57,6 +73,8 @@ from cufep.sampling.relocation_mc import KB_KJ_PER_MOL_K
 
 #: what the conditions of the samples say of the rule and of the move (changed with either)
 FLIP_RULE = "aromatic terminal groups whose two orientations differ; half a turn, velocities turned with it"
+#: the same with the second move of a group whose ring atom opposite the pivot carries a substituent
+FLIP_RULE_STAYS = FLIP_RULE + "; and the same with the substituent opposite the pivot turned back about its bond"
 
 
 @dataclass(frozen=True)
@@ -66,9 +84,18 @@ class FlipGroup:
     anchor: int
     pivot: int
     mobile: tuple[int, ...]
+    #: the second move of a group: after the half turn of the mobile atoms, ``second`` (X and the atoms beyond it) are
+    #: turned by half a turn about the line through ``second_axis`` (Y, the ring atom opposite the pivot, and X, the
+    #: atom it carries; X, on the line, keeps its place and has its velocity turned); empty for the move in which
+    #: the whole group turns
+    second_axis: tuple[int, ...] = ()
+    second: tuple[int, ...] = ()
 
     def to_dict(self) -> dict:
-        return {"anchor": int(self.anchor), "pivot": int(self.pivot), "mobile": [int(i) for i in self.mobile]}
+        out = {"anchor": int(self.anchor), "pivot": int(self.pivot), "mobile": [int(i) for i in self.mobile]}
+        if self.second:
+            out.update(second_axis=[int(i) for i in self.second_axis], second=[int(i) for i in self.second])
+        return out
 
 
 @dataclass
@@ -83,8 +110,13 @@ class FlipSpec:
 
     def record(self) -> dict:
         """What the conditions of the samples say of the moves."""
-        return {"rule": FLIP_RULE, "interval_ps": float(self.interval_ps),
+        return {"rule": rule_of(self.groups), "interval_ps": float(self.interval_ps),
                 "groups": [g.to_dict() for g in self.groups]}
+
+
+def rule_of(groups) -> str:
+    """The rule as the conditions of the samples name it, for these groups."""
+    return FLIP_RULE_STAYS if any(g.second for g in groups) else FLIP_RULE
 
 
 # ------------------------------------------------------------------------------------------- the rule
@@ -125,12 +157,26 @@ def _ring_systems(mol) -> dict[int, int]:
 def terminal_groups(mol) -> list[dict]:
     """The terminal aromatic groups of a molecule (an RDKit molecule with its hydrogens), by the rule of the
     module: for each ``anchor``, ``pivot``, ``mobile`` (sorted atom indices), ``ring`` (the atoms of the pivot's
-    ring system) and ``distinct`` (whether the two orientations differ)."""
+    ring system), ``distinct`` (whether the two orientations differ) and ``opposite`` (for the second move: Y, X
+    and the sorted atoms beyond X, or None: the pivot is in one ring, of six atoms, the ring atom opposite it
+    carries one atom outside the ring system, and that atom has atoms beyond it)."""
     from rdkit import Chem
 
     neighbours = {a.GetIdx(): {n.GetIdx() for n in a.GetNeighbors()} for a in mol.GetAtoms()}
     systems = _ring_systems(mol)
     ranks = list(Chem.CanonicalRankAtoms(mol, breakTies=False))
+    rings = [list(ring) for ring in mol.GetRingInfo().AtomRings()]
+
+    def opposite(pivot: int):
+        mine = [ring for ring in rings if pivot in ring]
+        if len(mine) != 1 or len(mine[0]) != 6:
+            return None
+        y = mine[0][(mine[0].index(pivot) + 3) % 6]
+        outside = [j for j in neighbours[y] if j not in systems]
+        if len(outside) != 1 or len(neighbours[y]) != 3:
+            return None
+        beyond = _beyond(neighbours, outside[0], y)
+        return (y, outside[0], sorted(beyond)) if beyond else None
 
     def side(pivot: int, anchor: int) -> set[int] | None:
         """The atoms beyond the axis if they are a terminal group with an aromatic pivot, else None."""
@@ -160,7 +206,7 @@ def terminal_groups(mol) -> list[dict]:
             beside = sorted(neighbours[pivot] & ring)
             distinct = len(beside) != 2 or ranks[beside[0]] != ranks[beside[1]]
             found.append({"anchor": anchor, "pivot": pivot, "mobile": sorted(mobile), "ring": sorted(ring),
-                          "distinct": bool(distinct)})
+                          "distinct": bool(distinct), "opposite": opposite(pivot)})
     return sorted(found, key=lambda g: (g["anchor"], g["pivot"]))
 
 
@@ -185,13 +231,18 @@ def ligand_graph(mol_a, mol_b, mapping: dict[int, int]) -> tuple[dict[int, int],
 
 
 def hybrid_flip_groups(mol_a, mol_b, mapping: dict[int, int], to_hybrid_a: dict[int, int],
-                       to_hybrid_b: dict[int, int], bonds, constraints=()) -> tuple[list[FlipGroup], list[dict]]:
+                       to_hybrid_b: dict[int, int], bonds, constraints=(),
+                       opposite_substituent_stays: bool = False) -> tuple[list[FlipGroup], list[dict]]:
     """The groups of a hybrid of ligands A and B that the moves turn, and a record of every terminal group of
     either ligand with what was decided of it (``used``, or ``why_not``).
 
     ``mol_a``, ``mol_b``: the ligands (RDKit molecules with hydrogens); ``mapping``: atom of A -> atom of B (the
     core); ``to_hybrid_*``: atom of the ligand -> atom of the hybrid System; ``bonds``: the bonded pairs of the
-    hybrid System (both ligands); ``constraints``: its constrained pairs.
+    hybrid System (both ligands); ``constraints``: its constrained pairs. With ``opposite_substituent_stays`` a
+    group whose ring atom opposite the pivot carries a substituent with atoms beyond its first atom, in either
+    ligand, is followed by its second move (the module's docstring): the atom X is one atom of the hybrid, the
+    atoms beyond it are those of the hybrid (the unique atoms of both ligands), and no constraint joins one of
+    them to an atom other than X that is not one of them. The record of the group says whether it has the move.
     """
     core_a, core_b = set(mapping), set(mapping.values())
     b_to_a = {j: i for i, j in mapping.items()}
@@ -209,9 +260,9 @@ def hybrid_flip_groups(mol_a, mol_b, mapping: dict[int, int], to_hybrid_a: dict[
                        "hybrid_axis": None if hybrid_axis is None else [int(hybrid_axis[0]), int(hybrid_axis[1])],
                        "used": why_not is None, "why_not": why_not, "mobile_atoms": len(mobile)})
 
-    for ligand, mine, other, core, other_core, to_hybrid, to_other in (
-            ("A", of_a, of_b, core_a, core_b, to_hybrid_a, mapping),
-            ("B", of_b, of_a, core_b, core_a, to_hybrid_b, b_to_a)):
+    for ligand, mine, other, core, other_core, to_hybrid, to_other, other_to_hybrid in (
+            ("A", of_a, of_b, core_a, core_b, to_hybrid_a, mapping, to_hybrid_b),
+            ("B", of_b, of_a, core_b, core_a, to_hybrid_b, b_to_a, to_hybrid_a)):
         for (anchor, pivot), g in mine.items():
             # one decision and one record per bond of the hybrid, whichever ligand it is found in first
             axis = (to_hybrid[anchor], to_hybrid[pivot])
@@ -243,6 +294,33 @@ def hybrid_flip_groups(mol_a, mol_b, mapping: dict[int, int], to_hybrid_a: dict[
                 continue
             groups.append(FlipGroup(anchor=int(axis[0]), pivot=int(axis[1]), mobile=tuple(sorted(mobile))))
             note(ligand, g, axis, None, mobile)
+            if not opposite_substituent_stays:
+                continue
+            # the second move: the substituent opposite the pivot, as either ligand has it, in atoms of the hybrid
+            found = {(to[o[0]], to[o[1]]) for o, to in ((g["opposite"], to_hybrid), (twin["opposite"], other_to_hybrid))
+                     if o is not None}
+            why_not, second = None, set()
+            if not found:
+                why_not = "no substituent with atoms beyond its first opposite the pivot"
+            elif len(found) > 1:
+                why_not = "the substituent opposite the pivot is another atom in each ligand"
+            else:
+                (y, x), = found
+                second = _beyond(neighbours, x, y)
+                if not second:
+                    why_not = "the atoms beyond the substituent reach the ring in the hybrid"
+                else:
+                    # X with the atoms beyond it: its place is on the second axis and stays, its velocity is turned
+                    # with theirs, so that a constrained bond from X to one of them keeps no velocity along it
+                    second = second | {x}
+                    if any((int(i) in second) != (int(j) in second) for i, j in constraints):
+                        why_not = "a constraint joins the substituent to an atom of the ring"
+            record[-1]["opposite_substituent_stays"] = why_not is None
+            if why_not is not None:
+                record[-1]["why_no_second_move"] = why_not
+                continue
+            groups.append(FlipGroup(anchor=int(axis[0]), pivot=int(axis[1]), mobile=tuple(sorted(mobile)),
+                                    second_axis=(int(y), int(x)), second=tuple(sorted(int(i) for i in second))))
     return groups, record
 
 
@@ -262,6 +340,23 @@ def half_turn(positions: np.ndarray, box: np.ndarray, group: FlipGroup) -> tuple
     mobile = np.asarray(group.mobile, dtype=np.int64)
     relative = nearest_image(x[mobile] - pivot, box)
     x[mobile] = pivot + relative @ rotation.T
+    return x, rotation
+
+
+def second_turn(positions: np.ndarray, box: np.ndarray, group: FlipGroup) -> tuple[np.ndarray, np.ndarray]:
+    """``positions`` (nm) with the atoms ``group.second`` turned by half a turn about the line through the two atoms
+    of ``group.second_axis`` as they lie in ``positions`` (after :func:`half_turn`), and the matrix they were
+    turned with."""
+    from cufep.alchemy.lrc import nearest_image
+
+    x = np.array(positions, dtype=float)
+    box = np.asarray(box, dtype=float)
+    origin = x[group.second_axis[1]]
+    axis = nearest_image((origin - x[group.second_axis[0]])[None], box)[0]
+    axis = axis / np.linalg.norm(axis)
+    rotation = 2.0 * np.outer(axis, axis) - np.eye(3)
+    atoms = np.asarray(group.second, dtype=np.int64)
+    x[atoms] = origin + nearest_image(x[atoms] - origin, box) @ rotation.T
     return x, rotation
 
 
@@ -294,6 +389,8 @@ class FlipMover:
         k = int(self.rng.integers(len(self.spec.groups)))
         group = self.spec.groups[k]
         y, rotation = half_turn(x, box, group)
+        if group.second:
+            y, rotation_back = second_turn(y, box, group)
         u_x = self._potential()
         self.context.setPositions(y)
         log_r = -self.beta * (self._potential() - u_x)
@@ -303,6 +400,9 @@ class FlipMover:
             return result
         mobile = np.asarray(group.mobile, dtype=np.int64)
         v[mobile] = v[mobile] @ rotation.T
+        if group.second:
+            second = np.asarray(group.second, dtype=np.int64)
+            v[second] = v[second] @ rotation_back.T
         self.context.setVelocities(v)
         result["accepted"] = True
         return result

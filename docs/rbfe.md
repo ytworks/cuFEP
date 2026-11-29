@@ -277,6 +277,19 @@ the interval and the groups. A leg whose hybrid ligand has no such group is samp
 its samples are those of a calculation without it. In the recorded benchmarks no edge of TYK2 has such a group
 and 13 of the 21 edges of A2A have one (`spikes/m40_rbfe_edge_classes.py`).
 
+A second move of a group (`sampling.terminal_flip.opposite_substituent_stays`, off by default; cuFEP's own, not in
+SOMD2's implementation). Half a turn of the whole group carries a hydrogen that is off the axis to the mirrored
+side, so a ring with a hydroxyl group opposite the pivot loses the hydrogen bond of that group and is never turned:
+on the three A2A edges with a 4-hydroxyphenyl or a 3-chloro-4-hydroxyphenyl ring 0 to 2 of 3880 moves were accepted
+in the complex leg (plan of 2026-11-28, record of item 2). With the setting, a group whose pivot is in one ring, of
+six atoms, and whose ring atom opposite the pivot (Y) carries one atom outside the ring (X) with atoms beyond it, in
+either ligand, has a second move: after the half turn of the group the atoms beyond X are turned by half a turn
+about the line through Y and X. Both turns are rigid (bond lengths, the angles at X and constrained bonds are kept),
+and the bond Y-X lies near the axis, so those atoms end close to where they were while the ring has turned. The
+move done twice gives the configuration it started from, so it is accepted by the same criterion. The two moves of
+a group are chosen with the same probability; a leg in which no group has the second move is sampled, and
+recorded, as without the setting.
+
 ### Membrane proteins
 
 `membrane.enabled` builds the complex leg in a POPC bilayer (Lipid21) as the ABFE does, with the membrane
@@ -405,6 +418,7 @@ sampling:
   terminal_flip:
     enabled: false
     interval_ps: 2.5
+    opposite_substituent_stays: false
 analysis:
   lrc: none
 output:
@@ -427,6 +441,7 @@ output:
 | `sampling.production_ns`, `equilibration_ns` | 5 ns, 1 ns per window | OpenFE's relative protocol |
 | `sampling.gcmc.enabled` | true (the complex leg) | the owner's decision of 2026-11-28; the moves and their other settings are those of the ABFE, with their basis (`docs/configuration.md`), where they are off by default |
 | `sampling.terminal_flip.enabled`, `interval_ps` | false; 2.5 ps | off until the owner decides (plan of 2026-11-28, issue #27); one attempt per replica and iteration of the default length, as SOMD2 attempts one move per cycle of its replica exchange |
+| `sampling.terminal_flip.opposite_substituent_stays` | false | cuFEP's own second move ("Sampling" above), for rings whose substituent opposite the pivot has a hydrogen off the axis; off until the owner decides |
 | `sampling.rest2` | the ABFE's: 1.5 in the middle of a leg, the ligand and the pocket | REST2 (Wang, Friesner and Berne 2011) for relative binding free energies: Wang, Berne and Friesner, PNAS 2012, 109, 1937; the scale and the region are those of the ABFE (`docs/configuration.md`). A relative run has a third region, `perturbed` (the atoms of the ligand that the transformation changes; "Sampling" above), which is not the default: the owner decides the default (plan of 2026-11-28, issue #27) |
 | `analysis.lrc` | none | OpenFE's `use_dispersion_correction: False` for the hybrid |
 | the constant of the dG (no setting) | the mean of the experimental values, else the mean of the network | the dG of the public benchmark (Ross et al. 2023) and of the OpenFE benchmark (Baumann et al. 2026) are referenced to the mean of the experimental values; cinnabar gives estimates of mean 0 |

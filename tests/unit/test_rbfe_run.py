@@ -1331,16 +1331,17 @@ def test_each_leg_of_a_relative_run_gets_its_production(tmp_path, monkeypatch):
         assert jobs.value.args[0] == pytest.approx(expected)
 
 
-def _benzamides(tmp_path, out_dir):
-    """N-(3,3-dimethylbutyl)benzamide and its 3-fluoro compound in one frame (the fluorine where the hydrogen is),
-    0.6 nm from the peptide, with Gasteiger charges in the cache: the benzoyl ring is a terminal group of both, and
-    its two orientations differ in the second."""
+def _benzamides(tmp_path, out_dir, smiles: str = "O=C(NCCC(C)(C)C)c1ccccc1"):
+    """N-(3,3-dimethylbutyl)benzamide (or ``smiles``, a benzamide with something more on its ring) and its
+    3-fluoro compound in one frame (the fluorine where the hydrogen is), 0.6 nm from the peptide, with Gasteiger
+    charges in the cache: the benzoyl ring is a terminal group of both, and its two orientations differ in the
+    second."""
     from rdkit import Chem
     from rdkit.Chem import AllChem
 
     from cufep.prep.ligand import load_ligands
 
-    a = Chem.AddHs(Chem.MolFromSmiles("O=C(NCCC(C)(C)C)c1ccccc1"))
+    a = Chem.AddHs(Chem.MolFromSmiles(smiles))
     AllChem.EmbedMolecule(a, randomSeed=13)
     xyz = a.GetConformer().GetPositions()
     for i, row in enumerate(xyz + np.array([16.0, 14.0, 16.0]) - xyz.mean(axis=0)):
@@ -1545,3 +1546,51 @@ def test_a_leg_with_the_perturbed_region_of_rest2_heats_the_same_atoms_in_both_l
     assert max(record["scale_of_window"]) == pytest.approx(1.5)
     refused = run_hybrid_leg_safe(job(pocket))
     assert "sampling.rest2" in refused["error"]
+
+
+def test_the_second_flip_move_of_a_ring_with_a_hydroxyl_group_is_made_and_recorded_only_when_asked(
+        tmp_path, monkeypatch, deterministic_cpu):
+    """``sampling.terminal_flip.opposite_substituent_stays`` (cuFEP's own; plan of 2026-11-28, record of item 2): a
+    4-hydroxybenzamide and its 3-fluoro compound. Without the setting the leg has the one move of its ring, as
+    before the setting; with it the group is in the list a second time, with the oxygen and its hydrogen turned back,
+    the samples name the rule with it, the replicas make both moves, and a run without the setting does not go on
+    from those samples."""
+    from cufep.rbfe import leg as leg_module
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.leg import EdgeLegJob, build_leg, hybrid_settings, run_hybrid_leg_safe
+    from cufep.rbfe.prep import prepare_edge
+    from cufep.sampling.terminal_flip import FLIP_RULE, FLIP_RULE_STAYS
+
+    monkeypatch.setattr(leg_module, "MINIMIZE_STEPS", 100)
+    monkeypatch.setattr(leg_module, "START_MD_PS", 0.2)
+    out_dir = tmp_path / "run"
+    ligands = _benzamides(tmp_path, out_dir, "O=C(NCCC(C)(C)C)c1ccc(O)cc1")
+    data = _config(tmp_path, out_dir, "fixed").model_dump(mode="json")
+    flips = {"enabled": True, "interval_ps": 0.25}
+    plain = RbfeConfig.model_validate({**data, "sampling": {**data["sampling"], "terminal_flip": flips}})
+    rcfg = RbfeConfig.model_validate(
+        {**data, "sampling": {**data["sampling"], "terminal_flip": {**flips, "opposite_substituent_stays": True}}})
+    edge_dir = out_dir / "edges" / "benzamide~fluorobenzamide"
+    prepare_edge(rcfg, ligands[0], ligands[1], _protein(), edge_dir, "cube", print)
+
+    before = hybrid_settings(plain, "solvent", edge_dir)["terminal_flip"]
+    recorded = hybrid_settings(rcfg, "solvent", edge_dir)["terminal_flip"]
+    assert before["rule"] == FLIP_RULE and len(before["groups"]) == 1 and "second" not in before["groups"][0]
+    assert recorded["rule"] == FLIP_RULE_STAYS and recorded["groups"][0] == before["groups"][0]
+    assert len(recorded["groups"]) == 2 and len(recorded["groups"][1]["second"]) == 2      # the oxygen, its hydrogen
+    built = build_leg(rcfg, edge_dir, "solvent")
+    assert [bool(g.second) for g in built.flip.groups] == [False, True]
+    assert [bool(g.second) for g in build_leg(plain, edge_dir, "solvent").flip.groups] == [False]
+
+    def job(config) -> EdgeLegJob:
+        return EdgeLegJob(edge="benzamide~fluorobenzamide", leg="solvent", repeat=0, edge_dir=str(edge_dir),
+                          devices=[None], config=config.model_dump(mode="json"),
+                          production_ns=config.sampling.production("solvent"), inline=True)
+
+    result = run_hybrid_leg_safe(job(rcfg))
+    assert "error" not in result, result
+    moves = result["terminal_flip"]
+    assert moves["attempted"] == [20, 20, 20] and sum(moves["accepted"]) > 0
+    assert (moves["rule"], moves["groups"]) == (FLIP_RULE_STAYS, recorded["groups"])
+    refused = run_hybrid_leg_safe(job(plain))
+    assert "terminal_flip" in refused["error"]

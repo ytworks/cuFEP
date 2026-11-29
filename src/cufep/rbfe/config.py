@@ -227,6 +227,10 @@ class TerminalFlipConfig(_Section):
     #: MD of a replica for which one move is attempted: 2.5 ps, one move per iteration of the default length
     #: (SOMD2 attempts one move per cycle of its replica exchange)
     interval_ps: float = Field(default=2.5, gt=0.0)
+    #: a second move for a group whose ring atom opposite the pivot carries a substituent with atoms beyond its
+    #: first (a hydroxyl group in the para position): the ring turns and those atoms stay where they are. cuFEP's
+    #: own (not in SOMD2's implementation); off unless asked for
+    opposite_substituent_stays: bool = False
 
 
 class RbfeRest2Config(Rest2Config):

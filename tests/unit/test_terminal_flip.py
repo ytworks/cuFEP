@@ -250,3 +250,170 @@ def test_a_ring_system_that_only_one_ligand_has_is_not_turned_in_either_directio
         groups, record = hybrid_flip_groups(a, b, core, *ligand_graph(a, b, core))
         assert groups == []
         assert [(r["used"], r["why_not"]) for r in record] == [(False, "the ring or the anchor is in one ligand only")]
+
+
+# ---- the second move: the substituent opposite the pivot stays (terminal_flip.opposite_substituent_stays) ----
+def _opposite(smiles: str):
+    """(element of Y, element of X, elements of the atoms beyond X) of the one terminal group of a molecule."""
+    mol = _mol(smiles)
+    (group,) = terminal_groups(mol)
+    if group["opposite"] is None:
+        return None
+    y, x, beyond = group["opposite"]
+    symbol = lambda i: mol.GetAtomWithIdx(i).GetSymbol()                    # noqa: E731
+    return symbol(y), symbol(x), sorted(symbol(i) for i in beyond)
+
+
+@pytest.mark.parametrize("smiles, expected", [
+    ("O=C(NCCC(C)(C)C)c1ccc(O)c(Cl)c1", ("C", "O", ["H"])),             # 3-chloro-4-hydroxyphenyl
+    ("O=C(NCCC(C)(C)C)c1ccc(OC)cc1", ("C", "O", ["C", "H", "H", "H"])),  # the methyl group of a methoxy group
+    ("O=C(NCCC(C)(C)C)c1ccc(N)cc1", ("C", "N", ["H", "H"])),
+    ("O=C(NCCC(C)(C)C)c1ccc(Cl)c(F)c1", None),                          # nothing beyond the chlorine
+    ("O=C(NCCC(C)(C)C)c1cccc(O)c1", None),                              # the hydroxyl group is beside, not opposite
+    ("O=C(NCCC(C)(C)C)c1ccc(O)s1", None),                               # a ring of five atoms has no opposite atom
+    ("O=C(NCCCCCCC(C)(C)C)c1ccc2cc(O)ccc2c1", None),                    # opposite the pivot: an atom of two rings
+])
+def test_the_substituent_opposite_the_pivot_is_one_with_atoms_beyond_its_first_on_a_ring_of_six(smiles, expected):
+    assert _opposite(smiles) == expected
+
+
+#: anchor (0) and pivot (1) on the x axis, a ring atom off the axis (2), the ring atom opposite the pivot (3, Y) and
+#: the atom it carries (4, X) close to the axis, and an atom beyond X off their line (5): a hydroxyl hydrogen
+SECOND = FlipGroup(anchor=0, pivot=1, mobile=(2, 3, 4, 5), second_axis=(3, 4), second=(4, 5))
+
+
+def _positions_with_a_substituent() -> np.ndarray:
+    return np.array([[1.0, 1.0, 1.0], [1.15, 1.0, 1.0], [1.22, 1.12, 1.0], [1.43, 1.002, 1.0], [1.57, 1.004, 1.001],
+                     [1.60, 1.094, 1.011]])
+
+
+def test_the_second_move_turns_the_ring_and_leaves_the_atoms_beyond_the_substituent_near_their_place():
+    """After the half turn of the group the atoms beyond X are turned by half a turn about the line Y-X: the ring
+    atom is where the plain move puts it, the atom beyond X close to where it was (the plain move carries it 0.19 nm
+    away), every distance two rigid turns keep is kept, and the move done twice is the configuration."""
+    from cufep.sampling.terminal_flip import second_turn
+
+    box = 3.0 * np.eye(3)
+    x = _positions_with_a_substituent()
+    plain, _ = half_turn(x, box, SECOND)
+    y, rotation = second_turn(plain, box, SECOND)
+    assert np.allclose(rotation @ rotation, np.eye(3)) and np.isclose(np.linalg.det(rotation), 1.0)
+    assert np.allclose(y[:5], plain[:5])                                   # X is on the second axis and keeps its place
+    assert np.linalg.norm(plain[5] - x[5]) > 0.18 and np.linalg.norm(y[5] - x[5]) < 0.01
+    for i, j in ((4, 5), (3, 5), (3, 4), (1, 3), (2, 3)):                   # the bond X-H, the angle at X, the ring
+        assert np.isclose(np.linalg.norm(y[i] - y[j]), np.linalg.norm(x[i] - x[j]))
+    back = second_turn(half_turn(y, box, SECOND)[0], box, SECOND)[0]
+    assert np.allclose(back, x, atol=1e-12)
+    # across the edge of the cell: the same configuration by the nearest image
+    across = x.copy()
+    across[[4, 5]] -= box[1]
+    z = second_turn(half_turn(across, box, SECOND)[0], box, SECOND)[0]
+    assert np.allclose(z[[4, 5]], y[[4, 5]])
+
+
+def test_the_second_move_is_accepted_where_the_plain_move_breaks_the_hold_of_the_hydrogen():
+    """A potential that holds the atom beyond X where it is (a hydrogen bond) and one that favours the other
+    orientation of the ring: the plain move carries the hydrogen away and is rejected, the second move is accepted.
+    Its velocities: those of X and of the atom beyond it are turned by both rotations, the kinetic energy is what it
+    was, the constrained bond from X keeps its length and no velocity along it, and the move done again gives the
+    positions and velocities it started from."""
+    import openmm as mm
+    import openmm.unit as u
+
+    x0 = _positions_with_a_substituent()
+    system = mm.System()
+    for _ in range(6):
+        system.addParticle(12.0)
+    system.setDefaultPeriodicBoxVectors(mm.Vec3(3, 0, 0), mm.Vec3(0, 3, 0), mm.Vec3(0, 0, 3))
+    ring = mm.CustomExternalForce("1000*y")                               # 240 kJ/mol lower with the ring turned
+    ring.addParticle(2, [])
+    hold = mm.CustomExternalForce("100000*((x-x0)^2+(y-y0)^2+(z-z0)^2)")
+    for name in ("x0", "y0", "z0"):
+        hold.addPerParticleParameter(name)
+    hold.addParticle(5, list(x0[5]))
+    system.addForce(ring)
+    system.addForce(hold)
+    system.addConstraint(4, 5, float(np.linalg.norm(x0[5] - x0[4])))
+
+    def context():
+        ctx = mm.Context(system, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
+        ctx.setPositions(x0)
+        bond = x0[5] - x0[4]
+        across = np.cross(bond, [0.0, 0.0, 1.0])
+        v = np.array([[0.1, 0.2, 0.3], [0.3, 0.1, 0.2], [0.5, -0.4, 0.3], [0.2, 0.1, -0.3], [0.4, 0.2, 0.1],
+                      [0.4, 0.2, 0.1]])
+        v[5] += 3.0 * across / np.linalg.norm(across)                     # no velocity along the constrained bond
+        ctx.setVelocities(v)
+        return ctx
+
+    def state(ctx):
+        st = ctx.getState(getPositions=True, getVelocities=True)
+        return (np.asarray(st.getPositions(asNumpy=True).value_in_unit(u.nanometer)),
+                np.asarray(st.getVelocities(asNumpy=True).value_in_unit(u.nanometer / u.picosecond)))
+
+    plain = FlipGroup(anchor=0, pivot=1, mobile=SECOND.mobile)
+    ctx = context()
+    move = FlipMover(FlipSpec(groups=[plain], temperature_K=300.0, interval_ps=1.0), ctx, seed=1).attempt()
+    assert not move["accepted"] and move["log_r"] < -1000.0              # the hold of the hydrogen is broken
+    ctx = context()
+    x, v = state(ctx)
+    mover = FlipMover(FlipSpec(groups=[SECOND], temperature_K=300.0, interval_ps=1.0), ctx, seed=1)
+    move = mover.attempt()
+    assert move["accepted"] and move["log_r"] > 80.0
+    y, w = state(ctx)
+    assert np.allclose(y[2], [1.22, 0.88, 1.0]) and np.linalg.norm(y[5] - x[5]) < 0.01
+    assert np.allclose(w[[0, 1]], v[[0, 1]]) and np.allclose(w[2], [0.5, 0.4, -0.3])
+    assert float((w ** 2).sum()) == pytest.approx(float((v ** 2).sum()))
+    assert np.linalg.norm(y[5] - y[4]) == pytest.approx(np.linalg.norm(x[5] - x[4]))
+    assert abs((w[5] - w[4]) @ (y[5] - y[4])) < 1e-12 and abs((v[5] - v[4]) @ (x[5] - x[4])) < 1e-12
+    # the record of the group names the second turn, and the rule of the samples is named with it
+    assert SECOND.to_dict() == {"anchor": 0, "pivot": 1, "mobile": [2, 3, 4, 5], "second_axis": [3, 4],
+                                "second": [4, 5]}
+    assert "second" not in plain.to_dict()
+    # again: back where it started (uphill now, so the move is made by hand)
+    from cufep.sampling.terminal_flip import second_turn
+
+    box = 3.0 * np.eye(3)
+    first, r1 = half_turn(y, box, SECOND)
+    again, r2 = second_turn(first, box, SECOND)
+    w_again = w.copy()
+    w_again[list(SECOND.mobile)] = w_again[list(SECOND.mobile)] @ r1.T
+    w_again[list(SECOND.second)] = w_again[list(SECOND.second)] @ r2.T
+    assert np.allclose(again, x, atol=1e-9) and np.allclose(w_again, v, atol=1e-9)
+
+
+def test_a_hybrid_gets_the_second_move_for_a_hydroxyl_group_opposite_the_pivot_only_when_asked():
+    """4-hydroxybenzamide (A) gets a chlorine beside the hydroxyl group (B), as the A2A ligands 4f and 4e: the ring
+    is turned as before, and with ``opposite_substituent_stays`` the group is in the list a second time, with the
+    oxygen and its hydrogen turned back about the bond that carries the oxygen. A ring without such a substituent
+    has the one move, and the record says why."""
+    from rdkit import Chem
+
+    from cufep.sampling.terminal_flip import FLIP_RULE, FLIP_RULE_STAYS, rule_of
+
+    a = _mol("O=C(NCCC(C)(C)C)c1ccc(O)cc1")
+    h = _meta_hydrogen(a)
+    b = _replaced(a, h, 17)
+    mapping = {i: i for i in range(a.GetNumAtoms()) if i != h}
+    to_a, to_b, bonds, with_hydrogen = ligand_graph(a, b, mapping)
+    before, _ = hybrid_flip_groups(a, b, mapping, to_a, to_b, bonds, with_hydrogen)
+    groups, record = hybrid_flip_groups(a, b, mapping, to_a, to_b, bonds, with_hydrogen, True)
+    assert len(before) == 1 and groups[0] == before[0] and not before[0].second and rule_of(before) == FLIP_RULE
+    assert len(groups) == 2 and rule_of(groups) == FLIP_RULE_STAYS
+    second = groups[1]
+    para, oxygen, hydrogen = a.GetSubstructMatch(Chem.MolFromSmarts("c[OX2][H]"))
+    assert (second.anchor, second.pivot, second.mobile) == (before[0].anchor, before[0].pivot, before[0].mobile)
+    assert second.second_axis == (para, oxygen) and second.second == tuple(sorted((oxygen, hydrogen)))
+    assert record[0]["opposite_substituent_stays"] is True and "why_no_second_move" not in record[0]
+    # with every bond constrained the oxygen is held to the ring: the group keeps its one move
+    held, record = hybrid_flip_groups(a, b, mapping, to_a, to_b, bonds, with_hydrogen | {(para, oxygen)}, True)
+    assert held == before and "constraint" in record[0]["why_no_second_move"]
+    # a ring with nothing opposite the pivot that has atoms beyond its first
+    a = _mol("O=C(NCCC(C)(C)C)c1ccccc1")
+    h = _meta_hydrogen(a)
+    b = _replaced(a, h, 17)
+    mapping = {i: i for i in range(a.GetNumAtoms()) if i != h}
+    to_a, to_b, bonds, with_hydrogen = ligand_graph(a, b, mapping)
+    groups, record = hybrid_flip_groups(a, b, mapping, to_a, to_b, bonds, with_hydrogen, True)
+    assert len(groups) == 1 and not groups[0].second and rule_of(groups) == FLIP_RULE
+    assert record[0]["opposite_substituent_stays"] is False and "no substituent" in record[0]["why_no_second_move"]
