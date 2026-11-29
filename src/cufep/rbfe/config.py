@@ -221,26 +221,28 @@ class RbfeGcmcConfig(GcmcConfig):
 class TerminalFlipConfig(_Section):
     """Terminal flip Monte Carlo (:mod:`cufep.sampling.terminal_flip`): half a turn of a terminal aromatic group of
     the hybrid ligand whose two orientations differ, accepted with the potential energy of the replica's state;
-    in both legs. Off by default (the owner decides the default, plan of 2026-11-28)."""
+    in both legs. On by default, with the second move (the owner's decision of 2026-11-30, plan of 2026-11-28); a
+    leg whose hybrid ligand has no group that the moves turn is sampled, and recorded, as without them."""
 
-    enabled: bool = False
+    enabled: bool = True
     #: MD of a replica for which one move is attempted: 2.5 ps, one move per iteration of the default length
     #: (SOMD2 attempts one move per cycle of its replica exchange)
     interval_ps: float = Field(default=2.5, gt=0.0)
     #: a second move for a group whose ring atom opposite the pivot carries a substituent with atoms beyond its
     #: first (a hydroxyl group in the para position): the ring turns and those atoms stay where they are. cuFEP's
-    #: own (not in SOMD2's implementation); off unless asked for
-    opposite_substituent_stays: bool = False
+    #: own (not in SOMD2's implementation)
+    opposite_substituent_stays: bool = True
 
 
 class RbfeRest2Config(Rest2Config):
-    """REST2 of a relative calculation: the settings of the ABFE, and a third region.
+    """REST2 of a relative calculation: the settings of the ABFE, with a third region, which is its default.
 
-    ``region: perturbed`` heats, in both legs, only the atoms of the hybrid ligand that the transformation changes
-    (:func:`cufep.rbfe.hybrid.perturbed_atoms`) and no residue of the protein; ``ligand`` and ``pocket`` heat the
-    whole hybrid ligand, ``pocket`` (the default) also the residues around it in the complex leg."""
+    ``region: perturbed`` (the default; the owner's decision of 2026-11-30) heats, in both legs, only the atoms of
+    the hybrid ligand that the transformation changes (:func:`cufep.rbfe.hybrid.perturbed_atoms`) and no residue of
+    the protein; ``ligand`` and ``pocket`` heat the whole hybrid ligand, ``pocket`` (the default of the ABFE, and
+    of a relative run until 2026-11-30) also the residues around it in the complex leg."""
 
-    region: Literal["ligand", "pocket", "perturbed"] = "pocket"
+    region: Literal["ligand", "pocket", "perturbed"] = "perturbed"
 
 
 class RbfeSampling(SamplingConfig):

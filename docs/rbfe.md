@@ -203,12 +203,20 @@ The pre-equilibration of the hybrid System at lambda 0 (ligand A, the unique ato
 solvent leg NVT, NPT and 0.5 ns of MD; in the complex leg the solute held in its pose through NVT and NPT (and
 through `membrane.equilibration_ns` of a new bilayer), without free MD, as OpenFE starts its relative legs from
 the minimised input pose (the settings of `sampling.pre_equilibration` of the ABFE). Then
-Hamiltonian replica exchange with REST2 on the whole hybrid ligand and the pocket (the settings of
-`sampling.rest2` of the ABFE): 1 ns of equilibration and 5 ns of production per window, the defaults of
-OpenFE's relative protocol. One calculation per edge (`sampling.repeats: 1`).
+Hamiltonian replica exchange with REST2 on the atoms of the hybrid ligand that the transformation changes (the
+scale is that of `sampling.rest2` of the ABFE): 1 ns of equilibration and 5 ns of production per window, the
+defaults of OpenFE's relative protocol. One calculation per edge (`sampling.repeats: 1`).
 
-REST2 on the atoms that a transformation changes (`sampling.rest2.region: perturbed`, not the default; item 4 of
-the plan of 2026-11-28, issue #27). The hot region is then a part of the hybrid ligand, the same in both legs, and
+REST2 on the atoms that a transformation changes (`sampling.rest2.region: perturbed`, the default since 2026-11-30
+by the owner's decision; item 4 of the plan of 2026-11-28, issue #27; until then the default was `pocket`, that of
+the ABFE: the whole hybrid ligand and the residues around it). What was measured (kcal/mol; the record of the
+plan): both recorded benchmark sets run again with this region and the terminal flip moves below, one calculation
+per edge, against the records with the pocket hot: the median of the round trips of the complex leg 58 against 8
+(TYK2, 22 edges) and 123 against 38 (A2A, 21 edges), that of the standard error of a ddG 0.14 against 0.28 and 0.11
+against 0.17, the root mean square difference from experiment 0.78 against 0.89 and 1.52 against 1.66 (a difference
+that one calculation per edge does not separate from the spread between two calculations); on two TYK2 edges the
+whole ligand hot without the pocket (`region: ligand`) and REST2 off made as many round trips as this region. The
+hot region is a part of the hybrid ligand, the same in both legs, and
 no residue of the protein (`sampling.rest2.residues` is refused with it). A hot region that is a part of the ligand
 is in the literature: Wang, Berne and Friesner (PNAS 2012, 109, 1937, Methods) write that "a proper choice of hot
 region would include the ligand and the protein residues surrounding the ligand" and that for the two systems of
@@ -247,7 +255,8 @@ others gives its own numbers or switches the moves off. A directory of a version
 its YAML, is refused before anything is written (the pre-equilibration of its complex legs was made without
 ghosts), and says that `sampling.gcmc.enabled: false` continues it as it was made.
 
-Terminal flip moves (`sampling.terminal_flip`, off by default; `src/cufep/sampling/terminal_flip.py`): a terminal
+Terminal flip moves (`sampling.terminal_flip`, on by default since 2026-11-30 by the owner's decision;
+`src/cufep/sampling/terminal_flip.py`): a terminal
 aromatic group of the hybrid ligand is turned by half a turn about the bond that joins it to the rest of the
 ligand, and the move is accepted with the potential energy of the replica's state (lambda and REST2 as set), so
 each window keeps its distribution. A ring whose two orientations differ (a substituent in one ortho or meta
@@ -277,8 +286,8 @@ the interval and the groups. A leg whose hybrid ligand has no such group is samp
 its samples are those of a calculation without it. In the recorded benchmarks no edge of TYK2 has such a group
 and 13 of the 21 edges of A2A have one (`spikes/m40_rbfe_edge_classes.py`).
 
-A second move of a group (`sampling.terminal_flip.opposite_substituent_stays`, off by default; cuFEP's own, not in
-SOMD2's implementation). Half a turn of the whole group carries a hydrogen that is off the axis to the mirrored
+A second move of a group (`sampling.terminal_flip.opposite_substituent_stays`, on by default with the moves;
+cuFEP's own, not in SOMD2's implementation). Half a turn of the whole group carries a hydrogen that is off the axis to the mirrored
 side, so a ring with a hydroxyl group opposite the pivot loses the hydrogen bond of that group and is never turned:
 on the three A2A edges with a 4-hydroxyphenyl or a 3-chloro-4-hydroxyphenyl ring 0 to 2 of 3880 moves were accepted
 in the complex leg (plan of 2026-11-28, record of item 2). With the setting, a group whose pivot is in one ring, of
@@ -406,6 +415,11 @@ lambda_schedule:
 sampling:
   production_ns: 5.0
   equilibration_ns: 1.0
+  rest2:
+    scale: 1.5
+    region: perturbed             # perturbed (the atoms of the ligand the transformation changes) | ligand | pocket
+    pocket_cutoff_nm: 0.4
+    residues: []
   gcmc:
     enabled: true
     interval_ps: 4.0
@@ -416,9 +430,9 @@ sampling:
     excess_chemical_potential_kcal_per_mol: auto
     standard_volume_nm3: auto
   terminal_flip:
-    enabled: false
+    enabled: true
     interval_ps: 2.5
-    opposite_substituent_stays: false
+    opposite_substituent_stays: true
 analysis:
   lrc: none
 output:
@@ -440,8 +454,8 @@ output:
 | `lambda_schedule.start_configurations` | pre_equilibration | windows a leg does not choose start from the end of its pre-equilibration, minimised in their own state, as OpenFE minimises every replica; `precalculation` (the start of the windows of the first iteration of adaptive lambda scheduling, Midgley et al. 2025, for given windows) is cuFEP's own, for comparisons of given windows with chosen ones |
 | `sampling.production_ns`, `equilibration_ns` | 5 ns, 1 ns per window | OpenFE's relative protocol |
 | `sampling.gcmc.enabled` | true (the complex leg) | the owner's decision of 2026-11-28; the moves and their other settings are those of the ABFE, with their basis (`docs/configuration.md`), where they are off by default |
-| `sampling.terminal_flip.enabled`, `interval_ps` | false; 2.5 ps | off until the owner decides (plan of 2026-11-28, issue #27); one attempt per replica and iteration of the default length, as SOMD2 attempts one move per cycle of its replica exchange |
-| `sampling.terminal_flip.opposite_substituent_stays` | false | cuFEP's own second move ("Sampling" above), for rings whose substituent opposite the pivot has a hydrogen off the axis; off until the owner decides |
-| `sampling.rest2` | the ABFE's: 1.5 in the middle of a leg, the ligand and the pocket | REST2 (Wang, Friesner and Berne 2011) for relative binding free energies: Wang, Berne and Friesner, PNAS 2012, 109, 1937; the scale and the region are those of the ABFE (`docs/configuration.md`). A relative run has a third region, `perturbed` (the atoms of the ligand that the transformation changes; "Sampling" above), which is not the default: the owner decides the default (plan of 2026-11-28, issue #27) |
+| `sampling.terminal_flip.enabled`, `interval_ps` | true; 2.5 ps | the owner's decision of 2026-11-30 (plan of 2026-11-28, issue #27): over the 21 A2A edges, 13 of which have a group the moves turn, the root mean square difference from experiment was 1.66 kcal/mol without the moves and 1.56 with them, one calculation each (two calculations with the moves on an edge that ends in an asymmetric ring differed by 0.5 to 0.6); one attempt per replica and iteration of the default length, as SOMD2 attempts one move per cycle of its replica exchange |
+| `sampling.terminal_flip.opposite_substituent_stays` | true | the owner's decision of 2026-11-30; cuFEP's own second move ("Sampling" above), for rings whose substituent opposite the pivot has a hydrogen off the axis: with it the complex leg of 4o -> 4e accepted 31 moves where it had accepted none, and moved by +0.42 kcal/mol (kT ln 2 is 0.41) |
+| `sampling.rest2` | 1.5 in the middle of a leg (the ABFE's); the region `perturbed` | REST2 (Wang, Friesner and Berne 2011) for relative binding free energies: Wang, Berne and Friesner, PNAS 2012, 109, 1937; the scale is that of the ABFE (`docs/configuration.md`). The region `perturbed` (the atoms of the ligand that the transformation changes; the rule is cuFEP's own, "Sampling" above, with what was measured) is the owner's decision of 2026-11-30; `pocket`, the default of the ABFE, was that of a relative run until then, and the recorded benchmark results (`benchmarks/results/`, commit 957a9cf) are of it |
 | `analysis.lrc` | none | OpenFE's `use_dispersion_correction: False` for the hybrid |
 | the constant of the dG (no setting) | the mean of the experimental values, else the mean of the network | the dG of the public benchmark (Ross et al. 2023) and of the OpenFE benchmark (Baumann et al. 2026) are referenced to the mean of the experimental values; cinnabar gives estimates of mean 0 |

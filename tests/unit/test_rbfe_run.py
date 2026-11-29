@@ -1389,7 +1389,8 @@ def test_terminal_flips_are_attempted_once_an_interval_and_recorded_with_the_sam
     out_dir = tmp_path / "run"
     ligands = _benzamides(tmp_path, out_dir)
     data = _config(tmp_path, out_dir, "fixed").model_dump(mode="json")
-    without = RbfeConfig.model_validate(data)
+    without = RbfeConfig.model_validate(
+        {**data, "sampling": {**data["sampling"], "terminal_flip": {"enabled": False}}})
     rcfg = RbfeConfig.model_validate(
         {**data, "sampling": {**data["sampling"], "terminal_flip": {"enabled": True, "interval_ps": 0.25}}})
     edge_dir = out_dir / "edges" / "benzamide~fluorobenzamide"
@@ -1496,9 +1497,9 @@ def test_a_leg_with_the_perturbed_region_of_rest2_heats_the_same_atoms_in_both_l
         tmp_path, monkeypatch, deterministic_cpu):
     """Item 4 of the plan of 2026-11-28 (issue #27). ``sampling.rest2.region: perturbed``: both legs of an edge heat
     the same atoms of the hybrid ligand, those the transformation changes, and the complex leg no residue of the
-    protein (the pocket region, the default, heats residues there and the whole ligand). The result of a leg gives
-    the hot atoms as numbers, and its samples record the region: a run with another region does not go on from
-    them."""
+    protein (the pocket region, the default of the ABFE, heats residues there and the whole ligand). The result of a
+    leg gives the hot atoms as numbers, and its samples record the region: a run with another region does not go on
+    from them."""
     from cufep.rbfe import leg as leg_module
     from cufep.rbfe.config import RbfeConfig
     from cufep.rbfe.leg import EdgeLegJob, build_leg, run_hybrid_leg_safe
@@ -1510,7 +1511,7 @@ def test_a_leg_with_the_perturbed_region_of_rest2_heats_the_same_atoms_in_both_l
     ligands = _ligands(tmp_path, out_dir)
     data = _config(tmp_path, out_dir, "fixed").model_dump(mode="json")
     # a pocket wide enough to reach the peptide of the test, 0.6 nm from the ligand
-    rest2 = {**data["sampling"]["rest2"], "pocket_cutoff_nm": 1.0}
+    rest2 = {**data["sampling"]["rest2"], "pocket_cutoff_nm": 1.0, "region": "pocket"}
     pocket = RbfeConfig.model_validate({**data, "sampling": {**data["sampling"], "rest2": rest2}})
     rcfg = RbfeConfig.model_validate(
         {**data, "sampling": {**data["sampling"], "rest2": {**rest2, "region": "perturbed"}}})
@@ -1548,13 +1549,13 @@ def test_a_leg_with_the_perturbed_region_of_rest2_heats_the_same_atoms_in_both_l
     assert "sampling.rest2" in refused["error"]
 
 
-def test_the_second_flip_move_of_a_ring_with_a_hydroxyl_group_is_made_and_recorded_only_when_asked(
+def test_the_second_flip_move_of_a_ring_with_a_hydroxyl_group_is_made_and_recorded_unless_switched_off(
         tmp_path, monkeypatch, deterministic_cpu):
     """``sampling.terminal_flip.opposite_substituent_stays`` (cuFEP's own; plan of 2026-11-28, record of item 2): a
-    4-hydroxybenzamide and its 3-fluoro compound. Without the setting the leg has the one move of its ring, as
-    before the setting; with it the group is in the list a second time, with the oxygen and its hydrogen turned back,
-    the samples name the rule with it, the replicas make both moves, and a run without the setting does not go on
-    from those samples."""
+    4-hydroxybenzamide and its 3-fluoro compound. With the setting switched off the leg has the one move of its
+    ring, as before the setting; with it (the default since 2026-11-30) the group is in the list a second time, with
+    the oxygen and its hydrogen turned back, the samples name the rule with it, the replicas make both moves, and a
+    run without the second move does not go on from those samples."""
     from cufep.rbfe import leg as leg_module
     from cufep.rbfe.config import RbfeConfig
     from cufep.rbfe.leg import EdgeLegJob, build_leg, hybrid_settings, run_hybrid_leg_safe
@@ -1566,10 +1567,11 @@ def test_the_second_flip_move_of_a_ring_with_a_hydroxyl_group_is_made_and_record
     out_dir = tmp_path / "run"
     ligands = _benzamides(tmp_path, out_dir, "O=C(NCCC(C)(C)C)c1ccc(O)cc1")
     data = _config(tmp_path, out_dir, "fixed").model_dump(mode="json")
-    flips = {"enabled": True, "interval_ps": 0.25}
-    plain = RbfeConfig.model_validate({**data, "sampling": {**data["sampling"], "terminal_flip": flips}})
-    rcfg = RbfeConfig.model_validate(
-        {**data, "sampling": {**data["sampling"], "terminal_flip": {**flips, "opposite_substituent_stays": True}}})
+    flips = {"interval_ps": 0.25}
+    plain = RbfeConfig.model_validate(
+        {**data, "sampling": {**data["sampling"], "terminal_flip": {**flips, "opposite_substituent_stays": False}}})
+    rcfg = RbfeConfig.model_validate({**data, "sampling": {**data["sampling"], "terminal_flip": flips}})
+    assert rcfg.sampling.terminal_flip.enabled and rcfg.sampling.terminal_flip.opposite_substituent_stays
     edge_dir = out_dir / "edges" / "benzamide~fluorobenzamide"
     prepare_edge(rcfg, ligands[0], ligands[1], _protein(), edge_dir, "cube", print)
 
