@@ -85,7 +85,12 @@ What ``alchemy.dummy_bonded_terms: separated`` does (:func:`end_terms`)
     its end), then their number; R and R' are the first pair of core atoms on the bridge, in that order, that does
     not lie on a line with the bridge in the input structure of either ligand (the cosine of the angle R-X-R' within
     ``LINE_COS``: a dihedral about a line through its reference atom is not defined); at a terminal junction the
-    dihedrals are kept through the first atom two bonds from the bridge.
+    dihedrals are kept through the first atom two bonds from the bridge. The line rule reads the two input
+    structures only: nothing holds R' off the line X-R during a run (angles up to 154 degrees are admitted), and
+    a configuration that crosses it would fail in the integration, not bias a number unseen. With REST2 the added
+    dihedral is scaled as a proper torsion only where R and R' are bonded to each other (a bridge in a ring of three
+    atoms), where its four atoms follow one another along bonds; the energies of the states are those of the System
+    either way (review of 4eaee31).
     Junctions that are left as they are and named in the record: more than three core atoms on the bridge, dummies
     bonded to more than one core atom (a ring that closes at one end), and a bridge whose core atoms all lie on a
     line with it.

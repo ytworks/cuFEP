@@ -159,8 +159,10 @@ distributions of the physical atoms at both ends were those of the ligand alone 
 but four calculations of the edge gave ddG of -0.17 to +1.55 kcal/mol where four with every term kept gave +0.48 to
 +0.72, and its solvent leg alone -9.74 to -8.22 (plan of 2026-11-28, record of item 3). Counted from R', the
 dihedral holds the dummy to the atoms of its own bridge, where the angles of the force field hold it once it is
-physical, whatever turns on the bonds beyond; the paper's example, a ring atom with its two neighbours in the ring,
-is the case in which both dihedrals do the same.
+physical, whatever turns on the bonds beyond. (In the paper's example the bridge is a ring atom with its two
+neighbours in the ring, where nothing turns on the bond X-R.) The rule that keeps R' off the line X-R reads the
+two input structures only, and nothing holds it off that line during a run. With REST2 the added dihedral is
+scaled only where R and R' are bonded to each other (a bridge in a ring of three atoms).
 
 Why not the paper's two angles of 90 degrees at a dual junction (its calculations of dual junctions used them):
 measured by quadrature over the directions of the dummy (`spikes/out/m45`), its contribution then follows

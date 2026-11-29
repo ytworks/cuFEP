@@ -367,6 +367,64 @@ def test_the_dummy_of_a_dual_or_triple_junction_turns_with_the_atoms_of_its_brid
     assert [j["anchor"] for j in hybrid.junctions] == [3]                    # R2, on the bridge; not Q
 
 
+def test_a_dummy_unique_to_b_is_anchored_where_it_is_among_the_atoms_of_b():
+    """Review of 4eaee31: no test had a dual junction at the end of A, where the dummy is an atom of B and its place
+    is read from B's structure through B's own numbering. Here D is unique to B, the atoms of B are in another order
+    than those of A (D, R2, X, R1, Q) and the input structure of B is another one: turned and moved, with another
+    angle R1-X-R2 (118 degrees) and another dihedral of R2 (155). The added dihedral, that of D, X, R1 and R2, has
+    its minimum where D is among the atoms of B in B's structure, 70 - 155 degrees, whatever the structure of A is:
+    at the end of A a dummy at that turn from the R2 of A has no energy and 40 degrees further K (1 - cos 40); at the
+    end of B the hybrid has the energy of System B; and the integral over the directions of the dummy is the same
+    for physical angles R1-X-R2 of 60 to 150 degrees (the widest the line rule admits is 154)."""
+    from cufep.rbfe.hybrid import make_hybrid_system
+
+    box = 3.0 * np.eye(3)
+    to_b = {0: 4, 1: 3, 2: 2, 3: 1, 4: 0}                                  # atom of the toy -> atom of B
+    bonds = [(0, 1, 0.11), (1, 2, 0.15), (2, 3, 0.14), (2, 4, 0.11)]
+    angles = [(0, 1, 2, 110.0), (1, 2, 3, 115.0), (1, 2, 4, 115.0), (3, 2, 4, 110.0)]
+    torsions = [(0, 1, 2, 3, 2), (0, 1, 2, 4, 3), (0, 1, 2, 4, 1), (2, 1, 3, 4, 2)]
+    system_b = _system(5, [(to_b[i], to_b[j], length) for i, j, length in bonds],
+                       [(to_b[i], to_b[j], to_b[m], theta0) for i, j, m, theta0 in angles],
+                       [(to_b[i], to_b[j], to_b[m], to_b[q], periodicity) for i, j, m, q, periodicity in torsions])
+    cos, sin = math.cos(1.1), math.sin(1.1)
+    turn = np.array([[cos, -sin, 0.0], [sin, cos, 0.0], [0.0, 0.0, 1.0]]) @ np.array(
+        [[1.0, 0.0, 0.0], [0.0, 0.6, -0.8], [0.0, 0.8, 0.6]])
+    toy = _toy_junction(2, 118.0, 155.0)[2]
+    toy = (toy - toy.mean(axis=0)) @ turn.T + toy.mean(axis=0) + np.array([0.07, -0.05, 0.11])
+    positions_b = np.array([toy[k] for k in (4, 3, 2, 1, 0)])
+    energy_b = potential(reference_context(system_b, positions_b, box))
+    n_theta, n_phi = 30, 120
+    logs = []
+    for alpha, psi in ((115.0, 180.0), (150.0, 137.0), (60.0, 20.0)):
+        _system_with_d, system_a, with_d = _toy_junction(2, alpha, psi)
+        hybrid = make_hybrid_system(system_a, with_d[:4], [0, 1, 2, 3], system_b, positions_b, [0, 1, 2, 3, 4],
+                                    {i: to_b[i] for i in range(4)}, dummy_bonded_terms="separated")
+        assert (hybrid.unique_old, hybrid.unique_new) == ((), (4,))
+        (junction,) = hybrid.junctions
+        assert (junction["end"], junction["kind"], junction["kept_through"], junction["anchor"]) == ("A", "dual", 1, 3)
+        assert junction["anchored_at_deg"] == [pytest.approx(70.0 - 155.0, abs=0.01)]
+        ctx = reference_context(hybrid.system, hybrid.positions, box)
+        _set(ctx, 1.0)
+        ctx.setPositions(toy)
+        assert potential(ctx) == pytest.approx(energy_b, abs=1e-6)
+        _set(ctx, 0.0)
+        physical = potential(reference_context(system_a, with_d[:4], box))
+        moved = with_d.copy()
+        for further, energy in ((0.0, 0.0), (40.0, K_ANCHOR * (1.0 - math.cos(math.radians(40.0))))):
+            moved[4] = _toy_junction(2, alpha, psi, 115.0, psi + 70.0 - 155.0 + further)[2][4]
+            ctx.setPositions(moved)
+            assert potential(ctx) - physical == pytest.approx(energy, abs=1e-6)
+        total = 0.0
+        for a in range(n_theta):
+            theta = 180.0 * (a + 0.5) / n_theta
+            for b in range(n_phi):
+                moved[4] = _toy_junction(2, alpha, psi, theta, 360.0 * b / n_phi)[2][4]
+                ctx.setPositions(moved)
+                total += math.sin(math.radians(theta)) * math.exp(-(potential(ctx) - physical) / KT)
+        logs.append(math.log(total * (math.pi / n_theta) * (2.0 * math.pi / n_phi)))
+    assert max(logs) - min(logs) < 1e-9
+
+
 def test_the_core_atom_a_dummy_is_anchored_to_is_hot_with_the_perturbed_region_of_rest2():
     """The dihedral that anchors a dummy is a bonded term with a unique atom: its core atoms are hot by the rule of
     the perturbed region of REST2 (review of 72f9e0e: the added dihedrals were not among the terms the rule read),
@@ -458,8 +516,9 @@ def test_a_dual_junction_of_a_real_ligand_is_anchored_and_the_evaluator_gives_it
     physical (lambda 0) the hybrid has the energy it has with every term kept. The energies of all states from the
     evaluator of the replica exchange are those of setting each state, with REST2 on the whole ligand and on the
     atoms the transformation changes (the default region of a relative run): the torsions that go to zero are proper
-    torsions, scaled where their four atoms are hot; the added dihedral, which is not one along bonds, is not
-    scaled."""
+    torsions, scaled where their four atoms are hot; the added dihedral is not one along bonds here and is not
+    scaled (it is one, and is scaled like the others, only where the two core atoms on the bridge are bonded to each
+    other: a bridge in a ring of three atoms)."""
     from cufep.alchemy.schedule import fixed_schedule
     from cufep.rbfe.states import HybridEnergyEvaluator
     from cufep.sampling.states import R_GAS
