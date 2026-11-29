@@ -58,6 +58,9 @@ What ``alchemy.dummy_bonded_terms: separated`` does (:func:`end_terms`)
       every force-field dihedral and improper from D into the physical part are deleted. The dummies behind D keep
       their dihedrals that end at R; those that end at another core atom, and dihedrals with dummies of two
       groups, are deleted. The angle between two dummy bridge atoms on one bridge is kept.
+    * A dihedral with dummies of two groups on two bridges (D1-X1-X2-D2, two bridge atoms bonded to each other) is
+      deleted whatever the two junctions are: it is a term between two groups of dummies, and with it the place
+      of one depends on that of the other.
     * Triple junction, planar or not: the same three terms per dummy bridge atom. The paper states its condition
       (three nonredundant terms) for every dummy and works triple junctions out with angles only; to anchor the
       dummy of a triple junction by a bond, an angle and a dihedral is cuFEP's application of that condition, and
@@ -223,12 +226,18 @@ def end_terms(end: str, bonds, core, dummies, angles=(), torsions=(), positions=
         atoms = tuple(int(a) for a in atoms)
         mine, physical = [a for a in atoms if a in dummies], [a for a in atoms if a in core]
         groups = {group_of[a] for a in mine}
+        if not groups or any(len(bridges_of[g]) != 1 for g in groups):
+            continue                               # no dummy; or dummies bonded to more than one core atom: kept
         owners = {b for g in groups for b in bridges_of[g]}
-        if len(owners) != 1:
-            continue                                           # dummies bonded to more than one core atom: kept
-        junction = of_bridge[next(iter(owners))]
-        if not junction.separated:
+        if not all(of_bridge[b].separated for b in owners):
             continue
+        if len(owners) > 1:
+            # dummies of two groups on two bridges (D1-X1-X2-D2): a term between two groups, whatever the junctions
+            # are (review of the distributions of TYK2 ejm_55 -> ejm_54: it was kept, and tied the hydrogen that
+            # appears on the nitrogen to the carbon that appears on the atom beside it)
+            out.torsions_off.append(k)
+            continue
+        junction = of_bridge[next(iter(owners))]
         if junction.kind == "terminal":
             patterns = {(q, junction.core_neighbours[0], junction.bridge, d)
                         for q in junction.removed_through for d in junction.dummies}

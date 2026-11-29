@@ -452,3 +452,24 @@ def test_the_settings_of_the_samples_name_separated_terms_and_say_nothing_of_the
         "softcore_alpha": 0.85, "dummy_bonded_terms": "separated"}
     with pytest.raises(ValueError, match="dummy_bonded_terms"):
         RbfeConfig.model_validate({"system": system, "alchemy": {"dummy_bonded_terms": "none"}})
+
+
+def test_a_dihedral_between_dummies_on_two_bridges_bonded_to_each_other_goes_off():
+    """Found by the distributions of TYK2 ejm_55 -> ejm_54 (O-CH3 becomes NH-CH2-CH3: a hydrogen appears on the
+    oxygen that becomes the nitrogen, a carbon on the methyl carbon beside it): the force-field dihedral
+    H-N-C-C between the two dummies, each of a group of its own on a bridge of its own, was kept (the rule took a
+    term with two bridges for dummies bonded to more than one core atom), so the place of one dummy depended on the
+    other, and the methyl group of the physical end had another distribution than in the ligand alone. X1 (0, with
+    the core atoms 1 and 2) carries D1 (5), X2 (1, with the core atoms 0, 3 and 4) carries D2 (6)."""
+    bonds = {(0, 1), (0, 2), (2, 7), (1, 3), (1, 4), (0, 5), (1, 6)}
+    core = {0, 1, 2, 3, 4, 7}
+    where = {0: (0.0, 0.0, 0.0), 1: (0.14, 0.0, 0.0), 2: (-0.07, 0.12, 0.0), 3: (0.18, 0.1, 0.0),
+             4: (0.18, -0.06, 0.08), 5: (-0.06, -0.09, 0.04), 6: (0.2, -0.04, -0.1), 7: (-0.2, 0.13, 0.02)}
+    torsions = [(5, 0, 1, 6), (5, 0, 1, 3), (2, 0, 1, 6), (7, 2, 0, 5)]
+    found = end_terms("A", bonds, core, {5, 6}, [(1, 0, 5), (2, 0, 5), (0, 1, 6)], torsions, where)
+    assert [(j.bridge, j.kind, j.separated) for j in found.junctions] == [(0, "dual", True), (1, "triple", True)]
+    assert 0 in found.torsions_off                                   # D1-X1-X2-D2
+    assert found.torsions_off == [0, 1, 2, 3]                        # and those from each dummy into the physical part
+    # with one of the two junctions left as it is, the term between them stays, like its other terms
+    left = end_terms("A", bonds, core, {5, 6}, [(1, 0, 5), (2, 0, 5), (0, 1, 6)], torsions)
+    assert not any(j.separated for j in left.junctions) and left.torsions_off == []

@@ -2,8 +2,11 @@
 with the ligand alone (the prepared end state), with the hybrid that keeps every bonded term of its dummies
 (``alchemy.dummy_bonded_terms: all``) and with the hybrid with separated terms, and the distributions of the angles
 and dihedrals of the physical atoms at the junctions in the three. Numbers, without a verdict: the mean of an angle
-and the shares of a dihedral in ranges of 30 degrees, with standard errors from ten blocks, and the differences of
-the two hybrids from the ligand alone in standard errors of the difference.
+and the shares of a dihedral in ranges of 30 degrees, each from several independent MD runs (other seeds) with the
+standard error from their spread, and the differences of the two hybrids from the ligand alone in standard errors
+of the difference. A second set of runs of the ligand alone, with other seeds, is compared in the same way: what the
+numbers are when nothing differs. (Standard errors from blocks of one run were too small here: two runs of the same
+comparison disagreed, and equivalent atoms, such as the hydrogens of a methyl group, stay in one place for long.)
 
 The check of item 3 of the plan of 2026-11-28 (issue #27) that the owner chose on 2026-11-29 in place of a relative
 solvation cycle (cuFEP has no leg in the gas phase): if the dummies contribute a constant, the physical atoms of
@@ -15,7 +18,8 @@ X and on each core atom R bonded to X, and the dihedrals about the bonds X-R.
 
     scripts/in_docker.sh --gpus 0 python spikes/m47_core_distributions.py RUN_DIR EDGE [NS] [OUT.json]
 
-Further arguments, for a check without a GPU: the platform (CUDA), its device (0) and the ps before the samples (100).
+NS is the length of one run (1). Further arguments: the platform (CUDA), its device (0), the ps before the samples
+(100) and the number of runs of each set (6).
 """
 from __future__ import annotations
 
@@ -47,7 +51,8 @@ def coordinates_of(junctions: list[dict], bonds, physical: dict[str, set[int]]) 
         for r in junction["core_neighbours"]:
             for q in sorted(neighbours.get(r, set()) - {x}):
                 for other in sorted(neighbours.get(x, set()) - {r}):
-                    mine.add((q, r, x, other))
+                    # one dihedral once, whichever of its two middle atoms is the bridge of a junction
+                    mine.add(min((q, r, x, other), (other, x, r, q)))
         out[junction["end"]] += sorted(mine, key=lambda t: (len(t), t))
     return {end: list(dict.fromkeys(terms)) for end, terms in out.items()}
 
@@ -63,15 +68,14 @@ def values(positions: np.ndarray, atoms: tuple) -> float:
     return math.degrees(math.atan2(np.cross(n1, n2) @ b1 / np.linalg.norm(b1), n1 @ n2))
 
 
-def statistics(series: np.ndarray, dihedral: bool, blocks: int = 10) -> list[tuple[str, float, float]]:
-    """What is compared of a coordinate, as (name, value, standard error from blocks): of an angle its mean
-    (degrees); of a dihedral the share of the samples in each of the twelve ranges of 30 degrees (a dihedral has
-    several wells, and equivalent atoms such as the hydrogens of a methyl group change places, so its mean says
-    little)."""
-    parts = np.array_split(series, blocks)
-
+def statistics(runs: list[np.ndarray], dihedral: bool) -> list[tuple[str, float, float]]:
+    """What is compared of a coordinate, as (name, value, standard error): the mean over independent runs of, for an
+    angle, its mean (degrees) and, for a dihedral, the share of the samples in each of the twelve ranges of 30
+    degrees (a dihedral has several wells, so its mean says little); the standard error from the spread of the
+    runs."""
     def with_error(of) -> tuple[float, float]:
-        return float(of(series)), float(np.std([of(part) for part in parts], ddof=1) / math.sqrt(blocks))
+        each = [float(of(run)) for run in runs]
+        return float(np.mean(each)), float(np.std(each, ddof=1) / math.sqrt(len(each)))
 
     if not dihedral:
         return [("mean", *with_error(np.mean))]
@@ -108,8 +112,8 @@ def run_md(system, positions, box, parameters: dict, atoms_of: list[list[int]], 
     return np.array(rows)
 
 
-def main(run_dir: str, edge: str, ns: str = "2", out: str | None = None, platform: str = "CUDA",
-         device: str = "0", before_ps: str = "100") -> None:
+def main(run_dir: str, edge: str, ns: str = "1", out: str | None = None, platform: str = "CUDA",
+         device: str = "0", before_ps: str = "100", runs: str = "6") -> None:
     import openmm as mm
 
     from cufep.rbfe.hybrid import make_hybrid_system
@@ -126,30 +130,37 @@ def main(run_dir: str, edge: str, ns: str = "2", out: str | None = None, platfor
                                  {"A": set(separated.atoms_a), "B": set(separated.atoms_b)})
     h_to_a = {h: i for i, h in separated.a_to_hybrid.items()}
     h_to_b = {h: j for j, h in separated.b_to_hybrid.items()}
-    report = {"edge": edge, "ns": float(ns), "junctions": list(separated.junctions), "ends": {}}
+    n_runs, length = int(runs), float(ns)
+    report = {"edge": edge, "ns": length, "runs": n_runs, "junctions": list(separated.junctions), "ends": {}}
+    compared_with_alone = ("ligand alone, other seeds", "hybrid, all", "hybrid, separated")
     for which, lam, alone, state, to_alone in (("A", 0.0, system_a, a, h_to_a), ("B", 1.0, system_b, b, h_to_b)):
         atoms = coordinates[which]
         if not atoms:
             continue
-        series = {"ligand alone": run_md(alone, state["positions"], state["box"], {},
-                                         [[to_alone[h] for h in t] for t in atoms], float(ns), platform, device, 11,
-                                         float(before_ps))}
+        in_alone = [[to_alone[h] for h in t] for t in atoms]
+        in_hybrid = [list(t) for t in atoms]
+        parameters = HybridState(lam).as_parameters()
+
+        def of(system, positions, box, values_, indices, first_seed) -> list[np.ndarray]:
+            return [run_md(system, positions, box, values_, indices, length, platform, device, first_seed + 2 * k,
+                           float(before_ps)) for k in range(n_runs)]
+
+        series = {"ligand alone": of(alone, state["positions"], state["box"], {}, in_alone, 11),
+                  "ligand alone, other seeds": of(alone, state["positions"], state["box"], {}, in_alone, 1011)}
         for terms, hybrid in hybrids.items():
-            series[f"hybrid, {terms}"] = run_md(hybrid.system, hybrid.positions, a["box"],
-                                               HybridState(lam).as_parameters(), [list(t) for t in atoms],
-                                               float(ns), platform, device, 11, float(before_ps))
-        print(f"== {edge}, end {which} (lambda {lam:g}), solvent leg, {float(ns):g} ns each. An angle: its mean in "
-              "degrees; a dihedral: the share of the samples in a range of 30 degrees, the range in which the hybrid "
-              "differs most from the ligand alone, in standard errors of the difference")
-        print("| atoms | hybrid, all: what | ligand alone | difference ± se | in se | hybrid, separated: what | "
-              "ligand alone | difference ± se | in se |")
-        print("|---|---|---|---|---|---|---|---|---|")
+            series[f"hybrid, {terms}"] = of(hybrid.system, hybrid.positions, a["box"], parameters, in_hybrid, 11)
+        print(f"== {edge}, end {which} (lambda {lam:g}), solvent leg, {n_runs} runs of {length:g} ns in each set. An "
+              "angle: its mean in degrees; a dihedral: the share of the samples in a range of 30 degrees. For each "
+              "set the number that differs most from the ligand alone, in standard errors of the difference")
+        print("| atoms | " + " | ".join(f"{name}: what | difference ± se | in se" for name in compared_with_alone)
+              + " |")
+        print("|---|" + "---|" * (3 * len(compared_with_alone)))
         rows = []
         for k, t in enumerate(atoms):
-            stats = {name: statistics(values_[:, k], len(t) == 4) for name, values_ in series.items()}
+            stats = {name: statistics([run[:, k] for run in runs_], len(t) == 4) for name, runs_ in series.items()}
             row = {"atoms": list(t), "alone": stats["ligand alone"]}
             cells = []
-            for name in ("hybrid, all", "hybrid, separated"):
+            for name in compared_with_alone:
                 compared = []
                 for (what, v0, se0), (_what, v, se) in zip(stats["ligand alone"], stats[name]):
                     both = math.hypot(se, se0)
@@ -158,17 +169,20 @@ def main(run_dir: str, edge: str, ns: str = "2", out: str | None = None, platfor
                 row[name] = [list(c) for c in compared]
                 if compared:
                     ratio, what, v0, diff, both = max(compared)
-                    cells += [what, f"{v0:.3f}", f"{diff:+.3f} ± {both:.3f}", f"{diff / both:+.1f}"]
+                    cells += [what, f"{diff:+.3f} ± {both:.3f}", f"{diff / both:+.1f}"]
                 else:
-                    cells += ["-"] * 4
+                    cells += ["-"] * 3
             rows.append(row)
             print(f"| {'-'.join(str(i) for i in t)} | " + " | ".join(cells) + " |", flush=True)
         report["ends"][which] = rows
-        for name in ("hybrid, all", "hybrid, separated"):
+        for name in compared_with_alone:
             ratios = [c[0] for r in rows for c in r[name]]
+            angles = [abs(c[3]) for r in rows for c in r[name] if c[1] == "mean"]
+            shares = [abs(c[3]) for r in rows for c in r[name] if c[1] != "mean"]
             print(f"   {name}: {len(ratios)} numbers compared of {len(rows)} coordinates; differences above 2 se: "
-                  f"{sum(x > 2 for x in ratios)}, above 3 se: {sum(x > 3 for x in ratios)}; the largest "
-                  f"{max(ratios):.1f} se")
+                  f"{sum(x > 2 for x in ratios)}, above 3 se: {sum(x > 3 for x in ratios)}, the largest "
+                  f"{max(ratios):.1f} se; the largest difference of an angle {max(angles, default=0.0):.2f} degrees, "
+                  f"of a share {max(shares, default=0.0):.3f}")
     if out:
         Path(out).write_text(json.dumps(report, indent=1))
 
