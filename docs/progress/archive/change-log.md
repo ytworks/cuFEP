@@ -5,6 +5,26 @@ Frozen history: entries are inserted at the marker and never edited or deleted.
 
 <!-- ARCHIVE-INSERT-POINT -->
 
+### 2026-11-29 — [amendment] RBFE: review of the perturbed region of REST2, one finding fixed (P3)
+- What: with `alchemy.dummy_bonded_terms: separated` the dihedral added to anchor a dummy is a bonded term with a
+  unique atom; the rule of `sampling.rest2.region: perturbed` did not read it, so its core atom two bonds from the
+  bridge stayed cold where the force field has no torsion through it and the dummy. Its atoms now go to the rule.
+- Why: an independent review of 72f9e0e (15 minutes); no input with a wrong number was found, and the defaults
+  build the Systems of the parent commit in the ten cases the reviewer compared.
+- Verified: a test that failed before the fix; unit 908 passed on 72f9e0e, CI passes. GPU tests: not run yet.
+- Refs: 615ac51; `docs/rbfe.md` ("Sampling"); the plan's record
+
+### 2026-11-29 — [progress] RBFE: REST2 on the atoms a transformation changes; dummies at dual and triple junctions (issue #27)
+- What: `sampling.rest2.region: perturbed` (a relative run; not the default): hot are the unique atoms and the
+  core atoms in a bonded term with a unique atom, in a core term the ligands do not share, or with other
+  Lennard-Jones parameters; no protein. A pair carries s, sqrt(s) or 1 by its hot atoms, a proper torsion s if its
+  four atoms are hot. Also: 97cd298 anchors a dummy of a dual or triple junction by bond, angle and one dihedral.
+- Why: items 4 and 3 of the plan; the sources of item 4 give no rule for the atoms, so the rule is cuFEP's own, and
+  the charge, which differs a little in nearly every core atom, does not decide.
+- Verified: every state against the System without REST2 taken apart by hot atoms (2e-3 kJ/mol; five mutants each
+  fail a test); defaults build the Systems of 3 recorded edges. Whole unit suite and GPU tests: not run yet.
+- Refs: `docs/rbfe.md` ("Sampling", "Hybrid topology"); the plan's record; `spikes/m48_perturbed_region_of_a_run.py`
+
 ### 2026-11-29 — [amendment] RBFE: what the test of the start of given windows holds
 - What: the entry of 2026-11-28 on the start of given lambda windows says the two starts are equal to the bit. The
   walk configurations the windows are handed are, with their states and their number of MD steps; the
