@@ -5,6 +5,42 @@ Frozen history: entries are inserted at the marker and never edited or deleted.
 
 <!-- ARCHIVE-INSERT-POINT -->
 
+### 2026-11-29 — [amendment] RBFE: what the test of the start of given windows holds
+- What: the entry of 2026-11-28 on the start of given lambda windows says the two starts are equal to the bit. The
+  walk configurations the windows are handed are, with their states and their number of MD steps; the
+  configurations after the MD of the windows are so in the image and not on the CI runner, where the test failed
+  (1 of 899). The test no longer compares them between a precalculation and given windows.
+- Why: a precalculation records energies between its MD steps, which on some machines changes the last digits of
+  the MD; a verdict must not depend on the machine.
+- Refs: `tests/unit/test_schedule.py`; `docs/rbfe.md` ("Lambda windows"); the plan's record
+
+### 2026-11-29 — [progress] First verification runs of the relative accuracy plan (issue #27)
+- What: TYK2 ejm_55~ejm_54 (experiment -1.32 kcal/mol), the same MD per leg, two calculations each: the windows of
+  the record +0.72 ± 0.28 and +0.68 ± 0.23, 11 evenly spaced windows +0.54 ± 0.34 and +0.49 ± 0.30. A2A 4m~4n
+  (-1.00), one calculation each: without terminal flip moves -1.74 ± 0.23 from the orientation of the input and
+  -4.14 ± 0.04 from the other one; with them -2.31 ± 0.12 and -1.98 ± 0.09, and from either start 97 % of the
+  frames of the complex leg at lambda 0 in the orientation of the input (without: 100 % and 0 %).
+- Verified: images f80b132 and 518e50e, GPUs 0-5, all six runs exit 0; inputs, windows and checks in the record.
+- Refs: `docs/plans/2026-11-28-rbfe-accuracy.md` (record); `runs/rbfe_acc_item1_*`, `runs/rbfe_acc_item2_4m_4n/`
+
+### 2026-11-28 — [progress] RBFE: terminal flip Monte Carlo, and the start of given lambda windows (issue #27)
+- What: `sampling.terminal_flip` (off by default): half a turn of a terminal aromatic group of the hybrid ligand
+  whose two orientations differ, accepted with the potential energy of the replica's state; the rule is narrower
+  than SOMD2's and cuFEP's own where it differs. `lambda_schedule.start_configurations: precalculation` starts given
+  windows as the first iteration of adaptive lambda scheduling starts them; windows and production per leg.
+- Verified: unit tests against known answers (the two starts equal to the bit; flips alone give exp(-1)/(1+exp(-1)));
+  GPU tests 70 passed on f80b132; the Systems of all 86 recorded legs are built again. No verification run yet.
+- Refs: `docs/plans/2026-11-28-rbfe-accuracy.md` (record); `docs/rbfe.md` ("Lambda windows", "Sampling")
+
+### 2026-11-28 — [design] Plan: accuracy of the relative calculations (issue #27)
+- What: four changes, each a setting whose default stays the present behaviour: given lambda windows started as a
+  precalculation starts them (and a control of 11 fixed windows), terminal flip Monte Carlo, the bonded terms of
+  dummy atoms by the rule of Fleck et al. 2021, REST2 on the atoms a transformation changes. Verification: control
+  and change on one image with the windows of the record, two calculations each, one edge at a time (GPUs 0-5).
+- Why: the owner's request of 2026-11-28 (issue #27): a lower error of the raw ddG of an edge without a longer
+  calculation; a default changes only on the owner's decision, the held-out target is chosen then.
+- Refs: `docs/plans/2026-11-28-rbfe-accuracy.md`; issue #27
+
 ### 2026-11-28 — [progress] Relative benchmarks of TYK2 and A2A merged (PR #21)
 - What: `cufep benchmark run|plan|report NAME --protocol rbfe` with the tables against experiment, FEP+ and OpenFE,
   grand canonical moves of water in the RBFE complex leg (on by default), the REST2 fix of core proper torsions,
