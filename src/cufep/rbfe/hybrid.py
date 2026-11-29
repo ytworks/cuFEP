@@ -540,14 +540,15 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
 
         of_a = terms_of(system_a, forces_a, a_to_h, core_set | old_set, "old")
         of_b = terms_of(system_b, forces_b, b_to_h, core_set | new_set, "new")
-        # at the end of A the atoms unique to B are the dummies, and their terms are those of B
-        # the input structure: the atoms of A where A has them, the unique atoms of B where B has them
+        # at the end of A the atoms unique to B are the dummies, and their terms are those of B. A dummy is anchored
+        # where it is in the input structure of its own ligand, among the atoms of that ligand; the two core atoms
+        # of its dihedral lie on a line with the bridge in neither ligand
         input_a, input_b = np.asarray(positions_a, dtype=float), np.asarray(positions_b, dtype=float)
-        where = {h: input_a[h] for h in lig_a}
-        where.update({h: input_b[h_to_b[h]] for h in unique_new})
-        ends_of = (("new", "A", of_b, new_set), ("old", "B", of_a, old_set))
-        for name, end, mine, dummies in ends_of:
-            found = end_terms(end, mine[0], core_set, dummies, mine[1], mine[3], where)
+        where_a = {h: input_a[h] for h in lig_a}
+        where_b = {h: input_b[h_to_b[h]] for h in (*core, *unique_new)}
+        ends_of = (("new", "A", of_b, new_set, where_b, where_a), ("old", "B", of_a, old_set, where_a, where_b))
+        for name, end, mine, dummies, where, where_physical in ends_of:
+            found = end_terms(end, mine[0], core_set, dummies, mine[1], mine[3], where, where_physical)
             junctions += found.junctions
             angles_off[name] = {mine[1][k] for k in found.angles_off}
             torsions_off[name] = {mine[3][k] for k in found.torsions_off}

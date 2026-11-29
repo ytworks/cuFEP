@@ -52,12 +52,25 @@ What a junction is in cuFEP's hybrid (cuFEP's reading of the rule for this topol
 
 What ``alchemy.dummy_bonded_terms: separated`` does (:func:`end_terms`)
     * Terminal junction: the paper's rule, as quoted.
-    * Dual junction: the paper's first way. Each dummy bridge atom D keeps its bond to X and its angle to one core
-      atom R on X, and gets one dihedral D-X-R-Q of periodicity 1 and 100 kcal/mol (418.4 kJ/mol) to a core atom Q
-      on R, with its minimum where D is in the input structure of its ligand; its other angles to core atoms and
-      every force-field dihedral and improper from D into the physical part are deleted. The dummies behind D keep
+    * Dual junction: the paper's first way (a bond, an angle and a dihedral without periodicity), with the dihedral
+      measured from the second core atom on the bridge. Each dummy bridge atom D keeps its bond to X and its angle
+      to one core atom R on X, and gets one dihedral of periodicity 1 and 100 kcal/mol (418.4 kJ/mol): that of the
+      four atoms D, X, R and R', the other core atom on X (the turn of D about the line X-R, counted from R'), with
+      its minimum where D is in the input structure of its ligand; its other angles to core atoms and every
+      force-field dihedral and improper from D into the physical part are deleted. The dummies behind D keep
       their dihedrals that end at R; those that end at another core atom, and dihedrals with dummies of two
       groups, are deleted. The angle between two dummy bridge atoms on one bridge is kept.
+      The paper's dihedral is consecutive (D-X-R-Q, Q a physical atom on R), and so was cuFEP's until 2026-11-30.
+      To close it with R' is cuFEP's own, and keeps the paper's condition (the place of D is given by a distance, an
+      angle and a dihedral to three physical atoms, so its contribution is a constant; the unit tests integrate
+      it). Why: a dihedral to Q ties D across the bond X-R to what lies beyond it, with 100 kcal/mol and one
+      minimum, at every lambda but that of the end at which D is physical; where the atoms on X turn on that bond
+      (TYK2 ejm_55 -> ejm_54: the carbon that appears on a methyl carbon, which becomes the CH2 of an ethyl group
+      on a nitrogen) the group that appears is held in the rotamer of the input structure in every window but the
+      last. Four calculations of that edge gave ddG of -0.17 to +1.55 kcal/mol where four with every term kept
+      gave +0.48 to +0.72, and the solvent leg alone -9.74 to -8.22 (plan of 2026-11-28, record of item 3). With
+      R' the dummy is held to the atoms of its own bridge, where the angles of the force field hold it when it is
+      physical, and turns with them.
     * A dihedral with dummies of two groups on two bridges (D1-X1-X2-D2, two bridge atoms bonded to each other) is
       deleted whatever the two junctions are: it is a term between two groups of dummies, and with it the place
       of one depends on that of the other.
@@ -69,16 +82,17 @@ What ``alchemy.dummy_bonded_terms: separated`` does (:func:`end_terms`)
     the added dihedral is on at that end and goes to zero towards the other; at the end at which the atoms are
     physical every term is that of the force field. Choices the paper leaves free are cuFEP's own: core atoms are
     taken in the order of their number of bonds (most first, so a heavy atom before a hydrogen and a chain before
-    its end), then their number; of the pairs R (a core atom on the bridge), Q (a further core atom on R) the
-    dihedral is anchored to the one whose Q is first in that order, then whose R is (so to an atom of the chain
-    rather than to a hydrogen of a group that turns on the bond X-R, with which the dummy would turn); at a
-    terminal junction the dihedrals are kept through the first atom two bonds from the bridge.
+    its end), then their number; R and R' are the first pair of core atoms on the bridge, in that order, that does
+    not lie on a line with the bridge in the input structure of either ligand (the cosine of the angle R-X-R' within
+    ``LINE_COS``: a dihedral about a line through its reference atom is not defined); at a terminal junction the
+    dihedrals are kept through the first atom two bonds from the bridge.
     Junctions that are left as they are and named in the record: more than three core atoms on the bridge, dummies
-    bonded to more than one core atom (a ring that closes at one end), and a bridge whose core atoms have no
-    further core atom to anchor a dihedral.
+    bonded to more than one core atom (a ring that closes at one end), and a bridge whose core atoms all lie on a
+    line with it.
 """
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import dataclass, field
 
@@ -87,6 +101,11 @@ import numpy as np
 #: the dihedral that anchors a dummy bridge atom of a dual or a triple junction: periodicity 1, 100 kcal/mol (the
 #: paper's TOL2PYR-2), in kJ/mol
 K_ANCHOR = 100.0 * 4.184
+
+#: two core atoms on a bridge are taken to lie on a line with it where the cosine of the angle at the bridge is
+#: beyond this (an angle above 154 degrees, or below 26): the dihedral that anchors a dummy is not measured from such
+#: a pair (cuFEP's own, a rule of construction)
+LINE_COS = 0.9
 
 KINDS = {1: "terminal", 2: "dual", 3: "triple"}
 
@@ -110,8 +129,8 @@ class Junction:
     kept_through: int | None = None
     #: terminal junction: the core atoms two bonds from the bridge whose dihedrals into the dummies go to zero
     removed_through: tuple[int, ...] = ()
-    #: dual or triple junction: the core atom Q on R that the added dihedrals D-X-R-Q are anchored to, and their
-    #: minima (degrees), one for each dummy on the bridge
+    #: dual or triple junction: the core atom R' on the bridge from which the added dihedrals (D, X, R, R') are
+    #: counted, and their minima (degrees), one for each dummy on the bridge
     anchor: int | None = None
     anchored_at_deg: tuple[float, ...] = ()
 
@@ -134,7 +153,7 @@ class EndTerms:
     torsions_off: list[int] = field(default_factory=list)
     #: positions in the angles given that go to zero at this end
     angles_off: list[int] = field(default_factory=list)
-    #: dihedrals that are on at this end only: (atoms Q, R, X, D; periodicity; phase in radians; k in kJ/mol)
+    #: dihedrals that are on at this end only: (atoms R', R, X, D; periodicity; phase in radians; k in kJ/mol)
     torsions_added: list[tuple] = field(default_factory=list)
 
 
@@ -145,14 +164,23 @@ def dihedral(p0, p1, p2, p3) -> float:
     return float(math.atan2(np.dot(np.cross(n1, n2), b1) / np.linalg.norm(b1), np.dot(n1, n2)))
 
 
-def end_terms(end: str, bonds, core, dummies, angles=(), torsions=(), positions=None) -> EndTerms:
+def on_a_line(p0, p1, p2) -> bool:
+    """Whether three points lie on a line, by the level ``LINE_COS`` of the cosine of the angle at ``p1``."""
+    a, b = np.subtract(p0, p1), np.subtract(p2, p1)
+    return abs(float(np.dot(a, b))) > LINE_COS * float(np.linalg.norm(a) * np.linalg.norm(b))
+
+
+def end_terms(end: str, bonds, core, dummies, angles=(), torsions=(), positions=None,
+              physical_positions=None) -> EndTerms:
     """The junctions at one end and what the rule does to the terms of its dummies.
 
     ``bonds``: the bonded pairs of the ligand the dummies belong to; ``core``: the atoms both ligands have;
     ``dummies``: the atoms of that ligand the other does not have (one numbering for all). ``angles``: the atoms
     ``(i, j, m)`` of its angle terms with a dummy; ``torsions``: the four atoms of its torsion terms with a dummy.
-    ``positions``: the positions of the atoms (by their number) in the input structure, for the minimum of the
-    dihedral that anchors a dummy of a dual or triple junction; without them such junctions are left as they are.
+    ``positions``: the positions of the atoms of that ligand (by their number) in its input structure, for the
+    minimum of the dihedral that anchors a dummy of a dual or triple junction; without them such junctions are left
+    as they are. ``physical_positions``: those of the core atoms in the input structure of the other ligand, the
+    one that is physical at this end; the two core atoms of the dihedral lie on a line with the bridge in neither.
     """
     core, dummies = set(core), set(dummies)
     neighbours: dict[int, set[int]] = {}
@@ -193,22 +221,27 @@ def end_terms(end: str, bonds, core, dummies, angles=(), torsions=(), positions=
             junction = Junction(end, bridge, on_bridge, physical, kind, separated=True,
                                 kept_through=beyond[0] if beyond else None, removed_through=tuple(sorted(beyond[1:])))
         elif kind in ("dual", "triple"):
-            # of the pairs R, Q the one whose Q is first in the order (most bonds, then number), then whose R is
-            anchored = sorted(((r, q) for r in physical for q in neighbours[r] & core - {bridge}),
-                              key=lambda pair: (-len(neighbours[pair[1]]), pair[1], -len(neighbours[pair[0]]), pair[0]))
-            if not anchored or positions is None:
-                why = "no input structure" if anchored else "no core atom two bonds from the bridge for a dihedral"
+            # the dihedral that anchors a dummy bridge atom D: that of D, X and two core atoms on X, R (to which D
+            # keeps its angle) and R' (from which its turn about the line X-R is counted). Of the pairs in the order
+            # (most bonds, then number) the first that does not lie on a line with the bridge in either structure
+            structures = [s for s in (positions, physical_positions) if s is not None]
+            pairs = [] if positions is None else [
+                pair for pair in itertools.combinations(physical, 2)
+                if not any(on_a_line(s[pair[0]], s[bridge], s[pair[1]]) for s in structures)]
+            if not pairs:
+                why = ("no input structure" if positions is None
+                       else "the core atoms on the bridge lie on a line with it")
                 junction = Junction(end, bridge, on_bridge, physical, f"{kind}, {why}", separated=False)
             else:
-                r, q = anchored[0]
+                r, reference = pairs[0]
                 minima = []
                 for d in on_bridge:
-                    at = dihedral(positions[q], positions[r], positions[bridge], positions[d])
+                    at = dihedral(positions[reference], positions[r], positions[bridge], positions[d])
                     minima.append(math.degrees(at))
                     # K (1 + cos(phi - phase)) is lowest at phi = phase + 180 degrees
-                    out.torsions_added.append(((q, r, bridge, d), 1, at - math.pi, K_ANCHOR))
-                junction = Junction(end, bridge, on_bridge, physical, kind, separated=True, kept_through=r, anchor=q,
-                                    anchored_at_deg=tuple(minima))
+                    out.torsions_added.append(((reference, r, bridge, d), 1, at - math.pi, K_ANCHOR))
+                junction = Junction(end, bridge, on_bridge, physical, kind, separated=True, kept_through=r,
+                                    anchor=reference, anchored_at_deg=tuple(minima))
         else:
             junction = Junction(end, bridge, on_bridge, physical, kind, separated=False)
         of_bridge[bridge] = junction

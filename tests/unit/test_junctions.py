@@ -53,21 +53,22 @@ WHERE = {0: (0.0, 0.0, 0.0), 1: (0.14, 0.0, 0.0), 2: (-0.07, 0.12, 0.0), 3: (0.2
 
 
 def test_a_dummy_of_a_dual_junction_keeps_a_bond_an_angle_and_one_dihedral_to_the_physical_atoms():
-    """The dummy bridge atom keeps its angle to one core atom on the bridge (R, the first that has a further core
-    atom) and gets one dihedral D-X-R-Q of periodicity 1 with its minimum where D is in the input structure; its
-    other angle to a core atom and every force-field dihedral or improper from it into the physical part go to zero,
-    and of the dihedrals of the dummies behind it those that end at the other core atom."""
+    """The dummy bridge atom keeps its angle to one core atom on the bridge (R, the first in the order) and gets one
+    dihedral of periodicity 1, that of D, X, R and the other core atom on the bridge (R'), with its minimum where D
+    is in the input structure; its other angle to a core atom and every force-field dihedral or improper from it
+    into the physical part go to zero, and of the dihedrals of the dummies behind it those that end at the other
+    core atom."""
     angles = [(1, 0, 5), (2, 0, 5), (0, 5, 6), (6, 5, 7)]
     torsions = [(3, 1, 0, 5), (4, 2, 0, 5), (1, 0, 5, 6), (2, 0, 5, 6), (0, 1, 2, 5), (6, 5, 0, 1), (7, 5, 0, 2),
                 (0, 5, 6, 7)]
     found = end_terms("B", DUAL_BONDS, DUAL_CORE, {5, 6, 7}, angles, torsions, WHERE)
     (junction,) = found.junctions
     assert (junction.kind, junction.separated, junction.core_neighbours) == ("dual", True, (1, 2))
-    assert (junction.kept_through, junction.anchor, junction.dummies) == (1, 3, (5,))
+    assert (junction.kept_through, junction.anchor, junction.dummies) == (1, 2, (5,))
     assert found.angles_off == [1]                                 # R2-X-D; R1-X-D and the angles of the dummies stay
     assert found.torsions_off == [0, 1, 3, 4, 6]                   # from D into the physical part; ending at R2
-    at = dihedral(WHERE[3], WHERE[1], WHERE[0], WHERE[5])
-    assert found.torsions_added == [((3, 1, 0, 5), 1, pytest.approx(at - math.pi), K_ANCHOR)]
+    at = dihedral(WHERE[2], WHERE[1], WHERE[0], WHERE[5])
+    assert found.torsions_added == [((2, 1, 0, 5), 1, pytest.approx(at - math.pi), K_ANCHOR)]
     assert junction.anchored_at_deg == (pytest.approx(math.degrees(at)),) and K_ANCHOR == pytest.approx(418.4)
     # without the input structure there is nothing to put the minimum at: the junction is left
     (left,) = end_terms("B", DUAL_BONDS, DUAL_CORE, {5, 6, 7}, angles, torsions).junctions
@@ -82,30 +83,45 @@ def test_two_groups_on_one_bridge_and_a_triple_junction_are_anchored_the_same_wa
     found = end_terms("A", bonds, {0, 1, 2, 3}, {5, 8}, [(5, 0, 8), (1, 0, 5), (2, 0, 8)],
                       [(0, 1, 5, 8), (3, 1, 0, 8)], WHERE)
     (junction,) = found.junctions
-    assert (junction.kind, junction.dummies, junction.kept_through, junction.anchor) == ("dual", (5, 8), 1, 3)
+    assert (junction.kind, junction.dummies, junction.kept_through, junction.anchor) == ("dual", (5, 8), 1, 2)
     assert (found.angles_off, found.torsions_off) == ([2], [0, 1])
-    assert [term[0] for term in found.torsions_added] == [(3, 1, 0, 5), (3, 1, 0, 8)]
-    # three core atoms on the bridge; the first in the order (most bonds, then number) with a further core atom is 2
+    assert [term[0] for term in found.torsions_added] == [(2, 1, 0, 5), (2, 1, 0, 8)]
+    # three core atoms on the bridge; the first two in the order (most bonds, then number) are 2 and 1
     bonds = {(0, 1), (0, 2), (0, 4), (2, 3), (2, 6), (0, 5)}
     found = end_terms("A", bonds, {0, 1, 2, 3, 4, 6}, {5}, [(1, 0, 5), (2, 0, 5), (4, 0, 5)], [(3, 2, 0, 5)], WHERE)
     (junction,) = found.junctions
     assert (junction.kind, junction.separated, junction.core_neighbours) == ("triple", True, (2, 1, 4))
-    assert (junction.kept_through, junction.anchor) == (2, 3)
+    assert (junction.kept_through, junction.anchor) == (2, 1)
     assert (found.angles_off, found.torsions_off) == ([0, 2], [0])
-    assert [term[0] for term in found.torsions_added] == [(3, 2, 0, 5)]
+    assert [term[0] for term in found.torsions_added] == [(1, 2, 0, 5)]
 
 
 def test_junctions_the_rule_does_not_treat_are_named_and_left():
-    """No core atom two bonds from the bridge (no dihedral can anchor the dummy), four core atoms on the bridge, and
-    dummies bonded to more than one core atom (a ring that closes at one end): named, and nothing is changed."""
+    """The two core atoms of a dual junction on a line with the bridge (the dihedral that anchors the dummy would be
+    counted from an atom on its own axis), in the ligand of the dummies or in the ligand that is physical at the end;
+    four core atoms on the bridge; dummies bonded to more than one core atom (a ring that closes at one end): named,
+    and nothing is changed. A bridge without a core atom two bonds away is anchored like any other: the dihedral
+    needs none."""
     terms = ([(1, 0, 5), (2, 0, 5)], [(1, 0, 5, 6), (2, 0, 5, 6), (3, 0, 5, 6)])
-    for bonds, core, dummies, kind in (
-            ({(0, 1), (0, 2), (0, 5), (5, 6)}, {0, 1, 2}, {5, 6}, "dual, no core atom two bonds from the bridge"),
-            ({(0, 1), (0, 2), (0, 3), (0, 4), (1, 7), (0, 5)}, {0, 1, 2, 3, 4, 7}, {5}, "4 core neighbours"),
-            ({(0, 1), (1, 2), (2, 3), (0, 5), (5, 6), (6, 3)}, {0, 1, 2, 3}, {5, 6}, "more than one core atom")):
-        found = end_terms("A", bonds, core, dummies, *terms, WHERE)
+    line = {**WHERE, 2: (-0.139, 0.01, 0.0)}                        # R-X-R' at 176 degrees
+    dual = ({(0, 1), (0, 2), (0, 5), (5, 6)}, {0, 1, 2}, {5, 6})
+    for bonds, core, dummies, kind, where, physical in (
+            (*dual, "dual, the core atoms on the bridge lie on a line with it", line, None),
+            (*dual, "dual, the core atoms on the bridge lie on a line with it", WHERE, line),
+            ({(0, 1), (0, 2), (0, 3), (0, 4), (1, 7), (0, 5)}, {0, 1, 2, 3, 4, 7}, {5}, "4 core neighbours", WHERE,
+             None),
+            ({(0, 1), (1, 2), (2, 3), (0, 5), (5, 6), (6, 3)}, {0, 1, 2, 3}, {5, 6}, "more than one core atom", WHERE,
+             None)):
+        found = end_terms("A", bonds, core, dummies, *terms, where, physical)
         assert all(not j.separated and kind in j.kind for j in found.junctions), found.junctions
         assert (found.angles_off, found.torsions_off, found.torsions_added) == ([], [], [])
+    found = end_terms("A", *dual, *terms, WHERE, WHERE)
+    (junction,) = found.junctions
+    assert (junction.kind, junction.separated, junction.kept_through, junction.anchor) == ("dual", True, 1, 2)
+    # of three core atoms the first pair in the order that is not on a line: R1 and R2 are, R1 and R3 are not
+    triple = end_terms("A", {(0, 1), (0, 2), (0, 3), (0, 5)}, {0, 1, 2, 3}, {5}, [], [],
+                       {**line, 3: (0.0, 0.0, 0.14)})
+    assert [(j.kept_through, j.anchor) for j in triple.junctions] == [(1, 3)]
 
 
 @pytest.mark.parametrize("turn_deg", [70.0, -110.0, 180.0])
@@ -236,12 +252,13 @@ def test_the_dummy_of_a_terminal_junction_contributes_a_constant_whatever_the_ph
         assert spread > 1.5                                                 # kT: 1.99 between 120 and 80 degrees
 
 
-def _toy_junction(n_core: int, alpha_deg: float, psi_deg: float, theta_deg: float = 115.0, phi_deg: float = 70.0):
+def _toy_junction(n_core: int, alpha_deg: float, psi_deg: float, theta_deg: float = 115.0, phi_deg: float = 70.0,
+                  tied_to_r2: bool = True):
     """Q (0) on R1 (1) on the bridge X (2), which holds R2 (3), with three core atoms also R3 (4), and the dummy D
     (the last atom, unique to A). ``alpha_deg`` is the angle R1-X-R2 and ``psi_deg`` the dihedral Q-R1-X-R2, the
     physical coordinates that are varied; D is at the angle ``theta_deg`` to R1 and the dihedral ``phi_deg`` to Q.
     System A has D with an angle to every core atom on the bridge, torsions to Q and an improper; System B is the
-    molecule without D."""
+    molecule without D. Without ``tied_to_r2`` System A has no angle and no improper of D with R2."""
     x, r1 = np.array([1.5, 1.5, 1.5]), np.array([1.5 - 0.15, 1.5, 1.5])
     # R1 is on the -x side of the bridge: the angles at the bridge are measured from the direction to R1
     q = _around(r1, -1.0, 0.0, 110.0)
@@ -257,8 +274,10 @@ def _toy_junction(n_core: int, alpha_deg: float, psi_deg: float, theta_deg: floa
     torsions = [(0, 1, 2, k, 2) for k in core[3:]]
     if n_core == 3:
         angles.append((3, 2, 4, 110.0))
-    of_d = [(1, 2, last, 115.0), *[(k, 2, last, 110.0) for k in core[3:]]]
-    torsions_d = [(0, 1, 2, last, 3), (0, 1, 2, last, 1), (2, 1, 3, last, 2)]       # the last an improper about X
+    of_d = [(1, 2, last, 115.0), *[(k, 2, last, 110.0) for k in core[3 if tied_to_r2 else 4:]]]
+    torsions_d = [(0, 1, 2, last, 3), (0, 1, 2, last, 1)]
+    if tied_to_r2:
+        torsions_d.append((2, 1, 3, last, 2))                                       # an improper about X
     system_a = _system(last + 1, [*bonds, (2, last, 0.11)], [*angles, *of_d], [*torsions, *torsions_d])
     return system_a, _system(last, bonds, angles, torsions), positions
 
@@ -268,16 +287,18 @@ def test_the_dummy_of_a_dual_or_triple_junction_contributes_a_constant_whatever_
     """At the end at which D is a dummy, the integral of exp(-U/kT) over the directions of D about the bridge, in the
     physical molecule's own frame (the angle to R1 and the dihedral to Q; the bond of D is radial), relative to the
     physical molecule alone, for physical angles R1-X-R2 of 105 to 125 degrees and two values of the dihedral
-    Q-R1-X-R2. With a bond, an angle and one dihedral for D (separated) it is the same number for all of them; with
-    every term of the force field kept it changes by more than 1 kT. At the end at which D is physical the hybrid
-    has the energy of System A either way, and at the dummy end the added dihedral has no energy where D is in the
-    input structure."""
+    Q-R1-X-R2 (the grid of the dihedral, 3 degrees, resolves the added term, whose width is 4.4 degrees, wherever
+    its minimum lies: the second dihedral is not a multiple of the grid). With a bond, an angle and one dihedral
+    for D (separated) it is the same number for all of them; with every term of the force field kept it changes by
+    more than 1 kT. At the end at which D is physical the hybrid has the energy of System A either way, and at the
+    dummy end the added dihedral, that of D, X, R1 and R2, has no energy where D is in the input structure: at 70
+    degrees less the dihedral of R2."""
     from cufep.rbfe.hybrid import make_hybrid_system
 
     box = 3.0 * np.eye(3)
-    n_theta, n_phi = 30, 60
+    n_theta, n_phi = 30, 120
     logs = {"all": [], "separated": []}
-    for alpha, psi in ((115.0, 180.0), (105.0, 180.0), (125.0, 180.0), (115.0, 150.0)):
+    for alpha, psi in ((115.0, 180.0), (105.0, 180.0), (125.0, 180.0), (115.0, 137.0)):
         system_a, system_b, positions = _toy_junction(n_core, alpha, psi)
         last = len(positions) - 1
         ligand_a, ligand_b = list(range(last + 1)), list(range(last))
@@ -292,8 +313,8 @@ def test_the_dummy_of_a_dual_or_triple_junction_contributes_a_constant_whatever_
             if terms == "separated":
                 (junction,) = hybrid.junctions
                 assert (junction["kind"], junction["bridge"], junction["kept_through"], junction["anchor"]) == (
-                    "dual" if n_core == 2 else "triple", 2, 1, 0)
-                assert junction["anchored_at_deg"] == [pytest.approx(70.0, abs=0.01)]
+                    "dual" if n_core == 2 else "triple", 2, 1, 3)
+                assert junction["anchored_at_deg"] == [pytest.approx(70.0 - psi, abs=0.01)]
                 assert (hybrid.angles_off_at_an_end, hybrid.torsions_added_at_an_end) == (n_core - 1, 1)
                 assert hybrid.torsions_off_at_an_end == 3
                 # in the input structure D is at the minimum of its dihedral: what is left of its terms is its angle
@@ -312,6 +333,57 @@ def test_the_dummy_of_a_dual_or_triple_junction_contributes_a_constant_whatever_
     assert max(logs["all"]) - min(logs["all"]) > 1.0
 
 
+@pytest.mark.parametrize("n_core", [2, 3], ids=["dual", "triple"])
+def test_the_dummy_of_a_dual_or_triple_junction_turns_with_the_atoms_of_its_bridge(n_core):
+    """The dihedral that anchors a dummy is counted from a core atom on its own bridge, not from an atom beyond the
+    bond X-R1: where the atoms on the bridge turn about that bond (a methyl group that becomes the CH2 of an ethyl
+    group), the dummy turns with them at no cost, as it does when it is physical and the angles of the force field
+    hold it; turned alone, away from them, it pays the added dihedral, K (1 - cos turn).
+
+    Before 2026-11-30 the dihedral was D-X-R1-Q, and held the dummy to Q with 100 kcal/mol whatever the atoms on
+    the bridge did: turned with them it paid K (1 - cos turn) (this test failed), and the group that appears on TYK2
+    ejm_55 -> ejm_54 stayed in the rotamer of the input structure in every lambda window but the last (four
+    calculations gave ddG of -0.17 to +1.55 kcal/mol; plan of 2026-11-28, record of item 3)."""
+    from cufep.rbfe.hybrid import make_hybrid_system
+
+    box = 3.0 * np.eye(3)
+    system_a, system_b, positions = _toy_junction(n_core, 115.0, 180.0)
+    last = len(positions) - 1
+    hybrid = make_hybrid_system(system_a, positions, list(range(last + 1)), system_b, positions[:last],
+                                list(range(last)), {i: i for i in range(last)}, dummy_bonded_terms="separated")
+    ctx = reference_context(hybrid.system, positions, box)
+    physical = reference_context(system_b, positions[:last], box)
+    _set(ctx, 1.0)
+    for turn in (40.0, -75.0, 160.0):
+        together = _toy_junction(n_core, 115.0, 180.0 + turn, 115.0, 70.0 + turn)[2]
+        ctx.setPositions(together)
+        physical.setPositions(together[:last])
+        assert potential(ctx) - potential(physical) == pytest.approx(0.0, abs=1e-6)
+        alone = _toy_junction(n_core, 115.0, 180.0, 115.0, 70.0 + turn)[2]
+        ctx.setPositions(alone)
+        physical.setPositions(alone[:last])
+        assert potential(ctx) - potential(physical) == pytest.approx(
+            K_ANCHOR * (1.0 - math.cos(math.radians(turn))), rel=1e-6)
+    assert [j["anchor"] for j in hybrid.junctions] == [3]                    # R2, on the bridge; not Q
+
+
+def test_the_core_atom_a_dummy_is_anchored_to_is_hot_with_the_perturbed_region_of_rest2():
+    """The dihedral that anchors a dummy is a bonded term with a unique atom: its core atoms are hot by the rule of
+    the perturbed region of REST2 (review of 72f9e0e: the added dihedrals were not among the terms the rule read),
+    also where the force field has no term of the dummy with the atom the dihedral is counted from. Here System A
+    has no angle and no improper of D with R2, so only the added dihedral joins them: with every term kept R2 is
+    cold, with ``separated`` it is hot."""
+    from cufep.rbfe.hybrid import make_hybrid_system
+
+    system_a, system_b, positions = _toy_junction(2, 115.0, 180.0, tied_to_r2=False)
+    args = (system_a, positions, [0, 1, 2, 3, 4], system_b, positions[:4], [0, 1, 2, 3], {i: i for i in range(4)})
+    kept = make_hybrid_system(*args, rest2=True, rest2_region="perturbed")
+    separated = make_hybrid_system(*args, rest2=True, rest2_region="perturbed", dummy_bonded_terms="separated")
+    assert set(kept.rest2_ligand_atoms) == {0, 1, 2, 4}                    # Q, R1, X and D
+    assert [(j["kept_through"], j["anchor"]) for j in separated.junctions] == [(1, 3)]
+    assert set(separated.rest2_ligand_atoms) == {0, 1, 2, 3, 4}
+
+
 # ---- real molecules ------------------------------------------------------------------------------------------------
 #: toluene (Cc1ccccc1) -> benzonitrile (N#Cc1ccccc1): the methyl carbon onto the nitrile carbon, the ring and its
 #: hydrogens; the three methyl hydrogens (7, 8, 9) are unique to A, the nitrogen (0) to B
@@ -321,14 +393,16 @@ NITRILE_MAP = {0: 1, **{i: i + 1 for i in range(1, 7)}, **{10 + k: 8 + k for k i
 PYRIDINE_MAP = {**{i: i for i in range(0, 10)}, 10: 10, 11: 11, 13: 12, 14: 13}
 
 
-def _energies(edge, rest2: bool = False):
-    """The hybrid of an edge with every term kept and with separated terms, and its energy at both ends with each."""
+def _energies(edge, rest2: bool = False, region: str = "ligand"):
+    """The hybrid of an edge with every term kept and with separated terms, and its energy at both ends with each
+    (with REST2 on the whole ligand also nine atoms of the water are hot; the perturbed region has none)."""
     from cufep.rbfe.hybrid import make_hybrid_system
 
     system_a, pos_a, ligand_a, system_b, pos_b, ligand_b, core, box = edge
-    hot = list(range(len(ligand_a), len(ligand_a) + 9)) if rest2 else []
+    hot = list(range(len(ligand_a), len(ligand_a) + 9)) if rest2 and region == "ligand" else []
     hybrids = {terms: make_hybrid_system(system_a, pos_a, ligand_a, system_b, pos_b, ligand_b, core, rest2=rest2,
-                                         rest2_atoms=hot, dummy_bonded_terms=terms) for terms in ("all", "separated")}
+                                         rest2_atoms=hot, dummy_bonded_terms=terms, rest2_region=region)
+               for terms in ("all", "separated")}
     energies = {}
     for terms, hybrid in hybrids.items():
         ctx = reference_context(hybrid.system, hybrid.positions, box)
@@ -377,22 +451,27 @@ def test_the_ends_of_a_hybrid_with_separated_terms_are_those_of_all_terms_less_t
 
 
 @pytest.mark.needs("openff.toolkit", "rdkit", "openmmforcefields")
-def test_a_dual_junction_of_a_real_ligand_is_anchored_and_the_evaluator_gives_its_states():
+@pytest.mark.parametrize("region", ["ligand", "perturbed"])
+def test_a_dual_junction_of_a_real_ligand_is_anchored_and_the_evaluator_gives_its_states(region):
     """Toluene to 4-methylpyridine: at the end of B the hydrogen of the carbon that becomes the nitrogen is a dummy
     on a bridge with two core atoms. With ``separated`` it keeps one angle and gets one dihedral; where it is
     physical (lambda 0) the hybrid has the energy it has with every term kept. The energies of all states from the
-    evaluator of the replica exchange are those of setting each state, with REST2 (the added dihedral and the
-    torsions that go to zero are proper torsions of the hot region, scaled with it)."""
+    evaluator of the replica exchange are those of setting each state, with REST2 on the whole ligand and on the
+    atoms the transformation changes (the default region of a relative run): the torsions that go to zero are proper
+    torsions, scaled where their four atoms are hot; the added dihedral, which is not one along bonds, is not
+    scaled."""
     from cufep.alchemy.schedule import fixed_schedule
     from cufep.rbfe.states import HybridEnergyEvaluator
     from cufep.sampling.states import R_GAS
 
     edge = build_hybrid_edge(smiles_b="Cc1ccncc1", core_b=PYRIDINE_MAP)
-    hybrids, energies = _energies(edge, rest2=True)
+    hybrids, energies = _energies(edge, rest2=True, region=region)
     separated = hybrids["separated"]
+    assert (set(separated.rest2_ligand_atoms) != set(separated.ligand_atoms)) == (region == "perturbed")
     (junction,) = separated.junctions
     assert (junction["end"], junction["kind"], junction["separated"], junction["dummies"]) == ("B", "dual", True, [12])
     assert junction["bridge"] == 4 and set(junction["core_neighbours"]) == {3, 5}
+    assert junction["anchor"] in junction["core_neighbours"]                   # the other ring atom on the bridge
     assert abs(abs(junction["anchored_at_deg"][0]) - 180.0) < 15.0             # in the plane of the ring, outside it
     assert (separated.angles_off_at_an_end, separated.torsions_added_at_an_end) == (1, 1)
     assert separated.torsions_off_at_an_end >= 2
@@ -475,14 +554,14 @@ def test_a_dihedral_between_dummies_on_two_bridges_bonded_to_each_other_goes_off
     assert not any(j.separated for j in left.junctions) and left.torsions_off == []
 
 
-def test_a_dummy_is_anchored_to_an_atom_of_the_chain_rather_than_to_a_hydrogen_of_a_group_that_turns():
-    """The dihedral D-X-R-Q that anchors a dummy takes, of the pairs R, Q the bridge offers, the one whose Q has the
-    most bonds. Found on TYK2 ejm_55 -> ejm_54 (O-CH3 becomes NH-CH2-CH3): the hydrogen that appears on the bridge
-    (the oxygen that becomes the nitrogen) was anchored through the carbon with the most bonds, the methyl carbon,
-    to one of its hydrogens, so the dummy turned with the methyl group, and where it becomes physical its place in
-    the plane of the carbonyl group was tied to a hydrogen of a turning group; the carbonyl carbon on the other
-    side offers the nitrogen beyond it. Here X (0) holds R1 (1, with three hydrogens 3, 4, 6) and R2 (2, with the
-    chain atom 5, which has two more atoms)."""
+def test_a_dummy_is_anchored_to_the_atoms_on_its_bridge_and_to_no_atom_of_a_group_that_turns():
+    """The dihedral that anchors a dummy is that of the dummy, the bridge and two core atoms on the bridge. Found on
+    TYK2 ejm_55 -> ejm_54 (O-CH3 becomes NH-CH2-CH3): the hydrogen that appears on the bridge (the oxygen that
+    becomes the nitrogen) was anchored, by a dihedral D-X-R-Q, through the methyl carbon to one of its hydrogens,
+    so the dummy turned with the methyl group, and where it becomes physical its place in the plane of the carbonyl
+    group was tied to a hydrogen of a turning group. Here X (0) holds R1 (1, with three hydrogens 3, 4, 6) and R2
+    (2, with the chain atom 5, which has two more atoms): the dihedral is that of D, X, R1 and R2, the plane of
+    the three atoms of the bridge, whatever turns beyond them."""
     bonds = {(0, 1), (0, 2), (1, 3), (1, 4), (1, 6), (2, 5), (5, 8), (5, 9), (0, 10)}
     core = {0, 1, 2, 3, 4, 5, 6, 8, 9}
     where = {0: (0.0, 0.0, 0.0), 1: (0.14, 0.0, 0.0), 2: (-0.07, 0.12, 0.0), 3: (0.18, 0.1, 0.0), 5: (-0.2, 0.13, 0.02),
@@ -490,6 +569,6 @@ def test_a_dummy_is_anchored_to_an_atom_of_the_chain_rather_than_to_a_hydrogen_o
     found = end_terms("A", bonds, core, {10}, [(1, 0, 10), (2, 0, 10)], [(3, 1, 0, 10), (5, 2, 0, 10)], where)
     (junction,) = found.junctions
     assert (junction.kind, junction.core_neighbours) == ("dual", (1, 2))
-    assert (junction.kept_through, junction.anchor) == (2, 5)
-    assert [term[0] for term in found.torsions_added] == [(5, 2, 0, 10)]
-    assert found.angles_off == [0]                                     # R1-X-D; the angle to R2 is the one kept
+    assert (junction.kept_through, junction.anchor) == (1, 2)
+    assert [term[0] for term in found.torsions_added] == [(2, 1, 0, 10)]
+    assert found.angles_off == [1]                                     # R2-X-D; the angle to R1 is the one kept

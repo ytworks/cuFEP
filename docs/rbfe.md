@@ -124,25 +124,43 @@ at terminal and dual ones). With `separated`:
   dihedral angles reaching into the dummy group(s) can be kept. Any dihedral angle terms that originate from the
   respective other physical atoms and reach into the dummy group(s) have to be deleted";
 - dual junction (two core atoms), the paper's first way ("a consecutive bond, angle, and dihedral angle term";
-  its calculation TOL2PYR-2: "the force constant of the dihedral angle was increased to 100 kcal/mol, its
-  periodicity changed to 1"): each dummy on the bridge keeps its bond and its angle to one core atom R and gets
-  one dihedral D-X-R-Q of periodicity 1 and 100 kcal/mol whose minimum is where D is in the input structure of its
-  ligand; its other angle to a core atom and every force-field dihedral and improper from it into the physical
-  part are deleted, and of the dihedrals of the dummies behind it those that end at another core atom than R;
+  "To prevent flapping, the periodicity of the dihedral angle term has to be removed"; its calculation TOL2PYR-2:
+  "the force constant of the dihedral angle was increased to 100 kcal/mol, its periodicity changed to 1"), with
+  the dihedral counted from the second core atom on the bridge: each dummy D on the bridge keeps its bond and its
+  angle to one core atom R and gets one dihedral of periodicity 1 and 100 kcal/mol, that of the four atoms D, X, R
+  and R' (the other core atom on X: the turn of D about the line X-R, counted from R'), whose minimum is where D
+  is in the input structure of its ligand; its other angle to a core atom and every force-field dihedral and
+  improper from it into the physical part are deleted, and of the dihedrals of the dummies behind it those that
+  end at another core atom than R. The paper's dihedral is consecutive (D-X-R-Q, Q a physical atom on R); to
+  close it with R' is cuFEP's own (since 2026-11-30) and keeps the paper's condition: the place of D is given by a
+  distance, an angle and a dihedral to three physical atoms, and its contribution is a constant. The reason is
+  what the consecutive dihedral did where the atoms on the bridge turn about the bond X-R (below);
 - triple junction (three), planar or not: the same three terms. The paper works triple junctions out with angles
   (two of 90 degrees where the physical part is planar; weak ones, 3.55 kcal/mol/rad^2, where it is not, which
   mitigate its effect: "the best one can do"); to anchor the dummy of a triple junction by a bond, an angle and a dihedral is
   cuFEP's application of the paper's condition;
 - a deleted term goes to zero towards the end at which its unique atoms are dummies, the added dihedral is on at
   that end only, and at the other end every term is that of the force field. Choices the paper leaves free are
-  cuFEP's own: core atoms in the order of their number of bonds (most first), then their number; of the pairs R
-  (a core atom on the bridge), Q (a further core atom on R) the one whose Q is first in that order, then whose R
-  is, so that a dummy is anchored to an atom of the chain rather than to a hydrogen of a group that turns on the
-  bond X-R (on TYK2 ejm_55 -> ejm_54 the hydrogen that appears on the nitrogen was anchored to a hydrogen of the
-  methyl group beside it until this order was taken);
+  cuFEP's own: core atoms in the order of their number of bonds (most first), then their number; R and R' are the
+  first pair of core atoms on the bridge, in that order, that does not lie on a line with the bridge in the input
+  structure of either ligand (the cosine of the angle R-X-R' within 0.9; a rule of construction);
 - left as they are and named in the result of the leg (`hybrid.junctions`): more than three core atoms on the
   bridge, dummies bonded to more than one core atom (a ring that closes at one end), and a bridge whose core atoms
-  have no further core atom for a dihedral.
+  all lie on a line with it.
+
+Why the dihedral is counted from an atom on the bridge. Until 2026-11-30 it was the paper's consecutive one,
+D-X-R-Q, and tied D across the bond X-R to Q with 100 kcal/mol and one minimum at every lambda but that of the end
+at which D is physical. On TYK2 ejm_55 -> ejm_54 (O-CH3 becomes NH-CH2-CH3) the bridges are the oxygen that becomes
+the nitrogen and the methyl carbon that becomes the CH2: the carbon that appears on the latter was held to the
+carbonyl carbon beyond the bond N-CH2, so the ethyl group stayed in the rotamer of the input structure in every
+window but the last, while the hydrogens of the physical methyl group turned under it (and the hydrogen that
+appears on the nitrogen had first been tied to a hydrogen of that methyl group, by another choice of Q). The
+distributions of the physical atoms at both ends were those of the ligand alone (`spikes/m47_core_distributions.py`),
+but four calculations of the edge gave ddG of -0.17 to +1.55 kcal/mol where four with every term kept gave +0.48 to
++0.72, and its solvent leg alone -9.74 to -8.22 (plan of 2026-11-28, record of item 3). Counted from R', the
+dihedral holds the dummy to the atoms of its own bridge, where the angles of the force field hold it once it is
+physical, whatever turns on the bonds beyond; the paper's example, a ring atom with its two neighbours in the ring,
+is the case in which both dihedrals do the same.
 
 Why not the paper's two angles of 90 degrees at a dual junction (its calculations of dual junctions used them):
 measured by quadrature over the directions of the dummy (`spikes/out/m45`), its contribution then follows
@@ -152,7 +170,8 @@ is constant. Unit tests hold the rule to its known answers: at a terminal juncti
 the dummy is the analytic constant with `separated` and changes by 2.0 kT with the angle between two physical atoms
 with `all`; at a dual and at a triple junction the integral over the directions of the dummy is the same to 1e-9
 for physical angles of 105 to 125 degrees and two dihedrals with `separated`, and changes by more than 1 kT with
-`all`.
+`all`; a dummy turned together with the atoms of its bridge about the bond X-R has the energy it had, and turned
+alone that of the added dihedral.
 
 In the recorded benchmarks (`spikes/m45_junctions_of_a_run.py`, the hybrids of the solvent legs built with the
 setting) the 22 TYK2 edges have 47 bridge atoms with dummies: 7 terminal, 28 dual and 12 triple junctions (the
