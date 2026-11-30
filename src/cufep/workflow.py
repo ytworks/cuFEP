@@ -1422,6 +1422,15 @@ def equil_made_with(cfg: Config, leg: str, in_membrane: bool, seed: int) -> dict
     if gcmc_in(cfg, leg):
         moves = gcmc_record(cfg)
         out["gcmc"] = {key: moves[key] for key in ("ghost_waters", "radius_margin_nm", "standard_volume_nm3")}
+    # a leg of a relative calculation is pre-equilibrated in its hybrid System at lambda 0, where the atoms unique
+    # to B are dummies: with alchemy.dummy_bonded_terms: separated their bonded terms are other ones there than
+    # with every term kept. Every version before the setting kept every term and recorded nothing: a record
+    # without the key was made with "all", so only another value is recorded (review of f3559f6: a
+    # pre-equilibration made with all, of a leg stopped before it had its windows, was used again by a run with
+    # separated, which in a complex leg with grand canonical moves of water also keeps its cell)
+    terms = getattr(getattr(cfg, "alchemy", None), "dummy_bonded_terms", None)
+    if terms is not None and terms != DUMMY_TERMS_BEFORE_THE_SETTING:
+        out["dummy_bonded_terms"] = str(terms)
     return out
 
 
@@ -1429,6 +1438,8 @@ def equil_made_with(cfg: Config, leg: str, in_membrane: bool, seed: int) -> dict
 BAROSTAT_FREQUENCY_BEFORE_THE_SETTING = 25
 #: what every version did before ``backend.fallback`` decided the plain MD of a leg
 FALLBACK_BEFORE_IT_DECIDED_PLAIN_MD = "openmm"
+#: the bonded terms of the dummies of a relative leg in every version before ``alchemy.dummy_bonded_terms``
+DUMMY_TERMS_BEFORE_THE_SETTING = "all"
 
 
 def manual_boresch_restraint(host_atoms, guest_atoms, ligand_atoms, eq, n_atoms: int, k_r: float, k_angle: float,

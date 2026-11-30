@@ -31,7 +31,7 @@ from typing import ClassVar
 import numpy as np
 
 from cufep.engine.jobs import Job
-from cufep.workflow import KCAL, WorkflowError
+from cufep.workflow import DUMMY_TERMS_BEFORE_THE_SETTING, KCAL, WorkflowError
 
 #: the stage of the one coordinate of a relative transformation
 STAGES = ["morph"]
@@ -281,7 +281,7 @@ def hybrid_settings(rcfg, leg: str | None = None, edge_dir: Path | None = None) 
     from cufep.workflow import gcmc_in, gcmc_record
 
     alchemy = rcfg.alchemy.model_dump(mode="json")
-    if alchemy.get("dummy_bonded_terms") == "all":
+    if alchemy.get("dummy_bonded_terms") == DUMMY_TERMS_NOT_NAMED:
         del alchemy["dummy_bonded_terms"]               # what the records before the setting are of (not named)
     settings = {"rbfe": {"alchemy": alchemy,
                          "mapping": rcfg.mapping.model_dump(mode="json")},
@@ -704,8 +704,9 @@ def rest2_ligand_record(hybrid) -> dict:
 
 
 #: how a leg treated the bonded terms of its dummies where the settings recorded with its samples do not name it:
-#: every version before ``alchemy.dummy_bonded_terms`` kept every term, and "all" is not named (hybrid_settings)
-DUMMY_TERMS_NOT_NAMED = "all"
+#: every version before ``alchemy.dummy_bonded_terms`` kept every term, and "all" is not named (hybrid_settings; the
+#: record of a pre-equilibration likewise, cufep.workflow.equil_made_with)
+DUMMY_TERMS_NOT_NAMED = DUMMY_TERMS_BEFORE_THE_SETTING
 
 
 def dummy_terms_of(conditions: dict | None) -> str | None:

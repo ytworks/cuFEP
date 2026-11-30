@@ -1493,6 +1493,31 @@ def test_the_md_of_a_leg_is_counted_only_where_its_record_tells_it(tmp_path):
         assert md(record) == {"lambda_windows": None, "replica_exchange": pytest.approx(exchange), "total": None}
 
 
+def test_a_pre_equilibration_made_with_other_bonded_terms_of_the_dummies_is_not_used_again(tmp_path):
+    """Review of f3559f6 (P2). A relative leg is pre-equilibrated in its hybrid System at lambda 0, where the atoms
+    unique to B are dummies, so ``alchemy.dummy_bonded_terms`` changes the force field of that MD. A leg stopped
+    after ``equil.npz`` and before it had its windows has no samples and no windows a run could hold against its
+    settings, and its pre-equilibration made with every term kept was used again by a run with separated terms
+    (positions, velocities and cell; a complex leg with grand canonical moves of water keeps that cell). The record
+    of a pre-equilibration names separated terms; one without the key (every version before the setting, and ``all``)
+    was made with every term kept."""
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.workflow import WorkflowError, check_made_from, equil_made_with
+
+    data = _config(tmp_path, tmp_path / "run", "fixed").model_dump(mode="json")
+    separated = RbfeConfig.model_validate(data)
+    kept = RbfeConfig.model_validate({**data, "alchemy": {**data["alchemy"], "dummy_bonded_terms": "all"}})
+    for leg in ("solvent", "complex"):
+        of_separated, of_kept = equil_made_with(separated, leg, False, 7), equil_made_with(kept, leg, False, 7)
+        assert of_separated["dummy_bonded_terms"] == "separated" and "dummy_bonded_terms" not in of_kept
+        assert {**of_kept, "dummy_bonded_terms": "separated"} == of_separated
+        file = tmp_path / "equil.npz"
+        assert check_made_from("the pre-equilibration of this leg", file, of_kept, of_kept)
+        for stored, current in ((of_kept, of_separated), (of_separated, of_kept)):
+            with pytest.raises(WorkflowError, match="cannot be used again.*dummy_bonded_terms"):
+                check_made_from("the pre-equilibration of this leg", file, stored, current)
+
+
 def test_a_leg_with_the_perturbed_region_of_rest2_heats_the_same_atoms_in_both_legs_and_no_protein(
         tmp_path, monkeypatch, deterministic_cpu):
     """Item 4 of the plan of 2026-11-28 (issue #27). ``sampling.rest2.region: perturbed``: both legs of an edge heat
