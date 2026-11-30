@@ -257,6 +257,30 @@ def test_an_abfe_leg_keeps_its_windows_by_the_checks_of_the_engine(tmp_path, mon
         cpu.setPropertyDefaultValue("DeterministicForces", before_default)
 
 
+def test_the_configuration_windows_were_started_from_belongs_to_the_start_that_was_made(tmp_path):
+    """``start_from`` (the configuration the windows of a leg were started from where it is not the end of the
+    pre-equilibration, plan of 2026-11-30) is one of the keys that say how start configurations were made: when a
+    replica exchange starts from configurations that were made again, their record becomes the start made again,
+    with the configuration that one was started from, and not the one of the earlier samples."""
+    import json
+
+    import numpy as np
+
+    from cufep.engine.leg import record_the_start_used
+    from cufep.workflow import start_record_of
+
+    md = {"configuration": "the last configuration of MD 0 for the restraint", "trajectory": 0}
+    walk = {"start_configurations": "walk of the given windows", "walk_ps": 50.0}
+    for earlier, again, expected in (({"start_from": md}, {}, None), ({}, {"start_from": md}, md)):
+        np.savez(tmp_path / "start_configs.npz", positions=np.zeros((1, 1, 3)), made_with=json.dumps({
+            "start_configurations": "walk", "walk_ps": 5.0, **earlier, "windows": "given", "states": [],
+            "start_configurations_made_again": {**walk, **again}}))
+        record_the_start_used(tmp_path)
+        made = start_record_of(tmp_path / "start_configs.npz")
+        assert made.get("start_from") == expected and made["start_configurations"] == walk["start_configurations"]
+        assert "start_configurations_made_again" not in made and made["windows"] == "given"
+
+
 def test_given_windows_of_an_abfe_leg_start_as_a_precalculation_starts_them(tmp_path):
     """Item 0 of the plan of 2026-11-30 (issue #26). ``lambda_schedule.start_configurations: precalculation``: the
     windows an absolute leg is given (here those of mode fixed) are started as a precalculation of adaptive lambda

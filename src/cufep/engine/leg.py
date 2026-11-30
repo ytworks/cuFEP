@@ -288,8 +288,10 @@ def start_conditions(leg_dir: Path) -> dict | None:
     return conditions if n_stored == 0 and isinstance(conditions, dict) else None
 
 
-#: the keys of the record of start configurations that say how they were made
-START_KEYS = ("start_configurations", "walk_ps", "window_md_ps", "start_md_ps", "minimize_steps", "start_backend")
+#: the keys of the record of start configurations that say how they were made (``start_from``: the configuration
+#: the windows were started from where it is not the end of the pre-equilibration)
+START_KEYS = ("start_configurations", "walk_ps", "window_md_ps", "start_md_ps", "minimize_steps", "start_backend",
+              "start_from")
 
 
 def kept_start_record(leg_dir: Path, schedule, settings: dict, made_now: dict, log=print) -> dict:
@@ -482,6 +484,7 @@ def path_result(leg_dir: Path, analysis, run: dict, identity: dict, samples: dic
         quality_warnings,
         start_configurations_of,
         windows_origin_of,
+        windows_start_of,
     )
 
     settings = analysis_settings(analysis)
@@ -568,6 +571,11 @@ def path_result(leg_dir: Path, analysis, run: dict, identity: dict, samples: dic
         if start else None)
     # how the windows got the configurations their replicas started from (None: the files do not say)
     result["start_configurations"] = start_configurations_of(leg_dir)
+    # where the windows were started from another configuration than the end of the pre-equilibration: which one
+    # (lambda_schedule.start_from), with its numbers; a result of windows started from there has no such key
+    begun = windows_start_of(leg_dir)
+    if begun is not None:
+        result["start_from"] = begun
     result["rest2"] = run.get("rest2")
     return result, {"attrs": attrs, "temperature": temperature, "first": first, "samples": samples,
                     "conditions": conditions}

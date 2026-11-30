@@ -482,6 +482,14 @@ class LambdaScheduleConfig(_Section):
     #: precalculation chose differ in their lambda values alone (with ``adaptive.start_configurations: walk``, the
     #: start this is made as)
     start_configurations: Literal["walk", "precalculation"] = "walk"
+    #: the configuration the lambda windows of the complex leg are started from (the walk through them, of a
+    #: precalculation or of given windows, begins there). pre_equilibration: the end of the pre-equilibration,
+    #: which with ``restraints.selection: interactions`` holds protein and ligand where they were given.
+    #: restraint_md: the last configuration of the first of the trajectories from which the restraint is chosen
+    #: (trajectory 0; the whole system with its velocities and its cell), which has had
+    #: ``restraints.interactions.length_ns`` of MD without restraints from there. The solvent leg has no such
+    #: MD and starts from its pre-equilibration
+    start_from: Literal["pre_equilibration", "restraint_md"] = "pre_equilibration"
     #: start_configurations walk: MD in each window, one window after the other, that gives the replicas their
     #: start configurations
     fixed_walk_ps: float = Field(default=50.0, gt=0.0)
@@ -908,6 +916,20 @@ def configuration_problems(cfg: "Config") -> list[str]:
                         "precalculation with lambda_schedule.adaptive.start_configurations: walk starts "
                         f"its first windows; with {schedule.adaptive.start_configurations} there is no such "
                         "start for given windows")
+    if schedule.start_from == "restraint_md":
+        # the configuration is one of the system of the complex leg, with its cell, at the end of an MD that only
+        # this selection of the restraint makes
+        where = "lambda_schedule.start_from: restraint_md starts the complex leg from the end of an MD for the " \
+                "restraint"
+        if cfg.restraints.selection != "interactions":
+            problems.append(f"{where}, which only restraints.selection: interactions makes (it is "
+                            f"'{cfg.restraints.selection}')")
+        if cfg.membrane.for_restraint_only:
+            problems.append(f"{where}; with membrane.complex_leg: water that MD is of the complex in the bilayer, "
+                            "another system than the one of the leg")
+        if cfg.sampling.gcmc.enabled:
+            problems.append(f"{where}; with sampling.gcmc the leg keeps the cell of its pre-equilibration, which "
+                            "is not the cell of that configuration")
     if cfg.restraints.selection == "interactions":
         # the thresholds of the rule are numbers of frames, rounded down: none of them may be no frame
         n = analysed_frames(cfg)

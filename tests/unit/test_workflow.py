@@ -2226,12 +2226,20 @@ def test_a_result_says_how_the_windows_of_its_leg_were_started(tmp_path):
     "walk" with ``windows_run_concurrently`` true and "sequential" with false)."""
     from cufep.alchemy.schedule import fixed_schedule
     from cufep.config.schema import AnalysisConfig
-    from cufep.workflow import leg_result_from_samples, start_configurations_of
+    from cufep.workflow import leg_result_from_samples, start_configurations_of, windows_start_of
 
     assert start_configurations_of(tmp_path) is None                      # no start configurations
     np.savez(tmp_path / "start_configs.npz", positions=np.zeros((1, 1, 3)),
              made_with=json.dumps({"start_configurations": "walk", "walk_ps": 5.0}))
     assert start_configurations_of(tmp_path) == "walk, 5 ps in each window"
+    assert windows_start_of(tmp_path) is None                             # from the end of the pre-equilibration
+    # windows started from another configuration name it (lambda_schedule.start_from, plan of 2026-11-30)
+    begun = {"configuration": "the last configuration of MD 0 for the restraint", "trajectory": 0, "digest": "d"}
+    np.savez(tmp_path / "start_configs.npz", positions=np.zeros((1, 1, 3)),
+             made_with=json.dumps({"start_configurations": "walk", "walk_ps": 5.0, "start_from": begun}))
+    assert start_configurations_of(tmp_path) == (
+        "walk, 5 ps in each window, from the last configuration of MD 0 for the restraint")
+    assert windows_start_of(tmp_path) == begun
     np.savez(tmp_path / "start_configs.npz", positions=np.zeros((1, 1, 3)),
              made_with=json.dumps({"start_configurations": "sequential"}))
     assert start_configurations_of(tmp_path) == "sequential"
@@ -2252,7 +2260,12 @@ def test_a_result_says_how_the_windows_of_its_leg_were_started(tmp_path):
              made_with=json.dumps({"start_configurations": "walk of the given windows", "walk_ps": 50.0}))
     result = leg_result_from_samples(leg, AnalysisConfig(), {"leg": "solvent"})
     assert result["start_configurations"] == "walk of the given windows, 50 ps in each window"
-    assert result["origin_not_recorded"] == []
+    assert result["origin_not_recorded"] == [] and "start_from" not in result
+    # and the configuration the windows were started from, where the record names one
+    np.savez(leg / "start_configs.npz", positions=np.zeros((3, 1, 3)), made_with=json.dumps({
+        "start_configurations": "walk of the given windows", "walk_ps": 50.0, "start_from": begun}))
+    result = leg_result_from_samples(leg, AnalysisConfig(), {"leg": "solvent"})
+    assert result["start_from"] == begun and result["start_configurations"].endswith(begun["configuration"])
     # what that record says of the origin of the windows is in the result whoever makes it, also
     # `cufep analyze` of a leg whose run had not written a result yet (review of 8dc042e)
     np.savez(leg / "start_configs.npz", positions=np.zeros((3, 1, 3)), made_with=json.dumps({

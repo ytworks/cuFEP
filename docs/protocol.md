@@ -285,6 +285,23 @@ and the correction for releasing it are the ABFE's.
      they were ranked by, and the six coordinates of the chosen anchors frame by frame. What
      the restraint rests on is a number of the result of the leg and of the ligand
      (`restraint_choice`), without a verdict.
+   - Every trajectory file also holds the last configuration of the whole system (positions,
+     velocities, cell). By default nothing reads it: the lambda windows start where the
+     pre-equilibration ends, the configuration the four trajectories started from
+     (`lambda_schedule.start_from: pre_equilibration`). With `lambda_schedule.start_from:
+     restraint_md` the windows of the complex leg start from the last configuration of the
+     first trajectory (MD 0, in every leg; none is chosen by what it holds), in its cell: the
+     system has then had `length_ns` of MD without restraints, in which the side chains of
+     the pocket, the water and the ligand relax together. The restraint is chosen as before,
+     and the System of the leg is the same one (it keeps the cell of the pre-equilibration as
+     its default cell). The record of the start configurations and the result of the leg name
+     the configuration (`start_from`), with its digest and the energy of the restraint in it,
+     as a number without a verdict. A trajectory file of a version that stored the frames
+     alone does not hold that configuration: such a leg is refused before anything is
+     written, and the end of the pre-equilibration is never taken in its place. The setting
+     is refused with `restraints.selection: auto` or `manual` (no such MD), with
+     `membrane.complex_leg: water` (the MD is of another system) and with `sampling.gcmc`
+     (the leg keeps the cell of its pre-equilibration).
 3. Lambda windows: adaptive lambda scheduling, or the windows given in the configuration.
 4. Hamiltonian replica exchange, one replica per lambda window, 2.5 ps per iteration: 1 ns
    equilibration and 10 ns production per window.

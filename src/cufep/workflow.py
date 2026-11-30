@@ -682,9 +682,9 @@ MEMBRANE_SETTINGS_ADDED = {"complex_leg": "bilayer", "water": None}
 
 #: settings of ``lambda_schedule`` that were added after start configurations were first recorded, with the
 #: value that gives what a leg did before it: given windows were started by the walk through them
-#: (``fixed_walk_ps``). At another value the record of the start configurations says how they were made
-#: (:func:`given_windows_record`)
-LAMBDA_SCHEDULE_SETTINGS_ADDED = {"start_configurations": "walk"}
+#: (``fixed_walk_ps``), and every walk began at the end of the pre-equilibration. At another value the record of
+#: the start configurations says how they were made (:func:`given_windows_record`, :func:`start_at_restraint_md`)
+LAMBDA_SCHEDULE_SETTINGS_ADDED = {"start_configurations": "walk", "start_from": "pre_equilibration"}
 
 #: the settings added later, by section of the configuration: a record of a configuration that an
 #: earlier version wrote is read with these values where it lacks them (``write_run_record``)
@@ -1215,6 +1215,18 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
             made_with = restraint_md_made_with(cfg, leg_seed(cfg, repeat, leg), md_in_membrane, np.load(md_equil))
             for k in stored:
                 check_restraint_md_file(trajectory_file(leg_dir, k), k, made_with, quiet)
+    if starts_from_restraint_md(cfg, leg):
+        # the trajectory whose end the lambda windows start from: once the leg has its restraint, or that
+        # trajectory, it is the one this run would read (a leg without either makes it, with its end)
+        from cufep.sampling.restraint_md import trajectory_file
+
+        if rfile.exists() or trajectory_file(leg_dir, START_TRAJECTORY).exists():
+            if not md_equil.exists():
+                raise WorkflowError(f"{leg_dir} holds the restraint of this leg or MD for it but {md_equil}, which "
+                                    "that MD started from, is not there. Nothing was changed; run the calculation "
+                                    "in a new output.dir")
+            check_start_trajectory(leg_dir, restraint_md_made_with(cfg, leg_seed(cfg, repeat, leg), md_in_membrane,
+                                                                   np.load(md_equil)), quiet)
     if reschedule:
         return                           # the windows and samples the leg has are set aside; it starts anew
     rest2_scale = cfg.sampling.rest2.scale if cfg.sampling.rest2.scale > 1.0 else 1.0
@@ -1653,6 +1665,76 @@ def check_restraint_md_file(path: Path, index: int, made_with: dict, log=print) 
         raise WorkflowError(f"MD {index} for the restraint of this leg in {path} cannot be used again: it holds "
                             f"{done * 1000:g} ps where {float(made_with['length_ns']) * 1000:g} ps are asked for. "
                             "Nothing was changed; run the calculation in a new output.dir")
+
+
+#: the trajectory whose last configuration the lambda windows of a complex leg start from with
+#: ``lambda_schedule.start_from: restraint_md``: the first one, in every leg. None is chosen by what it holds
+START_TRAJECTORY = 0
+
+
+def starts_from_restraint_md(cfg: Config, leg: str) -> bool:
+    """Whether the lambda windows of a leg are started from the end of an MD for its restraint
+    (``lambda_schedule.start_from: restraint_md``): the complex leg, the one that has such MD."""
+    return leg == "complex" and cfg.lambda_schedule.start_from == "restraint_md"
+
+
+def check_start_trajectory(leg_dir: Path, made_with: dict, log=print) -> None:
+    """Refuse a complex leg whose lambda windows are to start from the end of MD ``START_TRAJECTORY`` for its
+    restraint (``lambda_schedule.start_from: restraint_md``) when that trajectory cannot give it: the file is not
+    there, is not one of this leg and run (:func:`check_restraint_md_file`, ``made_with`` from
+    :func:`restraint_md_made_with`), or was written by a version that stored the frames of the solute alone.
+    The end of the pre-equilibration is never taken in its place. The one check, before a run and where the
+    configuration is read."""
+    from cufep.sampling.restraint_md import end_state, trajectory_file
+
+    path = trajectory_file(leg_dir, START_TRAJECTORY)
+    what = (f"lambda_schedule.start_from: restraint_md starts the lambda windows of this leg from the last "
+            f"configuration of MD {START_TRAJECTORY} for its restraint")
+    advice = ("Nothing was changed. Run the calculation in a new output.dir, or with lambda_schedule.start_from: "
+              "pre_equilibration")
+    if not path.exists():
+        raise WorkflowError(f"{what}, and {path} is not there. {advice}")
+    check_restraint_md_file(path, START_TRAJECTORY, made_with, log)
+    if end_state(leg_dir, START_TRAJECTORY) is None:
+        raise WorkflowError(f"{what}, and {path} was written by a version that stored the frames of protein and "
+                            f"ligand alone: it does not hold that configuration. {advice}")
+
+
+def start_at_restraint_md(leg_dir: Path, made_with: dict, restraint, log=print) -> tuple[dict, dict]:
+    """The configuration the lambda windows of a complex leg start from with ``lambda_schedule.start_from:
+    restraint_md``, and what the record of their start configurations says of it (``start_from``): the last
+    configuration of MD ``START_TRAJECTORY`` for the restraint (the whole system: positions, velocities, cell;
+    :func:`cufep.sampling.restraint_md.end_state`), its digest, the time step and the backend that trajectory
+    ended with, and the energy of the restraint of the leg in it, as a number (kJ/mol, at full strength; no
+    verdict). The trajectory is held to :func:`check_start_trajectory` first."""
+    from cufep.alchemy.restraints import energy_as_the_force_measures
+    from cufep.sampling.restraint_md import end_state, start_digest
+
+    check_start_trajectory(leg_dir, made_with, log)
+    end = end_state(leg_dir, START_TRAJECTORY)
+    energy = energy_as_the_force_measures(restraint, end["positions"], end["box"])
+    record = {"configuration": f"the last configuration of MD {START_TRAJECTORY} for the restraint",
+              "trajectory": START_TRAJECTORY,
+              "digest": start_digest(end["positions"], end["velocities"], end["box"]),
+              "timestep_fs": float(end["timestep_fs"]), "backend": str(end["backend"]),
+              "restraint_energy_kJ_per_mol": float(energy)}
+    log(f"lambda windows: started from {record['configuration']} (the whole system with its velocities and its "
+        f"cell; energy of the restraint there {energy / KCAL:.2f} kcal/mol)")
+    return end, record
+
+
+def windows_start_of(leg_dir: Path) -> dict | None:
+    """What the record written with the start configurations of a leg says of the configuration its lambda
+    windows were started from (``start_from``, :func:`start_at_restraint_md`); None for windows started from the
+    end of the pre-equilibration, which is what a record without it means."""
+    file = Path(leg_dir) / "start_configs.npz"
+    if not file.exists():
+        return None
+    try:
+        begun = start_record_of(file).get("start_from")
+    except (OSError, ValueError, KeyError):
+        return None
+    return begun if isinstance(begun, dict) else None
 
 
 def restraint_trajectories(cfg: Config, job: "LegJob", leg_dir: Path, prep: dict, eq, in_membrane: bool, seed: int,
@@ -3080,11 +3162,22 @@ def run_leg(job: LegJob) -> dict:
             # (a leg that has run in another cell than the last one of its pre-equilibration, the mean cell of the
             # earlier rule, has its start configurations made in that cell, the configuration moved into it)
             start_box = alchemical_box(eq, gcmc, leg_dir)
-            ctx, integ = leg_context(
-                pool_spec, alch.system, start_box,
-                eq["positions"] if np.array_equal(start_box, np.asarray(eq["box"], dtype=float)) else
-                (lambda c: positions_in_cell(eq["positions"], eq["box"], start_box, c.getMolecules())),
-                eq["velocities"], device0, seed)
+            started_from = None                         # what the record says of another start than this one
+            if starts_from_restraint_md(cfg, job.leg):
+                # lambda_schedule.start_from: restraint_md. The windows start from the end of an MD for the
+                # restraint, in the cell of that configuration; the System keeps the cell of the
+                # pre-equilibration as its default (alchemical_leg), so it is the System of a leg started
+                # from there, and so are the conditions of its samples
+                begin, started_from = start_at_restraint_md(
+                    leg_dir, restraint_md_made_with(cfg, seed, in_membrane, eq), restraint, log)
+                ctx, integ = leg_context(pool_spec, alch.system, begin["box"], begin["positions"],
+                                         begin["velocities"], device0, seed)
+            else:
+                ctx, integ = leg_context(
+                    pool_spec, alch.system, start_box,
+                    eq["positions"] if np.array_equal(start_box, np.asarray(eq["box"], dtype=float)) else
+                    (lambda c: positions_in_cell(eq["positions"], eq["box"], start_box, c.getMolecules())),
+                    eq["velocities"], device0, seed)
             t0 = time.perf_counter()
             # a replica exchange that goes on from samples (or the checkpoint of their start) keeps their windows:
             # checked before anything is written, as the replica exchange would refuse them only afterwards
@@ -3126,6 +3219,8 @@ def run_leg(job: LegJob) -> dict:
                 else:
                     cfgs = _walk_schedule(ctx, integ, schedule, ls.fixed_walk_ps, timestep_fs)
                     made_with = given_windows_record(ls.fixed_walk_ps, schedule, found_in_leg)
+                if started_from is not None:
+                    made_with["start_from"] = started_from
                 if keeps:
                     # samples taken up as they were made keep their start (unknown without a record of these
                     # windows); how the file was made now is said apart (reviews of PR #18)
@@ -3139,6 +3234,7 @@ def run_leg(job: LegJob) -> dict:
                                                   alch.system.getNumParticles())
                 made_with = {"start_configurations": als.start_configurations,
                              **({"walk_ps": float(als.walk_ps)} if als.start_configurations == "walk" else {}),
+                             **({} if started_from is None else {"start_from": started_from}),
                              "windows": "chosen by this precalculation"}
             del ctx, integ
             configs = publish_windows(leg_dir, schedule, cfgs, start_record(cfg, schedule, made_with), leg=job.leg,
@@ -3989,7 +4085,11 @@ def start_configurations_of(leg_dir: Path) -> str | None:
                 walk = f", {made['walk_ps']:g} ps in each window" if "walk_ps" in made else ""
                 # windows started as a precalculation starts them: the MD each window then had
                 more = f", then {made['window_md_ps']:g} ps in each window" if "window_md_ps" in made else ""
-                return f"{made['start_configurations']}{walk}{more}"
+                # another configuration than the end of the pre-equilibration (lambda_schedule.start_from)
+                begun = made.get("start_from")
+                where = f", from {begun['configuration']}" if isinstance(begun, dict) and "configuration" in begun \
+                    else ""
+                return f"{made['start_configurations']}{walk}{more}{where}"
         except (OSError, ValueError, KeyError):
             pass
     return None

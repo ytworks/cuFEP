@@ -595,6 +595,98 @@ def test_trajectories_of_other_settings_or_of_another_start_are_not_used(tyk2, t
     assert json.loads(str(short["made_with"]))["trajectory"] == 0
 
 
+def test_the_windows_of_a_complex_leg_can_start_from_the_end_of_md_0_for_its_restraint(tyk2, tmp_path, monkeypatch):
+    """Item 1 of the plan of 2026-11-30 (issue #26), ``lambda_schedule.start_from: restraint_md``: the lambda
+    windows of the complex leg start from the last configuration of MD 0 for the restraint, the whole system with
+    its velocities and its cell, and the record names it with its digest and the energy of the restraint in it
+    (of the six coordinates as the periodic force measures them). A trajectory that cannot give that configuration
+    (a file of a version that stored the frames alone, a file that is gone, one of other settings) is refused
+    before a run and where it is read, and the end of the pre-equilibration is never taken in its place. With the
+    setting off nothing asks for it."""
+    import json
+
+    from cufep import workflow
+    from cufep.alchemy.restraints import BoreschRestraint
+    from cufep.config.schema import Config
+    from cufep.files import publish_npz
+    from cufep.sampling import restraint_md
+
+    topology, pos, ligand, _rdmol, _protein = tyk2
+    cfg, job, leg_dir, prep, eq = leg_inputs(tyk2, tmp_path)
+    data = cfg.model_dump(mode="json")
+    on = Config.model_validate({**data, "lambda_schedule": {**data["lambda_schedule"], "start_from": "restraint_md"}})
+    assert workflow.starts_from_restraint_md(on, "complex") and not workflow.starts_from_restraint_md(on, "solvent")
+    assert not workflow.starts_from_restraint_md(cfg, "complex")
+    seed = workflow.leg_seed(cfg, 0, "complex")
+    lig_dir, prep_info = tmp_path / "ejm_31", {"complex_barostat": "isotropic"}
+    np.savez(leg_dir / "equil.npz", positions=eq["positions"], velocities=eq["velocities"], box=eq["box"],
+             timestep_fs=4.0, simulated_ns=5.0, simulated_ns_is_integrated=True, notes="[]",
+             made_with=json.dumps(workflow.equil_made_with(cfg, "complex", False, seed)))
+    # a leg that has neither its restraint nor MD 0 makes that trajectory, with its end: nothing to refuse
+    workflow.check_leg_reuse(on, lig_dir, "complex", 0, prep_info, 5.0)
+
+    # anchors of the hinge and of the ligand, with the reference values of the input pose
+    atoms = list(topology.atoms())
+    host = [next(a.index for a in atoms if a.residue.index == hinge(topology) and a.name == name)
+            for name in ("N", "CA", "C")]
+    guest = [i for i in ligand if atoms[i].element.symbol != "H"][:3]
+    probe = BoreschRestraint(tuple(host), tuple(guest), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    restraint = BoreschRestraint(tuple(host), tuple(guest), *[float(v) for v in probe.values(pos)])
+    made_with = workflow.restraint_md_made_with(on, seed, False, eq)
+    assert made_with == workflow.restraint_md_made_with(cfg, seed, False, eq)      # not what a trajectory is made from
+
+    # trajectories as a version before the setting wrote them: the frames of the solute alone
+    trajectories_by_hand(monkeypatch, pos)
+    workflow.restraint_trajectories(cfg, job, leg_dir, prep, eq, False, seed, lambda line: None)
+    workflow.check_leg_reuse(cfg, lig_dir, "complex", 0, prep_info, 5.0)           # the setting off: as before
+    with pytest.raises(workflow.WorkflowError, match="stored the frames of protein and ligand alone"):
+        workflow.check_leg_reuse(on, lig_dir, "complex", 0, prep_info, 5.0)
+    with pytest.raises(workflow.WorkflowError, match="stored the frames of protein and ligand alone"):
+        workflow.start_at_restraint_md(leg_dir, made_with, restraint, lambda line: None)
+
+    # MD 0 with its end: the ligand 0.02 nm further from H0 along H0-G0 (the distance alone changes), written one
+    # cell away from the protein, in a cell of its own
+    file = restraint_md.trajectory_file(leg_dir, 0)
+    with np.load(file) as stored:
+        frames_alone = {key: stored[key] for key in stored.files}
+    along = pos[guest[0]] - pos[host[0]]
+    cell = BOX.copy()
+    cell[1, 1], cell[2, 2] = 11.9, 11.95
+    end = pos.copy()
+    end[ligand] += 0.02 * along / np.linalg.norm(along) + cell[0]
+    velocities = np.full_like(pos, 0.25)
+    publish_npz(file, **frames_alone, end_positions=end, end_velocities=velocities, end_box=cell)
+    workflow.check_leg_reuse(on, lig_dir, "complex", 0, prep_info, 5.0)
+    lines = []
+    begin, record = workflow.start_at_restraint_md(leg_dir, made_with, restraint, lines.append)
+    assert np.array_equal(begin["positions"], end) and np.array_equal(begin["velocities"], velocities)
+    assert np.array_equal(begin["box"], cell)
+    # the energy the periodic force has there: of the distance 0.02 nm from its reference, whatever the image
+    assert record["restraint_energy_kJ_per_mol"] == pytest.approx(0.5 * restraint.k_r * 0.02 ** 2, rel=1e-6)
+    assert {key: value for key, value in record.items() if key != "restraint_energy_kJ_per_mol"} == {
+        "configuration": "the last configuration of MD 0 for the restraint", "trajectory": 0,
+        "digest": restraint_md.start_digest(end, velocities, cell), "timestep_fs": 4.0, "backend": "cupotential"}
+    assert len(lines) == 1 and "started from the last configuration of MD 0 for the restraint" in lines[0]
+
+    # the leg has its restraint: its trajectories are not asked about any more, but MD 0 is the one this run
+    # reads, and it must be of this leg (here: of the pre-equilibration the leg has)
+    (leg_dir / "restraint.json").write_text(json.dumps({"restraint": {}, "info": {"selection": "interactions"},
+                                                        "made_with": workflow.restraint_made_with(cfg)}))
+    workflow.check_leg_reuse(on, lig_dir, "complex", 0, prep_info, 5.0)
+    of_another_start = dict(json.loads(str(frames_alone["made_with"])), start="the digest of another start")
+    publish_npz(file, **{**frames_alone, "made_with": json.dumps(of_another_start)}, end_positions=end,
+                end_velocities=velocities, end_box=cell)
+    workflow.check_leg_reuse(cfg, lig_dir, "complex", 0, prep_info, 5.0)
+    with pytest.raises(workflow.WorkflowError, match="MD 0 for the restraint of this leg"):
+        workflow.check_leg_reuse(on, lig_dir, "complex", 0, prep_info, 5.0)
+    file.unlink()
+    with pytest.raises(workflow.WorkflowError, match="trajectory_0.npz is not there"):
+        workflow.check_leg_reuse(on, lig_dir, "complex", 0, prep_info, 5.0)
+    with pytest.raises(workflow.WorkflowError, match="trajectory_0.npz is not there"):
+        workflow.start_at_restraint_md(leg_dir, made_with, restraint, lambda line: None)
+    workflow.check_leg_reuse(cfg, lig_dir, "complex", 0, prep_info, 5.0)
+
+
 def test_the_job_asks_for_gpus_only_for_trajectories_it_must_run_and_goes_on_with_the_first_it_got(
         tyk2, tmp_path, monkeypatch):
     """The scheduler grants the trajectories their GPUs and leaves the job the first of them when it

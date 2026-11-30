@@ -204,6 +204,23 @@ def test_given_windows_start_by_a_walk_or_as_a_precalculation_starts_them(tmp_pa
             "start_configurations": "precalculation", "adaptive": {"start_configurations": "sequential"}}}))
 
 
+def test_the_complex_leg_can_start_from_the_md_for_its_restraint_only_where_that_md_is_of_its_system(tmp_path):
+    """``lambda_schedule.start_from`` (plan of 2026-11-30, issue #26): the windows start from the end of the
+    pre-equilibration, as they always did, or the complex leg from the last configuration of an MD for its
+    restraint. That configuration exists only with ``restraints.selection: interactions``, is one of another
+    system with ``membrane.complex_leg: water``, and has another cell than a leg with grand canonical moves of
+    water keeps: such configurations are refused when read."""
+    assert load_config(write(tmp_path, BASE)).lambda_schedule.start_from == "pre_equilibration"
+    on = {"lambda_schedule": {"start_from": "restraint_md"}}
+    assert load_config(write(tmp_path, {**BASE, **on})).lambda_schedule.start_from == "restraint_md"
+    for more, why in (({"restraints": {"selection": "auto"}}, "only restraints.selection: interactions makes"),
+                      ({"membrane": {"enabled": True, "complex_leg": "water"}}, "another system than the one of"),
+                      ({"sampling": {"gcmc": {"enabled": True}}}, "keeps the cell of its pre-equilibration")):
+        load_config(write(tmp_path, {**BASE, **more}))                      # the other setting alone is one
+        with pytest.raises(Exception, match=f"start_from: restraint_md .*{why}"):
+            load_config(write(tmp_path, {**BASE, **on, **more}))
+
+
 def test_initial_windows_are_a_number_or_lambda_values(tmp_path):
     """The start of adaptive lambda scheduling: evenly spaced windows by their number, or the
     lambda values themselves (the owner, 2026-11-21: the start need not be evenly spaced)."""
