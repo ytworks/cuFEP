@@ -319,11 +319,37 @@ def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026
         unchanged = cfg.model_dump(mode="json")
         prep = load_prepared(lig_dir / "prep", "complex")
         atoms = list(prep["topology"].atoms())
-        host = [next(a.index for a in atoms if a.residue.name == "ALA" and a.name == n) for n in ("N", "CA", "C")]
-        guest = [i for i in prep["ligand"] if atoms[i].element.symbol == "C"][:5:2]
+        # the anchors: the backbone of ALA in one of its two orders, the carbon of benzene nearest to H0 and two
+        # carbons along the ring from it, whichever choice has both anchor angles nearest to a right angle in the
+        # prepared pose. Benzene is not bound to the peptide: anchors near a straight line there (the first three
+        # carbons that came, on another machine) leave the rule of the flat angle in the frames of the
+        # pre-equilibration, whose MD is not the same to the bit on every machine (CI, 4285e73: theta_B 10.8 to
+        # 32.1 degrees). The free MD of that pre-equilibration is short for the same reason.
+        at = np.asarray(prep["positions"], dtype=float)
+        backbone = [next(a.index for a in atoms if a.residue.name == "ALA" and a.name == n) for n in ("N", "CA", "C")]
+        carbons = [i for i in prep["ligand"] if atoms[i].element.symbol == "C"]
+
+        def angle(a: int, b: int, c: int) -> float:
+            u, v = at[a] - at[b], at[c] - at[b]
+            return float(np.degrees(np.arccos(np.dot(u, v) / (np.linalg.norm(u) * np.linalg.norm(v)))))
+
+        def along_the_ring(i: int) -> list[int]:
+            return sorted((j for j in carbons if j != i), key=lambda j: float(np.linalg.norm(at[j] - at[i])))[:2]
+
+        choices = []
+        for h0, h1, h2 in (backbone, backbone[::-1]):
+            g0 = min(carbons, key=lambda i: float(np.linalg.norm(at[i] - at[h0])))
+            for g1 in along_the_ring(g0):
+                g2 = next(i for i in along_the_ring(g1) if i != g0)
+                from_a_right_angle = max(abs(90.0 - angle(h1, h0, g0)), abs(90.0 - angle(h0, g0, g1)))
+                choices.append((from_a_right_angle, [h0, h1, h2], [g0, g1, g2]))
+        from_a_right_angle, host, guest = min(choices)
+        assert from_a_right_angle < 40.0, choices
         data = cfg.model_dump(mode="json")
         data["restraints"] = {**data["restraints"], "selection": "manual", "host_atoms": host, "guest_atoms": guest}
-        data["sampling"] = {**data["sampling"], "record_every_window": True}
+        data["sampling"] = {**data["sampling"], "record_every_window": True, "pre_equilibration": {
+            **data["sampling"]["pre_equilibration"],
+            "complex": {**data["sampling"]["pre_equilibration"]["complex"], "md_ns": 0.001}}}
         data["lambda_schedule"] = {
             **data["lambda_schedule"], "mode": "fixed", "start_configurations": "precalculation",
             "windows": {"complex": {"restrain": 2, "discharge": 2, "vanish": [0.0, 0.5, 0.8, 0.9, 1.0]}},
