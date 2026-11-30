@@ -27,6 +27,7 @@ def test_documented_defaults_are_the_defaults_of_the_code(repo):
 
 @pytest.mark.parametrize("more, message", [
     ({"sampling": {"relocation_mc": {"enabled": True}}}, "a move of the ABFE"),
+    ({"sampling": {"record_every_window": True}}, "a record of the complex leg of the ABFE"),
     # the checks of the grand canonical moves are those of the ABFE (cufep.config.schema.gcmc_problems)
     ({"sampling": {"gcmc": {"batch_size": 3000}}}, "batch_size"),
     ({"sampling": {"gcmc": {"enabled": True}}, "forcefield": {"water": "amber14/spce.xml"}},

@@ -304,7 +304,12 @@ and the correction for releasing it are the ABFE's.
      (the leg keeps the cell of its pre-equilibration).
 3. Lambda windows: adaptive lambda scheduling, or the windows given in the configuration.
 4. Hamiltonian replica exchange, one replica per lambda window, 2.5 ps per iteration: 1 ns
-   equilibration and 10 ns production per window.
+   equilibration and 10 ns production per window. The samples hold the solute of the coupled
+   window every 10 ps. With `sampling.record_every_window` (off by default) every replica of
+   the complex leg also records numbers of the binding site, by the lambda window it is
+   simulated in: the waters and the atoms of the pocket at the ligand, and the C-alpha
+   distances and chi1 angles of the pocket (`docs/configuration.md`). They are numbers without a
+   verdict and no part of the free energy.
 5. MBAR on samples that are decorrelated lambda window by lambda window ("Checks of the
    analysis").
 

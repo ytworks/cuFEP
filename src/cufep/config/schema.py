@@ -655,6 +655,12 @@ class SamplingConfig(_Section):
     repeats: int = Field(default=1, ge=1)
     seed: int = 20261118
     checkpoint_interval_ps: float = 250.0
+    #: a record of the binding site in every lambda window of the complex leg, as numbers without a verdict
+    #: (:mod:`cufep.sampling.site`): in every iteration and for the configuration of every window, the waters and
+    #: the heavy atoms of the pocket at the ligand's place, and the C-alpha distances and chi1 angles of the
+    #: pocket. By default the production stores the solute of the coupled window alone. It changes nothing of the
+    #: sampling and is not a condition of the samples
+    record_every_window: bool = False
 
     @field_validator("equilibration_ns", "production_ns")
     @classmethod

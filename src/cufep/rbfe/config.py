@@ -269,6 +269,9 @@ class RbfeSampling(SamplingConfig):
                              "(it has sampling.gcmc)")
         if not isinstance(self.equilibration_ns, (int, float)):
             raise ValueError("sampling.equilibration_ns is one value for both legs")
+        if self.record_every_window:
+            raise ValueError("sampling.record_every_window is a record of the complex leg of the ABFE; a relative "
+                             "calculation does not make it")
         return self
 
     def production_text(self) -> str:

@@ -332,6 +332,81 @@ def test_given_windows_of_an_abfe_leg_start_as_a_precalculation_starts_them(tmp_
         cpu.setPropertyDefaultValue("DeterministicForces", before_default)
 
 
+def test_a_complex_leg_starts_its_decoupled_side_from_the_end_and_records_every_window(tmp_path):
+    """Items 2 and 2' of the plan of 2026-11-30 (issue #26) in a complex leg of the ABFE end to end on the CPU
+    platform (benzene next to an alanine dipeptide, a manual restraint, seven given windows started as a
+    precalculation starts them). ``lambda_schedule.decoupled_end_start``: the three windows with the electrostatics
+    off and lambda_sterics 0.25 or less start from MD at the decoupled end, and the record of the start
+    configurations and the result say so. ``sampling.record_every_window``: the samples hold the numbers of the
+    binding site of every window in every iteration, a file beside them names the columns, and for the coupled
+    window they are those of the frames the leg stores; the conditions of the samples do not know of the record."""
+    import json
+
+    import numpy as np
+    import openmm as mm
+
+    from cufep.config.schema import Config
+    from cufep.engine.leg import PRECALCULATION_START
+    from cufep.sampling.site import PROTEIN_NM
+    from cufep.sampling.storage import read_samples
+    from cufep.workflow import SITE_RECORD, LegJob, load_prepared, run_leg_safe, start_record_of
+
+    cpu = mm.Platform.getPlatformByName("CPU")
+    before_default = cpu.getPropertyDefaultValue("DeterministicForces")
+    cpu.setPropertyDefaultValue("DeterministicForces", "true")
+    try:
+        cfg, _job, solvent_dir = _abfe_solvent_leg(tmp_path)
+        lig_dir = solvent_dir.parent.parent
+        prep = load_prepared(lig_dir / "prep", "complex")
+        atoms = list(prep["topology"].atoms())
+        host = [next(a.index for a in atoms if a.residue.name == "ALA" and a.name == n) for n in ("N", "CA", "C")]
+        guest = [i for i in prep["ligand"] if atoms[i].element.symbol == "C"][:5:2]
+        data = cfg.model_dump(mode="json")
+        data["restraints"] = {**data["restraints"], "selection": "manual", "host_atoms": host, "guest_atoms": guest}
+        data["sampling"] = {**data["sampling"], "record_every_window": True}
+        data["lambda_schedule"] = {
+            **data["lambda_schedule"], "mode": "fixed", "start_configurations": "precalculation",
+            "windows": {"complex": {"restrain": 2, "discharge": 2, "vanish": [0.0, 0.5, 0.8, 0.9, 1.0]}},
+            "adaptive": {**data["lambda_schedule"]["adaptive"], "equilibration_ps": 0.2},
+            "decoupled_end_start": {"enabled": True}}
+        config = Config.model_validate(data)
+        leg = LegJob(ligand="benzene", leg="complex", repeat=0, lig_dir=str(lig_dir), devices=[None],
+                     config=config.model_dump(mode="json"), production_ns=config.sampling.production("complex"),
+                     inline=True)
+        result = run_leg_safe(leg)
+        assert "error" not in result, result
+        leg_dir = lig_dir / "repeat_0" / "complex"
+
+        # the three decoupled-side windows: 3 x 0.2 ps at the end, then 0.5 ps each (the others 0.2 + 0.5 ps)
+        assert result["n_states"] == 7
+        end = result["decoupled_end_start"]
+        assert (end["windows"], end["sterics_at_most"]) == (3, 0.25)
+        assert (end["end_md_ps"], end["walk_back_ps"], end["window_md_ps"]) == pytest.approx((0.6, 0.2, 0.5))
+        assert start_record_of(leg_dir / "start_configs.npz")["decoupled_end_start"] == end
+        assert result["start_configurations"] == (
+            f"{PRECALCULATION_START}, 0.2 ps in each window, then 0.7 ps in each window; the last 3 windows from "
+            "0.6 ps of MD at the decoupled end and a walk back, then 0.5 ps in each")
+        assert "start_from" not in result
+
+        # the record of every window
+        samples = read_samples(leg_dir / "hrex")
+        columns = json.loads((leg_dir / SITE_RECORD).read_text())["columns"]
+        site = samples["site"]
+        assert site.shape == (samples["u"].shape[0], 7, len(columns)) and columns[:2] == ["waters", "protein_atoms"]
+        assert np.isfinite(site).all() and (site[:, :, 0] >= 0).all()
+        assert "site" not in json.dumps(samples["attrs"]["conditions"]) and "record_every_window" not in json.dumps(
+            samples["attrs"]["conditions"])
+        # the coupled window: the atoms of the peptide within 0.20 nm of a carbon of benzene, from its frames
+        where = {int(a): i for i, a in enumerate(prep["solute"])}
+        carbons = [where[i] for i in prep["ligand"] if atoms[i].element.symbol != "H"]
+        peptide = [where[i] for i in prep["protein"] if atoms[i].element.symbol != "H"]
+        for row, frame in zip(samples["frame_iter"], samples["frames"]):
+            apart = np.linalg.norm(frame[peptide][:, None, :] - frame[carbons][None, :, :], axis=2)
+            assert site[row, 0, 1] == float((apart.min(axis=1) < PROTEIN_NM).sum())
+    finally:
+        cpu.setPropertyDefaultValue("DeterministicForces", before_default)
+
+
 def test_samples_of_an_earlier_version_are_checked_against_the_windows_the_leg_is_given(tmp_path):
     """Sixth review of PR #18: samples that do not record their conditions but their states, of a leg without its
     schedule that is given one (lambda_schedule.file) with other lambda values in the middle: the check before the

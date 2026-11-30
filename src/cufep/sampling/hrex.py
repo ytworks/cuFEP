@@ -673,8 +673,16 @@ class ReplicaExchangeSampler:
                         for state_index, _group, accepted in (res or {}).get("flip", ()):
                             flips[state_index, 0] += 1
                             flips[state_index, 1] += int(accepted)
+                # the numbers of the binding site of every configuration of this iteration, by the state it was
+                # simulated in (sampling.record_every_window)
+                site = None
+                if self.spec.site is not None:
+                    site = np.full((len(sampled_states), len(self.spec.site["columns"])), np.nan, dtype="f4")
+                    for res in results:
+                        for state_index, numbers in (res or {}).get("site", ()):
+                            site[state_index] = numbers
                 row = self.storage.append(u, sampled_states, self.arrays.vol.copy(), swaps=swaps,
-                                          relocations=relocations, gcmc=gcmc, flips=flips)
+                                          relocations=relocations, gcmc=gcmc, flips=flips, site=site)
                 for res in results:
                     if res.get("recorded"):
                         self.storage.append_record(row, res["recorded"])

@@ -700,7 +700,13 @@ SETTINGS_ADDED = {"alchemy": ALCHEMY_SETTINGS_ADDED, "analysis": ANALYSIS_SETTIN
                                "gcmc": {"enabled": False, "interval_ps": 4.0, "attempts": 2500, "batch_size": 1000,
                                         "radius_margin_nm": 0.3, "ghost_waters": "auto",
                                         "excess_chemical_potential_kcal_per_mol": "auto",
-                                        "standard_volume_nm3": "auto"}}}
+                                        "standard_volume_nm3": "auto"},
+                               # (no record of the binding site in every lambda window)
+                               "record_every_window": False}}
+
+#: the file beside the samples of a complex leg that says what the columns of the record of its binding site are
+#: (``sampling.record_every_window``, :mod:`cufep.sampling.site`)
+SITE_RECORD = "site_record.json"
 
 
 def gcmc_in(cfg: Config, leg: str | None) -> bool:
@@ -3166,6 +3172,21 @@ def run_leg(job: LegJob) -> dict:
     frame_ligand = [where[i] for i in prep["ligand"] if top_atoms[i].element is not None
                     and top_atoms[i].element.symbol != "H"]
     frame_ca = [where[i] for i in prep["protein"] if top_atoms[i].name == "CA" and i in where] if is_complex else []
+    # sampling.record_every_window: every replica of the complex leg records the numbers of the binding site in the
+    # state it is simulated in; what the columns of that record are is written beside the samples
+    site = None
+    if is_complex and cfg.sampling.record_every_window:
+        from cufep.sampling.site import site_spec
+
+        site = site_spec(prep["topology"], prep["positions"], prep["ligand"], prep["protein"])
+        publish_text(leg_dir / SITE_RECORD, json.dumps({
+            "columns": site["columns"], "pocket": site["pocket"], "water_nm": site["water_nm"],
+            "protein_nm": site["protein_nm"], "pocket_nm": site["pocket_nm"],
+            "ligand_heavy_atoms": len(site["ligand"]), "pocket_heavy_atoms": len(site["protein"]),
+            "water_molecules": len(site["waters"])}, indent=1))
+        log(f"record of every lambda window: {len(site['columns'])} numbers of the binding site per configuration "
+            f"(waters and atoms of the pocket at the ligand, {len(site['ca_pairs'])} C-alpha distances and "
+            f"{len(site['chi1'])} chi1 angles of {len(site['pocket'])} residues)")
 
     def run_with(backend_name: str) -> tuple[dict, Schedule]:
         hrex_dir = leg_dir / "hrex"
@@ -3342,7 +3363,7 @@ def run_leg(job: LegJob) -> dict:
         # ---- 5. replica exchange -----------------------------------------------------------------
         spec = leg_spec(cfg, built, [s.to_dict() for s in schedule.states], barostat, timestep_fs, backend_name,
                         seed + 17, name=job.tag, frame_atoms=frame_atoms, frame_ligand=frame_ligand, frame_ca=frame_ca,
-                        mps_thread_percentage=thread_percentage(job.oversubscription))
+                        mps_thread_percentage=thread_percentage(job.oversubscription), site=site)
 
         def unrecorded(sampler) -> None:
             # samples of an earlier version, whose conditions are not recorded: a leg that has

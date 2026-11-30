@@ -68,6 +68,10 @@ class LegSpec:
     relocation: object | None = None
     #: terminal flip moves of the ligand (:class:`cufep.sampling.terminal_flip.FlipSpec`), or None
     flip: object | None = None
+    #: the numbers of the binding site that every replica records in the state it is simulated in
+    #: (``sampling.record_every_window``; :func:`cufep.sampling.site.site_spec`), or None. A record of the
+    #: configurations, not a condition of the samples
+    site: dict | None = None
 
     def __post_init__(self) -> None:
         self.check_segment(self.steps_per_iteration, "the MD of one replica in one iteration")
@@ -481,6 +485,12 @@ class ReplicaWorker:
                 on = self.gcmc.on
                 arrays.won[nxt, replica] = on
                 off = self.gcmc.waters[~on].reshape(-1)
+            if self.spec.site is not None:
+                # the numbers of the binding site of this configuration, by the state it was simulated in
+                from cufep.sampling.site import site_numbers
+
+                out.setdefault("site", []).append(
+                    (int(state_index), site_numbers(np.asarray(pos), np.asarray(new_box), self.spec.site, off)))
             if record and state_index == 0:
                 rec = {"replica": replica}
                 if self.lrc is not None:
