@@ -161,28 +161,44 @@ def main(run_dir: str, edge: str, ns: str = "1", out: str | None = None, platfor
             row = {"atoms": list(t), "alone": stats["ligand alone"]}
             cells = []
             for name in compared_with_alone:
-                compared = []
+                # a number whose runs do not spread in either set has no standard error to divide by (a range of a
+                # dihedral that every run of both sets stays in, or stays out of): its difference is kept beside
+                # the others (review of f3559f6: it was left out, also where one set stayed in a range in every run
+                # and the other in another, a difference of the share of 1)
+                compared, without_se = [], []
                 for (what, v0, se0), (_what, v, se) in zip(stats["ligand alone"], stats[name]):
                     both = math.hypot(se, se0)
                     if both > 0:
                         compared.append((abs(v - v0) / both, what, v0, v - v0, both))
+                    else:
+                        without_se.append((abs(v - v0), what, v0, v - v0))
                 row[name] = [list(c) for c in compared]
+                row[name + ", no standard error"] = [list(c) for c in without_se]
                 if compared:
                     ratio, what, v0, diff, both = max(compared)
                     cells += [what, f"{diff:+.3f} ± {both:.3f}", f"{diff / both:+.1f}"]
                 else:
                     cells += ["-"] * 3
+                if without_se and max(without_se)[0] > 0:
+                    size, what, v0, diff = max(without_se)
+                    cells[-1] += f"; no se: {what} {diff:+.3f}"
             rows.append(row)
             print(f"| {'-'.join(str(i) for i in t)} | " + " | ".join(cells) + " |", flush=True)
         report["ends"][which] = rows
         for name in compared_with_alone:
             ratios = [c[0] for r in rows for c in r[name]]
-            angles = [abs(c[3]) for r in rows for c in r[name] if c[1] == "mean"]
-            shares = [abs(c[3]) for r in rows for c in r[name] if c[1] != "mean"]
-            print(f"   {name}: {len(ratios)} numbers compared of {len(rows)} coordinates; differences above 2 se: "
-                  f"{sum(x > 2 for x in ratios)}, above 3 se: {sum(x > 3 for x in ratios)}, the largest "
-                  f"{max(ratios):.1f} se; the largest difference of an angle {max(angles, default=0.0):.2f} degrees, "
-                  f"of a share {max(shares, default=0.0):.3f}")
+            without_se = [c for r in rows for c in r[name + ", no standard error"]]
+            # the largest differences are those of every number, with or without a standard error
+            every = [(c[1], abs(c[3])) for r in rows for c in r[name]] + [(c[1], c[0]) for c in without_se]
+            angles = [size for what, size in every if what == "mean"]
+            shares = [size for what, size in every if what != "mean"]
+            largest = f"{max(ratios):.1f} se" if ratios else "none"
+            print(f"   {name}: {len(ratios)} numbers compared in standard errors, of {len(rows)} coordinates; "
+                  f"differences above 2 se: {sum(x > 2 for x in ratios)}, above 3 se: {sum(x > 3 for x in ratios)}, "
+                  f"the largest {largest}; {len(without_se)} numbers without a standard error (no spread among the "
+                  f"runs of either set), {sum(c[0] > 0 for c in without_se)} of them differ, by at most "
+                  f"{max((c[0] for c in without_se), default=0.0):.3f}; over all numbers the largest difference of "
+                  f"an angle {max(angles, default=0.0):.2f} degrees, of a share {max(shares, default=0.0):.3f}")
     if out:
         Path(out).write_text(json.dumps(report, indent=1))
 
