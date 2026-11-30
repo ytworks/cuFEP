@@ -697,8 +697,11 @@ SETTINGS_ADDED = {"alchemy": ALCHEMY_SETTINGS_ADDED, "analysis": ANALYSIS_SETTIN
 def gcmc_in(cfg: Config, leg: str | None) -> bool:
     """Whether the leg makes grand canonical moves of water (``sampling.gcmc``): the complex leg, if
     they are enabled. Such a leg has ghost waters from its pre-equilibration on and no barostat in
-    its alchemical run."""
-    return leg == "complex" and bool(cfg.sampling.gcmc.enabled)
+    its alchemical run. The one rule, which the check of a configuration reads too
+    (:func:`cufep.config.schema.makes_water_moves`)."""
+    from cufep.config.schema import makes_water_moves
+
+    return makes_water_moves(cfg, leg)
 
 
 def gcmc_water_values(cfg: Config) -> tuple[float, float]:

@@ -227,7 +227,9 @@ of one whose precalculation chose them, with `sampling.production_ns` (one numbe
 record of the start configurations does not tell what made the windows (a leg that kept windows it had), the
 number is not given. The start is that of a precalculation that walks (`adaptive.start_configurations: walk`, the
 default); with `sequential` the setting is refused. The MD of a window made so is held to the interval of the
-barostat as that of a window of a precalculation is (it must hold a move of the barostat), in every leg that gets it.
+barostat as that of a window of a precalculation is (it must hold a move of the barostat), in every leg that gets it
+and has a barostat: the complex leg with grand canonical moves of water has none in its alchemical run, and a
+window of any length is one it can run.
 
 ### Sampling
 
