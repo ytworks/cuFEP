@@ -362,9 +362,11 @@ lipid patch and given the water of the run afterwards, as in the ABFE.
   and differs from no other in it, whatever its legs record. A run checks only the legs it runs before it starts, so legs made with another setting by an earlier
   `--leg` or `--edge` of the same directory are found here. The pre-equilibration of a leg (the hybrid System at
   lambda 0, where the atoms unique to B are dummies) records the treatment too. A file of a version that did not
-  name it is used only if the settings of the lambda windows of its leg, else of its samples, else the
-  configuration the directory held before the run tell that it was made as the run treats the dummies; if nothing
-  tells it, the file is not used (the refusal says so; without it the leg is pre-equilibrated again).
+  name it is used only if the records of its own leg, the settings of its lambda windows or of its samples, tell
+  that it was made as the run treats the dummies (what they tell when the run begins, also for a leg that
+  `--reschedule` then starts anew); the configuration kept in the directory does not tell it, since it is that of
+  the last run, which can have been one of another edge. If nothing tells it, the file is not used (the refusal
+  says so; without the file the leg is pre-equilibrated again).
 - The edges combined into cycle closures and dG must have been made under the same conditions (temperature,
   pressure, tail correction, and the grand canonical moves of water of their complex legs: with or without them,
   the same excess chemical potential and standard volume of water, as the samples record them) from the same

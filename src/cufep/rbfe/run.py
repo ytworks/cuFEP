@@ -132,27 +132,6 @@ def check_legs_have_their_windows(out_dir: Path, edges, repeats: int, only_legs)
                     leg_dir, [state.to_dict() for state in Schedule.load(sched).states] if sched.exists() else None)
 
 
-def earlier_dummy_terms(out_dir: Path) -> str | None:
-    """``alchemy.dummy_bonded_terms`` of the configuration the directory holds (``resolved_config.yaml``: that of
-    the last run in it, which a run reads before it writes its own): the treatment it names, every term kept for a
-    configuration of a version before the setting, None for a directory without a configuration of a relative
-    run. For a pre-equilibration of a version that did not name the treatment and of a leg that has neither
-    windows nor samples (:func:`cufep.rbfe.leg.check_equil_terms`)."""
-    from cufep.rbfe.leg import DUMMY_TERMS_NOT_NAMED
-
-    file = Path(out_dir) / "resolved_config.yaml"
-    if not file.exists():
-        return None
-    try:
-        stored = yaml.safe_load(file.read_text())
-    except (OSError, yaml.YAMLError):
-        return None
-    alchemy = stored.get("alchemy") if isinstance(stored, dict) else None
-    if not isinstance(alchemy, dict):
-        return None
-    return str(alchemy.get("dummy_bonded_terms", DUMMY_TERMS_NOT_NAMED))
-
-
 def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict, only_legs) -> None:
     """Before a run moves or writes anything: the pre-equilibration that a leg it runs has is one this run can use
     (:func:`cufep.workflow.check_equil_file` and :func:`cufep.rbfe.leg.check_equil_terms`, the checks the leg makes
@@ -164,7 +143,6 @@ def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict
     from cufep.rbfe.leg import check_equil_terms
     from cufep.workflow import check_equil_file, gcmc_in, leg_seed
 
-    earlier = earlier_dummy_terms(out_dir)
     for a, b in edges:
         info = infos.get(edge_name(a, b))
         if info is None:
@@ -187,7 +165,7 @@ def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict
                                 "calculation makes in its complex leg by default: with sampling.gcmc.enabled: false "
                                 "the calculation is continued as it was made.") from exc
                         raise
-                check_equil_terms(equil_file, rcfg, earlier)
+                check_equil_terms(equil_file, rcfg)
 
 
 #: how many legs are checked at the same time before a run (:func:`check_legs_reuse`): the hybrid System of a leg
@@ -432,7 +410,7 @@ def run_rbfe(rcfg: RbfeConfig, reschedule: bool = False, log=None, only_edges=No
 
 def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None, only_legs=None,
          experiment: dict[str, float] | None = None) -> dict:
-    from cufep.rbfe.leg import EdgeLegJob
+    from cufep.rbfe.leg import EdgeLegJob, equil_terms_of_the_leg
     from cufep.rbfe.prep import prepare_edge, prepared_edge
     from cufep.run import execute_jobs, prepare_protein_and_settings, write_timing
 
@@ -470,8 +448,6 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
     check_results_combined(out_dir, edges, selected, only_legs, rcfg.sampling.repeats)
     experiment = (experiment_of(rcfg, ligands) if experiment is None
                   else {lig.name: float(experiment[lig.name]) for lig in ligands if lig.name in experiment})
-    # what the configuration of the directory said before this run replaces it, for the legs (check_equil_terms)
-    earlier = earlier_dummy_terms(out_dir)
     write_run_files(out_dir, rcfg, [lig.name for lig in ligands], edges, how, experiment)
     publish_text(out_dir / "auto_report.md", report.to_markdown())
     protein.write_pdb(out_dir / "protein_prepared.pdb")
@@ -481,10 +457,13 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
                                               out_dir / "edges" / edge_name(a, b), box_shape, log)
     cfg_dict = rcfg.model_dump(mode="json")
     repeats = rcfg.sampling.repeats
+    # each leg is given what its records tell of its pre-equilibration now, before it sets its windows and samples
+    # aside (--reschedule): the check before the run and the check of the leg read the same (third review of PR #28)
     jobs = [EdgeLegJob(edge=edge_name(a, b), leg=leg, repeat=r, edge_dir=str(out_dir / "edges" / edge_name(a, b)),
                          devices=[], config=cfg_dict, production_ns=rcfg.sampling.production(leg),
                          reschedule=reschedule, n_atoms=int(infos[edge_name(a, b)]["legs"][leg]["n_atoms_a"]),
-                         earlier_dummy_terms=earlier)
+                         equil_dummy_terms=equil_terms_of_the_leg(
+                             out_dir / "edges" / edge_name(a, b) / f"repeat_{r}" / leg))
             for a, b in selected for r in range(repeats) for leg in ("solvent", "complex")
             if not only_legs or leg in only_legs]
     t_prepared = time.time()
