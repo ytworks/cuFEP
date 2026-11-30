@@ -1430,6 +1430,22 @@ def test_terminal_flips_are_attempted_once_an_interval_and_recorded_with_the_sam
     assert run_hybrid_leg_safe(job(rcfg))["delta_g"] == result["delta_g"]
     refused = run_hybrid_leg_safe(job(without))
     assert "terminal_flip" in refused["error"]
+    # nor does a run whose move is another one than that of the samples. Third review of PR #28: the move is
+    # outside the System, and the turn by nearest images (until dbee01d) was corrected under the text it had, so
+    # samples in which such a turn had been accepted went on with the corrected move and into one analysis. The
+    # text the samples record names the move, and the move as it was has another text
+    from cufep.sampling import terminal_flip
+    from cufep.workflow import settings_differences
+
+    until_dbee01d = "aromatic terminal groups whose two orientations differ; half a turn, velocities turned with it"
+    assert until_dbee01d not in (terminal_flip.FLIP_RULE, terminal_flip.FLIP_RULE_STAYS)
+    assert until_dbee01d + "; and the same with the substituent opposite the pivot turned back about its bond" \
+        != terminal_flip.FLIP_RULE_STAYS
+    made_then = {"terminal_flip": {**recorded, "rule": until_dbee01d}}
+    assert settings_differences(made_then, {"terminal_flip": recorded})
+    monkeypatch.setattr(terminal_flip, "FLIP_RULE", until_dbee01d)             # a run of the move as it was
+    refused = run_hybrid_leg_safe(job(rcfg))
+    assert "terminal_flip" in refused["error"] and "rule" in refused["error"]
 
 
 def test_a_leg_without_a_terminal_group_is_sampled_as_without_the_setting(tmp_path):

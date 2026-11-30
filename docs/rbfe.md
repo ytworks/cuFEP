@@ -322,7 +322,9 @@ not read). cuFEP's rule is narrower, and where it differs it is cuFEP's own (the
 One move per replica is attempted for every `interval_ps` of its MD (2.5 ps: one per iteration), in both legs,
 by the replica exchange (the windows of a precalculation and the start of given windows make none). The moves and
 their acceptance are in the result of a leg by lambda window (`terminal_flip`), and the samples record the rule,
-the interval and the groups. A leg whose hybrid ligand has no such group is sampled as without the setting, and
+the interval and the groups. The text of the rule names the move too and changes with it: the move is outside the
+System, and a leg does not go on from samples made by another move (those made before 2026-11-30, when every atom
+was turned by its nearest image to the pivot, among them). A leg whose hybrid ligand has no such group is sampled as without the setting, and
 its samples are those of a calculation without it. In the recorded benchmarks no edge of TYK2 has such a group
 and 13 of the 21 edges of A2A have one (`spikes/m40_rbfe_edge_classes.py`).
 

@@ -71,8 +71,13 @@ import numpy as np
 
 from cufep.sampling.relocation_mc import KB_KJ_PER_MOL_K
 
-#: what the conditions of the samples say of the rule and of the move (changed with either)
-FLIP_RULE = "aromatic terminal groups whose two orientations differ; half a turn, velocities turned with it"
+#: what the conditions of the samples say of the rule and of the move, changed with either: a leg that makes the
+#: moves does not go on from samples made under another text. The move is outside the System, so nothing else
+#: tells its samples apart (third review of PR #28: the turn by nearest images was corrected under the text it had,
+#: "... half a turn, velocities turned with it", and a leg that had accepted such a turn could be continued and
+#: analysed with samples of the corrected move)
+FLIP_RULE = ("aromatic terminal groups whose two orientations differ; half a turn in the coordinates of the Context, "
+             "velocities turned with it")
 #: the same with the second move of a group whose ring atom opposite the pivot carries a substituent
 FLIP_RULE_STAYS = FLIP_RULE + "; and the same with the substituent opposite the pivot turned back about its bond"
 
