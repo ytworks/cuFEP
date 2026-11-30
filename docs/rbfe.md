@@ -311,10 +311,11 @@ not read). cuFEP's rule is narrower, and where it differs it is cuFEP's own (the
   differ in at least one; the unique atoms of both ligands beyond the pivot turn with the ring;
 - the angle is half a turn for every group, fixed when the leg is set up (the exocyclic bond of an aromatic atom
   lies in the plane of its ring); the velocities of the turned atoms are turned with them;
-- a move is made only where the same move, made on what it proposes, leads back (the atoms are taken by their
-  nearest image to the pivot, so a turned atom more than half a cell from it would not be turned back): accepted
-  by the energies of two configurations alone, a move must be its own inverse. A terminal group of a ligand is far
-  shorter than half a cell; such a move would count as attempted and not accepted.
+- the atoms are turned where they are in the coordinates of the Context, and none is moved to a periodic image:
+  OpenMM computes the constraints and the bonded terms of a molecule from those coordinates as they are, so the
+  ligand is whole in them also across the edge of the cell, the turn keeps every constrained distance, and the
+  move made twice gives the configuration it started from (accepted by the energies of two configurations alone,
+  a move must be its own inverse).
 
 One move per replica is attempted for every `interval_ps` of its MD (2.5 ps: one per iteration), in both legs,
 by the replica exchange (the windows of a precalculation and the start of given windows make none). The moves and
@@ -356,7 +357,11 @@ lipid patch and given the water of the run afterwards, as in the ABFE.
   one with each treatment and cancels only between legs of one. A repeat whose legs differ gives no ddG, an edge
   whose repeats differ gives none, and edges that differ give their ddG and no network (the run says what
   differs). A run checks only the legs it runs before it starts, so legs made with another setting by an earlier
-  `--leg` or `--edge` of the same directory are found here.
+  `--leg` or `--edge` of the same directory are found here. The pre-equilibration of a leg (the hybrid System at
+  lambda 0, where the atoms unique to B are dummies) records the treatment too. A file of a version that did not
+  name it is used only if the settings of the lambda windows of its leg, else of its samples, else the
+  configuration the directory held before the run tell that it was made as the run treats the dummies; if nothing
+  tells it, the file is not used (the refusal says so; without it the leg is pre-equilibrated again).
 - The edges combined into cycle closures and dG must have been made under the same conditions (temperature,
   pressure, tail correction, and the grand canonical moves of water of their complex legs: with or without them,
   the same excess chemical potential and standard volume of water, as the samples record them) from the same

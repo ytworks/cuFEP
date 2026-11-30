@@ -1506,8 +1506,8 @@ def test_a_pre_equilibration_made_with_other_bonded_terms_of_the_dummies_is_not_
     after ``equil.npz`` and before it had its windows has no samples and no windows a run could hold against its
     settings, and its pre-equilibration made with every term kept was used again by a run with separated terms
     (positions, velocities and cell; a complex leg with grand canonical moves of water keeps that cell). The record
-    of a pre-equilibration names separated terms; one without the key (every version before the setting, and ``all``)
-    was made with every term kept."""
+    of a pre-equilibration names the treatment, every term kept too (second review: a record without the name
+    counted as every term kept, which the versions before the record did not all do)."""
     from cufep.rbfe.config import RbfeConfig
     from cufep.workflow import WorkflowError, check_made_from, equil_made_with
 
@@ -1516,13 +1516,91 @@ def test_a_pre_equilibration_made_with_other_bonded_terms_of_the_dummies_is_not_
     kept = RbfeConfig.model_validate({**data, "alchemy": {**data["alchemy"], "dummy_bonded_terms": "all"}})
     for leg in ("solvent", "complex"):
         of_separated, of_kept = equil_made_with(separated, leg, False, 7), equil_made_with(kept, leg, False, 7)
-        assert of_separated["dummy_bonded_terms"] == "separated" and "dummy_bonded_terms" not in of_kept
+        assert (of_separated["dummy_bonded_terms"], of_kept["dummy_bonded_terms"]) == ("separated", "all")
         assert {**of_kept, "dummy_bonded_terms": "separated"} == of_separated
         file = tmp_path / "equil.npz"
         assert check_made_from("the pre-equilibration of this leg", file, of_kept, of_kept)
         for stored, current in ((of_kept, of_separated), (of_separated, of_kept)):
             with pytest.raises(WorkflowError, match="cannot be used again.*dummy_bonded_terms"):
                 check_made_from("the pre-equilibration of this leg", file, stored, current)
+
+
+def test_a_pre_equilibration_that_does_not_name_the_terms_of_the_dummies_is_told_from_the_other_records(tmp_path):
+    """Second review of PR #28 (P2). The versions between ``alchemy.dummy_bonded_terms`` and the record of it in a
+    pre-equilibration ran both treatments and named neither, and the versions before the setting kept every term:
+    a record without the name does not say which. A complex leg stopped after its pre-equilibration with separated
+    terms by such a version (f3559f6, where they were the default) was continued by a run with every term kept, in
+    the cell of that pre-equilibration; so was such a calculation started anew with ``--reschedule``, which keeps
+    ``equil.npz``. A file in the format those versions wrote is told from the settings of the lambda windows of
+    its leg, else of its samples, else from the configuration the directory held before the run; if none tells, or
+    it tells another treatment than the run's, the file is not used. The other settings of such a file are held
+    against the run as before."""
+    import yaml
+
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.leg import check_equil_terms, hybrid_settings
+    from cufep.rbfe.run import earlier_dummy_terms
+    from cufep.workflow import WorkflowError, check_equil_file, equil_made_with
+
+    data = _config(tmp_path, tmp_path / "run", "fixed").model_dump(mode="json")
+    separated = RbfeConfig.model_validate(data)
+    kept = RbfeConfig.model_validate({**data, "alchemy": {**data["alchemy"], "dummy_bonded_terms": "all"}})
+    # the record as the versions before it named the treatment wrote it (f3559f6 with separated terms, and every
+    # version with every term kept): this version's record without the name
+    unnamed = {k: v for k, v in equil_made_with(separated, "complex", False, 7).items() if k != "dummy_bonded_terms"}
+    assert unnamed == {k: v for k, v in equil_made_with(kept, "complex", False, 7).items()
+                       if k != "dummy_bonded_terms"}
+
+    def leg_with(name: str, windows_of=None, record=unnamed):
+        leg_dir = tmp_path / name / "repeat_0" / "complex"
+        leg_dir.mkdir(parents=True)
+        np.savez(leg_dir / "equil.npz", positions=np.zeros((2, 3)), timestep_fs=4.0, made_with=json.dumps(record))
+        if windows_of is not None:
+            np.savez(leg_dir / "start_configs.npz", positions=np.zeros((3, 2, 3)), made_with=json.dumps(
+                {"settings": hybrid_settings(windows_of, "complex"), "windows": "given"}))
+        return leg_dir / "equil.npz"
+
+    # the other settings of such a file are held against the run, whatever its treatment is
+    file = leg_with("other_settings")
+    with np.load(file) as eq:
+        for run in (kept, separated):
+            assert check_equil_file(eq, file, run, "complex", False, 7, lambda _line: None)
+            with pytest.raises(WorkflowError, match="cannot be used again.*seed"):
+                check_equil_file(eq, file, run, "complex", False, 8, lambda _line: None)
+    # nothing tells: not used, with either treatment
+    for run in (kept, separated):
+        with pytest.raises(WorkflowError, match="did not record how the bonded terms.*neither lambda windows"):
+            check_equil_terms(file, run)
+    # the configuration the directory held: of f3559f6 with separated terms (the finding), of a version before the
+    # setting (no such key: every term kept), and none
+    kept_in = tmp_path / "directory"
+    kept_in.mkdir()
+    assert earlier_dummy_terms(kept_in) is None
+    for alchemy, told in (({"softcore_alpha": 0.85, "dummy_bonded_terms": "separated"}, "separated"),
+                          ({"softcore_alpha": 0.85}, "all")):
+        (kept_in / "resolved_config.yaml").write_text(yaml.safe_dump({"alchemy": alchemy, "sampling": {}}))
+        assert earlier_dummy_terms(kept_in) == told
+        same, other = (separated, kept) if told == "separated" else (kept, separated)
+        check_equil_terms(file, same, told)
+        with pytest.raises(WorkflowError, match=f"by the configuration the directory held before this run it was "
+                                                f"made with {told}, and this run gives "):
+            check_equil_terms(file, other, told)
+    # the lambda windows of the leg tell before the configuration of the directory does (--reschedule of a
+    # calculation with separated terms as one with every term kept: its legs have their windows when it is checked)
+    file = leg_with("windows", windows_of=separated)
+    check_equil_terms(file, separated, "all")
+    with pytest.raises(WorkflowError, match="by the lambda windows of the leg it was made with separated, and this "
+                                            "run gives all"):
+        check_equil_terms(file, kept, "all")
+    file = leg_with("windows_kept", windows_of=kept)
+    check_equil_terms(file, kept, "separated")
+    with pytest.raises(WorkflowError, match="by the lambda windows of the leg it was made with all"):
+        check_equil_terms(file, separated, "separated")
+    # a record of this version names the treatment: held against the run with the other settings, nothing to tell
+    file = leg_with("named", record=equil_made_with(separated, "complex", False, 7))
+    check_equil_terms(file, kept)
+    with np.load(file) as eq, pytest.raises(WorkflowError, match="cannot be used again.*dummy_bonded_terms"):
+        check_equil_file(eq, file, kept, "complex", False, 7, lambda _line: None)
 
 
 def test_a_leg_with_the_perturbed_region_of_rest2_heats_the_same_atoms_in_both_legs_and_no_protein(

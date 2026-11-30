@@ -132,15 +132,39 @@ def check_legs_have_their_windows(out_dir: Path, edges, repeats: int, only_legs)
                     leg_dir, [state.to_dict() for state in Schedule.load(sched).states] if sched.exists() else None)
 
 
+def earlier_dummy_terms(out_dir: Path) -> str | None:
+    """``alchemy.dummy_bonded_terms`` of the configuration the directory holds (``resolved_config.yaml``: that of
+    the last run in it, which a run reads before it writes its own): the treatment it names, every term kept for a
+    configuration of a version before the setting, None for a directory without a configuration of a relative
+    run. For a pre-equilibration of a version that did not name the treatment and of a leg that has neither
+    windows nor samples (:func:`cufep.rbfe.leg.check_equil_terms`)."""
+    from cufep.rbfe.leg import DUMMY_TERMS_NOT_NAMED
+
+    file = Path(out_dir) / "resolved_config.yaml"
+    if not file.exists():
+        return None
+    try:
+        stored = yaml.safe_load(file.read_text())
+    except (OSError, yaml.YAMLError):
+        return None
+    alchemy = stored.get("alchemy") if isinstance(stored, dict) else None
+    if not isinstance(alchemy, dict):
+        return None
+    return str(alchemy.get("dummy_bonded_terms", DUMMY_TERMS_NOT_NAMED))
+
+
 def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict, only_legs) -> None:
     """Before a run moves or writes anything: the pre-equilibration that a leg it runs has is one this run can use
-    (:func:`cufep.workflow.check_equil_file`, the check the leg makes when it begins). Review of PR #21: a
+    (:func:`cufep.workflow.check_equil_file` and :func:`cufep.rbfe.leg.check_equil_terms`, the checks the leg makes
+    when it begins). Review of PR #21: a
     directory of a version before the grand canonical moves of water, run again with the same YAML, was refused by
     its legs one by one, after the run had replaced ``resolved_config.yaml`` and every leg had set its result
     aside, and the edges that had a ddG had none. The refusal of such a directory says how it is continued as it
     was made."""
+    from cufep.rbfe.leg import check_equil_terms
     from cufep.workflow import check_equil_file, gcmc_in, leg_seed
 
+    earlier = earlier_dummy_terms(out_dir)
     for a, b in edges:
         info = infos.get(edge_name(a, b))
         if info is None:
@@ -163,6 +187,7 @@ def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict
                                 "calculation makes in its complex leg by default: with sampling.gcmc.enabled: false "
                                 "the calculation is continued as it was made.") from exc
                         raise
+                check_equil_terms(equil_file, rcfg, earlier)
 
 
 #: how many legs are checked at the same time before a run (:func:`check_legs_reuse`): the hybrid System of a leg
@@ -445,6 +470,8 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
     check_results_combined(out_dir, edges, selected, only_legs, rcfg.sampling.repeats)
     experiment = (experiment_of(rcfg, ligands) if experiment is None
                   else {lig.name: float(experiment[lig.name]) for lig in ligands if lig.name in experiment})
+    # what the configuration of the directory said before this run replaces it, for the legs (check_equil_terms)
+    earlier = earlier_dummy_terms(out_dir)
     write_run_files(out_dir, rcfg, [lig.name for lig in ligands], edges, how, experiment)
     publish_text(out_dir / "auto_report.md", report.to_markdown())
     protein.write_pdb(out_dir / "protein_prepared.pdb")
@@ -456,7 +483,8 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
     repeats = rcfg.sampling.repeats
     jobs = [EdgeLegJob(edge=edge_name(a, b), leg=leg, repeat=r, edge_dir=str(out_dir / "edges" / edge_name(a, b)),
                          devices=[], config=cfg_dict, production_ns=rcfg.sampling.production(leg),
-                         reschedule=reschedule, n_atoms=int(infos[edge_name(a, b)]["legs"][leg]["n_atoms_a"]))
+                         reschedule=reschedule, n_atoms=int(infos[edge_name(a, b)]["legs"][leg]["n_atoms_a"]),
+                         earlier_dummy_terms=earlier)
             for a, b in selected for r in range(repeats) for leg in ("solvent", "complex")
             if not only_legs or leg in only_legs]
     t_prepared = time.time()

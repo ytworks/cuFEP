@@ -495,6 +495,11 @@ def check_equil_file(eq, equil_file: Path, cfg: Config, leg: str, in_membrane: b
         # fifth pass of Codex: the two example runs of 720cdb1 were refused for "md_ns: 5.0 -> not given")
         stored = {**stored, "pre_equilibration": {key: value for key, value in stored["pre_equilibration"].items()
                                                   if key != "md_ns"}}
+    if stored is not None and "dummy_bonded_terms" not in stored:
+        # a file of a version that did not name how the bonded terms of the dummies were treated: the relative
+        # calculation tells it from the other records of the leg (cufep.rbfe.leg.check_equil_terms); here the
+        # other settings are held against this run
+        current.pop("dummy_bonded_terms", None)
     recorded = check_made_from("the pre-equilibration of this leg", equil_file, stored, current, log,
                                contradictions=equil_contradictions(eq, cfg, leg, in_membrane))
     if "simulated_ns" in eq.files:
@@ -1424,12 +1429,16 @@ def equil_made_with(cfg: Config, leg: str, in_membrane: bool, seed: int) -> dict
         out["gcmc"] = {key: moves[key] for key in ("ghost_waters", "radius_margin_nm", "standard_volume_nm3")}
     # a leg of a relative calculation is pre-equilibrated in its hybrid System at lambda 0, where the atoms unique
     # to B are dummies: with alchemy.dummy_bonded_terms: separated their bonded terms are other ones there than
-    # with every term kept. Every version before the setting kept every term and recorded nothing: a record
-    # without the key was made with "all", so only another value is recorded (review of f3559f6: a
-    # pre-equilibration made with all, of a leg stopped before it had its windows, was used again by a run with
-    # separated, which in a complex leg with grand canonical moves of water also keeps its cell)
+    # with every term kept (review of f3559f6: a pre-equilibration made with all, of a leg stopped before it had
+    # its windows, was used again by a run with separated, which in a complex leg with grand canonical moves of
+    # water also keeps its cell). The treatment is named in every record, also "all". A record without the key is
+    # of a version that did not name it: every version before the setting kept every term, and the versions
+    # between the setting and this record did not say which they used, so what such a file was made with is told
+    # from the other records of the leg and of the directory, or the file is not used
+    # (cufep.rbfe.leg.check_equil_terms; second review: a record without the key counted as "all", and a
+    # pre-equilibration made with separated terms by such a version was used again by a run with all)
     terms = getattr(getattr(cfg, "alchemy", None), "dummy_bonded_terms", None)
-    if terms is not None and terms != DUMMY_TERMS_BEFORE_THE_SETTING:
+    if terms is not None:
         out["dummy_bonded_terms"] = str(terms)
     return out
 
