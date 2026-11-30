@@ -394,6 +394,39 @@ def test_the_perturbed_region_is_the_unique_atoms_and_the_core_atoms_whose_terms
     assert perturbed_atoms(set(range(1, 7)), {0}, [(0, 1)], [], same, {**same, 3: (0.3, 0.5)}) == {0, 1, 3}
 
 
+def test_the_perturbed_region_does_not_depend_on_the_order_a_ligand_lists_the_atoms_of_a_torsion_in(edge):
+    """Review of f3559f6 (P2). A torsion of the atoms (i, j, m, n) is that of (n, m, j, i): the same energy in every
+    configuration. Terms were held against each other with their atoms in the order listed, so a torsion that B
+    lists the other way round counted as one that only A has and one that only B has, and its four atoms, unchanged
+    and away from the substituent, were heated. Here B lists every torsion in reverse: the hybrid has the energies
+    it had at both ends, and the hot atoms are those of B as it was listed (toluene -> phenol: the four cold atoms
+    stay cold)."""
+    from cufep.rbfe.states import HybridState
+
+    system_a, pos_a, ligand_a, system_b, pos_b, ligand_b, core, box = edge
+
+    def in_reverse(force):
+        for k in range(force.getNumTorsions()):
+            i, j, m, n, periodicity, phase, kk = force.getTorsionParameters(k)
+            force.setTorsionParameters(k, n, m, j, i, periodicity, phase, kk)
+
+    reversed_b = _copy_with(system_b, mm.PeriodicTorsionForce, in_reverse)
+    assert potential(reference_context(reversed_b, pos_b, box)) == pytest.approx(
+        potential(reference_context(system_b, pos_b, box)), abs=1e-6)
+    listed = _hybrid(edge, rest2=True, rest2_region="perturbed")
+    other_way = _hybrid((system_a, pos_a, ligand_a, reversed_b, pos_b, ligand_b, core, box), rest2=True,
+                        rest2_region="perturbed")
+    assert set(listed.rest2_ligand_atoms) == set(other_way.rest2_ligand_atoms)
+    assert set(other_way.core) - set(other_way.rest2_ligand_atoms) == PHENOL_COLD
+    for x in (0.0, 1.0):
+        energies = []
+        for hybrid in (listed, other_way):
+            ctx = reference_context(hybrid.system, hybrid.positions, box)
+            _set(ctx, HybridState(x))
+            energies.append(potential(ctx))
+        assert energies[1] == pytest.approx(energies[0], abs=1e-6)
+
+
 def test_the_perturbed_region_has_no_atoms_of_the_environment(edge):
     from cufep.alchemy.factory import AlchemyError
 

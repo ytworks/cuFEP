@@ -318,7 +318,7 @@ def perturbed_atoms(core: set[int], unique: set[int], terms_with_unique, core_te
     * in a bonded term (a bond or a constraint, an angle, a torsion) with a unique atom, the dihedral that anchors
       a dummy with ``dummy_bonded_terms="separated"`` among them,
     * in a bond, an angle or a torsion among core atoms that the two ligands do not both have with the same
-      parameters,
+      parameters (whichever way round each lists the atoms of the term),
     * whose Lennard-Jones parameters differ between the ligands.
 
     The charge of an atom does not decide: charges are assigned to a ligand as a whole, and those of nearly every
@@ -650,6 +650,24 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     # they are bonded terms with a unique atom, also where the force field has no torsion through their atoms
     # (review of 72f9e0e: the rule of the perturbed region of REST2 did not read them)
     of_unique += [atoms for atoms, *_rest in (*torsions_added["new"], *torsions_added["old"])]
+    # for the rule of the perturbed region of REST2 a torsion is the same term whichever way round its four atoms
+    # are listed (the dihedral of four points is that of the four in reverse): one that A lists as (i, j, m, n) and
+    # B as (n, m, j, i), with the same parameters, is a term both ligands have, and its atoms are not heated for
+    # it. (Review of f3559f6: the order alone, which a force field is free in, put four unchanged atoms away from
+    # the substituent into the hot region. The terms of the System are left as they are: such a term goes off for
+    # A and on for B, with the same energy in every configuration.)
+    def either_way(key):
+        atoms, per, phase, kk = key
+        return (min(atoms, atoms[::-1]), per, phase, kk)
+
+    listed = {}
+    for end, terms in (("old", old_terms), ("new", new_terms)):
+        for key, same in terms.items():
+            listed[end, either_way(key)] = listed.get((end, either_way(key)), 0) + len(same)
+
+    def both_have(key) -> bool:
+        return listed.get(("old", either_way(key)), 0) == listed.get(("new", either_way(key)), 0)
+
     # a term both ends have (as many times as both have it) is standard; the others go from one end to the other
     for key in sorted(old_terms.keys() & new_terms.keys()):
         for atoms, per, phase, kk in new_terms[key][:len(old_terms[key])]:
@@ -659,14 +677,14 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
             if kind(atoms) == "env":
                 raise AlchemyError(f"the environment torsion {atoms} differs between A and B")
             core_torsions.append((atoms, [per, phase, kk, 0.0, 0.0, 0.0]))
-            if kk != 0.0:
+            if kk != 0.0 and not both_have(key):
                 differing.append(atoms)
     for key in sorted(new_terms):
         for atoms, per, phase, kk in new_terms[key][len(old_terms.get(key, ())):]:
             if kind(atoms) == "env":
                 raise AlchemyError(f"the environment torsion {atoms} differs between A and B")
             core_torsions.append((atoms, [0.0, 0.0, 0.0, per, phase, kk]))
-            if kk != 0.0:
+            if kk != 0.0 and not both_have(key):
                 differing.append(atoms)
     of_unique += [atoms for atoms, _per, _phase, kk in (*old_unique, *new_unique) if kk != 0.0]
 

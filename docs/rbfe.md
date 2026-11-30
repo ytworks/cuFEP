@@ -259,7 +259,8 @@ alchemical ligand atoms only". Neither gives a rule for which atoms those are, s
 - are in a bonded term (a bond or a constraint, an angle, a torsion) with a unique atom, the dihedral that
   anchors a dummy with `alchemy.dummy_bonded_terms: separated` among them,
 - are in a bond, an angle or a torsion among core atoms that the two ligands do not both have with the same
-  parameters, or
+  parameters (a term is the same whichever way round a ligand lists its atoms: a torsion of four atoms is that
+  of the four in reverse), or
 - have other Lennard-Jones parameters in the two ligands.
 
 The charge of an atom does not decide: charges are assigned to a ligand as a whole, the charge of nearly every core
