@@ -248,6 +248,11 @@ per edge, against the records with the pocket hot: the median of the round trips
 against 0.17, the root mean square difference from experiment 0.78 against 0.89 and 1.52 against 1.66 (a difference
 that one calculation per edge does not separate from the spread between two calculations); on two TYK2 edges the
 whole ligand hot without the pocket (`region: ligand`) and REST2 off made as many round trips as this region. The
+A2A runs of these numbers were made before the rule took a torsion for one term in every order of its atoms that
+leaves its energy (below): on 15 of the 21 A2A edges they heated 1 to 16 atoms more than the rule names now, atoms
+of the rings whose impropers the two ligands list in two senses (no TYK2 edge differs). The first and the last
+window are not scaled, so what those runs estimate is the same; the round trips of the A2A edges with the region
+as the rule gives it now have not been measured. The
 hot region is a part of the hybrid ligand, the same in both legs, and
 no residue of the protein (`sampling.rest2.residues` is refused with it). A hot region that is a part of the ligand
 is in the literature: Wang, Berne and Friesner (PNAS 2012, 109, 1937, Methods) write that "a proper choice of hot
@@ -260,8 +265,10 @@ alchemical ligand atoms only". Neither gives a rule for which atoms those are, s
 - are in a bonded term (a bond or a constraint, an angle, a torsion) with a unique atom, the dihedral that
   anchors a dummy with `alchemy.dummy_bonded_terms: separated` among them,
 - are in a bond, an angle or a torsion among core atoms that the two ligands do not both have with the same
-  parameters (a term is the same whichever way round a ligand lists its atoms: a torsion of four atoms is that
-  of the four in reverse), or
+  parameters (a term is the same in every order of its atoms in which it is the same function of the
+  coordinates: a torsion of four atoms is that of the four in reverse, and one whose phase is 0 or half a turn
+  also that with its two middle atoms exchanged, which is how two ligands list one improper of a SMIRNOFF force
+  field in the two senses), or
 - have other Lennard-Jones parameters in the two ligands.
 
 The charge of an atom does not decide: charges are assigned to a ligand as a whole, the charge of nearly every core
