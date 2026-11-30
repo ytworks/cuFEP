@@ -352,6 +352,22 @@ samples them all. The record of the start configurations and the result of the l
 windows that were started so and the MD (`decoupled_end_start`). It is cuFEP's own
 (`docs/configuration.md`).
 
+### Windows placed by thermodynamic length
+
+`lambda_schedule.mode: thermodynamic_length` keeps the number of windows of every stage of
+`lambda_schedule.windows` and moves the windows between the two ends of the stage to equal
+steps of its thermodynamic length (Clark, Robb, Cole and Michel, J. Chem. Theory Comput. 2024,
+20, 7806; the rule as the source of A3FE has it, `docs/configuration.md`). A first placement
+at the given values measures the length: after a walk through the windows each runs half the
+MD of a window of a precalculation and records the reduced energies at the candidate lambda
+values; the standard deviation of the gradient in every window is integrated over lambda, and
+as many values as the stage has windows are taken at equal steps of the integral. Every window
+then runs the other half of that MD at its new value, from the last configuration of the
+nearest window of the first placement. The schedule records the given values, the standard
+deviations and the length of every stage (`first_lambda`, `gradient_sd_kT`, `length_kT`). No
+window is added: where the overlap of two of these windows is below the level, the analysis
+says so, as for fixed windows.
+
 ### Adaptive lambda scheduling
 
 `lambda_schedule.mode: adaptive` is the default. It is the method of Midgley, Bariami,

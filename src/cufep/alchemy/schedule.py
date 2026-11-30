@@ -728,3 +728,120 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
         + ", ".join(f"{name} {len(windows[k])}" for k, name in enumerate(stages))
         + f"), {len(runs)} window runs of {s.window_ps:g} ps in {iteration} iteration(s)")
     return schedule, configs
+
+
+def placement_steps(settings: AlsSettings, timestep_fs: float) -> tuple[int, int, int]:
+    """The MD of one window in each of the two placements of :func:`length_schedule`: half the equilibration and
+    half the recorded MD of a window of the precalculation, as (equilibration steps, samples, steps per sample;
+    two samples at least, as in every window of a precalculation). Two such stretches are the MD a window of the
+    precalculation gets (to a sample, where the recorded MD is an odd number of sample intervals)."""
+    from cufep.steps import precalculation_steps
+
+    return precalculation_steps(settings.window_ps / 2.0, settings.equilibration_ps / 2.0,
+                                settings.sample_interval_ps, timestep_fs)
+
+
+def length_schedule(context, integrator, stages: list[str], temperature_K: float, timestep_fs: float,
+                    settings: AlsSettings, first: dict[str, list[float]], log=print, pool=None, mover=None,
+                    interval_steps: int = 0):
+    """Lambda windows of one leg placed at equal steps of the thermodynamic length of each stage, their number
+    fixed (``lambda_schedule.mode: thermodynamic_length``; :mod:`cufep.alchemy.thermodynamic_length`), starting
+    from the Context's current configuration.
+
+    ``first``: the lambda values each stage starts with, which must be candidates. In the first placement a walk
+    goes through these windows (``walk_ps`` in each, as the first iteration of adaptive lambda scheduling walks)
+    and each runs half the MD of a window of the precalculation (:func:`placement_steps`), recording the energies
+    at the candidates of its stages. From them: the standard deviation of the gradient in every window, the
+    length of every stage, and as many lambda values per stage at equal steps of it; the two ends of a stage
+    stay. In the second placement every window runs the other half of that MD at its new value, from the last
+    configuration of the window of the first placement that is nearest to it in its stage (the windows at the
+    ends of a stage go on from their own). No window is added or removed, and a window gets the MD a window of
+    the precalculation gets.
+
+    Returns ``(schedule, configurations)``, one configuration per window: the last one of its second run."""
+    from cufep.alchemy.candidates import candidate_indices
+    from cufep.alchemy.thermodynamic_length import equal_length_values, gradient_sd, integrated_length
+    from cufep.steps import md_steps
+
+    s = settings
+    params = context.getParameters()
+    stages = [st for st in (canonical_stage(x) for x in stages) if stage_parameter(st) in params]
+    if not stages:
+        raise ValueError("the Context has no alchemical parameters")
+    top = s.candidates - 1
+    equilibration_steps, n_samples, steps_per_sample = placement_steps(s, timestep_fs)
+    indices = {k: candidate_indices(first[name], s.candidates) for k, name in enumerate(stages)}
+
+    def node(k: int, idx: int) -> tuple[int, int]:
+        """The window at the end of a stage is the window at the start of the next one."""
+        return (k + 1, 0) if (idx == top and k + 1 < len(stages)) else (k, idx)
+
+    def path(nd: tuple[int, int]) -> float:
+        return nd[0] + nd[1] / top
+
+    moves = {} if mover is None else {"mover": mover, "interval_steps": interval_steps}
+    concurrent = []
+
+    def run(tasks: list[dict]) -> list:
+        if pool is not None:
+            concurrent.append(len(tasks))
+            return pool.run(tasks)
+        return [run_window(context, integrator, t, **moves) for t in tasks]
+
+    def task(state, config, member: list[str], samples: int) -> dict:
+        return {"state": state.to_dict(), "protocol": state.protocol, "config": config, "stages": member,
+                "candidates": s.candidates, "temperature_K": temperature_K,
+                "equilibration_steps": equilibration_steps + (0 if samples else n_samples * steps_per_sample),
+                "n_samples": samples, "steps_per_sample": steps_per_sample if samples else 1,
+                "leg_stages": list(stages), "rest2_scale": s.rest2_scale}
+
+    # ---- the first placement: the windows that were given, with the energies at the candidates
+    nodes = sorted({node(k, i) for k in indices for i in indices[k]}, key=path)
+    states = [stage_state(stages[nd[0]], nd[1] / top, stages, s.rest2_scale) for nd in nodes]
+    start = _snapshot(context, mover)
+    starts = walk_starts(context, integrator, states, md_steps(s.walk_ps, timestep_fs), start, mover)
+    members = [[stages[k] for k in range(len(stages)) if nd in (node(k, 0), node(k, top)) or nd[0] == k]
+               for nd in nodes]
+    done = run([task(state, config, member, n_samples) for state, config, member in zip(states, starts, members)])
+    runs = dict(zip(nodes, done))
+
+    # ---- the length of every stage, and the same number of windows at equal steps of it
+    values, sds, lengths = {}, {}, {}
+    for k, name in enumerate(stages):
+        lam = [i / top for i in indices[k]]
+        sds[name] = [gradient_sd(runs[node(k, i)]["energies"][name], i, 1.0 / top) for i in indices[k]]
+        try:
+            values[name] = equal_length_values(lam, sds[name], len(lam))
+        except ValueError as exc:
+            raise ValueError(f"the lambda windows of the {name} stage cannot be placed by thermodynamic length: "
+                             f"{exc}") from exc
+        lengths[name] = float(integrated_length(lam, sds[name])[-1])
+        log(f"lambda schedule, {name}: {len(lam)} windows placed over a length of {lengths[name]:.2f} kT: "
+            + " ".join(f"{v:g}" for v in values[name]))
+
+    # ---- the second placement: every window at its new value, from the nearest window of the first one
+    placed, sources = [], []
+    for k, name in enumerate(stages):
+        for j, value in enumerate(values[name]):
+            if k > 0 and j == 0:
+                continue                                  # shared with the end of the stage before
+            nearest = min(indices[k], key=lambda i, value=value: (abs(i / top - value), i))
+            placed.append(stage_state(name, value, stages, s.rest2_scale))
+            sources.append(runs[node(k, nearest)]["config"])
+    again = run([task(state, config, [], 0) for state, config in zip(placed, sources)])
+    ps = float(timestep_fs) / 1000.0
+    stretch = (equilibration_steps + n_samples * steps_per_sample) * ps
+    schedule = _assemble(stages, values, "thermodynamic_length", s.rest2_scale, provenance={
+        "method": "thermodynamic length, the number of lambda windows fixed", "candidates": s.candidates,
+        "window_ps": s.window_ps, "equilibration_ps": s.equilibration_ps,
+        "sample_interval_ps": s.sample_interval_ps, "walk_ps": s.walk_ps,
+        # the MD every window ran in each of the two placements, as integrated, and what was recorded of the first
+        "placement_md_ps_integrated": stretch, "samples_of_the_first_placement": int(n_samples),
+        "first_lambda": {name: [round(i / top, 6) for i in indices[k]] for k, name in enumerate(stages)},
+        "gradient_sd_kT": {name: [round(float(v), 4) for v in sds[name]] for name in stages},
+        "length_kT": {name: round(lengths[name], 4) for name in stages},
+        "windows_run_concurrently": any(n > 1 for n in concurrent)})
+    log(f"lambda schedule: {len(schedule.states)} windows ("
+        + ", ".join(f"{name} {len(values[name])}" for name in stages)
+        + f"), placed by thermodynamic length; {stretch:g} ps of MD per window in each of two placements")
+    return schedule, [d["config"] for d in again]

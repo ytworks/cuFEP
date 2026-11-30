@@ -756,6 +756,91 @@ def test_decoupled_side_windows_start_from_md_at_the_decoupled_end_and_a_walk_ba
                                                                                         "end_md_ps": None})
 
 
+def test_windows_are_placed_by_thermodynamic_length_with_their_number_and_their_md_kept(water_ligand_system):
+    """Item 3 of the plan of 2026-11-30 (issue #26), ``lambda_schedule.mode: thermodynamic_length``: five given
+    windows of a stage. The first placement walks through them as a precalculation does and each runs half the MD
+    of a window of the precalculation, recording the energies at the candidates. The schedule has five windows
+    again, the two ends where they were and the three between at equal steps of the length those energies give
+    (recomputed here from what the windows returned). In the second placement every window runs the other half at
+    its new value, from the last configuration of the nearest window of the first one. A window gets the MD a
+    given window started as a precalculation gets; with and without a pool the windows are the same."""
+    import cufep.alchemy.schedule as module
+    from cufep.alchemy.schedule import length_schedule, placement_steps, precalculation_md_ps
+    from cufep.alchemy.thermodynamic_length import equal_length_values, gradient_sd
+
+    system, pos, box, ligand = water_ligand_system
+    alch = make_alchemical_system(system, ligand)
+
+    def make():
+        integ = mm.LangevinMiddleIntegrator(300.0, 1.0, 0.002)
+        integ.setRandomNumberSeed(51)
+        ctx = mm.Context(alch.system, integ, mm.Platform.getPlatformByName("CPU"),
+                         {"Threads": "1", "DeterministicForces": "true"})
+        ctx.setPeriodicBoxVectors(*[mm.Vec3(*r) for r in box])
+        ctx.setPositions(pos)
+        ctx.setVelocitiesToTemperature(300.0, 52)
+        return ctx, integ
+
+    # halves of 0.04 ps of equilibration and 0.2 ps recorded at 2 fs: 10 steps, then 5 samples 10 steps apart
+    settings = AlsSettings(candidates=21, window_ps=0.2, equilibration_ps=0.04, sample_interval_ps=0.02, walk_ps=0.02)
+    assert placement_steps(settings, 2.0) == (10, 5, 10)
+    first = {"vanish": [0.0, 0.25, 0.5, 0.75, 1.0]}
+    original = module.run_window
+    handed, returned = [], []
+
+    def recording(context, integrator, task, **moves):
+        handed.append(task)
+        returned.append(original(context, integrator, task, **moves))
+        return returned[-1]
+
+    module.run_window = recording
+    try:
+        schedule, configs = length_schedule(*make(), ["vanish"], 300.0, 2.0, settings, first, lambda m: None)
+    finally:
+        module.run_window = original
+    one, two = handed[:5], handed[5:]
+    assert len(handed) == 10 and len(configs) == len(schedule.states) == 5
+    # the first placement: the given windows, with the energies of the stage at the 21 candidates
+    assert [t["state"]["lambda_sterics"] for t in one] == pytest.approx([1.0, 0.75, 0.5, 0.25, 0.0])
+    assert all(t["stages"] == ["vanish"] and (t["equilibration_steps"], t["n_samples"], t["steps_per_sample"])
+               == (10, 5, 10) for t in one)
+    assert all(r["energies"]["vanish"].shape == (5, 21) for r in returned[:5])
+    # the windows: as many, the ends where they were, the others where the rule puts them
+    sds = [gradient_sd(r["energies"]["vanish"], index, 0.05) for r, index in zip(returned[:5], (0, 5, 10, 15, 20))]
+    placed = equal_length_values(first["vanish"], sds, 5)
+    assert schedule.windows() == {"vanish": placed} and (placed[0], placed[-1]) == (0.0, 1.0)
+    assert schedule.mode == "thermodynamic_length"
+    made = schedule.provenance
+    assert made["first_lambda"] == {"vanish": first["vanish"]} and made["samples_of_the_first_placement"] == 5
+    assert made["gradient_sd_kT"]["vanish"] == pytest.approx(sds, abs=1e-4)
+    assert made["placement_md_ps_integrated"] == pytest.approx(0.12)
+    # the second placement: each window at its new value, the other half of the MD, nothing recorded, from the
+    # window of the first placement that is nearest to it
+    assert [1.0 - t["state"]["lambda_sterics"] for t in two] == pytest.approx(placed)
+    assert all((t["equilibration_steps"], t["n_samples"], t["stages"]) == (60, 0, []) for t in two)
+    for t, value in zip(two, placed):
+        nearest = min(range(5), key=lambda k, value=value: (abs(first["vanish"][k] - value), k))
+        assert all(np.array_equal(x, y) for x, y in zip(t["config"], returned[nearest]["config"]))
+    # a window gets the MD of a given window that starts as a precalculation starts it
+    whole = precalculation_md_ps(settings, 2.0)["window_md_ps"]
+    assert 2 * made["placement_md_ps_integrated"] == pytest.approx(whole) == pytest.approx(0.24)
+
+    leg = make()
+
+    class Pool:
+        def run(self, tasks):
+            return [run_window(*leg, t) for t in tasks]
+
+    pooled, pooled_configs = length_schedule(*leg, ["vanish"], 300.0, 2.0, settings, first, lambda m: None,
+                                             pool=Pool())
+    assert pooled.windows() == schedule.windows()
+    for a, b in zip(configs, pooled_configs):
+        assert all(np.array_equal(x, y) for x, y in zip(a, b))
+    assert pooled.provenance["windows_run_concurrently"] and not made["windows_run_concurrently"]
+    with pytest.raises(ValueError, match="not one of the 21 candidate lambda values"):
+        length_schedule(*make(), ["vanish"], 300.0, 2.0, settings, {"vanish": [0.0, 0.33, 1.0]}, lambda m: None)
+
+
 def test_a_schedule_is_accepted_only_for_its_own_leg(tmp_path):
     """Review of PR 1: a complex leg took the frozen schedule of a solvent leg and lost its restrain stage."""
     from dataclasses import replace

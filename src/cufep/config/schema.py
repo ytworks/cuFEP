@@ -335,8 +335,8 @@ class LegCandidates(_Section):
 class LegModes(_Section):
     """How the lambda windows are chosen, for each leg."""
 
-    complex: Literal["adaptive", "fixed"]
-    solvent: Literal["adaptive", "fixed"]
+    complex: Literal["adaptive", "fixed", "thermodynamic_length"]
+    solvent: Literal["adaptive", "fixed", "thermodynamic_length"]
 
 
 def _of_leg(value, leg: str):
@@ -492,9 +492,11 @@ class DecoupledEndStart(_Section):
 
 class LambdaScheduleConfig(_Section):
     #: adaptive: the precalculation decides the number and the values of the lambda windows;
-    #: fixed: the windows below are used as they are. One value for both legs, or one per leg
+    #: fixed: the windows below are used as they are; thermodynamic_length: as many windows per stage as below,
+    #: placed at equal steps of the thermodynamic length that a first placement at the values below measures
+    #: (:mod:`cufep.alchemy.thermodynamic_length`). One value for both legs, or one per leg
     #: (``{complex: adaptive, solvent: fixed}``)
-    mode: Literal["adaptive", "fixed"] | LegModes = "adaptive"
+    mode: Literal["adaptive", "fixed", "thermodynamic_length"] | LegModes = "adaptive"
     windows: WindowsConfig = Field(default_factory=WindowsConfig)
     adaptive: AdaptiveConfig = Field(default_factory=AdaptiveConfig)
     #: what the replicas of windows start from that the precalculation of a run does not choose: the windows of
@@ -524,8 +526,15 @@ class LambdaScheduleConfig(_Section):
     file: Path | None = None
 
     def mode_of(self, leg: str) -> str:
-        """How the windows of this leg are chosen: ``adaptive`` or ``fixed``."""
+        """How the windows of this leg are chosen: ``adaptive``, ``fixed`` or ``thermodynamic_length``."""
         return str(_of_leg(self.mode, leg))
+
+    def placed_legs(self) -> list[str]:
+        """The legs whose windows are placed by thermodynamic length with their number fixed
+        (``mode: thermodynamic_length``); none where a schedule is given (``file``)."""
+        if self.file is not None:
+            return []
+        return [leg for leg in ("complex", "solvent") if self.mode_of(leg) == "thermodynamic_length"]
 
     def precalculated_legs(self) -> list[str]:
         """The legs whose windows a precalculation of adaptive lambda scheduling decides."""
@@ -825,6 +834,16 @@ def md_segments(cfg: "CommonConfig") -> list[tuple[str, int]]:
                 eq_steps + n_samples * per_sample,
             )
         )
+    for leg in getattr(ls, "placed_legs", list)():
+        if makes_water_moves(cfg, leg):
+            continue
+        # windows placed by thermodynamic length: each of the two placements is half the MD of a window of a
+        # precalculation, from a configuration of its own
+        eq_steps, n_samples, per_sample = precalculation_steps(a.window(leg) / 2.0, a.equilibration(leg) / 2.0,
+                                                               a.sample_interval_ps, dt)
+        out.append((f"half of lambda_schedule.adaptive.window_ps + equilibration_ps of the {leg} leg (one of the "
+                    "two placements of lambda_schedule.mode: thermodynamic_length)",
+                    eq_steps + n_samples * per_sample))
     end = getattr(ls, "decoupled_end_start", None)
     if end is not None and end.enabled and not makes_water_moves(cfg, "complex"):
         # the decoupled-side windows of the complex leg and the MD at its decoupled end, each a stretch that starts
@@ -973,13 +992,15 @@ def configuration_problems(cfg: "Config") -> list[str]:
         if cfg.sampling.gcmc.enabled:
             problems.append(f"{where}; with sampling.gcmc the leg keeps the cell of its pre-equilibration, which "
                             "is not the cell of that configuration")
+    problems += placement_problems(cfg)
     end = schedule.decoupled_end_start
     if end.enabled:
         # the start is one of given windows that start as a precalculation starts them: windows a precalculation
         # of this run chooses are not started so, and the setting would be on and do nothing
         what = "lambda_schedule.decoupled_end_start starts the decoupled-side windows of the complex leg from its " \
                "decoupled end"
-        if schedule.start_configurations != "precalculation" or "complex" in schedule.precalculated_legs():
+        if schedule.start_configurations != "precalculation" or "complex" in schedule.precalculated_legs() \
+                or "complex" in schedule.placed_legs():
             problems.append(f"{what} where its windows are given and start as a precalculation starts them: it "
                             "needs lambda_schedule.start_configurations: precalculation and windows of the complex "
                             "leg from lambda_schedule.file or mode fixed")
@@ -999,6 +1020,33 @@ def configuration_problems(cfg: "Config") -> list[str]:
                     f"{ri.length_ns:g} ns, the first {ri.discard_ns:g} ns left out, a frame every "
                     f"{ri.frame_interval_ps:g} ps) and {name} = {fraction:g} of them is less than one frame: an "
                     "interaction in no frame would be kept. Run longer trajectories or keep frames more often")
+    return problems
+
+
+def placement_problems(cfg: "Config") -> list[str]:
+    """Why the windows of a leg could not be placed by thermodynamic length (``lambda_schedule.mode:
+    thermodynamic_length``): a schedule that is given (``file``) is used as it is, so the mode would be on and do
+    nothing; and the lambda values a stage starts with must be candidates, where the energies of the first
+    placement are computed."""
+    from cufep.alchemy.candidates import candidate_indices
+    from cufep.alchemy.schedule import stage_values
+
+    ls = cfg.lambda_schedule
+    legs = [leg for leg in ("complex", "solvent") if ls.mode_of(leg) == "thermodynamic_length"]
+    problems = []
+    if legs and ls.file is not None:
+        problems.append("lambda_schedule.mode: thermodynamic_length places the windows of lambda_schedule.windows; "
+                        "with lambda_schedule.file the windows of the file are used as they are. Give the windows "
+                        "in lambda_schedule.windows, or use mode fixed")
+    a, recommended = ls.adaptive, WindowsConfig()
+    for leg in legs:
+        for stage, spec in ls.windows.for_leg(leg).items():
+            try:
+                candidate_indices(stage_values(spec, recommended.for_leg(leg)[stage]), a.candidates_of(leg))
+            except ValueError as exc:
+                problems.append(f"lambda_schedule.windows.{leg}.{stage}, the windows mode thermodynamic_length "
+                                f"starts with: {exc} (lambda_schedule.adaptive.candidates = "
+                                f"{a.candidates_of(leg)})")
     return problems
 
 

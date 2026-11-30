@@ -150,6 +150,21 @@ def adaptive_windows(run: LegRun, pool_spec, ctx, integ, stages, als, n_atoms: i
         return adaptive_schedule(ctx, integ, stages, T, timestep_fs, als, run.log, **workers)
 
 
+def length_windows(run: LegRun, pool_spec, ctx, integ, stages, als, first: dict, n_atoms: int):
+    """The lambda windows of a leg placed by thermodynamic length with their number fixed, and the start
+    configurations of their replicas, from the configuration of ``ctx``
+    (:func:`cufep.alchemy.schedule.length_schedule`; ``first``: the lambda values each stage starts with). The
+    windows of a placement run at the same time on the GPUs the scheduler grants, as those of a precalculation of
+    adaptive lambda scheduling do; without workers one after another on ``ctx``."""
+    from cufep.alchemy.schedule import length_schedule
+
+    n_first = sum(len(values) for values in first.values()) - (len(stages) - 1)
+    with window_workers(run, pool_spec, ctx, n_first, (als.window_ps + als.equilibration_ps) / 2.0, n_atoms,
+                        f"the placement of {n_first} lambda windows by thermodynamic length") as workers:
+        return length_schedule(ctx, integ, stages, pool_spec.temperature_K, pool_spec.timestep_fs, als, first,
+                               run.log, **workers)
+
+
 @contextmanager
 def window_workers(run: LegRun, pool_spec, ctx, n_windows: int, window_ps: float, n_atoms: int, what: str):
     """What runs the windows of a precalculation, as the keyword arguments of

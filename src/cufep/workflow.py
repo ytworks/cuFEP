@@ -3328,6 +3328,21 @@ def run_leg(job: LegJob) -> dict:
                     # samples taken up as they were made keep their start (unknown without a record of these
                     # windows); how the file was made now is said apart (reviews of PR #18)
                     made_with = kept_start_record(leg_dir, schedule, windows_settings(cfg), made_with, log)
+            elif ls.mode_of(job.leg) == "thermodynamic_length":
+                # the windows of the configuration, as many per stage, placed at equal steps of the thermodynamic
+                # length that a first placement at their given values measures (cufep.alchemy.thermodynamic_length)
+                from cufep.alchemy.schedule import stage_values
+                from cufep.engine.leg import length_windows
+
+                als = als_settings(cfg, job.leg, rest2.scale)
+                recommended = WindowsConfig().for_leg(job.leg)
+                first = {name: stage_values(spec, recommended[name])
+                         for name, spec in ls.windows.for_leg(job.leg).items()}
+                schedule, cfgs = length_windows(run, pool_spec, ctx, integ, stages, als, first,
+                                                alch.system.getNumParticles())
+                made_with = {"start_configurations": "walk", "walk_ps": float(als.walk_ps),
+                             **({} if started_from is None else {"start_from": started_from}),
+                             "windows": "placed by thermodynamic length in this precalculation"}
             else:
                 als = als_settings(cfg, job.leg, rest2.scale)
 

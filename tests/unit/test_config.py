@@ -253,6 +253,41 @@ def test_the_start_from_the_decoupled_end_is_a_setting_of_given_windows_that_sta
             "window_ps": 0.06, "equilibration_ps": 0.06, "sample_interval_ps": 0.02}}}))
 
 
+def test_windows_placed_by_thermodynamic_length_are_a_mode_of_their_own(tmp_path):
+    """``lambda_schedule.mode: thermodynamic_length`` (plan of 2026-11-30, issue #26), for both legs or one: the
+    windows of ``lambda_schedule.windows`` are its first placement. It runs no adaptive lambda scheduling (the legs
+    of a precalculation are those of mode adaptive). Refused when read where it could not do what it says: with a
+    schedule that is given, and for values that are not candidates; each of its two placements is held to the
+    barostat."""
+    from cufep.cli import lambda_window_table
+
+    both = load_config(write(tmp_path, {**BASE, "lambda_schedule": {"mode": "thermodynamic_length"}}))
+    assert both.lambda_schedule.placed_legs() == ["complex", "solvent"]
+    assert both.lambda_schedule.precalculated_legs() == []
+    assert "mode thermodynamic_length in the complex and the solvent leg" in lambda_window_table(both)
+    assert "mode fixed" not in lambda_window_table(both)
+    one = load_config(write(tmp_path, {**BASE, "lambda_schedule": {
+        "mode": {"complex": "thermodynamic_length", "solvent": "adaptive"}}}))
+    assert (one.lambda_schedule.placed_legs(), one.lambda_schedule.precalculated_legs()) == (["complex"], ["solvent"])
+    assert load_config(write(tmp_path, BASE)).lambda_schedule.placed_legs() == []
+    placed = {"mode": "thermodynamic_length"}
+    with pytest.raises(Exception, match="with lambda_schedule.file the windows of the file are used as they are"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {**placed, "file": "schedule.yaml"}}))
+    with pytest.raises(Exception, match=r"windows.solvent.vanish, the windows mode thermodynamic_length starts "
+                                        "with: 0.125 is not one of the 101 candidate"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {**placed, "windows": {
+            "solvent": {"vanish": [0.0, 0.125, 1.0]}}}}))
+    # half of 0.1 ps recorded and no equilibration: 12 steps of 4 fs, fewer than the 25 of the barostat
+    with pytest.raises(Exception, match="one of the two placements of lambda_schedule.mode: thermodynamic_length"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {**placed, "adaptive": {
+            "window_ps": 0.1, "equilibration_ps": 0.0, "sample_interval_ps": 0.025}}}))
+    # the start from the decoupled end is one of given windows: not of windows this mode places
+    with pytest.raises(Exception, match="decoupled_end_start .* needs lambda_schedule.start_configurations"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {
+            "mode": {"complex": "thermodynamic_length", "solvent": "adaptive"},
+            "start_configurations": "precalculation", "decoupled_end_start": {"enabled": True}}}))
+
+
 def test_initial_windows_are_a_number_or_lambda_values(tmp_path):
     """The start of adaptive lambda scheduling: evenly spaced windows by their number, or the
     lambda values themselves (the owner, 2026-11-21: the start need not be evenly spaced)."""

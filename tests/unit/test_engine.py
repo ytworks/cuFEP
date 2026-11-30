@@ -332,6 +332,49 @@ def test_given_windows_of_an_abfe_leg_start_as_a_precalculation_starts_them(tmp_
         cpu.setPropertyDefaultValue("DeterministicForces", before_default)
 
 
+def test_an_abfe_leg_places_its_windows_by_thermodynamic_length(tmp_path):
+    """Item 3 of the plan of 2026-11-30 (issue #26) in a solvent leg of the ABFE end to end on the CPU platform:
+    with ``lambda_schedule.mode: thermodynamic_length`` the leg has as many windows per stage as
+    ``lambda_schedule.windows`` gives it, the two ends of every stage where they were, and its schedule and the
+    record of its start configurations say how the windows were placed. The same command again keeps them."""
+    import openmm as mm
+
+    from cufep.alchemy.schedule import Schedule
+    from cufep.config.schema import Config
+    from cufep.workflow import run_leg_safe, start_record_of
+
+    cpu = mm.Platform.getPlatformByName("CPU")
+    before_default = cpu.getPropertyDefaultValue("DeterministicForces")
+    cpu.setPropertyDefaultValue("DeterministicForces", "true")
+    try:
+        cfg, job, leg_dir = _abfe_solvent_leg(tmp_path)
+        data = cfg.model_dump(mode="json")
+        placed = Config.model_validate({**data, "lambda_schedule": {
+            **data["lambda_schedule"], "mode": {"complex": "fixed", "solvent": "thermodynamic_length"},
+            "windows": {"solvent": {"discharge": 3, "vanish": [0.0, 0.3, 0.6, 1.0]}},
+            "adaptive": {**data["lambda_schedule"]["adaptive"], "window_ps": 1.0}}})
+        result = run_leg_safe(job(placed))
+        assert "error" not in result, result
+        windows = result["lambda_windows"]
+        assert [len(windows[stage]) for stage in ("discharge", "vanish")] == [3, 4]
+        assert all((values[0], values[-1]) == (0.0, 1.0) and values == sorted(values) for values in windows.values())
+        schedule = Schedule.load(leg_dir / "schedule.yaml")
+        assert schedule.mode == "thermodynamic_length"
+        assert schedule.provenance["first_lambda"] == {"discharge": [0.0, 0.5, 1.0], "vanish": [0.0, 0.3, 0.6, 1.0]}
+        assert set(schedule.provenance["length_kT"]) == {"discharge", "vanish"}
+        made = start_record_of(leg_dir / "start_configs.npz")
+        assert made["windows"] == "placed by thermodynamic length in this precalculation"
+        assert result["start_configurations"] == "walk, 0.2 ps in each window"
+        assert result["lambda_windows_added"] is None and result["n_states"] == 6
+
+        again = run_leg_safe(job(placed))
+        assert "error" not in again, again
+        assert again["lambda_windows"] == windows
+        assert str(again["delta_g_decouple"]) == str(result["delta_g_decouple"])
+    finally:
+        cpu.setPropertyDefaultValue("DeterministicForces", before_default)
+
+
 def test_a_complex_leg_starts_its_decoupled_side_from_the_end_and_records_every_window(tmp_path):
     """Items 2 and 2' of the plan of 2026-11-30 (issue #26) in a complex leg of the ABFE end to end on the CPU
     platform (benzene next to an alanine dipeptide, a manual restraint, seven given windows started as a
