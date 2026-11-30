@@ -358,7 +358,8 @@ lipid patch and given the water of the run afterwards, as in the ABFE.
   the setting kept every term): the free energy of a leg holds the contribution of its dummies, which is another
   one with each treatment and cancels only between legs of one. A repeat whose legs differ gives no ddG, an edge
   whose repeats differ gives none, and edges that differ give their ddG and no network (the run says what
-  differs). A run checks only the legs it runs before it starts, so legs made with another setting by an earlier
+  differs). An edge without dummies (every atom of both ligands mapped) is the same System with either treatment
+  and differs from no other in it, whatever its legs record. A run checks only the legs it runs before it starts, so legs made with another setting by an earlier
   `--leg` or `--edge` of the same directory are found here. The pre-equilibration of a leg (the hybrid System at
   lambda 0, where the atoms unique to B are dummies) records the treatment too. A file of a version that did not
   name it is used only if the settings of the lambda windows of its leg, else of its samples, else the

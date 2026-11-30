@@ -3,6 +3,7 @@ truth and against cinnabar's estimate."""
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -274,6 +275,62 @@ def test_legs_of_other_bonded_terms_of_the_dummies_are_not_subtracted_and_such_e
         _write_legs(run, name, 0, leg(c, "separated"), leg(s, "separated"))
     summary = combine_network(run, ["a", "b", "c"], [("a", "b"), ("b", "c"), ("a", "c")], 1, {"a": -9.0})
     assert summary["dg"] is not None and "inconsistent_edges" not in summary or not summary["inconsistent_edges"]
+
+
+def test_an_edge_without_dummies_differs_from_no_other_in_the_terms_of_dummies(tmp_path):
+    """Second review of PR #28 (P3). An edge whose ligands have the same atoms (TYK2 jmc_23 -> jmc_27: every atom
+    mapped) has no dummies, and its hybrid is the same System with every term kept and with separated terms. A
+    result of the versions that did not record the treatment has no junctions there with either, and was read as
+    every term kept: with the solvent leg read so (its samples gone) and the complex leg told by its samples as
+    separated, the edge lost its ddG. The unique atoms the result gives of its hybrid, or else the record of the
+    prepared edge, tell that the edge has no dummies; its legs then differ in nothing, whatever they record, and
+    the edge is in a network with edges of either treatment."""
+    import json
+
+    import cufep.sampling.storage as storage
+    from cufep.rbfe.run import combine_network, dummy_terms_of_leg, has_dummies
+
+    def leg(dg: float, old: int, new: int, **more) -> dict:
+        return {**_leg_result(dg), "hybrid": {"unique_old_atoms": old, "unique_new_atoms": new, "junctions": []},
+                **more}
+
+    # told by the result, or else by the record of the prepared edge; unknown where neither tells
+    assert has_dummies(leg(1.0, 0, 0), tmp_path) is False and has_dummies(leg(1.0, 1, 5), tmp_path) is True
+    edge_dir = tmp_path / "prepared" / "edges" / "a~b"
+    leg_dir = edge_dir / "repeat_0" / "solvent"
+    assert has_dummies(_leg_result(1.0), leg_dir) is None
+    (edge_dir / "prep").mkdir(parents=True)
+    for end, n in (("a", 3), ("b", 3)):
+        (edge_dir / "prep" / f"ligand_{end}.json").write_text(json.dumps({"atoms": [{}] * n}))
+    (edge_dir / "prep" / "prep.json").write_text(json.dumps({"legs": {"solvent": {"mapping": {"0": 0, "1": 1, "2": 2}},
+                                                                      "complex": {"mapping": {"0": 0, "1": 1}}}}))
+    assert has_dummies(_leg_result(1.0), leg_dir) is False
+    assert has_dummies(_leg_result(1.0), edge_dir / "repeat_0" / "complex") is True     # one atom of each unmapped
+    assert dummy_terms_of_leg(leg(1.0, 0, 0, dummy_bonded_terms="separated"), tmp_path) is None
+    assert dummy_terms_of_leg(leg(1.0, 0, 3), tmp_path) == "all"         # dummies and no junctions: every term kept
+
+    # the finding: the solvent leg without the record and without samples, the complex leg told by its samples
+    told = {"settings": {"rbfe": {"alchemy": {"softcore_alpha": 0.85, "dummy_bonded_terms": "separated"}}}}
+    of_samples = {"complex": told, "solvent": None}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(storage, "recorded_conditions", lambda directory: of_samples[Path(directory).parent.name])
+        _write_legs(tmp_path, "a~b", 0, leg(-12.0, 0, 0), leg(-10.5, 0, 0))
+        edge = combine_network(tmp_path, ["a", "b"], [("a", "b")], 1, {})["edges"][0]
+        assert edge["ddg"] == pytest.approx(-1.5) and "inconsistent_legs" not in edge
+        assert edge["conditions"]["dummy_bonded_terms"] is None
+        # with dummies the same records are two treatments, and the edge has no ddG
+        run = tmp_path / "with_dummies"
+        _write_legs(run, "a~b", 0, leg(-12.0, 1, 5), leg(-10.5, 1, 5))
+        assert "ddg" not in combine_network(run, ["a", "b"], [("a", "b")], 1, {})["edges"][0]
+    # in a network: the edge without dummies, whatever its legs record, with edges of every term kept
+    run = tmp_path / "network"
+    _write_legs(run, "a~b", 0, leg(-12.0, 0, 0, dummy_bonded_terms="separated"),
+                leg(-10.5, 0, 0, dummy_bonded_terms="separated"))
+    _write_legs(run, "b~c", 0, leg(-8.0, 2, 0, dummy_bonded_terms="all"), leg(-9.0, 2, 0, dummy_bonded_terms="all"))
+    _write_legs(run, "a~c", 0, leg(-7.0, 2, 1, dummy_bonded_terms="all"), leg(-6.5, 2, 1, dummy_bonded_terms="all"))
+    summary = combine_network(run, ["a", "b", "c"], [("a", "b"), ("b", "c"), ("a", "c")], 1, {"a": -9.0})
+    assert summary["dg"] is not None and not summary.get("inconsistent_edges")
+    assert [e["conditions"]["dummy_bonded_terms"] for e in summary["edges"]] == [None, "all", "all"]
 
 
 def test_the_lowest_overlap_in_the_table_is_that_of_all_repeats_of_the_ddg(tmp_path):
