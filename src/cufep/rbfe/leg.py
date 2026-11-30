@@ -772,7 +772,10 @@ def md_of_leg(leg_dir: Path, schedule, samples: dict) -> dict:
         if "window_md_ps" in made:
             ps += n * (float(made["walk_ps"]) + float(made["window_md_ps"]))
         elif "start_md_ps" in made:
-            ps += n * float(made["start_md_ps"])
+            # the record holds the length that was asked for; each window got whole MD steps of it
+            # (cufep.engine.leg.starts_from; review of f3559f6: 10 ps at 3 fs are 3333 steps, 9.999 ps)
+            dt = float(samples["attrs"]["conditions"]["timestep_fs"])
+            ps += n * md_steps(float(made["start_md_ps"]), dt) * dt / 1000.0
         elif made.get("windows") != "chosen by this precalculation":
             return None
         return float(ps)

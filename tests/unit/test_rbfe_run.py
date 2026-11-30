@@ -1469,7 +1469,7 @@ def test_the_md_of_a_leg_is_counted_only_where_its_record_tells_it(tmp_path):
     samples = {"u": np.zeros((30, 4, 4)), "attrs": {"iteration_ps": 0.248, "conditions": {"timestep_fs": 4.0}}}
     exchange = 30 * 4 * 0.248
 
-    def md(record: dict | None) -> dict:
+    def md(record: dict | None, schedule=schedule, samples=samples) -> dict:
         leg_dir = tmp_path / f"leg_{len(list(tmp_path.iterdir()))}"
         leg_dir.mkdir()
         if record is not None:
@@ -1484,6 +1484,13 @@ def test_the_md_of_a_leg_is_counted_only_where_its_record_tells_it(tmp_path):
         "lambda_windows"] == pytest.approx(4 * 0.8)
     assert md({"start_configurations": "x", "start_md_ps": 10.0, "windows": "those of the solvent leg"})[
         "lambda_windows"] == pytest.approx(40.0)
+    # as integrated (review of f3559f6): the start MD of given windows was counted as it was asked for. At a time
+    # step of 3 fs, 10 ps are 3333 steps, 9.999 ps: 11 windows got 109.989 ps, and 110 was reported
+    eleven = SimpleNamespace(states=list(range(11)), provenance={})
+    at_3_fs = {"u": np.zeros((30, 11, 11)), "attrs": {"iteration_ps": 0.249, "conditions": {"timestep_fs": 3.0}}}
+    counted = md({"start_configurations": "x", "start_md_ps": 10.0, "windows": "given"}, eleven, at_3_fs)
+    assert counted["lambda_windows"] == pytest.approx(109.989, abs=1e-9)
+    assert counted["total"] == pytest.approx(109.989 + 30 * 11 * 0.249, abs=1e-9)
     # chosen windows whose start configurations were made again, and the samples started from those
     assert md({"start_configurations": "x", "start_md_ps": 10.0, "minimize_steps": 5000,
                "windows": "chosen by this precalculation"})["lambda_windows"] == pytest.approx(precalculation + 40.0)
