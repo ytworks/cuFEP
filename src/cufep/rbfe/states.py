@@ -24,6 +24,11 @@ three evaluations per half give it (with REST2 six per half, the quadratic in (g
 Lennard-Jones of the ligand with the environment), G4 (core bonds, angles and improper torsions) and G5 (the
 Lennard-Jones inside the ligand and the core proper torsions) are evaluated once per distinct x; with REST2
 G1 is a A(x) + s B(x) as in the ABFE. G3 holds the proper torsions of the hot region that do not change.
+
+With the perturbed region of REST2 (``cufep.rbfe.hybrid``) the ligand has cold atoms, whose charges are functions
+of x without sqrt(s): G0 is then a quadratic in x for each of the powers 0, 1 and 2 of a = sqrt(s), nine numbers per
+half from three values of x at three of a; G1 is C(x) + a A(x) (no hot atom in the environment); and the
+Lennard-Jones inside the ligand of a hot and a cold atom, G6, carries a: U(x) gains a G6(x).
 """
 from __future__ import annotations
 
@@ -41,9 +46,11 @@ from cufep.rbfe.hybrid import (
     HYBRID_GROUP,
     HYBRID_HOT_GROUP,
     HYBRID_LJ_FORCE_NAME,
+    HYBRID_MIXED_GROUP,
     LAMBDA_ANGLES,
     LAMBDA_BONDS,
     LAMBDA_ELECTROSTATICS_CORE,
+    LAMBDA_ELECTROSTATICS_CORE_COLD,
     LAMBDA_ELECTROSTATICS_DELETE,
     LAMBDA_ELECTROSTATICS_INSERT,
     LAMBDA_STERICS_CORE,
@@ -60,10 +67,11 @@ MORPH = "morph"
 
 
 def lambda_functions(x: float) -> dict[str, float]:
-    """OpenFE's default lambda functions at ``x``."""
+    """OpenFE's default lambda functions at ``x`` (the lambda of the charges of cold core atoms, which a System
+    has with the perturbed region of REST2, is that of the core)."""
     x = float(x)
     first = x < 0.5
-    return {LAMBDA_STERICS_CORE: x, LAMBDA_ELECTROSTATICS_CORE: x,
+    return {LAMBDA_STERICS_CORE: x, LAMBDA_ELECTROSTATICS_CORE: x, LAMBDA_ELECTROSTATICS_CORE_COLD: x,
             LAMBDA_STERICS_INSERT: 2.0 * x if first else 1.0,
             LAMBDA_STERICS_DELETE: 0.0 if first else 2.0 * (x - 0.5),
             LAMBDA_ELECTROSTATICS_INSERT: 0.0 if first else 2.0 * (x - 0.5),
@@ -114,10 +122,14 @@ def validate_hybrid_states(states: list[HybridState]) -> None:
 
 def _electrostatics(half: int, g: float, a: float) -> dict[str, float]:
     """The three electrostatic parameters as affine functions of (g, a) = (x sqrt(s), sqrt(s)) in one half:
-    the first half x <= 0.5, the second x >= 0.5 (both give the same values at x = 0.5)."""
+    the first half x <= 0.5, the second x >= 0.5 (both give the same values at x = 0.5); and the lambda of the
+    charges of cold core atoms, x = g / a, which a System has with the perturbed region of REST2."""
+    cold = {LAMBDA_ELECTROSTATICS_CORE_COLD: g / a}
     if half == 0:
-        return {LAMBDA_ELECTROSTATICS_CORE: g, LAMBDA_ELECTROSTATICS_DELETE: 2.0 * g, LAMBDA_ELECTROSTATICS_INSERT: 0.0}
-    return {LAMBDA_ELECTROSTATICS_CORE: g, LAMBDA_ELECTROSTATICS_DELETE: a, LAMBDA_ELECTROSTATICS_INSERT: 2.0 * g - a}
+        return {LAMBDA_ELECTROSTATICS_CORE: g, LAMBDA_ELECTROSTATICS_DELETE: 2.0 * g,
+                LAMBDA_ELECTROSTATICS_INSERT: 0.0, **cold}
+    return {LAMBDA_ELECTROSTATICS_CORE: g, LAMBDA_ELECTROSTATICS_DELETE: a,
+            LAMBDA_ELECTROSTATICS_INSERT: 2.0 * g - a, **cold}
 
 
 #: (g, a) at which the main group is evaluated in a half with REST2 (those of the ABFE, cufep.sampling.states)
@@ -130,6 +142,11 @@ def _main_basis(g, a) -> np.ndarray:
 
 
 _MAIN_SOLVE = np.linalg.inv(_main_basis(*np.array(_MAIN_DESIGN).T))
+#: sqrt(s) at which the main group is evaluated in a half when the ligand has cold atoms (the perturbed region of
+#: REST2): the charges of the hot atoms are sqrt(s) times a function of x, those of the cold atoms a function of x,
+#: so the group is a quadratic in x for each of the powers 0, 1 and 2 of sqrt(s), nine numbers per half, from three
+#: values of x at three values of sqrt(s)
+_COLD_DESIGN_A = (1.0, 0.75, 0.5)
 
 
 class HybridEnergyEvaluator:
@@ -150,9 +167,15 @@ class HybridEnergyEvaluator:
         self.rest2_active = bool(np.any(np.abs(self._s - 1.0) > 1e-12))
         if self.rest2_active and not self.has_rest2:
             raise ValueError("states with a REST2 scale need a System built with REST2")
+        #: cold atoms in the ligand (the perturbed region of REST2): the System has a lambda for their charges
+        self._cold_ligand = LAMBDA_ELECTROSTATICS_CORE_COLD in params
         self._hot_environment = self.rest2_active and self._has_hot_environment()
+        if self._cold_ligand and self._hot_environment:
+            raise ValueError("a hybrid System with cold atoms in the ligand and hot atoms in the environment "
+                             "is not one that cufep.rbfe.hybrid builds")
         groups = {f.getForceGroup() for f in context.getSystem().getForces()}
-        self._has = {g: g in groups for g in (SOFTCORE_GROUP, REST2_GROUP, HYBRID_GROUP, HYBRID_HOT_GROUP)}
+        self._has = {g: g in groups for g in (SOFTCORE_GROUP, REST2_GROUP, HYBRID_GROUP, HYBRID_HOT_GROUP,
+                                              HYBRID_MIXED_GROUP)}
 
     def _has_hot_environment(self) -> bool:
         for force in self.context.getSystem().getForces():
@@ -170,7 +193,8 @@ class HybridEnergyEvaluator:
 
     def _set(self, values: dict[str, float]) -> None:
         for name, value in values.items():
-            self.context.setParameter(name, float(value))
+            if name != LAMBDA_ELECTROSTATICS_CORE_COLD or self._cold_ligand:
+                self.context.setParameter(name, float(value))
 
     def _set_rest2(self, a: float) -> None:
         if self.has_rest2:
@@ -183,10 +207,27 @@ class HybridEnergyEvaluator:
     def main_group(self) -> np.ndarray:
         out = np.empty(len(self.states))
         halves = (self._x <= 0.5, self._x > 0.5)
+        at: dict[tuple[float, float], float] = {}       # (x, sqrt(s)) -> energy: x = 0.5 is in both halves
         for half, members in enumerate(halves):
             if not np.any(members):
                 continue
-            if self.rest2_active:
+            if self.rest2_active and self._cold_ligand:
+                xs = (0.0, 0.25, 0.5) if half == 0 else (0.5, 0.75, 1.0)
+                values = np.empty((3, 3))
+                for i, x in enumerate(xs):
+                    for j, a in enumerate(_COLD_DESIGN_A):
+                        if (x, a) not in at:
+                            self._set_rest2(a)
+                            self._set(_electrostatics(half, x * a, a))
+                            at[x, a] = self._group(MAIN_GROUP)
+                        values[i, j] = at[x, a]
+                # values = X C A^T with the rows (1, x, x^2) of X and (1, a, a^2) of A
+                coefficients = np.linalg.solve(np.vander(xs, 3, increasing=True), values)
+                coefficients = np.linalg.solve(np.vander(_COLD_DESIGN_A, 3, increasing=True), coefficients.T).T
+                powers_x = np.vander(self._x[members], 3, increasing=True)
+                powers_a = np.vander(self._a[members], 3, increasing=True)
+                out[members] = np.einsum("ni,ij,nj->n", powers_x, coefficients, powers_a)
+            elif self.rest2_active:
                 values = []
                 for g, a in _MAIN_DESIGN:
                     self._set_rest2(a)
@@ -219,11 +260,15 @@ class HybridEnergyEvaluator:
         full = self._per_x(SOFTCORE_GROUP)                       # at a = 1: A + B
         if not self.rest2_active:
             return full
-        if not self._hot_environment:                            # every pair carries a
+        if not self._hot_environment and not self._cold_ligand:  # every pair carries a
             return self._a * full
-        half = self._per_x(SOFTCORE_GROUP, 0.5)                  # A/2 + B/4
+        half = self._per_x(SOFTCORE_GROUP, 0.5)
         self._set_rest2(1.0)
-        cold = 4.0 * half - full
+        if self._cold_ligand:
+            # the pairs of a cold ligand atom carry nothing, those of a hot one a: half = C + A/2
+            one_hot = 2.0 * (full - half)
+            return (full - one_hot) + self._a * one_hot
+        cold = 4.0 * half - full                                 # hot environment: half = A/2 + B/4
         return self._a * cold + self._s * (full - cold)
 
     def hybrid_groups(self) -> np.ndarray:
@@ -232,6 +277,8 @@ class HybridEnergyEvaluator:
             out += self._per_x(HYBRID_GROUP)
         if self._has[HYBRID_HOT_GROUP]:
             out += self._s * self._per_x(HYBRID_HOT_GROUP)
+        if self._has[HYBRID_MIXED_GROUP]:
+            out += self._a * self._per_x(HYBRID_MIXED_GROUP)
         return out
 
     def rest2_group(self) -> np.ndarray:

@@ -490,6 +490,11 @@ class LambdaScheduleConfig(_Section):
             return []
         return [leg for leg in ("complex", "solvent") if self.mode_of(leg) == "adaptive"]
 
+    def window_md_legs(self) -> list[str]:
+        """The legs whose windows get the MD of a window of the precalculation (``adaptive.equilibration_ps`` and
+        ``adaptive.window_ps``): those that run one."""
+        return self.precalculated_legs()
+
 
 class PreEquilibrationLeg(_Section):
     nvt_ns: float = Field(default=0.25, ge=0.0)
@@ -679,7 +684,8 @@ class CommonConfig(_Section):
     """The sections that mean the same in the configuration of an absolute (``cufep run``, :class:`Config`) and of
     a relative calculation (``cufep rbfe``, :class:`cufep.rbfe.config.RbfeConfig`): all that the preparation of a
     system and the engine of a leg (:mod:`cufep.engine`) read. Each configuration adds its own sections, among them
-    a ``lambda_schedule`` with ``precalculated_legs()`` and ``adaptive.window(leg)``, ``adaptive.equilibration(leg)``
+    a ``lambda_schedule`` with ``precalculated_legs()``, ``window_md_legs()`` and ``adaptive.window(leg)``,
+    ``adaptive.equilibration(leg)``
     and ``adaptive.sample_interval_ps``, and says what the pre-equilibration of its legs holds
     (:meth:`holds_solute`)."""
 
@@ -727,11 +733,21 @@ class Config(CommonConfig):
         return leg == "complex" and self.restraints.selection == "interactions"
 
 
+def makes_water_moves(cfg: "CommonConfig", leg: str | None) -> bool:
+    """Whether ``leg`` makes grand canonical moves of water (``sampling.gcmc``): the complex leg, if they are
+    enabled. Such a leg has ghost waters from its pre-equilibration on and no barostat in its alchemical run: its
+    lambda windows and its replica exchange keep the cell of its pre-equilibration."""
+    return leg == "complex" and bool(cfg.sampling.gcmc.enabled)
+
+
 def md_segments(cfg: "CommonConfig") -> list[tuple[str, int]]:
     """Every stretch of MD that one configuration gets in one go in an OpenMM Context it shares
-    with other configurations, as (what it is in the words of the configuration, MD steps), at
-    the configured time step. A run whose pre-equilibration falls back to a shorter time step
-    makes each of them longer. Only the stretches the configured lambda schedule uses."""
+    with other configurations and that has a barostat, as (what it is in the words of the
+    configuration, MD steps), at the configured time step. A run whose pre-equilibration falls
+    back to a shorter time step makes each of them longer. Only the stretches the configured
+    lambda schedule uses, in the legs whose alchemical run has a barostat (every leg but one
+    with grand canonical moves of water, :func:`makes_water_moves`; the solvent leg always has
+    one, so the MD of an iteration is always held to it)."""
     from cufep.steps import md_steps, precalculation_steps
 
     dt = float(cfg.dynamics.timestep_fs)
@@ -741,7 +757,13 @@ def md_segments(cfg: "CommonConfig") -> list[tuple[str, int]]:
     # the walks through the windows (fixed_walk_ps, adaptive.walk_ps) are one trajectory that goes from
     # window to window: no other configuration shares its Context, so it is not listed here
     a = ls.adaptive
-    for leg in ls.precalculated_legs():
+    # every leg whose windows get this MD: those of a precalculation, and windows that are given to a leg and
+    # started as those of one (review of f3559f6: only the legs that run a precalculation were looked at). A leg
+    # with grand canonical moves of water has no barostat in its alchemical run, and a stretch of any length is
+    # one it can run (second review: its short windows had the whole configuration refused)
+    for leg in ls.window_md_legs():
+        if makes_water_moves(cfg, leg):
+            continue
         eq_steps, n_samples, per_sample = precalculation_steps(a.window(leg), a.equilibration(leg),
                                                                a.sample_interval_ps, dt)
         out.append(

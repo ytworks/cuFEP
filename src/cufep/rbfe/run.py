@@ -134,11 +134,13 @@ def check_legs_have_their_windows(out_dir: Path, edges, repeats: int, only_legs)
 
 def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict, only_legs) -> None:
     """Before a run moves or writes anything: the pre-equilibration that a leg it runs has is one this run can use
-    (:func:`cufep.workflow.check_equil_file`, the check the leg makes when it begins). Review of PR #21: a
+    (:func:`cufep.workflow.check_equil_file` and :func:`cufep.rbfe.leg.check_equil_terms`, the checks the leg makes
+    when it begins). Review of PR #21: a
     directory of a version before the grand canonical moves of water, run again with the same YAML, was refused by
     its legs one by one, after the run had replaced ``resolved_config.yaml`` and every leg had set its result
     aside, and the edges that had a ddG had none. The refusal of such a directory says how it is continued as it
     was made."""
+    from cufep.rbfe.leg import check_equil_terms
     from cufep.workflow import check_equil_file, gcmc_in, leg_seed
 
     for a, b in edges:
@@ -163,6 +165,7 @@ def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict
                                 "calculation makes in its complex leg by default: with sampling.gcmc.enabled: false "
                                 "the calculation is continued as it was made.") from exc
                         raise
+                check_equil_terms(equil_file, rcfg)
 
 
 #: how many legs are checked at the same time before a run (:func:`check_legs_reuse`): the hybrid System of a leg
@@ -455,14 +458,14 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
     cfg_dict = rcfg.model_dump(mode="json")
     repeats = rcfg.sampling.repeats
     jobs = [EdgeLegJob(edge=edge_name(a, b), leg=leg, repeat=r, edge_dir=str(out_dir / "edges" / edge_name(a, b)),
-                         devices=[], config=cfg_dict, production_ns=float(rcfg.sampling.production_ns),
+                         devices=[], config=cfg_dict, production_ns=rcfg.sampling.production(leg),
                          reschedule=reschedule, n_atoms=int(infos[edge_name(a, b)]["legs"][leg]["n_atoms_a"]))
             for a, b in selected for r in range(repeats) for leg in ("solvent", "complex")
             if not only_legs or leg in only_legs]
     t_prepared = time.time()
     log(f"{len(jobs)} job(s) of {len(selected)} edge(s) x 2 legs x {repeats} repeat(s); per lambda window "
         f"{rcfg.sampling.equilibration('complex'):g} ns equilibration and "
-        f"{rcfg.sampling.production_ns:g} ns production")
+        f"{rcfg.sampling.production_text()} ns production")
     gpus = list(rcfg.resources.gpus) if rcfg.resources.gpus else [None]
     results, monitor, mps_used = execute_jobs(jobs, gpus, rcfg.resources.oversubscription_factor, log)
     failed_now = failed_jobs(results)
@@ -551,6 +554,59 @@ def water_moves_text(moves: dict) -> str:
 
 #: how the grand canonical moves of water of the complex legs are named where they differ
 WATER_MOVES = "grand canonical moves of water in the complex leg"
+#: how the treatment of the bonded terms of the dummies is named where it differs
+DUMMY_TERMS = "bonded terms of the dummies (alchemy.dummy_bonded_terms)"
+
+
+def has_dummies(result: dict, leg_dir: Path) -> bool | None:
+    """Whether the hybrid of the edge of a leg has dummies, atoms of one ligand that the other does not have: by
+    the unique atoms the result of the leg gives of its hybrid, else by the record of the prepared edge (the atoms
+    of the two ligands against those the mapping of the leg maps); None if neither tells. Without dummies the
+    hybrid is one System whatever ``alchemy.dummy_bonded_terms`` is."""
+    hybrid = result.get("hybrid") if isinstance(result.get("hybrid"), dict) else {}
+    counts = [hybrid.get("unique_old_atoms"), hybrid.get("unique_new_atoms")]
+    if all(isinstance(n, int) and not isinstance(n, bool) for n in counts):
+        return sum(counts) > 0
+    leg_dir = Path(leg_dir)
+    prep_dir = leg_dir.parents[1] / "prep"
+    try:
+        mapping = (prep_record(leg_dir.parents[1]) or {})["legs"][leg_dir.name]["mapping"]
+        atoms = [len(json.loads((prep_dir / f"ligand_{end}.json").read_text())["atoms"]) for end in ("a", "b")]
+    except (OSError, ValueError, KeyError, TypeError, WorkflowError):
+        return None
+    return atoms[0] + atoms[1] - 2 * len(mapping) > 0
+
+
+def dummy_terms_of_leg(result: dict, leg_dir: Path) -> str | None:
+    """How a leg treated the bonded terms of its dummies (``alchemy.dummy_bonded_terms``), or None for a leg of an
+    edge without dummies (:func:`has_dummies`), whose hybrid is the same System with either treatment: such a leg
+    differs from no other in it, whatever it records. Else: as its result records it; for a result of a version
+    before that record, as the settings recorded with its samples do (:func:`cufep.rbfe.leg.dummy_terms_of`:
+    samples of a version before the setting name none and kept every term); where neither tells (such a result
+    whose samples are gone), by the junctions the result gives of its hybrid, which a hybrid with dummies has
+    with separated terms and not with every term kept.
+
+    Second review of PR #28 (P3): the junctions were asked before the dummies. A result of the versions that did
+    not record the treatment, of an edge without dummies (TYK2 jmc_23 -> jmc_27) run with separated terms, has no
+    junctions; without its samples it was read as every term kept, against the other leg of its edge, and the
+    edge lost a ddG that both treatments give alike.
+
+    Review of f3559f6 (P1): the free energy of a leg holds the contribution of its dummies, which the other leg
+    of the edge cancels only if it treats them alike; a solvent leg finished with every term kept and a complex
+    leg run afterwards with separated terms (``--leg complex`` in the same directory) were subtracted."""
+    from cufep.rbfe.leg import DUMMY_TERMS_NOT_NAMED, dummy_terms_of
+    from cufep.sampling.storage import recorded_conditions
+
+    if has_dummies(result, leg_dir) is False:
+        return None
+    recorded = result.get("dummy_bonded_terms")
+    if isinstance(recorded, str):
+        return recorded
+    of_samples = dummy_terms_of(recorded_conditions(Path(leg_dir) / "hrex"))
+    if of_samples is not None:
+        return of_samples
+    hybrid = result.get("hybrid") if isinstance(result.get("hybrid"), dict) else {}
+    return "separated" if hybrid.get("junctions") else DUMMY_TERMS_NOT_NAMED
 
 
 def edge_result(edge_dir: Path, a: str, b: str, repeats: int) -> dict:
@@ -564,7 +620,9 @@ def edge_result(edge_dir: Path, a: str, b: str, repeats: int) -> dict:
     PR #17: legs at 298 K and 310 K were subtracted). The free energies of the legs are the means over the same
     repeats as the ddG, which is their difference. The complex legs of the repeats must also have been sampled with
     the same grand canonical moves of water (:func:`water_moves_of_leg`: with or without them, the same chemical
-    potential and standard volume of water), or the edge has no ddG (review of PR #21)."""
+    potential and standard volume of water), or the edge has no ddG (review of PR #21). So must every leg of
+    every repeat have treated the bonded terms of its dummies in one way (:func:`dummy_terms_of_leg`; review of
+    f3559f6): a repeat whose legs differ gives no ddG, and an edge whose repeats differ gives none."""
     from cufep.workflow import cycle_differences
 
     out = {"edge": edge_name(a, b), "ligand_a": a, "ligand_b": b, "repeats": []}
@@ -591,6 +649,10 @@ def edge_result(edge_dir: Path, a: str, b: str, repeats: int) -> dict:
         # the two legs of the repeat are compared before they are subtracted (second review of PR #17)
         pair = [(f"{leg} leg of repeat {r}", legs[leg]) for leg in legs]
         differ, _ = cycle_differences(pair)
+        terms = {leg: dummy_terms_of_leg(legs[leg], Path(edge_dir) / f"repeat_{r}" / leg) for leg in legs}
+        if None not in terms.values() and terms["complex"] != terms["solvent"]:
+            differ = [*differ, f"{DUMMY_TERMS}: " + ", ".join(f"{leg} leg of repeat {r} {terms[leg]}"
+                                                               for leg in legs)]
         if differ:
             out["repeats"].append({"repeat": r, "inconsistent_legs": differ, "complex_dg": c["delta_g"] / KCAL,
                                    "solvent_dg": s["delta_g"] / KCAL})
@@ -611,6 +673,8 @@ def edge_result(edge_dir: Path, a: str, b: str, repeats: int) -> dict:
             # the legs with a window below the level of independent samples of the analysis (Mey et al. 2020)
             "few_samples": [leg for leg in legs if legs[leg]["quality"]["samples"].get("ok") is False],
             "water_moves": water_moves_of_leg(c, Path(edge_dir) / f"repeat_{r}" / "complex"),
+            # None: an edge without dummies, which either treatment leaves the same
+            "dummy_bonded_terms": terms["complex"] if terms["complex"] is not None else terms["solvent"],
             "backend": {leg: legs[leg].get("backend") for leg in legs},
             "warnings": [f"{leg}: {n}" for leg in legs for n in legs[leg].get("notes", [])]})
     inconsistent, not_compared = cycle_differences(complete)
@@ -620,6 +684,10 @@ def edge_result(edge_dir: Path, a: str, b: str, repeats: int) -> dict:
     if any_water_moves_differ([value for _repeat, value in moves]):
         inconsistent.append(f"{WATER_MOVES}: " + ", ".join(f"repeat {repeat} {water_moves_text(value)}"
                                                          for repeat, value in moves))
+    treated = [(r["repeat"], r["dummy_bonded_terms"]) for r in out["repeats"]
+               if "ddg" in r and r["dummy_bonded_terms"] is not None]
+    if len({value for _repeat, value in treated}) > 1:
+        inconsistent.append(f"{DUMMY_TERMS}: " + ", ".join(f"repeat {repeat} {value}" for repeat, value in treated))
     if inconsistent:
         out["inconsistent_legs"] = inconsistent
     if not_compared:
@@ -665,6 +733,7 @@ def edge_result(edge_dir: Path, a: str, b: str, repeats: int) -> dict:
             rules = {value.get(WATER_RULE) for _repeat, value in moves}
             merged[WATER_RULE] = rules.pop() if len(rules) == 1 else None
         out["conditions"]["water_moves"] = merged
+        out["conditions"]["dummy_bonded_terms"] = treated[0][1] if treated else None
         out["water_values_not_recorded"] = [repeat for repeat, value in moves
                                             if not water_values_recorded(value)]
         out["water_rule_not_recorded"] = [repeat for repeat, value in moves
@@ -721,6 +790,12 @@ def network_differences(out_dir: Path, results: list[dict]) -> list[str]:
     moves = [(edge, value) for edge, value in moves if isinstance(value, dict)]
     if any_water_moves_differ([value for _edge, value in moves]):
         out.append(f"{WATER_MOVES}: " + ", ".join(f"{edge} {water_moves_text(value)}" for edge, value in moves))
+    # one treatment of the bonded terms of the dummies in all edges (an edge without dummies, and an edge of a
+    # summary before the treatment was recorded there, say nothing and are not compared)
+    treated = [(r["edge"], (r.get("conditions") or {}).get("dummy_bonded_terms")) for r in done]
+    treated = [(edge, value) for edge, value in treated if value is not None]
+    if len({value for _edge, value in treated}) > 1:
+        out.append(f"{DUMMY_TERMS}: " + ", ".join(f"{edge} {value}" for edge, value in treated))
     made, molecules = [], {}
     for r in done:
         record = (prep_record(Path(out_dir) / "edges" / r["edge"]) or {}).get("made_from")

@@ -495,6 +495,11 @@ def check_equil_file(eq, equil_file: Path, cfg: Config, leg: str, in_membrane: b
         # fifth pass of Codex: the two example runs of 720cdb1 were refused for "md_ns: 5.0 -> not given")
         stored = {**stored, "pre_equilibration": {key: value for key, value in stored["pre_equilibration"].items()
                                                   if key != "md_ns"}}
+    if stored is not None and "dummy_bonded_terms" not in stored:
+        # a file of a version that did not name how the bonded terms of the dummies were treated: the relative
+        # calculation tells it by the records that were made from the file (cufep.rbfe.leg.check_equil_terms);
+        # here the other settings are held against this run
+        current.pop("dummy_bonded_terms", None)
     recorded = check_made_from("the pre-equilibration of this leg", equil_file, stored, current, log,
                                contradictions=equil_contradictions(eq, cfg, leg, in_membrane))
     if "simulated_ns" in eq.files:
@@ -692,8 +697,11 @@ SETTINGS_ADDED = {"alchemy": ALCHEMY_SETTINGS_ADDED, "analysis": ANALYSIS_SETTIN
 def gcmc_in(cfg: Config, leg: str | None) -> bool:
     """Whether the leg makes grand canonical moves of water (``sampling.gcmc``): the complex leg, if
     they are enabled. Such a leg has ghost waters from its pre-equilibration on and no barostat in
-    its alchemical run."""
-    return leg == "complex" and bool(cfg.sampling.gcmc.enabled)
+    its alchemical run. The one rule, which the check of a configuration reads too
+    (:func:`cufep.config.schema.makes_water_moves`)."""
+    from cufep.config.schema import makes_water_moves
+
+    return makes_water_moves(cfg, leg)
 
 
 def gcmc_water_values(cfg: Config) -> tuple[float, float]:
@@ -1422,6 +1430,19 @@ def equil_made_with(cfg: Config, leg: str, in_membrane: bool, seed: int) -> dict
     if gcmc_in(cfg, leg):
         moves = gcmc_record(cfg)
         out["gcmc"] = {key: moves[key] for key in ("ghost_waters", "radius_margin_nm", "standard_volume_nm3")}
+    # a leg of a relative calculation is pre-equilibrated in its hybrid System at lambda 0, where the atoms unique
+    # to B are dummies: with alchemy.dummy_bonded_terms: separated their bonded terms are other ones there than
+    # with every term kept (review of f3559f6: a pre-equilibration made with all, of a leg stopped before it had
+    # its windows, was used again by a run with separated, which in a complex leg with grand canonical moves of
+    # water also keeps its cell). The treatment is named in every record, also "all". A record without the key is
+    # of a version that did not name it: every version before the setting kept every term, and the versions
+    # between the setting and this record did not say which they used, so what such a file was made with is told
+    # by the records that were made from it, or the file is not used
+    # (cufep.rbfe.leg.check_equil_terms; second review: a record without the key counted as "all", and a
+    # pre-equilibration made with separated terms by such a version was used again by a run with all)
+    terms = getattr(getattr(cfg, "alchemy", None), "dummy_bonded_terms", None)
+    if terms is not None:
+        out["dummy_bonded_terms"] = str(terms)
     return out
 
 
@@ -1429,6 +1450,8 @@ def equil_made_with(cfg: Config, leg: str, in_membrane: bool, seed: int) -> dict
 BAROSTAT_FREQUENCY_BEFORE_THE_SETTING = 25
 #: what every version did before ``backend.fallback`` decided the plain MD of a leg
 FALLBACK_BEFORE_IT_DECIDED_PLAIN_MD = "openmm"
+#: the bonded terms of the dummies of a relative leg in every version before ``alchemy.dummy_bonded_terms``
+DUMMY_TERMS_BEFORE_THE_SETTING = "all"
 
 
 def manual_boresch_restraint(host_atoms, guest_atoms, ligand_atoms, eq, n_atoms: int, k_r: float, k_angle: float,
@@ -3942,7 +3965,9 @@ def start_configurations_of(leg_dir: Path) -> str | None:
             made = start_record_of(file)
             if "start_configurations" in made:
                 walk = f", {made['walk_ps']:g} ps in each window" if "walk_ps" in made else ""
-                return f"{made['start_configurations']}{walk}"
+                # windows started as a precalculation starts them: the MD each window then had
+                more = f", then {made['window_md_ps']:g} ps in each window" if "window_md_ps" in made else ""
+                return f"{made['start_configurations']}{walk}{more}"
         except (OSError, ValueError, KeyError):
             pass
     return None

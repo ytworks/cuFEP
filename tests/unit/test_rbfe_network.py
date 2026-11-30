@@ -3,6 +3,7 @@ truth and against cinnabar's estimate."""
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -203,6 +204,133 @@ def test_edges_of_other_conditions_give_their_ddg_but_no_network(tmp_path):
     assert edges["a~b"]["ddg"] == pytest.approx(-1.5) and edges["b~c"]["ddg"] == pytest.approx(1.0)
     assert summary["dg"] is None and summary["cycle_closures"] == []
     assert any("temperature" in item for item in summary["inconsistent_edges"])
+
+
+def test_legs_of_other_bonded_terms_of_the_dummies_are_not_subtracted_and_such_edges_make_no_network(
+        tmp_path, monkeypatch):
+    """Review of f3559f6 (P1). The free energy of a leg holds the contribution of its dummies at both ends, which
+    is another one with every bonded term kept (``all``) than with separated terms (about 3 kcal/mol in each leg of
+    TYK2 ejm_55 -> ejm_54), and the other leg of the edge cancels it only if it treats the dummies alike. A solvent
+    leg finished with ``all`` and a complex leg run afterwards with ``separated`` (--leg complex in the same
+    directory, after the default changed) were subtracted: the legs a run does not run are not checked before it,
+    and nothing the legs recorded told the two apart. The treatment is that of the result of a leg, or for a result
+    of a version before it was recorded there that of its samples (none named: every term kept), or else told by
+    the junctions the result gives. A repeat whose legs differ has no ddG, an edge whose repeats differ has none,
+    and edges that differ give their ddG and no network."""
+    import cufep.sampling.storage as storage
+    from cufep.rbfe.leg import dummy_terms_of
+    from cufep.rbfe.run import combine_network, dummy_terms_of_leg
+
+    def leg(dg: float, terms: str | None, **more) -> dict:
+        return {**_leg_result(dg), **({} if terms is None else {"dummy_bonded_terms": terms}), **more}
+
+    # what the samples of a leg record, and what is read of a leg
+    named = {"settings": {"rbfe": {"alchemy": {"softcore_alpha": 0.85, "dummy_bonded_terms": "separated"}}}}
+    before_the_setting = {"settings": {"rbfe": {"alchemy": {"softcore_alpha": 0.85}}}}
+    assert dummy_terms_of(named) == "separated" and dummy_terms_of(before_the_setting) == "all"
+    assert dummy_terms_of({"temperature_K": 298.15}) is None and dummy_terms_of(None) is None
+    assert dummy_terms_of_leg(leg(1.0, "separated"), tmp_path) == "separated"
+    assert dummy_terms_of_leg(leg(1.0, None), tmp_path) == "all"                 # nothing recorded, no samples
+    assert dummy_terms_of_leg(leg(1.0, None, hybrid={"junctions": [{"kind": "dual"}]}), tmp_path) == "separated"
+    assert dummy_terms_of_leg(leg(1.0, None, hybrid={"junctions": []}), tmp_path) == "all"
+    monkeypatch.setattr(storage, "recorded_conditions", lambda directory: named)
+    assert dummy_terms_of_leg(leg(1.0, None), tmp_path) == "separated"           # a result before the record
+    assert dummy_terms_of_leg(leg(1.0, "all"), tmp_path) == "all"                # the result itself tells
+    monkeypatch.setattr(storage, "recorded_conditions", lambda directory: None)
+
+    # the legs of one repeat: the solvent leg of a version before the setting, the complex leg with separated terms
+    _write_legs(tmp_path, "a~b", 0, leg(-8.0, "separated"), leg(-10.5, None))
+    edge = combine_network(tmp_path, ["a", "b"], [("a", "b")], 1, {})["edges"][0]
+    assert "ddg" not in edge and "ddg" not in edge["repeats"][0]
+    (said,) = edge["repeats"][0]["inconsistent_legs"]
+    assert said == ("bonded terms of the dummies (alchemy.dummy_bonded_terms): complex leg of repeat 0 separated, "
+                    "solvent leg of repeat 0 all")
+    assert edge["repeats"][0]["complex_dg"] == pytest.approx(-8.0)
+
+    # the repeats of one edge: each of one treatment, the two of another
+    run = tmp_path / "repeats"
+    _write_legs(run, "a~b", 0, leg(-12.0, "all"), leg(-10.5, "all"))
+    _write_legs(run, "a~b", 1, leg(-8.6, "separated"), leg(-7.4, "separated"))
+    edge = combine_network(run, ["a", "b"], [("a", "b")], 2, {})["edges"][0]
+    assert "ddg" not in edge and [r["ddg"] for r in edge["repeats"]] == [pytest.approx(-1.5), pytest.approx(-1.2)]
+    assert edge["inconsistent_legs"] == [
+        "bonded terms of the dummies (alchemy.dummy_bonded_terms): repeat 0 all, repeat 1 separated"]
+
+    # the edges of one network: each gives its ddG, with what its legs were; together they give no dG
+    run = tmp_path / "edges_differ"
+    _write_legs(run, "a~b", 0, leg(-12.0, None), leg(-10.5, None))
+    _write_legs(run, "b~c", 0, leg(-8.0, "separated"), leg(-9.0, "separated"))
+    _write_legs(run, "a~c", 0, leg(-7.0, "separated"), leg(-6.0, "separated"))
+    summary = combine_network(run, ["a", "b", "c"], [("a", "b"), ("b", "c"), ("a", "c")], 1, {"a": -9.0})
+    edges = {e["edge"]: e for e in summary["edges"]}
+    assert edges["a~b"]["ddg"] == pytest.approx(-1.5) and edges["b~c"]["ddg"] == pytest.approx(1.0)
+    assert [edges[e]["conditions"]["dummy_bonded_terms"] for e in ("a~b", "b~c", "a~c")] == [
+        "all", "separated", "separated"]
+    assert summary["dg"] is None and summary["cycle_closures"] == []
+    assert ("bonded terms of the dummies (alchemy.dummy_bonded_terms): a~b all, b~c separated, a~c separated"
+            in summary["inconsistent_edges"])
+    # and of one treatment they make the network
+    run = tmp_path / "edges_agree"
+    for name, (c, s) in (("a~b", (-12.0, -10.5)), ("b~c", (-8.0, -9.0)), ("a~c", (-7.0, -6.5))):
+        _write_legs(run, name, 0, leg(c, "separated"), leg(s, "separated"))
+    summary = combine_network(run, ["a", "b", "c"], [("a", "b"), ("b", "c"), ("a", "c")], 1, {"a": -9.0})
+    assert summary["dg"] is not None and "inconsistent_edges" not in summary or not summary["inconsistent_edges"]
+
+
+def test_an_edge_without_dummies_differs_from_no_other_in_the_terms_of_dummies(tmp_path):
+    """Second review of PR #28 (P3). An edge whose ligands have the same atoms (TYK2 jmc_23 -> jmc_27: every atom
+    mapped) has no dummies, and its hybrid is the same System with every term kept and with separated terms. A
+    result of the versions that did not record the treatment has no junctions there with either, and was read as
+    every term kept: with the solvent leg read so (its samples gone) and the complex leg told by its samples as
+    separated, the edge lost its ddG. The unique atoms the result gives of its hybrid, or else the record of the
+    prepared edge, tell that the edge has no dummies; its legs then differ in nothing, whatever they record, and
+    the edge is in a network with edges of either treatment."""
+    import json
+
+    import cufep.sampling.storage as storage
+    from cufep.rbfe.run import combine_network, dummy_terms_of_leg, has_dummies
+
+    def leg(dg: float, old: int, new: int, **more) -> dict:
+        return {**_leg_result(dg), "hybrid": {"unique_old_atoms": old, "unique_new_atoms": new, "junctions": []},
+                **more}
+
+    # told by the result, or else by the record of the prepared edge; unknown where neither tells
+    assert has_dummies(leg(1.0, 0, 0), tmp_path) is False and has_dummies(leg(1.0, 1, 5), tmp_path) is True
+    edge_dir = tmp_path / "prepared" / "edges" / "a~b"
+    leg_dir = edge_dir / "repeat_0" / "solvent"
+    assert has_dummies(_leg_result(1.0), leg_dir) is None
+    (edge_dir / "prep").mkdir(parents=True)
+    for end, n in (("a", 3), ("b", 3)):
+        (edge_dir / "prep" / f"ligand_{end}.json").write_text(json.dumps({"atoms": [{}] * n}))
+    (edge_dir / "prep" / "prep.json").write_text(json.dumps({"legs": {"solvent": {"mapping": {"0": 0, "1": 1, "2": 2}},
+                                                                      "complex": {"mapping": {"0": 0, "1": 1}}}}))
+    assert has_dummies(_leg_result(1.0), leg_dir) is False
+    assert has_dummies(_leg_result(1.0), edge_dir / "repeat_0" / "complex") is True     # one atom of each unmapped
+    assert dummy_terms_of_leg(leg(1.0, 0, 0, dummy_bonded_terms="separated"), tmp_path) is None
+    assert dummy_terms_of_leg(leg(1.0, 0, 3), tmp_path) == "all"         # dummies and no junctions: every term kept
+
+    # the finding: the solvent leg without the record and without samples, the complex leg told by its samples
+    told = {"settings": {"rbfe": {"alchemy": {"softcore_alpha": 0.85, "dummy_bonded_terms": "separated"}}}}
+    of_samples = {"complex": told, "solvent": None}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(storage, "recorded_conditions", lambda directory: of_samples[Path(directory).parent.name])
+        _write_legs(tmp_path, "a~b", 0, leg(-12.0, 0, 0), leg(-10.5, 0, 0))
+        edge = combine_network(tmp_path, ["a", "b"], [("a", "b")], 1, {})["edges"][0]
+        assert edge["ddg"] == pytest.approx(-1.5) and "inconsistent_legs" not in edge
+        assert edge["conditions"]["dummy_bonded_terms"] is None
+        # with dummies the same records are two treatments, and the edge has no ddG
+        run = tmp_path / "with_dummies"
+        _write_legs(run, "a~b", 0, leg(-12.0, 1, 5), leg(-10.5, 1, 5))
+        assert "ddg" not in combine_network(run, ["a", "b"], [("a", "b")], 1, {})["edges"][0]
+    # in a network: the edge without dummies, whatever its legs record, with edges of every term kept
+    run = tmp_path / "network"
+    _write_legs(run, "a~b", 0, leg(-12.0, 0, 0, dummy_bonded_terms="separated"),
+                leg(-10.5, 0, 0, dummy_bonded_terms="separated"))
+    _write_legs(run, "b~c", 0, leg(-8.0, 2, 0, dummy_bonded_terms="all"), leg(-9.0, 2, 0, dummy_bonded_terms="all"))
+    _write_legs(run, "a~c", 0, leg(-7.0, 2, 1, dummy_bonded_terms="all"), leg(-6.5, 2, 1, dummy_bonded_terms="all"))
+    summary = combine_network(run, ["a", "b", "c"], [("a", "b"), ("b", "c"), ("a", "c")], 1, {"a": -9.0})
+    assert summary["dg"] is not None and not summary.get("inconsistent_edges")
+    assert [e["conditions"]["dummy_bonded_terms"] for e in summary["edges"]] == [None, "all", "all"]
 
 
 def test_the_lowest_overlap_in_the_table_is_that_of_all_repeats_of_the_ddg(tmp_path):

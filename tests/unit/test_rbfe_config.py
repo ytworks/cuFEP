@@ -38,6 +38,9 @@ def test_documented_defaults_are_the_defaults_of_the_code(repo):
     # review of PR #17: nine windows to start with and at most two
     ({"lambda_schedule": {"adaptive": {"max_windows": 2}}}, "max_windows"),
     ({"lambda_schedule": {"adaptive": {"initial_windows": 12, "candidates": 11}}}, "initial_windows"),
+    # the perturbed region of REST2 heats atoms of the ligand only; it is the default
+    ({"sampling": {"rest2": {"region": "perturbed", "residues": ["B:960"]}}}, "heats atoms of the ligand only"),
+    ({"sampling": {"rest2": {"residues": ["B:960"]}}}, "heats atoms of the ligand only"),
 ])
 def test_settings_a_relative_run_cannot_take_are_refused_when_read(more, message):
     with pytest.raises(ValueError, match=message):
@@ -119,3 +122,91 @@ def test_a_relative_run_makes_grand_canonical_moves_of_water_in_the_complex_leg_
     some = RbfeConfig.model_validate(_minimal(sampling={"gcmc": {"attempts": 5000}}))
     assert gcmc_in(some, "complex") and some.sampling.gcmc.attempts == 5000
 
+
+
+def test_the_windows_and_the_production_of_a_relative_run_are_given_for_both_legs_or_for_each():
+    """``lambda_schedule.windows`` and ``sampling.production_ns``: one value for both legs, or one for each
+    (``{complex: ..., solvent: ...}``); the windows of a leg are a number or lambda values from 0 to 1."""
+    both = RbfeConfig.model_validate(_minimal())
+    assert both.lambda_schedule.windows_of("complex") == both.lambda_schedule.windows_of("solvent") == 11
+    assert both.lambda_schedule.start_configurations == "pre_equilibration"
+    assert both.sampling.production("complex") == both.sampling.production("solvent") == 5.0
+    assert both.sampling.production_text() == "5"
+    each = RbfeConfig.model_validate(_minimal(
+        lambda_schedule={"mode": "fixed", "start_configurations": "precalculation",
+                         "windows": {"complex": [0.0, 0.25, 0.5, 1.0], "solvent": 9}},
+        sampling={"production_ns": {"complex": 4.5, "solvent": 6.0}}))
+    assert each.lambda_schedule.windows_of("complex") == [0.0, 0.25, 0.5, 1.0]
+    assert each.lambda_schedule.windows_of("solvent") == 9
+    assert (each.sampling.production("complex"), each.sampling.production("solvent")) == (4.5, 6.0)
+    assert each.sampling.production_text() == "4.5 (complex leg) and 6 (solvent leg)"
+    for windows, message in (({"complex": [0.0, 0.5], "solvent": 9}, "from 0.0"), ({"complex": 1, "solvent": 9}, "two"),
+                             ({"complex": 9}, "solvent")):
+        with pytest.raises(ValueError, match=message):
+            RbfeConfig.model_validate(_minimal(lambda_schedule={"windows": windows}))
+    assert each.lambda_schedule.windows_text() == "[0.0, 0.25, 0.5, 1.0] (complex leg) and 9 (solvent leg)"
+    assert both.lambda_schedule.windows_text() == "11"
+    # review of 3367749: given windows are started as a precalculation that walks starts its first windows; with a
+    # precalculation that starts them one from the other there is no such start, and the two settings are refused
+    with pytest.raises(ValueError, match="with sequential there is no such start for given windows"):
+        RbfeConfig.model_validate(_minimal(lambda_schedule={
+            "start_configurations": "precalculation", "adaptive": {"start_configurations": "sequential"}}))
+    RbfeConfig.model_validate(_minimal(lambda_schedule={"adaptive": {"start_configurations": "sequential"}}))
+    with pytest.raises(ValueError, match="start_configurations"):
+        RbfeConfig.model_validate(_minimal(lambda_schedule={"start_configurations": "walk"}))
+
+
+def test_given_windows_started_as_those_of_a_precalculation_are_held_to_the_barostat_where_a_leg_has_one():
+    """The two reviews of PR #28 (P2). The MD one window of a precalculation gets must hold a move of the barostat
+    (25 steps by default). With ``lambda_schedule.start_configurations: precalculation`` given windows get that MD
+    as well, and only the legs that run a precalculation were looked at: fixed windows with a time step of 4 fs,
+    0.04 ps per window, a sample every 0.02 ps and no equilibration (10 steps) were accepted. Every leg that gets
+    the MD and has a barostat is looked at. The complex leg with grand canonical moves of water (the default of a
+    relative run) has none in its alchemical run: with 0.04 ps in the complex leg and 0.5 ps (125 steps) in the
+    solvent leg the configuration is one it can run, and was refused for the complex leg; without the moves that
+    leg has a barostat and is refused. Where no leg gets the MD (fixed windows started from the pre-equilibration)
+    the settings are not used and not refused."""
+    short = {"window_ps": 0.04, "sample_interval_ps": 0.02, "equilibration_ps": 0.0}
+
+    def read(mode: str, start: str, legs: str = "each", moves: bool = True, **windows):
+        return RbfeConfig.model_validate(_minimal(
+            dynamics={"timestep_fs": 4.0}, sampling={"gcmc": {"enabled": moves}},
+            lambda_schedule={"mode": mode, "start_configurations": start,
+                             "adaptive": {**short, **windows, "legs": legs}}))
+
+    def refused_for(*args, **more) -> tuple[bool, bool]:
+        with pytest.raises(ValueError) as refused:
+            read(*args, **more)
+        assert "barostat" in str(refused.value)
+        return "of the complex leg" in str(refused.value), "of the solvent leg" in str(refused.value)
+
+    for mode, legs in (("fixed", "each"), ("adaptive", "solvent"), ("adaptive", "each")):
+        assert refused_for(mode, "precalculation", legs, moves=False) == (True, True)
+        assert refused_for(mode, "precalculation", legs) == (False, True)     # the complex leg has no barostat
+    # a precalculation of the solvent leg alone, the complex leg started from its pre-equilibration: that leg only
+    assert refused_for("adaptive", "pre_equilibration", "solvent", moves=False) == (False, True)
+    assert read("fixed", "pre_equilibration").lambda_schedule.window_md_legs() == []
+    # the second review: 10 steps in the complex leg, 125 in the solvent leg
+    longer_in_the_solvent = {"window_ps": {"complex": 0.04, "solvent": 0.5}}
+    assert read("fixed", "precalculation", **longer_in_the_solvent).sampling.gcmc.enabled
+    assert refused_for("fixed", "precalculation", moves=False, **longer_in_the_solvent) == (True, False)
+    assert read("adaptive", "pre_equilibration", **longer_in_the_solvent)      # a precalculation of each leg
+    assert refused_for("adaptive", "pre_equilibration", moves=False, **longer_in_the_solvent) == (True, False)
+
+
+def test_the_defaults_of_a_relative_run_are_the_perturbed_region_of_rest2_and_the_terminal_flip_moves():
+    """The owner's decision of 2026-11-30: a relative run heats the atoms of the ligand that the transformation
+    changes (``sampling.rest2.region: perturbed``, a region of a relative run alone; the other REST2 settings are
+    those of the ABFE) and makes terminal flip moves with the second move. The regions of the ABFE can be asked
+    for; the pocket was the default until then, and is what the samples made before record."""
+    from cufep.config.schema import Rest2Config
+
+    default = RbfeConfig.model_validate(_minimal()).sampling
+    assert default.rest2.model_dump(mode="json") == {**Rest2Config().model_dump(mode="json"), "region": "perturbed"}
+    assert default.terminal_flip.model_dump(mode="json") == {
+        "enabled": True, "interval_ps": 2.5, "opposite_substituent_stays": True}
+    for region in ("pocket", "ligand"):
+        rcfg = RbfeConfig.model_validate(_minimal(sampling={"rest2": {"region": region, "residues": ["B:960"]}}))
+        assert rcfg.sampling.rest2.region == region
+    with pytest.raises(ValueError):
+        Rest2Config(region="perturbed")

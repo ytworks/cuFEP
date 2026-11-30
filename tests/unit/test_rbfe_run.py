@@ -1234,3 +1234,874 @@ def test_a_run_does_not_combine_results_whose_record_the_summary_cites_and_the_d
     with pytest.raises(WorkflowError, match="prep/prep.json cannot be read"):
         run_rbfe(rcfg, log=lambda line: None, only_edges=["phenol~aniline"])
     prepared.write_text(whole)
+
+
+def test_given_windows_start_as_a_precalculation_starts_them_and_the_md_of_a_leg_is_counted(tmp_path, monkeypatch,
+                                                                                         deterministic_cpu):
+    """Item 1 of the plan of 2026-11-28 (issue #27). ``lambda_schedule.start_configurations: precalculation``: the
+    windows a leg is given (here its own, ``windows: {complex: ..., solvent: ...}``) are started as a precalculation
+    of adaptive lambda scheduling starts the windows of its first iteration, and the record of the start
+    configurations and the result say so; by default they start from the end of the pre-equilibration. The MD of a
+    leg after its pre-equilibration is in its result (``md_ps``: what made its windows, and its replica exchange),
+    for a leg with given windows and for one whose precalculation chose them."""
+    from cufep.rbfe import leg as leg_module
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.leg import PRE_EQUILIBRATION_START, PRECALCULATION_START, EdgeLegJob, run_hybrid_leg_safe
+    from cufep.rbfe.prep import prepare_edge
+    from cufep.workflow import start_record_of
+
+    monkeypatch.setattr(leg_module, "MINIMIZE_STEPS", 100)
+    monkeypatch.setattr(leg_module, "START_MD_PS", 0.2)
+    given = {"mode": "fixed", "windows": {"complex": 4, "solvent": [0.0, 0.3, 1.0]}}
+    results, records = {}, {}
+    for name, more in (("precalculation", {**given, "start_configurations": "precalculation"}), ("default", given),
+                       ("adaptive", {})):
+        out_dir = tmp_path / name
+        ligands = _ligands(tmp_path, out_dir)
+        data = _config(tmp_path, out_dir, "adaptive").model_dump(mode="json")
+        rcfg = RbfeConfig.model_validate({**data, "lambda_schedule": {**data["lambda_schedule"], **more}})
+        edge_dir = out_dir / "edges" / "toluene~phenol"
+        prepare_edge(rcfg, ligands[0], ligands[1], _protein(), edge_dir, "cube", print)
+        results[name] = run_hybrid_leg_safe(EdgeLegJob(
+            edge="toluene~phenol", leg="solvent", repeat=0, edge_dir=str(edge_dir), devices=[None],
+            config=rcfg.model_dump(mode="json"), production_ns=rcfg.sampling.production("solvent"), inline=True))
+        assert "error" not in results[name], results[name]
+        records[name] = start_record_of(edge_dir / "repeat_0" / "solvent" / "start_configs.npz")
+
+    # the windows of the leg, and how their replicas were started
+    for name in ("precalculation", "default"):
+        assert results[name]["lambda_windows"] == {"morph": [0.0, 0.3, 1.0]}
+        assert records[name]["windows"] == "given"
+    made = records["precalculation"]
+    assert made["start_configurations"] == PRECALCULATION_START
+    assert (made["walk_ps"], made["window_md_ps"]) == pytest.approx((0.2, 0.5))
+    assert "start_md_ps" not in made and "minimize_steps" not in made
+    assert results["precalculation"]["start_configurations"] == (
+        f"{PRECALCULATION_START}, 0.2 ps in each window, then 0.5 ps in each window")
+    assert records["default"]["start_configurations"] == PRE_EQUILIBRATION_START
+    assert results["default"]["start_configurations"] == PRE_EQUILIBRATION_START
+    assert records["adaptive"]["windows"] == "chosen by this precalculation"
+
+    # the MD after the pre-equilibration: every window 10 iterations of equilibration and 20 of production, of
+    # 0.248 ps each as integrated (62 steps of 4 fs for the 0.25 ps asked)
+    per_window = 30 * 62 * 0.004
+    for name, windows_ps in (("precalculation", 3 * (0.2 + 0.5)), ("default", 3 * 0.2)):
+        assert results[name]["md_ps"] == pytest.approx({
+            "lambda_windows": windows_ps, "replica_exchange": 3 * per_window, "total": windows_ps + 3 * per_window})
+    adaptive = results["adaptive"]
+    n = adaptive["n_states"]
+    from cufep.alchemy.schedule import Schedule
+
+    simulated = Schedule.load(tmp_path / "adaptive" / "edges" / "toluene~phenol" / "repeat_0" / "solvent"
+                              / "schedule.yaml").provenance["windows_simulated"]
+    assert simulated >= 3
+    # the walk through the three windows of the first iteration, and every window the precalculation ran
+    assert adaptive["md_ps"]["lambda_windows"] == pytest.approx(3 * 0.2 + simulated * 0.5)
+    assert adaptive["md_ps"]["replica_exchange"] == pytest.approx(n * per_window)
+    assert adaptive["md_ps"]["total"] == pytest.approx(3 * 0.2 + simulated * 0.5 + n * per_window)
+
+
+def test_each_leg_of_a_relative_run_gets_its_production(tmp_path, monkeypatch):
+    """``sampling.production_ns: {complex: ..., solvent: ...}`` of a relative run: the job of each leg is given the
+    production of its leg (item 1 of the plan of 2026-11-28: a leg with given windows is given the MD of one whose
+    precalculation chose them, leg by leg); one number is that of both legs."""
+    from cufep import run as run_module
+    from cufep.config.auto import AutoReport
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.run import run_rbfe
+
+    class Captured(Exception):
+        pass
+
+    def capture(jobs, *args, **kwargs):
+        raise Captured({job.leg: job.production_ns for job in jobs})
+
+    protein = _protein()
+    monkeypatch.setattr(run_module, "prepare_protein_and_settings", lambda cfg, pdb, log: (cfg, AutoReport(), protein))
+    monkeypatch.setattr(run_module, "execute_jobs", capture)
+    for production, expected in (({"complex": 0.005, "solvent": 0.01}, {"complex": 0.005, "solvent": 0.01}),
+                                 (0.005, {"complex": 0.005, "solvent": 0.005})):
+        out_dir = tmp_path / f"run_{len(expected)}_{production if isinstance(production, float) else 'legs'}"
+        _ligands(tmp_path, out_dir)
+        data = {**_config(tmp_path, out_dir, "fixed").model_dump(mode="json"),
+                "network": {"edges": [["toluene", "phenol"]]}}
+        rcfg = RbfeConfig.model_validate({**data, "sampling": {**data["sampling"], "production_ns": production}})
+        with pytest.raises(Captured) as jobs:
+            run_rbfe(rcfg, log=lambda line: None)
+        assert jobs.value.args[0] == pytest.approx(expected)
+
+
+def _benzamides(tmp_path, out_dir, smiles: str = "O=C(NCCC(C)(C)C)c1ccccc1"):
+    """N-(3,3-dimethylbutyl)benzamide (or ``smiles``, a benzamide with something more on its ring) and its
+    3-fluoro compound in one frame (the fluorine where the hydrogen is), 0.6 nm from the peptide, with Gasteiger
+    charges in the cache: the benzoyl ring is a terminal group of both, and its two orientations differ in the
+    second."""
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from cufep.prep.ligand import load_ligands
+
+    a = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    AllChem.EmbedMolecule(a, randomSeed=13)
+    xyz = a.GetConformer().GetPositions()
+    for i, row in enumerate(xyz + np.array([16.0, 14.0, 16.0]) - xyz.mean(axis=0)):
+        a.GetConformer().SetAtomPosition(i, row.tolist())
+    ipso, ortho, meta = a.GetSubstructMatch(Chem.MolFromSmarts("[c;$(cC=O)]:c:c"))[:3]
+    hydrogen = next(n.GetIdx() for n in a.GetAtomWithIdx(meta).GetNeighbors() if n.GetAtomicNum() == 1)
+    b = Chem.RWMol(a)
+    b.GetAtomWithIdx(hydrogen).SetAtomicNum(9)
+    b = b.GetMol()
+    Chem.SanitizeMol(b)
+    writer = Chem.SDWriter(str(tmp_path / "ligands.sdf"))
+    for name, mol, dg in (("benzamide", a, -5.0), ("fluorobenzamide", b, -5.4)):
+        mol.SetProp("_Name", name)
+        mol.SetProp("r_exp_dg", str(dg))
+        writer.write(mol)
+    writer.close()
+    ligands = load_ligands(tmp_path / "ligands.sdf")
+    (out_dir / "cache").mkdir(parents=True, exist_ok=True)
+    for lig in ligands:
+        mol = lig.offmol
+        mol.assign_partial_charges("gasteiger")
+        charges = [float(q) for q in mol.partial_charges.m_as("elementary_charge")]
+        shift = sum(charges) / len(charges)
+        (out_dir / "cache" / f"charges_am1bcc_{lig.digest()}.json").write_text(
+            json.dumps({"charges": [q - shift for q in charges]}))
+    return ligands
+
+
+def test_terminal_flips_are_attempted_once_an_interval_and_recorded_with_the_samples(tmp_path, monkeypatch,
+                                                                                    deterministic_cpu):
+    """Item 2 of the plan of 2026-11-28 (issue #27). ``sampling.terminal_flip``: every replica of a leg whose hybrid
+    ligand has a terminal group that the moves turn attempts one move for every interval of its MD; the result
+    gives the moves of the production by lambda window, and the samples record the rule, the interval and the
+    groups, so that a run without the setting does not go on from them. A leg without such a group is sampled as
+    without the setting, and its record says nothing of the moves."""
+    from cufep.rbfe import leg as leg_module
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.leg import EdgeLegJob, build_leg, hybrid_settings, ligand_flip_groups, run_hybrid_leg_safe
+    from cufep.rbfe.prep import prepare_edge
+    from cufep.sampling.storage import stored_conditions
+    from cufep.sampling.terminal_flip import FLIP_RULE
+
+    monkeypatch.setattr(leg_module, "MINIMIZE_STEPS", 100)
+    monkeypatch.setattr(leg_module, "START_MD_PS", 0.2)
+    out_dir = tmp_path / "run"
+    ligands = _benzamides(tmp_path, out_dir)
+    data = _config(tmp_path, out_dir, "fixed").model_dump(mode="json")
+    without = RbfeConfig.model_validate(
+        {**data, "sampling": {**data["sampling"], "terminal_flip": {"enabled": False}}})
+    rcfg = RbfeConfig.model_validate(
+        {**data, "sampling": {**data["sampling"], "terminal_flip": {"enabled": True, "interval_ps": 0.25}}})
+    edge_dir = out_dir / "edges" / "benzamide~fluorobenzamide"
+    prepare_edge(rcfg, ligands[0], ligands[1], _protein(), edge_dir, "cube", print)
+
+    groups, record = ligand_flip_groups(edge_dir, "solvent")
+    assert len(groups) == 1 and len(groups[0].mobile) == 11 and [r["used"] for r in record] == [True]
+    recorded = hybrid_settings(rcfg, "solvent", edge_dir)["terminal_flip"]
+    assert recorded == {"rule": FLIP_RULE, "interval_ps": 0.25, "groups": [groups[0].to_dict()]}
+    assert "terminal_flip" not in hybrid_settings(without, "solvent", edge_dir)
+    built = build_leg(rcfg, edge_dir, "solvent")
+    assert built.flip is not None and len(built.flip.groups) == 1
+    assert build_leg(without, edge_dir, "solvent").flip is None
+    # the group of the System is that of the two ligands, in the atoms of the System
+    assert len(built.flip.groups[0].mobile) == 11
+
+    def job(config) -> EdgeLegJob:
+        return EdgeLegJob(edge="benzamide~fluorobenzamide", leg="solvent", repeat=0, edge_dir=str(edge_dir),
+                          devices=[None], config=config.model_dump(mode="json"),
+                          production_ns=config.sampling.production("solvent"), inline=True)
+
+    result = run_hybrid_leg_safe(job(rcfg))
+    assert "error" not in result, result
+    flips = result["terminal_flip"]
+    # 20 iterations of production of 0.25 ps, three windows: one move per replica and iteration
+    assert flips["attempted"] == [20, 20, 20]
+    assert all(0 <= n <= 20 for n in flips["accepted"]) and sum(flips["accepted"]) > 0
+    assert (flips["rule"], flips["interval_ps"], flips["groups"]) == (FLIP_RULE, 0.25, recorded["groups"])
+    leg_dir = edge_dir / "repeat_0" / "solvent"
+    assert stored_conditions(leg_dir / "hrex")[1]["settings"]["terminal_flip"] == recorded
+    # the windows and their start configurations are made without the moves, and their record does not hold the
+    # setting (review of 3367749: it did, and a leg with windows and no samples was refused when it changed)
+    from cufep.workflow import start_record_of
+
+    assert "terminal_flip" not in start_record_of(leg_dir / "start_configs.npz")["settings"]
+    # the same run again takes the leg as it is; a run without the moves does not go on from these samples
+    assert run_hybrid_leg_safe(job(rcfg))["delta_g"] == result["delta_g"]
+    refused = run_hybrid_leg_safe(job(without))
+    assert "terminal_flip" in refused["error"]
+    # nor does a run whose move is another one than that of the samples. Third review of PR #28: the move is
+    # outside the System, and the turn by nearest images (until dbee01d) was corrected under the text it had, so
+    # samples in which such a turn had been accepted went on with the corrected move and into one analysis. The
+    # text the samples record names the move, and the move as it was has another text
+    from cufep.sampling import terminal_flip
+    from cufep.workflow import settings_differences
+
+    until_dbee01d = "aromatic terminal groups whose two orientations differ; half a turn, velocities turned with it"
+    assert until_dbee01d not in (terminal_flip.FLIP_RULE, terminal_flip.FLIP_RULE_STAYS)
+    assert until_dbee01d + "; and the same with the substituent opposite the pivot turned back about its bond" \
+        != terminal_flip.FLIP_RULE_STAYS
+    made_then = {"terminal_flip": {**recorded, "rule": until_dbee01d}}
+    assert settings_differences(made_then, {"terminal_flip": recorded})
+    monkeypatch.setattr(terminal_flip, "FLIP_RULE", until_dbee01d)             # a run of the move as it was
+    refused = run_hybrid_leg_safe(job(rcfg))
+    assert "terminal_flip" in refused["error"] and "rule" in refused["error"]
+
+
+def test_a_leg_without_a_terminal_group_is_sampled_as_without_the_setting(tmp_path):
+    """Toluene to phenol: the ring is the larger side of its bond, no group is turned. With
+    ``sampling.terminal_flip`` on, the leg has no moves and the settings of its samples say nothing of them: its
+    samples are those of a run without the setting, which can go on from them and the other way round."""
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.leg import build_leg, hybrid_settings, ligand_flip_groups
+    from cufep.rbfe.prep import prepare_edge
+
+    out_dir = tmp_path / "run"
+    ligands = _ligands(tmp_path, out_dir)
+    data = _config(tmp_path, out_dir, "fixed").model_dump(mode="json")
+    rcfg = RbfeConfig.model_validate({**data, "sampling": {**data["sampling"], "terminal_flip": {"enabled": True}}})
+    edge_dir = out_dir / "edges" / "toluene~phenol"
+    prepare_edge(rcfg, ligands[0], ligands[1], _protein(), edge_dir, "cube", print)
+    for leg in ("solvent", "complex"):
+        assert ligand_flip_groups(edge_dir, leg)[0] == []
+        assert hybrid_settings(rcfg, leg, edge_dir) == hybrid_settings(RbfeConfig.model_validate(data), leg, edge_dir)
+        assert build_leg(rcfg, edge_dir, leg).flip is None
+
+
+def test_the_md_of_a_leg_is_counted_only_where_its_record_tells_it(tmp_path):
+    """Review of 3367749: the MD that made the windows of a leg (``md_ps``) is what the record of its start
+    configurations tells, as integrated: the precalculation that chose the windows with its walk; the start of
+    given windows; both where the start configurations of chosen windows were made again and the samples started
+    from them; and nothing (None, and no sum) for a leg that kept windows it had, whose record does not say what
+    made them. The first version counted only the start made again for such legs, and the walk as it was asked."""
+    from types import SimpleNamespace
+
+    from cufep.rbfe.leg import md_of_leg
+
+    schedule = SimpleNamespace(states=[0, 1, 2, 3], provenance={
+        "initial_windows": {"morph": 3}, "start_configurations": "walk", "walk_ps": 0.201, "windows_simulated": 5,
+        "window_ps_integrated": 0.5, "equilibration_ps_integrated": 0.1})
+    # 30 iterations of four replicas of 0.248 ps; a time step of 4 fs: a walk of 0.201 ps is 50 steps, 0.2 ps
+    samples = {"u": np.zeros((30, 4, 4)), "attrs": {"iteration_ps": 0.248, "conditions": {"timestep_fs": 4.0}}}
+    exchange = 30 * 4 * 0.248
+
+    def md(record: dict | None, schedule=schedule, samples=samples) -> dict:
+        leg_dir = tmp_path / f"leg_{len(list(tmp_path.iterdir()))}"
+        leg_dir.mkdir()
+        if record is not None:
+            np.savez(leg_dir / "start_configs.npz", positions=np.zeros((4, 1, 3)), made_with=json.dumps(record))
+        return md_of_leg(leg_dir, schedule, samples)
+
+    chosen = {"start_configurations": "walk", "walk_ps": 0.201, "windows": "chosen by this precalculation"}
+    precalculation = 3 * 0.2 + 5 * (0.5 + 0.1)
+    assert md(chosen) == pytest.approx({"lambda_windows": precalculation, "replica_exchange": exchange,
+                                        "total": precalculation + exchange})
+    assert md({"start_configurations": "x", "walk_ps": 0.2, "window_md_ps": 0.6, "windows": "given"})[
+        "lambda_windows"] == pytest.approx(4 * 0.8)
+    assert md({"start_configurations": "x", "start_md_ps": 10.0, "windows": "those of the solvent leg"})[
+        "lambda_windows"] == pytest.approx(40.0)
+    # as integrated (review of f3559f6): the start MD of given windows was counted as it was asked for. At a time
+    # step of 3 fs, 10 ps are 3333 steps, 9.999 ps: 11 windows got 109.989 ps, and 110 was reported
+    eleven = SimpleNamespace(states=list(range(11)), provenance={})
+    at_3_fs = {"u": np.zeros((30, 11, 11)), "attrs": {"iteration_ps": 0.249, "conditions": {"timestep_fs": 3.0}}}
+    counted = md({"start_configurations": "x", "start_md_ps": 10.0, "windows": "given"}, eleven, at_3_fs)
+    assert counted["lambda_windows"] == pytest.approx(109.989, abs=1e-9)
+    assert counted["total"] == pytest.approx(109.989 + 30 * 11 * 0.249, abs=1e-9)
+    # chosen windows whose start configurations were made again, and the samples started from those
+    assert md({"start_configurations": "x", "start_md_ps": 10.0, "minimize_steps": 5000,
+               "windows": "chosen by this precalculation"})["lambda_windows"] == pytest.approx(precalculation + 40.0)
+    # not told by the record: windows the leg kept, a start made again beside that of the samples, no record
+    for record in ({"start_configurations": "x", "start_md_ps": 10.0, "windows": "those this leg had"},
+                   {**chosen, "start_configurations_made_again": {"start_md_ps": 10.0}}, {"windows": "given"}, None):
+        assert md(record) == {"lambda_windows": None, "replica_exchange": pytest.approx(exchange), "total": None}
+
+
+def test_a_pre_equilibration_made_with_other_bonded_terms_of_the_dummies_is_not_used_again(tmp_path):
+    """Review of f3559f6 (P2). A relative leg is pre-equilibrated in its hybrid System at lambda 0, where the atoms
+    unique to B are dummies, so ``alchemy.dummy_bonded_terms`` changes the force field of that MD. A leg stopped
+    after ``equil.npz`` and before it had its windows has no samples and no windows a run could hold against its
+    settings, and its pre-equilibration made with every term kept was used again by a run with separated terms
+    (positions, velocities and cell; a complex leg with grand canonical moves of water keeps that cell). The record
+    of a pre-equilibration names the treatment, every term kept too (second review: a record without the name
+    counted as every term kept, which the versions before the record did not all do)."""
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.workflow import WorkflowError, check_made_from, equil_made_with
+
+    data = _config(tmp_path, tmp_path / "run", "fixed").model_dump(mode="json")
+    separated = RbfeConfig.model_validate(data)
+    kept = RbfeConfig.model_validate({**data, "alchemy": {**data["alchemy"], "dummy_bonded_terms": "all"}})
+    for leg in ("solvent", "complex"):
+        of_separated, of_kept = equil_made_with(separated, leg, False, 7), equil_made_with(kept, leg, False, 7)
+        assert (of_separated["dummy_bonded_terms"], of_kept["dummy_bonded_terms"]) == ("separated", "all")
+        assert {**of_kept, "dummy_bonded_terms": "separated"} == of_separated
+        file = tmp_path / "equil.npz"
+        assert check_made_from("the pre-equilibration of this leg", file, of_kept, of_kept)
+        for stored, current in ((of_kept, of_separated), (of_separated, of_kept)):
+            with pytest.raises(WorkflowError, match="cannot be used again.*dummy_bonded_terms"):
+                check_made_from("the pre-equilibration of this leg", file, stored, current)
+
+
+def _unnamed_equil(leg_dir, record: dict, windows_of=None) -> None:
+    """A leg directory with a pre-equilibration whose record is ``record``, and with lambda windows recorded with
+    the settings of ``windows_of`` (a configuration; None: no windows)."""
+    from cufep.rbfe.leg import hybrid_settings
+
+    leg_dir.mkdir(parents=True)
+    np.savez(leg_dir / "equil.npz", positions=np.zeros((2, 3)), timestep_fs=4.0, made_with=json.dumps(record))
+    if windows_of is not None:
+        np.savez(leg_dir / "start_configs.npz", positions=np.zeros((3, 2, 3)), made_with=json.dumps(
+            {"settings": hybrid_settings(windows_of, leg_dir.name), "windows": "given"}))
+
+
+def _two_treatments(tmp_path, out_dir=None, **more):
+    """The configuration of the tests with separated terms (the default) and with every term kept, and the record
+    of a pre-equilibration of the complex leg as the versions before it named the treatment wrote it."""
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.workflow import equil_made_with, leg_seed
+
+    data = {**_config(tmp_path, out_dir or tmp_path / "run", "fixed").model_dump(mode="json"), **more}
+    separated = RbfeConfig.model_validate(data)
+    kept = RbfeConfig.model_validate({**data, "alchemy": {**data["alchemy"], "dummy_bonded_terms": "all"}})
+    seed = leg_seed(separated, 0, "complex")
+    unnamed = {k: v for k, v in equil_made_with(separated, "complex", False, seed).items() if k != "dummy_bonded_terms"}
+    assert unnamed == {k: v for k, v in equil_made_with(kept, "complex", False, seed).items()
+                       if k != "dummy_bonded_terms"}
+    return separated, kept, unnamed
+
+
+def test_a_pre_equilibration_that_does_not_name_the_terms_of_the_dummies_is_told_by_the_records_made_from_it(tmp_path):
+    """Second review of PR #28 (P2). The versions between ``alchemy.dummy_bonded_terms`` and the record of it in a
+    pre-equilibration ran both treatments and named neither, and the versions before the setting kept every term:
+    a record without the name does not say which. A complex leg stopped after its pre-equilibration with separated
+    terms by such a version (f3559f6, where they were the default) was continued by a run with every term kept, in
+    the cell of that pre-equilibration. A file in the format those versions wrote is told by the records that were
+    made from it, the settings of the lambda windows or of the samples of its leg; if none tells it, or one tells
+    another treatment than the run's, the file is not used. The other settings of such a file are held against the
+    run as before, and a file that names the treatment is held against the run by its name alone."""
+    from cufep.rbfe.leg import check_equil_terms, records_of_the_equil
+    from cufep.workflow import WorkflowError, check_equil_file, equil_made_with, leg_seed
+
+    separated, kept, unnamed = _two_treatments(tmp_path)
+    seed = leg_seed(separated, 0, "complex")
+
+    def leg_with(name: str, windows_of=None, record=unnamed):
+        leg_dir = tmp_path / name / "repeat_0" / "complex"
+        _unnamed_equil(leg_dir, record, windows_of)
+        return leg_dir / "equil.npz"
+
+    # the other settings of such a file are held against the run, whatever its treatment is
+    file = leg_with("other_settings")
+    with np.load(file) as eq:
+        for run in (kept, separated):
+            assert check_equil_file(eq, file, run, "complex", False, seed, lambda _line: None)
+            with pytest.raises(WorkflowError, match="cannot be used again.*seed"):
+                check_equil_file(eq, file, run, "complex", False, seed + 1, lambda _line: None)
+    # no record was made from it: nothing tells, and the file is not used with either treatment
+    assert records_of_the_equil(file.parent) == []
+    for run in (kept, separated):
+        with pytest.raises(WorkflowError, match="did not record how the bonded terms.*no lambda windows or samples "
+                                                "that were made from it tell it"):
+            check_equil_terms(file, run)
+    # the lambda windows of the leg tell
+    file = leg_with("windows", windows_of=separated)
+    assert records_of_the_equil(file.parent) == [("the lambda windows of the leg", "separated")]
+    check_equil_terms(file, separated)
+    with pytest.raises(WorkflowError, match="the lambda windows of the leg: separated, and this run gives all"):
+        check_equil_terms(file, kept)
+    file = leg_with("windows_kept", windows_of=kept)
+    assert records_of_the_equil(file.parent) == [("the lambda windows of the leg", "all")]
+    check_equil_terms(file, kept)
+    with pytest.raises(WorkflowError, match="the lambda windows of the leg: all, and this run gives separated"):
+        check_equil_terms(file, separated)
+    # a record of this version names the treatment: held against the run with the other settings, nothing to tell
+    file = leg_with("named", record=equil_made_with(separated, "complex", False, seed))
+    check_equil_terms(file, kept)
+    with np.load(file) as eq, pytest.raises(WorkflowError, match="cannot be used again.*dummy_bonded_terms"):
+        check_equil_file(eq, file, kept, "complex", False, seed, lambda _line: None)
+    # a leg without a pre-equilibration has nothing to check
+    check_equil_terms(tmp_path / "no_such_leg" / "equil.npz", kept)
+
+
+def test_the_records_made_from_a_pre_equilibration_tell_the_same_before_during_and_after_a_set_aside(tmp_path):
+    """Third and fourth review of PR #28 (P2). ``--reschedule`` sets the lambda windows and samples of a leg aside
+    (``previous_<n>/``) and keeps its pre-equilibration. What the records told of a file that does not name the
+    treatment was first read from the leg directory alone, where they no longer are after the set-aside: the leg
+    was refused after it had moved its files; then the run handed the leg what it had read, which a leg
+    interrupted after the set-aside did not have when it was run again, and could never be run again. The records
+    are read wherever they lie: in the leg directory, and in every archive that holds a copy of the
+    pre-equilibration identical to the file (the set-aside copies it there before it moves the records), and in
+    both also in the directory of a cuPotential run that failed. Here the steps of the set-aside one by one, as an
+    interruption leaves them: the answer is the same at each."""
+    import shutil
+
+    from cufep.rbfe.leg import check_equil_terms, records_of_the_equil
+    from cufep.workflow import WorkflowError, archive_leg, set_aside_failed_backend
+
+    separated, kept, unnamed = _two_treatments(tmp_path)
+
+    def held(leg_dir, where: str) -> None:
+        assert records_of_the_equil(leg_dir) == [(f"the lambda windows {where}", "separated")]
+        check_equil_terms(leg_dir / "equil.npz", separated)
+        with pytest.raises(WorkflowError, match=f"the lambda windows {where}: separated, and this run gives all"):
+            check_equil_terms(leg_dir / "equil.npz", kept)
+
+    leg_dir = tmp_path / "leg" / "repeat_0" / "complex"
+    _unnamed_equil(leg_dir, unnamed, windows_of=separated)
+    held(leg_dir, "of the leg")
+    # the set-aside, step by step (cufep.workflow.archive_leg): the copy of the pre-equilibration first
+    stage = leg_dir / ".previous_1.partial"
+    stage.mkdir()
+    shutil.copy2(leg_dir / "equil.npz", stage / "equil.npz")
+    held(leg_dir, "of the leg")
+    # then the records are moved
+    (leg_dir / "start_configs.npz").rename(stage / "start_configs.npz")
+    held(leg_dir, "in .previous_1.partial")
+    # then the archive gets its name; the function completes a set-aside that was interrupted
+    assert archive_leg(leg_dir) == leg_dir / "previous_1" and not stage.exists()
+    held(leg_dir, "in previous_1")
+    # a leg run again after that and started anew once more has nothing new to set aside
+    assert archive_leg(leg_dir) is None
+    held(leg_dir, "in previous_1")
+
+    # the whole set-aside by the function, from a leg with its windows
+    leg_dir = tmp_path / "whole" / "repeat_0" / "complex"
+    _unnamed_equil(leg_dir, unnamed, windows_of=separated)
+    held(leg_dir, "of the leg")
+    assert archive_leg(leg_dir) == leg_dir / "previous_1" and not (leg_dir / "start_configs.npz").exists()
+    held(leg_dir, "in previous_1")
+
+    # the other set-aside of a leg: what a cuPotential run that failed left is kept in a directory of its own, and
+    # the leg is repeated on stock OpenMM from its pre-equilibration (cufep.engine.leg.with_fallback). A leg
+    # interrupted before the repeated run has its windows is told by the windows that were set aside, there and
+    # in the archive they go to with the next set-aside
+    leg_dir = tmp_path / "failed_backend" / "repeat_0" / "complex"
+    _unnamed_equil(leg_dir, unnamed, windows_of=separated)
+    assert set_aside_failed_backend(leg_dir) == leg_dir / "hrex_failed_cupotential"
+    assert not (leg_dir / "start_configs.npz").exists()
+    held(leg_dir, "in hrex_failed_cupotential")
+    assert archive_leg(leg_dir) == leg_dir / "previous_1" and not (leg_dir / "hrex_failed_cupotential").exists()
+    held(leg_dir, "in previous_1/hrex_failed_cupotential")
+
+    # an archive that is not known to be of this file tells nothing: one without a copy of the pre-equilibration
+    # (an earlier version made such), and one with another pre-equilibration
+    leg_dir = tmp_path / "not_of_this_file" / "repeat_0" / "complex"
+    _unnamed_equil(leg_dir, unnamed)
+    for n, other_file in ((1, False), (2, True)):
+        _unnamed_equil(leg_dir / f"previous_{n}", {**unnamed, "seed": 1}, windows_of=separated)
+        if not other_file:
+            (leg_dir / f"previous_{n}" / "equil.npz").unlink()
+    assert records_of_the_equil(leg_dir) == []
+    with pytest.raises(WorkflowError, match="no lambda windows or samples that were made from it tell it"):
+        check_equil_terms(leg_dir / "equil.npz", separated)
+
+    # records that tell two treatments: not used with either, before the set-aside and after it alike
+    leg_dir = tmp_path / "two_treatments" / "repeat_0" / "complex"
+    _unnamed_equil(leg_dir, unnamed, windows_of=kept)
+    assert archive_leg(leg_dir) == leg_dir / "previous_1"
+    _unnamed_equil(tmp_path / "source", unnamed, windows_of=separated)
+    shutil.copy2(tmp_path / "source" / "start_configs.npz", leg_dir / "start_configs.npz")
+    for where in ("of the leg", "in previous_2"):
+        told = records_of_the_equil(leg_dir)
+        assert sorted(told) == sorted([(f"the lambda windows {where}", "separated"),
+                                       ("the lambda windows in previous_1", "all")])
+        for run in (separated, kept):
+            with pytest.raises(WorkflowError, match="the records that were made from it do not tell one treatment "
+                                                    ".*Remove the file and start the leg anew \\(--reschedule\\)"):
+                check_equil_terms(leg_dir / "equil.npz", run)
+        if where == "of the leg":
+            assert archive_leg(leg_dir) == leg_dir / "previous_2"
+
+
+def test_damaged_lambda_windows_do_not_stop_a_leg_whose_pre_equilibration_names_its_treatment(tmp_path, monkeypatch):
+    """Fourth review of PR #28 (P2). A leg with a pre-equilibration of this version, which names the treatment of the
+    dummies, and with a damaged file of lambda windows is one ``--reschedule`` can start anew: the windows are set
+    aside and made again. The run read the windows of every leg it ran, for what they tell of a pre-equilibration
+    that does not name the treatment, after it had replaced the configuration of the directory, and stopped at the
+    damaged file. Nothing is read for a file that names the treatment. For one that does not, a record that cannot
+    be read tells nothing: the run is refused before it writes, by the rule and not by the damaged file."""
+    from cufep import run as run_module
+    from cufep.config.auto import AutoReport
+    from cufep.rbfe import run as rbfe_run
+    from cufep.rbfe.leg import check_equil_terms, records_of_the_equil
+    from cufep.rbfe.prep import edge_made_from
+    from cufep.rbfe.run import run_rbfe
+    from cufep.workflow import WorkflowError, archive_leg, equil_made_with, leg_seed
+
+    out_dir = tmp_path / "run"
+    ligands = _ligands(tmp_path, out_dir)
+    base = _config(tmp_path, out_dir, "fixed").model_dump(mode="json")
+    separated, _kept, unnamed = _two_treatments(tmp_path, out_dir, network={"edges": [["toluene", "phenol"]]},
+                                                sampling={**base["sampling"], "gcmc": {"enabled": False}})
+    edge_dir = out_dir / "edges" / "toluene~phenol"
+    (edge_dir / "prep").mkdir(parents=True)
+    info = {"made_from": edge_made_from(separated, ligands[0], ligands[1], "cube"),
+            "legs": {leg: {"barostat": "isotropic", "n_atoms_a": 100} for leg in ("complex", "solvent")}}
+    (edge_dir / "prep" / "prep.json").write_text(json.dumps(info))
+    leg_dir = edge_dir / "repeat_0" / "complex"
+    named = equil_made_with(separated, "complex", False, leg_seed(separated, 0, "complex"))
+    _unnamed_equil(leg_dir, named)
+    (leg_dir / "start_configs.npz").write_bytes(b"this is not the file of lambda windows it was")
+    check_equil_terms(leg_dir / "equil.npz", separated)                       # nothing of the windows is read
+    protein = _protein()
+    monkeypatch.setattr(run_module, "prepare_protein_and_settings", lambda cfg, pdb, log: (cfg, AutoReport(), protein))
+    monkeypatch.setattr("cufep.rbfe.prep.prepare_edge", lambda *args, **kwargs: info)
+    reached = []
+
+    def jobs_of_the_run(jobs, *args, **kwargs):
+        reached.extend(jobs)
+        raise RuntimeError("the run reached its legs")
+
+    monkeypatch.setattr(run_module, "execute_jobs", jobs_of_the_run)
+    with pytest.raises(RuntimeError, match="the run reached its legs"):
+        run_rbfe(separated, reschedule=True, log=lambda line: None, only_legs=["complex"])
+    assert [(job.leg, job.reschedule) for job in reached] == [("complex", True)]
+    # and the leg sets the damaged windows aside
+    assert archive_leg(leg_dir) == leg_dir / "previous_1" and not (leg_dir / "start_configs.npz").exists()
+
+    # a pre-equilibration that does not name the treatment, with nothing but damaged windows: they tell nothing
+    other = out_dir / "edges" / "toluene~phenol" / "repeat_0" / "solvent"
+    _unnamed_equil(other, {k: v for k, v in equil_made_with(separated, "solvent", False,
+                                                            leg_seed(separated, 0, "solvent")).items()
+                           if k != "dummy_bonded_terms"})
+    (other / "start_configs.npz").write_bytes(b"this is not the file of lambda windows it was")
+    assert records_of_the_equil(other) == []
+    before = {path: path.read_bytes() for path in sorted(out_dir.rglob("*"))
+              if path.is_file() and path.name != ".cufep.lock"}
+    monkeypatch.setattr(rbfe_run, "write_run_files", lambda *args, **kwargs: (_ for _ in ()).throw(
+        AssertionError("the run went on")))
+    with pytest.raises(WorkflowError, match="no lambda windows or samples that were made from it tell it"):
+        run_rbfe(separated, reschedule=True, log=lambda line: None, only_legs=["solvent"])
+    after = {path: path.read_bytes() for path in sorted(out_dir.rglob("*"))
+             if path.is_file() and path.name != ".cufep.lock"}
+    assert after == before
+
+
+def test_the_configuration_of_a_run_of_another_edge_does_not_tell_how_a_leg_was_pre_equilibrated(tmp_path,
+                                                                                                 monkeypatch):
+    """Third review of PR #28 (P2), the order of three runs of ``--edge`` in one directory. An earlier version
+    began the complex leg of edge A with separated terms and stopped after ``equil.npz``, before the windows; then
+    edge B alone was run with every term kept (``--edge B``), and the configuration kept in the directory became
+    that of this run; then A was run again with every term kept. The configuration of the directory, B's, was
+    taken for how A's pre-equilibration was made, and the cell of the separated terms went into a calculation with
+    every term kept. A file that does not name the treatment, of a leg without windows and samples, is told by
+    nothing that was made from it: the run of A is refused before it writes, whatever the directory's
+    configuration says, and so is the leg if it is begun."""
+    from cufep import run as run_module
+    from cufep.config.auto import AutoReport
+    from cufep.rbfe import run as rbfe_run
+    from cufep.rbfe.leg import check_equil_terms
+    from cufep.rbfe.prep import edge_made_from
+    from cufep.rbfe.run import run_rbfe, write_run_files
+    from cufep.workflow import WorkflowError
+
+    out_dir = tmp_path / "run"
+    ligands = _ligands(tmp_path, out_dir)
+    base = _config(tmp_path, out_dir, "fixed").model_dump(mode="json")
+    separated, kept, unnamed = _two_treatments(tmp_path, out_dir, network={"edges": [["toluene", "phenol"]]},
+                                               sampling={**base["sampling"], "gcmc": {"enabled": False}})
+    edge_dir = out_dir / "edges" / "toluene~phenol"
+    (edge_dir / "prep").mkdir(parents=True)
+    legs = {leg: {"barostat": "isotropic", "n_atoms_a": 100} for leg in ("complex", "solvent")}
+    (edge_dir / "prep" / "prep.json").write_text(json.dumps(
+        {"made_from": edge_made_from(kept, ligands[0], ligands[1], "cube"), "legs": legs}))
+    # 1. the earlier version: the complex leg of A, separated terms, stopped after its pre-equilibration
+    _unnamed_equil(edge_dir / "repeat_0" / "complex", unnamed)
+    # 2. --edge B with every term kept: the configuration of the directory is that of this run
+    write_run_files(out_dir, kept, ["toluene", "phenol"], [("toluene", "phenol")], "given", {})
+    assert "dummy_bonded_terms: all" in (out_dir / "resolved_config.yaml").read_text()
+    # 3. A again with every term kept
+    before = {path: path.read_bytes() for path in sorted(out_dir.rglob("*")) if path.is_file()}
+    protein = _protein()
+    monkeypatch.setattr(run_module, "prepare_protein_and_settings", lambda cfg, pdb, log: (cfg, AutoReport(), protein))
+
+    def not_to_be_reached(*args, **kwargs):
+        raise AssertionError("the run went on")
+
+    monkeypatch.setattr(run_module, "execute_jobs", not_to_be_reached)
+    monkeypatch.setattr(rbfe_run, "write_run_files", not_to_be_reached)
+    for run in (kept, separated):
+        with pytest.raises(WorkflowError, match="no lambda windows or samples that were made from it tell it"):
+            run_rbfe(run, log=lambda line: None, only_legs=["complex"])
+    after = {path: path.read_bytes() for path in sorted(out_dir.rglob("*"))
+             if path.is_file() and path.name != ".cufep.lock"}
+    assert after == before
+    with pytest.raises(WorkflowError, match="no lambda windows or samples that were made from it tell it"):
+        check_equil_terms(edge_dir / "repeat_0" / "complex" / "equil.npz", kept)
+
+
+def test_a_run_goes_on_with_a_leg_that_was_interrupted_after_it_had_set_its_windows_aside(tmp_path, monkeypatch):
+    """Third and fourth review of PR #28 (P2), at the level of the run. A leg whose pre-equilibration does not name
+    the treatment of the dummies and whose lambda windows record separated terms is started anew with
+    ``--reschedule``: the run reaches its legs. The leg sets its windows aside and the process dies before it has
+    new ones. The same run again, with or without ``--reschedule``, reaches its legs again (the records are read
+    in ``previous_1/``); a run with every term kept is refused before it writes anything."""
+    from cufep import run as run_module
+    from cufep.config.auto import AutoReport
+    from cufep.rbfe.prep import edge_made_from
+    from cufep.rbfe.run import run_rbfe
+    from cufep.workflow import WorkflowError, archive_leg
+
+    out_dir = tmp_path / "run"
+    ligands = _ligands(tmp_path, out_dir)
+    base = _config(tmp_path, out_dir, "fixed").model_dump(mode="json")
+    separated, kept, unnamed = _two_treatments(tmp_path, out_dir, network={"edges": [["toluene", "phenol"]]},
+                                               sampling={**base["sampling"], "gcmc": {"enabled": False}})
+    edge_dir = out_dir / "edges" / "toluene~phenol"
+    (edge_dir / "prep").mkdir(parents=True)
+    info = {"made_from": edge_made_from(separated, ligands[0], ligands[1], "cube"),
+            "legs": {leg: {"barostat": "isotropic", "n_atoms_a": 100} for leg in ("complex", "solvent")}}
+    (edge_dir / "prep" / "prep.json").write_text(json.dumps(info))
+    leg_dir = edge_dir / "repeat_0" / "complex"
+    _unnamed_equil(leg_dir, unnamed, windows_of=separated)
+    protein = _protein()
+    monkeypatch.setattr(run_module, "prepare_protein_and_settings", lambda cfg, pdb, log: (cfg, AutoReport(), protein))
+    monkeypatch.setattr("cufep.rbfe.prep.prepare_edge", lambda *args, **kwargs: info)
+    reached = []
+
+    def jobs_of_the_run(jobs, *args, **kwargs):
+        reached.append([(job.leg, job.reschedule) for job in jobs])
+        raise RuntimeError("the run reached its legs")
+
+    monkeypatch.setattr(run_module, "execute_jobs", jobs_of_the_run)
+
+    def reaches_its_legs(run, reschedule: bool) -> None:
+        with pytest.raises(RuntimeError, match="the run reached its legs"):
+            run_rbfe(run, reschedule=reschedule, log=lambda line: None, only_legs=["complex"])
+        assert reached.pop() == [("complex", reschedule)] and not reached
+
+    reaches_its_legs(separated, True)
+    # the leg began: it set its windows aside, and the process died before it had new ones
+    assert archive_leg(leg_dir) == leg_dir / "previous_1" and not (leg_dir / "start_configs.npz").exists()
+    reaches_its_legs(separated, True)
+    reaches_its_legs(separated, False)
+    before = {path: path.read_bytes() for path in sorted(out_dir.rglob("*"))
+              if path.is_file() and path.name != ".cufep.lock"}
+    for reschedule in (True, False):
+        with pytest.raises(WorkflowError, match="the lambda windows in previous_1: separated, and this run gives all"):
+            run_rbfe(kept, reschedule=reschedule, log=lambda line: None, only_legs=["complex"])
+    after = {path: path.read_bytes() for path in sorted(out_dir.rglob("*"))
+             if path.is_file() and path.name != ".cufep.lock"}
+    assert after == before
+
+
+def test_a_leg_interrupted_after_it_set_its_windows_aside_goes_on_from_its_pre_equilibration(tmp_path, monkeypatch,
+                                                                                             deterministic_cpu):
+    """Fourth review of PR #28 (both P2), with a leg as the run runs it. A solvent leg run to the start of its
+    replica exchange; its pre-equilibration is then rewritten as the versions wrote it that did not name the
+    treatment of the dummies. The leg is started anew (``--reschedule``) and its process dies right after it has
+    set its windows and the start of its replica exchange aside. The same command again was refused (nothing in
+    the leg directory told how the pre-equilibration was made, and nothing read ``previous_1/``): it goes on, from
+    the same pre-equilibration, to new windows. A leg run with every term kept is refused before it sets anything
+    aside, at every stage. A leg whose pre-equilibration names the treatment sets damaged windows aside without
+    reading them. And what a cuPotential run that failed left tells as the records of the leg did."""
+    import shutil
+
+    from cufep.rbfe import leg as leg_module
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.leg import EdgeLegJob, records_of_the_equil, run_hybrid_leg_safe
+    from cufep.rbfe.prep import prepare_edge
+    from cufep.sampling import hrex
+    from cufep.sampling.storage import MANIFEST
+    from cufep.workflow import set_aside_failed_backend, start_record_of
+
+    monkeypatch.setattr(leg_module, "MINIMIZE_STEPS", 100)
+    monkeypatch.setattr(leg_module, "START_MD_PS", 0.2)
+    out_dir = tmp_path / "run"
+    ligands = _ligands(tmp_path, out_dir)
+    data = {**_config(tmp_path, out_dir, "fixed").model_dump(mode="json"),
+            "network": {"edges": [["toluene", "phenol"]]}}
+    separated = RbfeConfig.model_validate(data)
+    kept = RbfeConfig.model_validate({**data, "alchemy": {**data["alchemy"], "dummy_bonded_terms": "all"}})
+    assert separated.alchemy.dummy_bonded_terms == "separated"
+    edge_dir = out_dir / "edges" / "toluene~phenol"
+    prepare_edge(separated, ligands[0], ligands[1], _protein(), edge_dir, "cube", print)
+    leg_dir = edge_dir / "repeat_0" / "solvent"
+
+    def leg(cfg, dies: str, reschedule: bool) -> str:
+        """What the leg says when it is run with ``cfg`` and its process dies ``dies``."""
+        def died(*args, **kwargs):
+            raise RuntimeError(f"the process died {dies}")
+
+        with monkeypatch.context() as patch:
+            if dies == "after the set-aside":
+                patch.setattr(leg_module, "build_leg", died)             # the first thing a leg does after it
+            else:
+                patch.setattr(hrex.ReplicaExchangeSampler, "run", died)
+            return run_hybrid_leg_safe(EdgeLegJob(
+                edge="toluene~phenol", leg="solvent", repeat=0, edge_dir=str(edge_dir), devices=[None],
+                config=cfg.model_dump(mode="json"), production_ns=cfg.sampling.production_ns, inline=True,
+                reschedule=reschedule))["error"]
+
+    def set_aside() -> list[str]:
+        return sorted(path.name for pattern in ("previous_*", ".previous_*") for path in leg_dir.glob(pattern))
+
+    assert "the process died at the start of its replica exchange" in leg(
+        separated, "at the start of its replica exchange", False)
+    named = (leg_dir / "equil.npz").read_bytes()
+    with np.load(leg_dir / "equil.npz") as eq:
+        arrays = {key: eq[key] for key in eq.files}
+    record = json.loads(str(arrays["made_with"]))
+    assert record.pop("dummy_bonded_terms") == "separated"
+    np.savez(leg_dir / "equil.npz", **{**arrays, "made_with": json.dumps(record)})
+    unnamed = (leg_dir / "equil.npz").read_bytes()
+    assert records_of_the_equil(leg_dir) == [("the lambda windows of the leg", "separated"),
+                                             ("the replica exchange of the leg", "separated")]
+    # with every term kept the leg is refused, and has set nothing aside
+    assert "the lambda windows of the leg: separated" in (refused := leg(kept, "after the set-aside", True))
+    assert "this run gives all" in refused and set_aside() == [] and (leg_dir / "start_configs.npz").exists()
+    # started anew, the process dies right after the set-aside
+    assert "the process died after the set-aside" in leg(separated, "after the set-aside", True)
+    assert set_aside() == ["previous_1"] and (leg_dir / "previous_1" / "start_configs.npz").exists()
+    assert (leg_dir / "previous_1" / "hrex").is_dir() and (leg_dir / "previous_1" / "equil.npz").read_bytes() == unnamed
+    assert not (leg_dir / "start_configs.npz").exists() and not (leg_dir / "hrex").exists()
+    assert records_of_the_equil(leg_dir) == [("the lambda windows in previous_1", "separated"),
+                                             ("the replica exchange in previous_1", "separated")]
+    # with every term kept: refused as before the set-aside
+    assert "the lambda windows in previous_1: separated" in (refused := leg(kept, "after the set-aside", True))
+    assert "this run gives all" in refused and set_aside() == ["previous_1"]
+    # the same command again: the leg goes on from the same pre-equilibration to new windows
+    assert "the process died at the start of its replica exchange" in leg(
+        separated, "at the start of its replica exchange", True)
+    assert (leg_dir / "equil.npz").read_bytes() == unnamed
+    assert start_record_of(leg_dir / "start_configs.npz")["settings"]["rbfe"]["alchemy"]["dummy_bonded_terms"] == \
+        "separated"
+    assert {treatment for _record, treatment in records_of_the_equil(leg_dir)} == {"separated"}
+    assert ("the lambda windows of the leg", "separated") in records_of_the_equil(leg_dir)
+    # ... also without --reschedule; and with every term kept it is refused with what it has now
+    assert "the process died at the start of its replica exchange" in leg(
+        separated, "at the start of its replica exchange", False)
+    archives = set_aside()
+    assert "this run gives all" in leg(kept, "after the set-aside", True) and set_aside() == archives
+    assert (leg_dir / "start_configs.npz").exists()
+
+    # a pre-equilibration that names the treatment: damaged windows are set aside as they are, nothing reads them
+    (leg_dir / "equil.npz").write_bytes(named)
+    damaged = b"this is not the file of lambda windows it was"
+    (leg_dir / "start_configs.npz").write_bytes(damaged)
+    assert "the process died after the set-aside" in leg(separated, "after the set-aside", True)
+    newest = max((path for path in leg_dir.glob("previous_*")), key=lambda path: int(path.name.split("_")[1]))
+    assert newest.name not in archives and (newest / "start_configs.npz").read_bytes() == damaged
+    assert not (leg_dir / "start_configs.npz").exists()
+
+    # the other set-aside, with the records as a leg writes them: a leg directory as previous_1/ holds it (the
+    # pre-equilibration that does not name the treatment, the windows, the start of the replica exchange) whose
+    # cuPotential run failed. What that run left tells, the windows and the replica exchange each
+    failed_leg = tmp_path / "failed_backend" / "repeat_0" / "solvent"
+    shutil.copytree(leg_dir / "previous_1", failed_leg)
+    assert records_of_the_equil(failed_leg) == [("the lambda windows of the leg", "separated"),
+                                                ("the replica exchange of the leg", "separated")]
+    assert set_aside_failed_backend(failed_leg) == failed_leg / "hrex_failed_cupotential"
+    assert not (failed_leg / "hrex").exists() and not (failed_leg / "start_configs.npz").exists()
+    assert records_of_the_equil(failed_leg) == [("the lambda windows in hrex_failed_cupotential", "separated"),
+                                                ("the replica exchange in hrex_failed_cupotential", "separated")]
+    # a record of a replica exchange that cannot be read tells nothing; the windows beside it still tell
+    (failed_leg / "hrex_failed_cupotential" / MANIFEST).write_text("this is not the manifest it was")
+    assert records_of_the_equil(failed_leg) == [("the lambda windows in hrex_failed_cupotential", "separated")]
+
+
+def test_a_leg_with_the_perturbed_region_of_rest2_heats_the_same_atoms_in_both_legs_and_no_protein(
+        tmp_path, monkeypatch, deterministic_cpu):
+    """Item 4 of the plan of 2026-11-28 (issue #27). ``sampling.rest2.region: perturbed``: both legs of an edge heat
+    the same atoms of the hybrid ligand, those the transformation changes, and the complex leg no residue of the
+    protein (the pocket region, the default of the ABFE, heats residues there and the whole ligand). The result of a
+    leg gives the hot atoms as numbers, and its samples record the region: a run with another region does not go on
+    from them."""
+    from cufep.rbfe import leg as leg_module
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.leg import EdgeLegJob, build_leg, run_hybrid_leg_safe
+    from cufep.rbfe.prep import prepare_edge
+
+    monkeypatch.setattr(leg_module, "MINIMIZE_STEPS", 100)
+    monkeypatch.setattr(leg_module, "START_MD_PS", 0.2)
+    out_dir = tmp_path / "run"
+    ligands = _ligands(tmp_path, out_dir)
+    data = _config(tmp_path, out_dir, "fixed").model_dump(mode="json")
+    # a pocket wide enough to reach the peptide of the test, 0.6 nm from the ligand
+    rest2 = {**data["sampling"]["rest2"], "pocket_cutoff_nm": 1.0, "region": "pocket"}
+    pocket = RbfeConfig.model_validate({**data, "sampling": {**data["sampling"], "rest2": rest2}})
+    rcfg = RbfeConfig.model_validate(
+        {**data, "sampling": {**data["sampling"], "rest2": {**rest2, "region": "perturbed"}}})
+    edge_dir = out_dir / "edges" / "toluene~phenol"
+    prepare_edge(rcfg, ligands[0], ligands[1], _protein(), edge_dir, "cube", print)
+
+    hot_of_leg = {}
+    for leg in ("solvent", "complex"):
+        built = build_leg(rcfg, edge_dir, leg)
+        atoms = list(built.hybrid.ligand_atoms)
+        hot_of_leg[leg] = [atoms.index(i) for i in built.hybrid.rest2_ligand_atoms]
+        assert built.hot_atoms == [] and built.hot_residues == []
+        assert 0 < len(hot_of_leg[leg]) < len(atoms)
+        whole = build_leg(pocket, edge_dir, leg)
+        assert set(whole.hybrid.rest2_ligand_atoms) == set(whole.hybrid.ligand_atoms)
+        assert bool(whole.hot_atoms) == (leg == "complex")
+    # the mapping of the run puts the methyl carbon on the oxygen: that atom (0) changes its Lennard-Jones and its
+    # bond, the ring carbon that carries it (1) and its two neighbours (2, 6) are in the terms of it and of the unique
+    # hydrogens (7 to 9 of toluene, and that of the hydroxyl group, the last atom of the hybrid ligand)
+    assert hot_of_leg["solvent"] == hot_of_leg["complex"] == [0, 1, 2, 6, 7, 8, 9, 15]
+
+    def job(config) -> EdgeLegJob:
+        return EdgeLegJob(edge="toluene~phenol", leg="solvent", repeat=0, edge_dir=str(edge_dir), devices=[None],
+                          config=config.model_dump(mode="json"), production_ns=config.sampling.production("solvent"),
+                          inline=True)
+
+    result = run_hybrid_leg_safe(job(rcfg))
+    assert "error" not in result, result
+    record = result["rest2"]
+    assert record["region"] == "perturbed" and record["hot_protein_atoms"] == 0
+    # how the samples treated the bonded terms of the dummies, for the legs of an edge to be held against each
+    # other (review of f3559f6): the default, separated
+    assert result["dummy_bonded_terms"] == "separated"
+    assert (record["hot_ligand_atoms"], record["ligand_atoms"]) == (8, 16)
+    assert len(record["hot_core_atoms"]) == 4 and record["largest_charge_change_of_a_cold_atom_e"] > 0.0
+    assert max(record["scale_of_window"]) == pytest.approx(1.5)
+    refused = run_hybrid_leg_safe(job(pocket))
+    assert "sampling.rest2" in refused["error"]
+
+
+def test_the_second_flip_move_of_a_ring_with_a_hydroxyl_group_is_made_and_recorded_unless_switched_off(
+        tmp_path, monkeypatch, deterministic_cpu):
+    """``sampling.terminal_flip.opposite_substituent_stays`` (cuFEP's own; plan of 2026-11-28, record of item 2): a
+    4-hydroxybenzamide and its 3-fluoro compound. With the setting switched off the leg has the one move of its
+    ring, as before the setting; with it (the default since 2026-11-30) the group is in the list a second time, with
+    the oxygen and its hydrogen turned back, the samples name the rule with it, the replicas make both moves, and a
+    run without the second move does not go on from those samples."""
+    from cufep.rbfe import leg as leg_module
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.leg import EdgeLegJob, build_leg, hybrid_settings, run_hybrid_leg_safe
+    from cufep.rbfe.prep import prepare_edge
+    from cufep.sampling.terminal_flip import FLIP_RULE, FLIP_RULE_STAYS
+
+    monkeypatch.setattr(leg_module, "MINIMIZE_STEPS", 100)
+    monkeypatch.setattr(leg_module, "START_MD_PS", 0.2)
+    out_dir = tmp_path / "run"
+    ligands = _benzamides(tmp_path, out_dir, "O=C(NCCC(C)(C)C)c1ccc(O)cc1")
+    data = _config(tmp_path, out_dir, "fixed").model_dump(mode="json")
+    flips = {"interval_ps": 0.25}
+    plain = RbfeConfig.model_validate(
+        {**data, "sampling": {**data["sampling"], "terminal_flip": {**flips, "opposite_substituent_stays": False}}})
+    rcfg = RbfeConfig.model_validate({**data, "sampling": {**data["sampling"], "terminal_flip": flips}})
+    assert rcfg.sampling.terminal_flip.enabled and rcfg.sampling.terminal_flip.opposite_substituent_stays
+    edge_dir = out_dir / "edges" / "benzamide~fluorobenzamide"
+    prepare_edge(rcfg, ligands[0], ligands[1], _protein(), edge_dir, "cube", print)
+
+    before = hybrid_settings(plain, "solvent", edge_dir)["terminal_flip"]
+    recorded = hybrid_settings(rcfg, "solvent", edge_dir)["terminal_flip"]
+    assert before["rule"] == FLIP_RULE and len(before["groups"]) == 1 and "second" not in before["groups"][0]
+    assert recorded["rule"] == FLIP_RULE_STAYS and recorded["groups"][0] == before["groups"][0]
+    assert len(recorded["groups"]) == 2 and len(recorded["groups"][1]["second"]) == 2      # the oxygen, its hydrogen
+    built = build_leg(rcfg, edge_dir, "solvent")
+    assert [bool(g.second) for g in built.flip.groups] == [False, True]
+    assert [bool(g.second) for g in build_leg(plain, edge_dir, "solvent").flip.groups] == [False]
+
+    def job(config) -> EdgeLegJob:
+        return EdgeLegJob(edge="benzamide~fluorobenzamide", leg="solvent", repeat=0, edge_dir=str(edge_dir),
+                          devices=[None], config=config.model_dump(mode="json"),
+                          production_ns=config.sampling.production("solvent"), inline=True)
+
+    result = run_hybrid_leg_safe(job(rcfg))
+    assert "error" not in result, result
+    moves = result["terminal_flip"]
+    assert moves["attempted"] == [20, 20, 20] and sum(moves["accepted"]) > 0
+    assert (moves["rule"], moves["groups"]) == (FLIP_RULE_STAYS, recorded["groups"])
+    refused = run_hybrid_leg_safe(job(plain))
+    assert "terminal_flip" in refused["error"]

@@ -5,6 +5,240 @@ Frozen history: entries are inserted at the marker and never edited or deleted.
 
 <!-- ARCHIVE-INSERT-POINT -->
 
+### 2026-11-30 — [progress] RBFE: the reworked `separated` on the six TYK2 edges with a triple junction (issue #27)
+- What: ejm_31~ejm_42, ejm_42~ejm_54, ejm_43~ejm_42, jmc_27~ejm_46, jmc_30~ejm_46 (image 4eaee31, REST2 region
+  perturbed, adaptive, two calculations each) and ejm_55~ejm_54 of the entry below; controls: `all` in the set run
+  again (2151e81), one calculation each. Root mean square difference from experiment over the six (kcal/mol): control
+  0.91, `separated` 0.57 (means of two); mean absolute 0.73 and 0.38. Four edges 0.3 to 0.6 nearer experiment, two
+  unmoved. Two calculations of `separated` differ by 0.05 to 0.60 (0.29 RMS). 9 windows in every leg, lowest overlap
+  0.09 to 0.16; two edges on stock OpenMM, as in the record. With the six replaced, the 22 edges read 0.69 for 0.78.
+- Why: the owner's word of 2026-11-30. One control per edge: no more than the common direction of four edges is said.
+  Not run: the 16 other TYK2 edges, the 21 A2A edges. The default stays `all`; the owner decides.
+- Refs: the plan's record of 2026-11-30 (table); `runs/rbfe_acc_item3r_*_separated_4eaee31`
+
+### 2026-11-30 — [progress] RBFE: the reworked `separated` on ejm_55~ejm_54, and four edges without the water moves
+- What: `separated` with the new anchor (image 4eaee31, REST2 region perturbed, adaptive, two calculations): ddG
+  -0.11 and -0.03 kcal/mol (control `all` +0.65 and -0.33; experiment -1.32), lowest overlap 0.12 to 0.15 and 49 to 79
+  round trips as the control, no window added (the form before: -0.17 to +1.55, overlap 0.02 to 0.08); at both ends
+  the physical atoms have the distribution of the ligand alone (`spikes/m47`). One edge. Cause checks (record
+  settings, `sampling.gcmc.enabled: false`, two calculations): the large differences stay (ejm_55~ejm_54 unmoved,
+  4d~4f 0.9 farther, 4a~4o undecided, on ejm_47~ejm_50 the complex leg of the record is the value that stands apart).
+- Why: the owner's orders of 2026-11-29 (causes) and 2026-11-30 (rework). Unit 926 passed on 4eaee31; the GPU tests were still running when this was written.
+- Refs: the plan's record of 2026-11-30 (tables); `runs/rbfe_acc_item3r_*_4eaee31`, `runs/rbfe_acc_cause_*_2151e81`
+
+### 2026-11-30 — [amendment] RBFE: the dihedral that anchors a dummy is counted from an atom on its bridge (issue #27)
+- What: `alchemy.dummy_bonded_terms: separated` (not the default), dual and triple junctions: the added dihedral
+  (periodicity 1, 100 kcal/mol) is that of the dummy D, the bridge X and two core atoms on X (R, R') instead of the
+  consecutive D-X-R-Q; a bridge whose core atoms lie on a line with it is left and named. The 43 recorded edges have
+  the junctions they had, none left. `tests/unit/test_junctions.py`: 21 passed; the new test failed on the code before
+  (a dummy turned by 40 degrees with the atoms of its bridge paid 97.89 kJ/mol). No edge is run with it yet.
+- Why: the owner's order of 2026-11-30 to rework it. D-X-R-Q held the dummy across the bond X-R at every lambda but
+  the last (four calculations of ejm_55~ejm_54: ddG -0.17 to +1.55, controls +0.48 to +0.72). Not the form shown to
+  the owner (one force-field dihedral kept): the source removes the periodicity "to prevent flapping".
+- Refs: `docs/rbfe.md` ("Hybrid topology"); `src/cufep/rbfe/junctions.py`; the plan's record of 2026-11-30
+
+### 2026-11-30 — [design] RBFE defaults: REST2 on the atoms a transformation changes, terminal flip moves on (issue #27)
+- What: of a relative run, `sampling.rest2.region` `pocket` -> `perturbed`, `sampling.terminal_flip.enabled` false ->
+  true, `sampling.terminal_flip.opposite_substituent_stays` false -> true; production unchanged (5 ns). A directory
+  made with the former defaults is refused with a YAML that does not name them (settings and checksum of the samples).
+  The recorded benchmark results (957a9cf) are of the former defaults and say so; none is recorded with the new ones.
+- Why: the owner's decision of 2026-11-30 on the report of both sets run again (the entry below): medians of the round
+  trips of the complex leg 8 -> 58 and 38 -> 123, of the standard error of a ddG 0.28 -> 0.14 and 0.17 -> 0.11.
+- Refs: `docs/rbfe.md` ("Sampling", "Basis of the recommended values"); `src/cufep/rbfe/config.py`; the plan's record
+
+### 2026-11-29 — [progress] RBFE accuracy: both sets run again with the perturbed region of REST2 and the flip moves (issue #27)
+- What: TYK2 22 edges and A2A 21 edges, one calculation per edge, image 2151e81, the prepared edges and charges of
+  the records of 957a9cf, `sampling.rest2.region: perturbed`, `sampling.terminal_flip` with
+  `opposite_substituent_stays`, A2A complex production 4.825 ns; no error, no recovery, no edge NOT RELIABLE. RMSE
+  against experiment (kcal/mol): TYK2 0.89 (record) and 0.78 (OpenFE 0.61), A2A 1.66 and 1.52; on the edges of the
+  published map TYK2 0.97 and 0.82 (FEP+ 0.58), A2A 2.16 and 2.09 (FEP+ 1.42). Median round trips of the complex
+  leg 8 and 58, 38 and 123; median standard error of the ddG 0.28 and 0.14, 0.17 and 0.11. The largest differences
+  stay (4o~4e -3.52, ejm_55~ejm_54 +1.85). `region: ligand` and REST2 off make as many round trips as `perturbed`.
+- Why: the owner's order of 2026-11-29. One calculation per edge does not separate the change of the RMSE from the
+  spread between calculations (0.1 to 0.6 on an edge). Defaults unchanged; the owner decides.
+- Refs: `docs/plans/2026-11-28-rbfe-accuracy.md` (record, every edge), `runs/rbfe_acc_full_{tyk2,a2a}_2151e81`, PR #28
+
+### 2026-11-29 — [progress] RBFE accuracy: the runs of items 2, 3 and 4 and where each change stands (issue #27)
+- What: on TYK2 ejm_55~ejm_54, jmc_23~jmc_27 and ejm_50~ejm_48 the perturbed region of REST2 gives the complex leg
+  15 to 82 round trips against 0 to 15 and a standard error of 0.07 to 0.20 against 0.18 to 0.58; the mean ddG
+  moves by -0.14 to -0.20. Separated terms of dummies spread from -0.17 to +1.55 over four calculations of
+  ejm_55~ejm_54 (controls +0.48 to +0.72). The second flip move brings the term of a symmetric ring into 4o~4e
+  (+0.42); the A2A set with the moves: 1.56 against 1.66. Two edges that end in 4l, with the moves twice: the
+  two calculations differ by 0.52 and 0.60.
+- Why: the owner asked which mechanisms and defaults should go in; candidates are the REST2 region and the flip
+  moves, separated terms in their present form are not, 11 windows are not.
+- Refs: the plan's record (tables of every run); `runs/rbfe_acc_item34_*`, `runs/rbfe_acc_item4_*`, `runs/rbfe_acc_item2_*`
+
+### 2026-11-29 — [progress] RBFE: a second terminal flip move, in which the substituent opposite the pivot stays
+- What: `sampling.terminal_flip.opposite_substituent_stays` (off by default): a group whose pivot is in one ring of
+  six atoms and whose ring atom opposite the pivot carries an atom with atoms beyond it gets a second move: after
+  the half turn of the group, that atom's velocity and the atoms beyond it are turned back by half a turn about its
+  bond, so a hydroxyl hydrogen stays where it is while the ring turns. In the records: the three A2A edges with
+  the ring of 4e. cuFEP's own (not in SOMD2's implementation).
+- Why: the plain move was accepted 0 to 2 times of 3880 on those edges (item 2); the owner's word of 2026-11-29.
+- Verified: CPU tests (the rule, the two rigid turns and their velocities, a held hydrogen, a leg). Runs: none yet.
+- Refs: `docs/rbfe.md` ("Sampling"); `src/cufep/sampling/terminal_flip.py`; the plan's record
+
+### 2026-11-29 — [amendment] RBFE: separated terms of dummies, two changes after the distribution check (issue #27)
+- What: with `alchemy.dummy_bonded_terms: separated` (1) a force-field dihedral between dummies of two groups on two
+  bridge atoms bonded to each other is deleted (the code kept it, taking it for dummies bonded to more than one core
+  atom); (2) the added dihedral anchors a dummy to the pair R, Q whose Q has the most bonds (before: through the core
+  atom with the most bonds, which on ejm_55~ejm_54 tied a hydrogen on the nitrogen to a methyl hydrogen).
+- Why: the check of item 3 (MD of the solvent leg at each end against the ligand alone): on TYK2 ejm_55~ejm_54
+  `separated` differed from the ligand alone at one end as much as `all` does; after the changes it does not.
+- Verified: two graph tests that failed before; six runs of 1 ns per set, errors from their spread, the ligand alone
+  against itself beside them. No edge run has used `separated`; the default (`all`) builds what it built.
+- Refs: 009244a and the commit of this entry; the plan's record (table); `docs/rbfe.md` ("Hybrid topology")
+
+### 2026-11-29 — [progress] Terminal flip moves on the 13 A2A edges that have a group they turn (issue #27)
+- What: each edge without and with the moves (the prepared edge, charges and 9 windows of the record of 957a9cf;
+  the same windows and start configurations in both). Root mean square difference from experiment over the 13
+  edges: record 1.53, without 1.53, with 1.38 kcal/mol; over the 21 A2A edges with the other 8 as recorded: 1.66,
+  1.66, 1.57. In 7 of the 8 edges with a symmetric ring at an end and accepted moves the complex leg moves by the
+  sign of kT ln 2 (0.16 to 0.63); 4g~4l moves by -0.90 the other way, and 4h~4l, with the same end, by +0.16.
+  The three edges with the ring of 4e accept 0 to 2 moves. Record against without (same settings): 0.27 rms.
+- Verified: image 518e50e, GPUs 0-5, 26 runs exit 0, no recovery; one calculation per arm, so the spread between
+  calculations is known only from record against without.
+- Refs: the plan's record (table of the 13 edges); `spikes/m46_flip_edges_table.py`, `spikes/m49_flip_edges_summary.py`
+
+### 2026-11-29 — [amendment] RBFE: review of the perturbed region of REST2, one finding fixed (P3)
+- What: with `alchemy.dummy_bonded_terms: separated` the dihedral added to anchor a dummy is a bonded term with a
+  unique atom; the rule of `sampling.rest2.region: perturbed` did not read it, so its core atom two bonds from the
+  bridge stayed cold where the force field has no torsion through it and the dummy. Its atoms now go to the rule.
+- Why: an independent review of 72f9e0e (15 minutes); no input with a wrong number was found, and the defaults
+  build the Systems of the parent commit in the ten cases the reviewer compared.
+- Verified: a test that failed before the fix; unit 908 passed on 72f9e0e, CI passes. GPU tests: not run yet.
+- Refs: 615ac51; `docs/rbfe.md` ("Sampling"); the plan's record
+
+### 2026-11-29 — [progress] RBFE: REST2 on the atoms a transformation changes; dummies at dual and triple junctions (issue #27)
+- What: `sampling.rest2.region: perturbed` (a relative run; not the default): hot are the unique atoms and the
+  core atoms in a bonded term with a unique atom, in a core term the ligands do not share, or with other
+  Lennard-Jones parameters; no protein. A pair carries s, sqrt(s) or 1 by its hot atoms, a proper torsion s if its
+  four atoms are hot. Also: 97cd298 anchors a dummy of a dual or triple junction by bond, angle and one dihedral.
+- Why: items 4 and 3 of the plan; the sources of item 4 give no rule for the atoms, so the rule is cuFEP's own, and
+  the charge, which differs a little in nearly every core atom, does not decide.
+- Verified: every state against the System without REST2 taken apart by hot atoms (2e-3 kJ/mol; five mutants each
+  fail a test); defaults build the Systems of 3 recorded edges. Whole unit suite and GPU tests: not run yet.
+- Refs: `docs/rbfe.md` ("Sampling", "Hybrid topology"); the plan's record; `spikes/m48_perturbed_region_of_a_run.py`
+
+### 2026-11-29 — [amendment] RBFE: what the test of the start of given windows holds
+- What: the entry of 2026-11-28 on the start of given lambda windows says the two starts are equal to the bit. The
+  walk configurations the windows are handed are, with their states and their number of MD steps; the
+  configurations after the MD of the windows are so in the image and not on the CI runner, where the test failed
+  (1 of 899). The test no longer compares them between a precalculation and given windows.
+- Why: a precalculation records energies between its MD steps, which on some machines changes the last digits of
+  the MD; a verdict must not depend on the machine.
+- Refs: `tests/unit/test_schedule.py`; `docs/rbfe.md` ("Lambda windows"); the plan's record
+
+### 2026-11-29 — [progress] First verification runs of the relative accuracy plan (issue #27)
+- What: TYK2 ejm_55~ejm_54 (experiment -1.32 kcal/mol), the same MD per leg, two calculations each: the windows of
+  the record +0.72 ± 0.28 and +0.68 ± 0.23, 11 evenly spaced windows +0.54 ± 0.34 and +0.49 ± 0.30. A2A 4m~4n
+  (-1.00), one calculation each: without terminal flip moves -1.74 ± 0.23 from the orientation of the input and
+  -4.14 ± 0.04 from the other one; with them -2.31 ± 0.12 and -1.98 ± 0.09, and from either start 97 % of the
+  frames of the complex leg at lambda 0 in the orientation of the input (without: 100 % and 0 %).
+- Verified: images f80b132 and 518e50e, GPUs 0-5, all six runs exit 0; inputs, windows and checks in the record.
+- Refs: `docs/plans/2026-11-28-rbfe-accuracy.md` (record); `runs/rbfe_acc_item1_*`, `runs/rbfe_acc_item2_4m_4n/`
+
+### 2026-11-28 — [progress] RBFE: terminal flip Monte Carlo, and the start of given lambda windows (issue #27)
+- What: `sampling.terminal_flip` (off by default): half a turn of a terminal aromatic group of the hybrid ligand
+  whose two orientations differ, accepted with the potential energy of the replica's state; the rule is narrower
+  than SOMD2's and cuFEP's own where it differs. `lambda_schedule.start_configurations: precalculation` starts given
+  windows as the first iteration of adaptive lambda scheduling starts them; windows and production per leg.
+- Verified: unit tests against known answers (the two starts equal to the bit; flips alone give exp(-1)/(1+exp(-1)));
+  GPU tests 70 passed on f80b132; the Systems of all 86 recorded legs are built again. No verification run yet.
+- Refs: `docs/plans/2026-11-28-rbfe-accuracy.md` (record); `docs/rbfe.md` ("Lambda windows", "Sampling")
+
+### 2026-11-28 — [design] Plan: accuracy of the relative calculations (issue #27)
+- What: four changes, each a setting whose default stays the present behaviour: given lambda windows started as a
+  precalculation starts them (and a control of 11 fixed windows), terminal flip Monte Carlo, the bonded terms of
+  dummy atoms by the rule of Fleck et al. 2021, REST2 on the atoms a transformation changes. Verification: control
+  and change on one image with the windows of the record, two calculations each, one edge at a time (GPUs 0-5).
+- Why: the owner's request of 2026-11-28 (issue #27): a lower error of the raw ddG of an edge without a longer
+  calculation; a default changes only on the owner's decision, the held-out target is chosen then.
+- Refs: `docs/plans/2026-11-28-rbfe-accuracy.md`; issue #27
+
+### 2026-11-28 — [progress] Relative benchmarks of TYK2 and A2A merged (PR #21)
+- What: `cufep benchmark run|plan|report NAME --protocol rbfe` with the tables against experiment, FEP+ and OpenFE,
+  grand canonical moves of water in the RBFE complex leg (on by default), the REST2 fix of core proper torsions,
+  and the checks of kept results (`rbfe analyze --write`, the results a run combines). The eight reviews (33
+  findings) were each reproduced first, fixed with a test, pushed and answered; merged on the owner's order.
+- Verified: head of the code 957a9cf: unit 860 passed (local and CI), GPU 70 passed; both full sets run with its
+  image (the two entries below); the tests that read the records after they were replaced (61 passed).
+- Refs: `docs/plans/2026-11-27-rbfe-benchmarks.md` (record of the reviews and the runs); `docs/rbfe.md`
+
+### 2026-11-28 — [progress] RBFE benchmark of A2A run again with the image of 957a9cf
+- What: the full A2A set by relative calculations again (as TYK2, the entry below): 21/21 edges, dG RMSE after
+  centring on the 17 compounds 1.51 [0.79, 1.98] kcal/mol (FEP+ 1.08), Kendall tau 0.69 (0.59), edge RMSE 1.66, on
+  the 10 edges of the published map 2.16 (FEP+ 1.42); no leg NOT RELIABLE, two edges with a window below 50
+  independent samples (4c~4d, 4h~4r), one edge on stock OpenMM. Against the run of cd15025 the ddG differ by 0.59
+  RMS and at most 1.70 kcal/mol, one calculation each. Both records are now runs of the fixed mover.
+- Refs: `benchmarks/results/a2a_rbfe/`, `benchmarks/results/README.md`; `docs/plans/2026-11-27-rbfe-benchmarks.md`
+
+### 2026-11-28 — [progress] RBFE benchmark of TYK2 run again with the image of 957a9cf
+- What: the full TYK2 set by relative calculations again (the owner's decision: the record was sampled before the
+  fix of the velocities of an inserted water): 22/22 edges, dG RMSE after centring 0.72 [0.42, 0.89] kcal/mol (FEP+
+  0.47, OpenFE 0.59), Kendall tau 0.65, edge RMSE 0.89 (OpenFE 0.61); no leg NOT RELIABLE, two edges with a window
+  below 50 independent samples, 5 edges on stock OpenMM. Against the run of faa65e0 the ddG differ by 0.44 RMS and
+  at most 1.08 kcal/mol, one calculation each. The A2A set is running with the same image.
+- Refs: `benchmarks/results/tyk2_rbfe/`, `benchmarks/results/README.md`; `docs/plans/2026-11-27-rbfe-benchmarks.md`
+
+### 2026-11-28 — [amendment] RBFE: what the checks of kept results read is held to its shape
+- What: after an independent review of the fixes of the seventh and eighth review of PR #21: without a readable
+  summary a run holds every edge with a leg it does not sample to `edges.csv` (with --leg the edge it runs too);
+  a leg result, the record of a prepared edge and the summary are read by one reader each, which names a file
+  of another shape or counts the summary as not readable; a table that is not text is no record.
+- Why: a complex result moved away passed with --leg solvent; records of another shape raised errors of their own.
+- Refs: `docs/plans/2026-11-27-rbfe-benchmarks.md` (record); `docs/rbfe.md`
+
+### 2026-11-28 — [amendment] Seventh review of PR #21: one finding fixed (P2), one completed
+- What: a run reads every leg result it will combine without sampling it before it writes (a truncated result of
+  a solvent leg passed, and the run failed when it combined the results); a result that cannot be read is named.
+  Where the summary cannot be read, the tables are held by their values (ddG, dG and standard errors), by
+  `rbfe analyze --write` and by a run: a mean of two repeats was replaced by the value of one.
+- Why: the owner's review 6095905516; each reproduced as a test that failed before the fix.
+- Refs: `docs/plans/2026-11-27-rbfe-benchmarks.md` (record); `docs/rbfe.md`
+
+### 2026-11-28 — [amendment] Sixth review of PR #21: four findings fixed (one P1)
+- What: the check of a run on the results it combines without sampling them holds each leg to the summary by
+  itself (with --leg solvent a complex leg whose record was gone was combined once the solvent leg had finished),
+  takes a leg as being run by its `started.json` or `error.json` (not by `result.previous.json`), and asks only
+  for the repeats of `sampling.repeats`; `rbfe analyze --write` with a summary that cannot be read is refused
+  where the legs do not give what the two tables hold.
+- Why: the owner's review 6095856567; each reproduced as a test that failed before the fix.
+- Refs: `docs/plans/2026-11-27-rbfe-benchmarks.md` (record); `docs/rbfe.md`
+
+### 2026-11-28 — [amendment] Fifth review of PR #21: one finding fixed (P1)
+- What: `cufep rbfe analyze --write` holds an edge that the summary refused a ddG for its repeats (other values of
+  the water) to the files of those repeats, like an edge with a ddG: with the record of the samples of one repeat
+  set aside, the refusal was lifted and the mean of the two repeats went into the dG of the network. A run holds
+  the results it combines without sampling them to the summary in the same way, before it writes.
+- Why: the owner's review 6095731095; reproduced as a test that failed before the fix.
+- Refs: `docs/plans/2026-11-27-rbfe-benchmarks.md` (record); `docs/rbfe.md`
+
+### 2026-11-28 — [amendment] Fourth review of PR #21: three findings fixed (all P2)
+- What: a pre-equilibration made again for a leg whose samples (or start checkpoint) record 2 fs is made at 2 fs,
+  and the check before a run takes that time step; what a result says of its samples (the rule of the mover) is
+  read from their record alone, so results whose HDF5 parts were set aside are combined; an edge without a
+  recorded rule is named as one of which the rule cannot be told, not as one of another rule.
+- Why: the owner's review 6095477333; each reproduced as a test that failed before the fix.
+- Refs: `docs/plans/2026-11-27-rbfe-benchmarks.md` (record); `docs/rbfe.md`, `docs/protocol.md`
+
+### 2026-11-28 — [amendment] Third review of PR #21: four findings fixed (all P2)
+- What: a leg stopped at the checkpoint of its start is held to the run before the run writes (RBFE, and the ABFE
+  alike); a report of an earlier summary takes the legs with few samples from the notes of its repeats; `rbfe
+  analyze --write` needs both legs of every repeat of a stored ddG; the rule of the mover is in the result of a
+  complex leg, of the repeat and of the edge, and a network of edges of two rules names them in a note.
+- Why: the owner's review 6095212888; each reproduced as a test that failed before the fix.
+- Refs: `docs/plans/2026-11-27-rbfe-benchmarks.md` (record); `docs/rbfe.md`, `docs/protocol.md`
+
+### 2026-11-28 — [amendment] Second review of PR #21: seven findings fixed (two P1)
+- What: GCMC samples record the rule of the mover and samples of the earlier rule are not extended; whether a complex
+  leg made the moves is compared for every edge, apart from the values of the water; a relative run checks the
+  windows, samples and System checksum of its legs before it writes; a GCMC leg's cell is that of its checkpoint;
+  reports of earlier summaries read the repeats; `rbfe analyze --write` holds the lock and refuses results without legs.
+- Why: the owner's review 6095000582; each reproduced as a test that failed before the fix.
+- Refs: `docs/plans/2026-11-27-rbfe-benchmarks.md` (record); `docs/rbfe.md`, `docs/protocol.md`
+
 ### 2026-11-28 — [amendment] Review of PR #21: twelve findings fixed (two P1)
 - What: complex legs of other water moves (mu', V°, with or without) are no longer combined among repeats and edges;
   an inserted water's velocities turn with it (one function with the relocation moves); `auto` water values only at

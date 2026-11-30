@@ -110,6 +110,15 @@ def test_the_plugin_gets_only_charges_of_the_ligand(edge):
         name, i, dq, dsig, deps = nb.getParticleParameterOffset(k)
         assert dsig == 0.0
         assert deps == 0.0 or (name == "rest2_ds" and i not in hybrid.ligand_atoms)
+    # with the perturbed region of REST2 one lambda more, that of the charges of the cold core atoms
+    perturbed = _hybrid(edge, rest2=True, rest2_region="perturbed")
+    (nb,) = [f for f in perturbed.system.getForces() if isinstance(f, mm.NonbondedForce)]
+    names = {nb.getGlobalParameterName(k) for k in range(nb.getNumGlobalParameters())}
+    assert names == set(ELECTROSTATIC_LAMBDAS) | {"rest2_dq", "rest2_ds", "lambda_electrostatics_core_cold"}
+    offsets = [nb.getParticleParameterOffset(k) for k in range(nb.getNumParticleParameterOffsets())]
+    assert all(dsig == 0.0 and deps == 0.0 for _name, _i, _dq, dsig, deps in offsets)
+    cold = set(perturbed.ligand_atoms) - set(perturbed.rest2_ligand_atoms)
+    assert {name for name, i, *_rest in offsets if i in cold} == {"lambda_electrostatics_core_cold"}
 
 
 @pytest.mark.parametrize("rest2", [False, True])
@@ -156,14 +165,14 @@ def test_rest2_scales_the_whole_core_proper_torsion_and_the_evaluator_gives_ever
     _check_the_evaluator(pyridine, True)
 
 
-def _check_the_evaluator(edge, rest2):
+def _check_the_evaluator(edge, rest2, region="ligand"):
     from cufep.alchemy.schedule import fixed_schedule
     from cufep.rbfe.states import HybridEnergyEvaluator, HybridState
     from cufep.sampling.states import R_GAS
 
     *_, box = edge
-    hot = list(range(len(edge[2]), len(edge[2]) + 12)) if rest2 else []
-    hybrid = _hybrid(edge, rest2=rest2, rest2_atoms=hot)
+    hot = list(range(len(edge[2]), len(edge[2]) + 12)) if rest2 and region == "ligand" else []
+    hybrid = _hybrid(edge, rest2=rest2, rest2_atoms=hot, rest2_region=region)
     integ = mm.LangevinMiddleIntegrator(298.15 * u.kelvin, 1 / u.picosecond, 0.002 * u.picoseconds)
     integ.setRandomNumberSeed(3)
     ctx = mm.Context(hybrid.system, integ, mm.Platform.getPlatformByName("Reference"))
@@ -342,3 +351,243 @@ def test_bonds_and_angles_of_the_environment_that_differ_between_a_and_b_are_ref
     for sys_a, sys_b, message in cases:
         with pytest.raises(AlchemyError, match=message):
             make_hybrid_system(sys_a, pos_a, ligand_a, sys_b, pos_b, ligand_b, core)
+
+
+# ---- REST2 on the atoms of the ligand that the transformation changes (rest2_region="perturbed") ---------------
+
+#: toluene -> phenol in atoms of toluene (RDKit's order with hydrogens: the methyl carbon 0, the ring carbons 1 to 6
+#: from the one that carries the methyl group, the hydrogens of the methyl group 7 to 9, those of the ring 10 to 14):
+#: the ring carbon that carries the group, its two neighbours and theirs, and the hydrogens of the first two, are in
+#: a bonded term with a unique atom; the carbon opposite the group, its hydrogen and the two beside it are not
+PHENOL_HOT_CORE, PHENOL_COLD = {1, 2, 3, 5, 6, 10, 14}, {4, 11, 12, 13}
+#: toluene -> 4-methylpyridine: the carbon that becomes the nitrogen (4) changes its Lennard-Jones, its bonds and
+#: angles and the torsions about its bonds, which with the terms of its hydrogen (unique) reach its two neighbours,
+#: theirs and the hydrogens of the first two; the methyl group, the carbon that carries it and the hydrogens of the
+#: two carbons beside that one are in no term that changes (a torsion about a bond between two ring carbons is the
+#: same whatever the atoms at its ends are)
+PYRIDINE_COLD = {0, 1, 7, 8, 9, 10, 14}
+
+
+def test_the_perturbed_region_is_the_unique_atoms_and_the_core_atoms_whose_terms_change(edge):
+    """The rule of cufep.rbfe.hybrid.perturbed_atoms on two transformations with a known answer, and on its parts:
+    a core atom is hot if it is in a bonded term with a unique atom, in a term among core atoms that the ligands do
+    not share, or changes its Lennard-Jones; its charge does not decide."""
+    from cufep.rbfe.hybrid import perturbed_atoms
+
+    hybrid = _hybrid(edge, rest2=True, rest2_region="perturbed")
+    hot = set(hybrid.rest2_ligand_atoms)
+    assert set(hybrid.unique_old) | set(hybrid.unique_new) <= hot
+    assert hot & set(hybrid.core) == PHENOL_HOT_CORE
+    assert set(hybrid.core) - hot == PHENOL_COLD
+    assert hybrid.rest2_region == "perturbed" and hybrid.rest2_cold_charge_change > 0.0
+
+    pyridine = _hybrid(build_hybrid_edge("Cc1ccncc1", PYRIDINE_MAP), rest2=True, rest2_region="perturbed")
+    assert set(pyridine.ligand_atoms) - set(pyridine.rest2_ligand_atoms) == PYRIDINE_COLD
+
+    whole = _hybrid(edge, rest2=True)
+    assert whole.rest2_region == "ligand" and set(whole.rest2_ligand_atoms) == set(whole.ligand_atoms)
+    assert _hybrid(edge, rest2_region="perturbed").rest2_ligand_atoms == ()        # without REST2: no region
+
+    same = {i: (0.3, 0.4) for i in range(1, 7)}
+    assert perturbed_atoms(set(range(1, 7)), {0}, [(0, 1), (0, 1, 2)], [], same, same) == {0, 1, 2}
+    assert perturbed_atoms(set(range(1, 7)), {0}, [(0, 1)], [(4, 5, 6)], same, same) == {0, 1, 4, 5, 6}
+    assert perturbed_atoms(set(range(1, 7)), {0}, [(0, 1)], [], same, {**same, 3: (0.3, 0.5)}) == {0, 1, 3}
+
+
+def test_the_perturbed_region_does_not_depend_on_the_order_a_ligand_lists_the_atoms_of_a_torsion_in(edge):
+    """Review of f3559f6 (P2). A torsion of the atoms (i, j, m, n) is that of (n, m, j, i): the same energy in every
+    configuration. Terms were held against each other with their atoms in the order listed, so a torsion that B
+    lists the other way round counted as one that only A has and one that only B has, and its four atoms, unchanged
+    and away from the substituent, were heated. Here B lists every torsion in reverse: the hybrid has the energies
+    it had at both ends, and the hot atoms are those of B as it was listed (toluene -> phenol: the four cold atoms
+    stay cold)."""
+    from cufep.rbfe.states import HybridState
+
+    system_a, pos_a, ligand_a, system_b, pos_b, ligand_b, core, box = edge
+
+    def in_reverse(force):
+        for k in range(force.getNumTorsions()):
+            i, j, m, n, periodicity, phase, kk = force.getTorsionParameters(k)
+            force.setTorsionParameters(k, n, m, j, i, periodicity, phase, kk)
+
+    reversed_b = _copy_with(system_b, mm.PeriodicTorsionForce, in_reverse)
+    assert potential(reference_context(reversed_b, pos_b, box)) == pytest.approx(
+        potential(reference_context(system_b, pos_b, box)), abs=1e-6)
+    listed = _hybrid(edge, rest2=True, rest2_region="perturbed")
+    other_way = _hybrid((system_a, pos_a, ligand_a, reversed_b, pos_b, ligand_b, core, box), rest2=True,
+                        rest2_region="perturbed")
+    assert set(listed.rest2_ligand_atoms) == set(other_way.rest2_ligand_atoms)
+    assert set(other_way.core) - set(other_way.rest2_ligand_atoms) == PHENOL_COLD
+    for x in (0.0, 1.0):
+        energies = []
+        for hybrid in (listed, other_way):
+            ctx = reference_context(hybrid.system, hybrid.positions, box)
+            _set(ctx, HybridState(x))
+            energies.append(potential(ctx))
+        assert energies[1] == pytest.approx(energies[0], abs=1e-6)
+
+
+def test_the_perturbed_region_has_no_atoms_of_the_environment(edge):
+    from cufep.alchemy.factory import AlchemyError
+
+    with pytest.raises(AlchemyError, match="no atoms of the environment"):
+        _hybrid(edge, rest2=True, rest2_atoms=[len(edge[2])], rest2_region="perturbed")
+    with pytest.raises(AlchemyError, match="ligand or perturbed"):
+        _hybrid(edge, rest2=True, rest2_region="pocket")
+
+
+def _copy(force):
+    return mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(force))
+
+
+def _without_charges(nb, atoms):
+    """A copy of a NonbondedForce in which ``atoms`` have no charge, whatever the lambdas are."""
+    out = _copy(nb)
+    for i in atoms:
+        _q, sigma, epsilon = out.getParticleParameters(i)
+        out.setParticleParameters(i, 0.0, sigma, epsilon)
+    for k in range(out.getNumParticleParameterOffsets()):
+        name, i, _dq, dsigma, depsilon = out.getParticleParameterOffset(k)
+        if i in atoms:
+            out.setParticleParameterOffset(k, name, i, 0.0, dsigma, depsilon)
+    return out
+
+
+def _energy_by_hot_atoms(plain, hot, positions, box, x):
+    """The energy of a hybrid System built without REST2, at ``x``, in the parts that REST2 with the hot atoms ``hot``
+    leaves as they are (0), multiplies by sqrt(s) (1) and by s (2): every pair by its hot atoms, a proper torsion by
+    whether its four atoms are hot. Built from the forces of the System term by term, apart from
+    cufep.rbfe.hybrid: the pairs inside the ligand and the torsions sorted here, the Lennard-Jones of the ligand
+    with the water from copies in which the hot or the cold atoms have no epsilon, the Ewald sum from four copies
+    with and without the charges of the hot atoms and of all the others (it is a quadratic form of the charges)."""
+    from cufep.rbfe.hybrid import (
+        CORE_PROPER_TORSION_FORCE_NAME,
+        HYBRID_LJ_FORCE_NAME,
+        LIGAND_COULOMB_FORCE_NAME,
+        LIGAND_LJ_FORCE_NAME,
+    )
+    from cufep.rbfe.states import lambda_functions
+
+    system = plain.system
+    hot, ligand = set(hot), set(plain.ligand_atoms)
+    bonds = plain.bonds
+    reference = mm.System()
+    for i in range(system.getNumParticles()):
+        reference.addParticle(system.getParticleMass(i))
+    # the mesh of the Ewald sum is chosen for the cell the System has when its Context is made
+    reference.setDefaultPeriodicBoxVectors(*system.getDefaultPeriodicBoxVectors())
+
+    def add(force, group):
+        force.setForceGroup(group)
+        reference.addForce(force)
+
+    def bonded(i, j):
+        return (min(i, j), max(i, j)) in bonds
+
+    def scaled_torsion(atoms):
+        i, j, m, n = atoms
+        return set(atoms) <= hot and bonded(i, j) and bonded(j, m) and bonded(m, n)
+
+    everyone = set(range(system.getNumParticles()))
+    for force in system.getForces():
+        name = force.getName()
+        if isinstance(force, mm.NonbondedForce):
+            # groups 3 to 6: all charges, those of the hot atoms removed, only those of the hot atoms, none
+            for group, without in ((3, set()), (4, hot), (5, everyone - hot), (6, everyone)):
+                add(_without_charges(force, without), group)
+        elif isinstance(force, mm.PeriodicTorsionForce):
+            parts = {0: mm.PeriodicTorsionForce(), 2: mm.PeriodicTorsionForce()}
+            for k in range(force.getNumTorsions()):
+                *atoms, periodicity, phase, kk = force.getTorsionParameters(k)
+                parts[2 if scaled_torsion(atoms) else 0].addTorsion(*atoms, periodicity, phase, kk)
+            for power, part in parts.items():
+                add(part, power)
+        elif name == CORE_PROPER_TORSION_FORCE_NAME:
+            parts = {0: _copy(force), 2: _copy(force)}
+            for k in range(force.getNumTorsions()):
+                *atoms, values = force.getTorsionParameters(k)
+                parts[0 if scaled_torsion(atoms) else 2].setTorsionParameters(k, *atoms, [0.0] * 6)
+            for power, part in parts.items():
+                add(part, power)
+        elif name in (LIGAND_COULOMB_FORCE_NAME, LIGAND_LJ_FORCE_NAME):
+            parts = {0: _copy(force), 1: _copy(force), 2: _copy(force)}
+            for k in range(force.getNumBonds()):
+                i, j, values = force.getBondParameters(k)
+                for power, part in parts.items():
+                    if power != (i in hot) + (j in hot):
+                        part.setBondParameters(k, i, j, [0.0] * len(values))
+            for power, part in parts.items():
+                add(part, power)
+        elif name == HYBRID_LJ_FORCE_NAME:
+            names = [force.getPerParticleParameterName(k) for k in range(force.getNumPerParticleParameters())]
+            columns = [names.index("epsilonA"), names.index("epsilonB")]
+            for power, without in ((0, hot), (1, ligand - hot)):
+                part = _copy(force)
+                for i in without:
+                    values = list(part.getParticleParameters(i))
+                    for column in columns:
+                        values[column] = 0.0
+                    part.setParticleParameters(i, values)
+                add(part, power)
+        elif not isinstance(force, mm.CMMotionRemover):
+            add(_copy(force), 0)
+    ctx = reference_context(reference, positions, box)
+    for name, value in lambda_functions(x).items():
+        if name in ctx.getParameters():
+            ctx.setParameter(name, value)
+    unscaled, mixed, both = (potential(ctx, {group}) for group in (0, 1, 2))
+    e11, e01, e10, e00 = (potential(ctx, {group}) for group in (3, 4, 5, 6))
+    return unscaled + e01, mixed + (e11 - e01 - e10 + e00), both + (e10 - e00)
+
+
+@pytest.mark.parametrize("smiles_b, core_b, region", [
+    (None, None, "perturbed"), ("Cc1ccncc1", PYRIDINE_MAP, "perturbed"), (None, None, "ligand")])
+def test_rest2_scales_every_pair_by_its_hot_atoms_and_a_proper_torsion_of_hot_atoms(edge, smiles_b, core_b, region):
+    """A pair of two hot atoms carries s, a pair of a hot and a cold atom sqrt(s), a pair of cold atoms 1, and a
+    proper torsion of four hot atoms s: the energy of a state of the System with REST2 equals the energy of the System
+    without REST2 taken apart by the hot atoms and put together with these factors (:func:`_energy_by_hot_atoms`),
+    in both halves of lambda. With the perturbed region the ligand has cold atoms (toluene -> phenol: four,
+    toluene -> 4-methylpyridine: the methyl group, with core proper torsions that have a term of one end); with the
+    whole ligand hot the same check holds the region that was there before."""
+    from cufep.rbfe.states import HybridState
+
+    edge = edge if smiles_b is None else build_hybrid_edge(smiles_b, core_b)
+    *_, box = edge
+    plain = _hybrid(edge)
+    scaled = _hybrid(edge, rest2=True, rest2_region=region)
+    hot = set(scaled.rest2_ligand_atoms)
+    assert (hot != set(scaled.ligand_atoms)) == (region == "perturbed")
+    # the ligand out of its minimum, so that no part of the energy is near zero
+    positions = plain.positions.copy()
+    ligand = list(plain.ligand_atoms)
+    positions[ligand] += np.random.default_rng(7).normal(0.0, 0.01, size=(len(ligand), 3))
+    ctx = reference_context(scaled.system, positions, box)
+    for x in (0.25, 0.75):
+        unscaled, mixed, both = _energy_by_hot_atoms(plain, hot, positions, box, x)
+        assert abs(mixed) > 1.0 and abs(both) > 1.0
+        for scale in (1.0, 2.0, 1.44):
+            state = HybridState(x, scale)
+            _set(ctx, state)
+            s = state.rest2_energy_scale
+            expected = unscaled + math.sqrt(s) * mixed + s * both
+            assert potential(ctx) == pytest.approx(expected, abs=2e-3)
+
+
+def test_the_ends_and_the_evaluator_with_the_perturbed_region(edge):
+    """With the perturbed region the ends, which are not scaled, are the two ligands as with the other regions, and
+    the cheap evaluation (the main group a quadratic in lambda for each power of sqrt(s)) equals setting each state,
+    also where the core proper torsions have a term of one end."""
+    from cufep.rbfe.states import HybridState
+
+    system_a, _pos_a, _ligand_a, system_b, _pos_b, _ligand_b, _core, box = edge
+    plain = _hybrid(edge)
+    hybrid = _hybrid(edge, rest2=True, rest2_region="perturbed")
+    for x in (0.0, 1.0):
+        energies = []
+        for h in (plain, hybrid):
+            ctx = reference_context(h.system, h.positions, box)
+            _set(ctx, HybridState(x))
+            energies.append(potential(ctx))
+        assert energies[1] == pytest.approx(energies[0], abs=1e-6)
+    _check_the_evaluator(edge, True, region="perturbed")
+    _check_the_evaluator(build_hybrid_edge("Cc1ccncc1", PYRIDINE_MAP), True, region="perturbed")

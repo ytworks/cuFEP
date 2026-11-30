@@ -24,14 +24,14 @@ Grand canonical moves of water (``sampling.gcmc``, on by default in the complex 
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar
 
 import numpy as np
 
 from cufep.engine.jobs import Job
-from cufep.workflow import KCAL, WorkflowError
+from cufep.workflow import DUMMY_TERMS_BEFORE_THE_SETTING, KCAL, WorkflowError
 
 #: the stage of the one coordinate of a relative transformation
 STAGES = ["morph"]
@@ -42,6 +42,9 @@ WAIT_SECONDS = 20.0
 PRE_EQUILIBRATION_START = "the end of the pre-equilibration, minimised in each window"
 MINIMIZE_STEPS = 5000
 START_MD_PS = 10.0
+#: and with lambda_schedule.start_configurations: precalculation, as a precalculation of adaptive lambda scheduling
+#: starts the windows of its first iteration (cufep.alchemy.schedule.precalculation_starts)
+PRECALCULATION_START = "walk, then the MD of a window of a precalculation"
 #: how the result of a leg tells the user to run it again
 RBFE_COMMAND = "cufep rbfe run CONFIG --edge NAME"
 
@@ -122,10 +125,19 @@ class HybridLeg:
     barostat: str
     membrane_info: dict
     info: dict
+    #: the atoms of ligand A and of ligand B in their end-state Systems, in the order of the atoms of the ligands
+    ligand_a: list = field(default_factory=list)
+    ligand_b: list = field(default_factory=list)
+    #: the directory of the edge the leg is of, and its terminal flip moves (a FlipSpec of
+    #: cufep.sampling.terminal_flip; None: none)
+    edge_dir: Path | None = None
+    flip: object | None = None
 
 
-def build_leg(rcfg, edge_dir: Path, leg: str) -> HybridLeg:
-    """The hybrid System of a leg from its prepared end states, and a prepared system of it."""
+def build_leg(rcfg, edge_dir: Path, leg: str, log=None) -> HybridLeg:
+    """The hybrid System of a leg from its prepared end states, and a prepared system of it; with
+    ``sampling.terminal_flip`` also the terminal flip moves of the leg (``log``: where to say which groups they
+    turn)."""
     import openmm as mm
 
     from cufep.rbfe.hybrid import make_hybrid_system
@@ -143,7 +155,8 @@ def build_leg(rcfg, edge_dir: Path, leg: str) -> HybridLeg:
     hybrid = make_hybrid_system(mm.XmlSerializer.deserialize(a["system_xml"]), a["positions"], a["ligand"],
                                 mm.XmlSerializer.deserialize(b["system_xml"]), b["positions"], b["ligand"],
                                 end["core_map"], softcore_alpha=rcfg.alchemy.softcore_alpha, rest2=rest2_on,
-                                rest2_atoms=hot_atoms)
+                                rest2_atoms=hot_atoms, dummy_bonded_terms=rcfg.alchemy.dummy_bonded_terms,
+                                rest2_region="perturbed" if rest2.region == "perturbed" else "ligand")
     unique_b = sorted(j for j in b["ligand"] if j not in set(end["core_map"].values()))
     topology = hybrid_topology(a["topology"], b["topology"], unique_b)
     xml = mm.XmlSerializer.serialize(hybrid.system)
@@ -151,21 +164,133 @@ def build_leg(rcfg, edge_dir: Path, leg: str) -> HybridLeg:
             "positions": hybrid.positions, "box": a["box"], "ligand": list(hybrid.ligand_atoms),
             "solute": sorted(set(a["solute"]) | set(hybrid.unique_new)), "protein": list(a["protein"])}
     leg_info = info["legs"][leg]
-    return HybridLeg(hybrid=hybrid, xml=xml, prep=prep, hot_atoms=hot_atoms, hot_residues=hot_residues,
-                     barostat=leg_info["barostat"], membrane_info=leg_info.get("membrane_info") or {}, info=info)
+    built = HybridLeg(hybrid=hybrid, xml=xml, prep=prep, hot_atoms=hot_atoms, hot_residues=hot_residues,
+                     barostat=leg_info["barostat"], membrane_info=leg_info.get("membrane_info") or {}, info=info,
+                     ligand_a=[int(i) for i in a["ligand"]], ligand_b=[int(j) for j in b["ligand"]],
+                     edge_dir=Path(edge_dir))
+    built.flip = hybrid_flip_spec(rcfg, Path(edge_dir), built, leg, log or (lambda _line: None))
+    return built
 
 
-def hybrid_settings(rcfg, leg: str | None = None) -> dict:
+def edge_ligands(edge_dir: Path, leg: str) -> tuple:
+    """The two ligands of a prepared edge as RDKit molecules with their hydrogens, and the atom mapping of ``leg``
+    (atom of A -> atom of B)."""
+    from openff.toolkit import Molecule
+
+    from cufep.rbfe.prep import prep_record
+
+    prep_dir = Path(edge_dir) / "prep"
+    mol_a = Molecule.from_json((prep_dir / "ligand_a.json").read_text()).to_rdkit()
+    mol_b = Molecule.from_json((prep_dir / "ligand_b.json").read_text()).to_rdkit()
+    mapping = {int(i): int(j) for i, j in prep_record(edge_dir)["legs"][leg]["mapping"].items()}
+    return mol_a, mol_b, mapping
+
+
+def ligand_flip_groups(edge_dir: Path, leg: str, opposite_substituent_stays: bool = False) -> tuple[list, list]:
+    """The terminal groups that terminal flip moves turn in a leg of a prepared edge, from its two ligands and its
+    atom mapping alone (no System is built): ``(groups, record)`` of
+    :func:`cufep.sampling.terminal_flip.hybrid_flip_groups` on the graph of the two ligands
+    (:func:`cufep.sampling.terminal_flip.ligand_graph`; the bonds to hydrogen are the constraints). Whether a leg
+    has such groups is asked before its System is built (:func:`hybrid_settings`); the groups the moves turn are
+    those of the System (:func:`hybrid_flips`), which a leg holds against these."""
+    from cufep.sampling.terminal_flip import hybrid_flip_groups, ligand_graph
+
+    mol_a, mol_b, mapping = edge_ligands(edge_dir, leg)
+    to_a, to_b, bonds, with_hydrogen = ligand_graph(mol_a, mol_b, mapping)
+    return hybrid_flip_groups(mol_a, mol_b, mapping, to_a, to_b, bonds, with_hydrogen, opposite_substituent_stays)
+
+
+def hybrid_flips(edge_dir: Path, built: HybridLeg, leg: str,
+                 opposite_substituent_stays: bool = False) -> tuple[list, list]:
+    """The terminal groups of the hybrid ligand of a leg that terminal flip moves turn
+    (:class:`cufep.sampling.terminal_flip.FlipGroup`, atoms of the hybrid System), and the record of every terminal
+    group of either ligand with what was decided of it (:func:`cufep.sampling.terminal_flip.hybrid_flip_groups`):
+    from the two ligands as they were prepared, the atom mapping of the leg, and the bonds and constraints of the
+    hybrid System."""
+    from cufep.sampling.terminal_flip import hybrid_flip_groups
+
+    mol_a, mol_b, mapping = edge_ligands(edge_dir, leg)
+    hybrid = built.hybrid
+    to_a = {k: hybrid.a_to_hybrid[i] for k, i in enumerate(built.ligand_a)}
+    to_b = {k: hybrid.b_to_hybrid[j] for k, j in enumerate(built.ligand_b)}
+    ligand = set(hybrid.ligand_atoms)
+    system = hybrid.system
+    constraints = [(i, j) for i, j, _d in (system.getConstraintParameters(k) for k in range(system.getNumConstraints()))
+                   if i in ligand or j in ligand]
+    bonds = [(i, j) for i, j in hybrid.bonds if i in ligand and j in ligand]
+    return hybrid_flip_groups(mol_a, mol_b, mapping, to_a, to_b, bonds, constraints, opposite_substituent_stays)
+
+
+def flip_settings(rcfg, edge_dir: Path | None, leg: str | None) -> dict | None:
+    """What the settings of the samples of a leg say of terminal flip moves (``sampling.terminal_flip``): the rule
+    and the interval, where the moves are on and the hybrid ligand of the leg has a group they turn; None where
+    they are off or there is no such group. A leg without a group is sampled as without the setting, so its samples
+    are those of a calculation without it and are kept as such."""
+    from cufep.sampling.terminal_flip import rule_of
+
+    flip = rcfg.sampling.terminal_flip
+    if not flip.enabled or edge_dir is None or leg is None:
+        return None
+    groups = ligand_flip_groups(edge_dir, leg, flip.opposite_substituent_stays)[0]
+    if not groups:
+        return None
+    # the groups in the numbers of the ligands: the atoms of A as its record has them, the unique atoms of B after them
+    # (with sampling.terminal_flip.opposite_substituent_stays a group that has the second move is there twice, and
+    # the rule is named with it: a leg in which no group has it is sampled, and recorded, as without the setting)
+    return {"rule": rule_of(groups), "interval_ps": float(flip.interval_ps), "groups": [g.to_dict() for g in groups]}
+
+
+def hybrid_flip_spec(rcfg, edge_dir: Path, built: HybridLeg, leg: str, log=print):
+    """The terminal flip moves of a leg (:class:`cufep.sampling.terminal_flip.FlipSpec`, atoms of its hybrid
+    System), or None for a leg without them: the setting is off, or the hybrid ligand has no group that the moves
+    turn (the log says which terminal groups it has and why they are left)."""
+    from cufep.sampling.terminal_flip import FlipSpec
+
+    if not rcfg.sampling.terminal_flip.enabled:
+        return None
+    stays = rcfg.sampling.terminal_flip.opposite_substituent_stays
+    groups, record = hybrid_flips(edge_dir, built, leg, stays)
+    if len(groups) != len(ligand_flip_groups(edge_dir, leg, stays)[0]):
+        raise WorkflowError("the terminal groups of the hybrid System are not those of the two ligands (a constraint "
+                            "of the System holds an atom of a group to one that does not turn with it); "
+                            "sampling.terminal_flip cannot be used with this edge")
+    left = sorted({r["why_not"] for r in record if not r["used"]})
+    if not groups:
+        log("terminal flip moves: no terminal aromatic group of the hybrid ligand is turned"
+            + (f" ({'; '.join(left)})" if left else " (it has none)") + "; the leg is sampled without the moves")
+        return None
+    plain = [g for g in groups if not g.second]
+    log(f"terminal flip moves: {len(plain)} group(s) of {[len(g.mobile) for g in plain]} atoms, half a turn about "
+        f"the bond of atoms {[(g.anchor, g.pivot) for g in plain]}, one attempt per replica every "
+        f"{rcfg.sampling.terminal_flip.interval_ps:g} ps"
+        + (f"; {len(groups) - len(plain)} of them also with the substituent opposite the pivot left where it is "
+           f"({[len(g.second) for g in groups if g.second]} atoms beyond the bond of atoms "
+           f"{[g.second_axis for g in groups if g.second]})" if len(groups) > len(plain) else "")
+        + (f"; left: {'; '.join(left)}" if left else ""))
+    return FlipSpec(groups=groups, temperature_K=rcfg.thermodynamics.temperature_K,
+                    interval_ps=rcfg.sampling.terminal_flip.interval_ps)
+
+
+def hybrid_settings(rcfg, leg: str | None = None, edge_dir: Path | None = None) -> dict:
     """The settings of a relative run that the samples of a leg depend on beyond its System; for the leg that makes
     grand canonical moves of water (the complex leg) also those of the moves, as the ABFE records them
-    (:func:`cufep.workflow.gcmc_record`; the pressure of the samples is that of the cell they are fixed in)."""
+    (:func:`cufep.workflow.gcmc_record`; the pressure of the samples is that of the cell they are fixed in), and
+    for a leg of ``edge_dir`` with terminal flip moves those (:func:`flip_settings`). Settings that came after the
+    first records are in the record only where they change the samples, so that the samples made before them are
+    those of their defaults."""
     from cufep.workflow import gcmc_in, gcmc_record
 
-    settings = {"rbfe": {"alchemy": rcfg.alchemy.model_dump(mode="json"),
+    alchemy = rcfg.alchemy.model_dump(mode="json")
+    if alchemy.get("dummy_bonded_terms") == DUMMY_TERMS_NOT_NAMED:
+        del alchemy["dummy_bonded_terms"]               # what the records before the setting are of (not named)
+    settings = {"rbfe": {"alchemy": alchemy,
                          "mapping": rcfg.mapping.model_dump(mode="json")},
                 "sampling.rest2": rcfg.sampling.rest2.model_dump(mode="json")}
     if gcmc_in(rcfg, leg):
         settings["gcmc"] = gcmc_record(rcfg)
+    flips = flip_settings(rcfg, edge_dir, leg)
+    if flips is not None:
+        settings["terminal_flip"] = flips
     return settings
 
 
@@ -225,7 +350,7 @@ def hybrid_leg_spec(rcfg, built: HybridLeg, gcmc, leg: str, name: str, states: l
                    friction_per_ps=rcfg.dynamics.friction_per_ps, timestep_fs=timestep_fs,
                    steps_per_iteration=steps_per_iteration, cpu_threads=rcfg.resources.cpu_threads_per_worker,
                    box_safety=1.3 if barostat == "membrane" and gcmc is None else None,
-                   settings=hybrid_settings(rcfg, leg), gcmc=gcmc, **more)
+                   settings=hybrid_settings(rcfg, leg, built.edge_dir), gcmc=gcmc, flip=built.flip, **more)
 
 
 def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
@@ -257,7 +382,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     if not sched_file.exists():
         return                 # no windows yet (samples without their windows: check_samples_have_their_windows)
     quiet = lambda _message: None                                    # noqa: E731  the leg logs it when it runs
-    settings = hybrid_settings(rcfg, leg)
+    settings = hybrid_settings(rcfg, leg, edge_dir)
     schedule = _schedule_of_this_leg(sched_file, leg, STAGES)
     rest2_scale = rcfg.sampling.rest2.scale if rcfg.sampling.rest2.scale > 1.0 else 1.0
     if abs(schedule.rest2_scale - rest2_scale) > 1e-9:
@@ -267,7 +392,9 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     if start_file.exists():
         made = start_record_of(start_file)
         if starts_are_of(made, schedule):                  # start configurations of other windows are made again
-            check_windows_settings(made, settings, start_file, quiet)
+            # (the windows and their start configurations are made without terminal flip moves: their record
+            # holds the settings without them)
+            check_windows_settings(made, hybrid_settings(rcfg, leg), start_file, quiet)
     n_stored, conditions = stored_conditions(hrex)
     if n_stored == 0:
         # no samples. A leg stopped at the checkpoint of the start of its replica exchange, whose start
@@ -301,7 +428,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     built = build_leg(rcfg, Path(edge_dir), leg)
     gcmc = hybrid_gcmc(rcfg, built, leg, quiet)
     plan = planned_iterations(rcfg.sampling.time_per_iteration_ps, timestep_fs, rcfg.sampling.equilibration(leg),
-                              rcfg.sampling.production_ns)
+                              rcfg.sampling.production(leg))
     # the samples of a leg stay on the backend they were made with; a leg without samples runs on the one this
     # run chooses for its System (cufep.engine.leg.chosen_backend)
     backend = (str(conditions.get("backend") or rcfg.backend.name) if n_stored else
@@ -349,7 +476,7 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
 
 def run_hybrid_leg(job: EdgeLegJob) -> dict:
     """Run (or resume, or extend) one leg of an edge and return its result."""
-    from cufep.alchemy.schedule import AlsSettings, schedule_from_windows
+    from cufep.alchemy.schedule import AlsSettings, precalculation_md_ps, schedule_from_windows
     from cufep.engine.leg import (
         adaptive_windows,
         check_kept_windows,
@@ -362,6 +489,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         pre_equilibrated,
         record_of_kept_windows,
         refuse_samples_without_windows,
+        starts_as_a_precalculation,
         starts_from,
         with_fallback,
     )
@@ -377,10 +505,13 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
     )
 
     rcfg = RbfeConfig.model_validate(job.config)
+    # the pre-equilibration the leg has, before the leg sets anything aside (--reschedule): the check of the run
+    # before it wrote anything, made again here with the same records (check_equil_terms)
+    check_equil_terms(Path(job.leg_dir) / "equil.npz", rcfg)
     run = open_leg(job, rcfg)
     leg_dir, log, seed = run.leg_dir, run.log, run.seed
     edge_dir = Path(job.edge_dir)
-    built = build_leg(rcfg, edge_dir, job.leg)
+    built = build_leg(rcfg, edge_dir, job.leg, log)
     gcmc = hybrid_gcmc(rcfg, built, job.leg, log)          # with the moves: the ghosts of the start switched off
     hybrid, prep, barostat = built.hybrid, built.prep, built.barostat
     n_atoms = hybrid.system.getNumParticles()
@@ -389,9 +520,11 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
     rest2_scale = rest2.scale if rest2.scale > 1.0 else 1.0
     log(f"hybrid: {len(hybrid.core)} core atoms, {len(hybrid.unique_old)} unique to "
         f"{built.info['ligand_a']}, {len(hybrid.unique_new)} unique to {built.info['ligand_b']}; "
-        + (f"REST2 on the ligand and {len(built.hot_atoms)} atoms of {len(built.hot_residues)} residues "
-           f"({' '.join(built.hot_residues)}), {rest2_scale:g} times the temperature in the middle"
-           if rest2_scale > 1.0 else "REST2 off"))
+        + ("REST2 off" if rest2_scale <= 1.0 else
+           (f"REST2 on the {len(hybrid.rest2_ligand_atoms)} of the {len(hybrid.ligand_atoms)} atoms of the ligand "
+            "that the transformation changes" if rest2.region == "perturbed" else
+            f"REST2 on the ligand and {len(built.hot_atoms)} atoms of {len(built.hot_residues)} residues "
+            f"({' '.join(built.hot_residues)})") + f", {rest2_scale:g} times the temperature in the middle"))
 
     # ---- 1. pre-equilibration of the hybrid System at lambda 0 ---------------------------------
     eq, _recorded = pre_equilibrated(run, prep, hybrid.system, barostat, built.membrane_info)
@@ -412,6 +545,8 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
     frame_ligand = [where[i] for i in hybrid.atoms_a if atoms[i].element is not None and atoms[i].element.symbol != "H"]
     frame_ca = [where[i] for i in prep["protein"] if atoms[i].name == "CA" and i in where] if is_complex else []
     # the settings the samples and the windows of the leg depend on beyond its System
+    # (the terminal flip moves are not among them: the windows and their start configurations are made without
+    # the moves, and a leg keeps them when the setting changes; the samples record the moves, hybrid_leg_spec)
     settings = hybrid_settings(rcfg, job.leg)
     ends = [stage_state(STAGES[0], 0.0).to_dict(), stage_state(STAGES[-1], 1.0).to_dict()]
 
@@ -420,6 +555,10 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                                plan.steps_per_iteration, mps_thread_percentage=thread_percentage(job.oversubscription),
                                **more)
 
+
+    #: how windows that the leg does not choose itself start by default (lambda_schedule.start_configurations)
+    starting = {"start_configurations": PRE_EQUILIBRATION_START, "start_md_ps": START_MD_PS,
+                "minimize_steps": MINIMIZE_STEPS, "start_backend": "openmm"}
 
     def from_pre_equilibration(schedule) -> list:
         """The start of every window that the leg does not choose itself: the end of the pre-equilibration,
@@ -433,6 +572,31 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         the samples are of the backend of the leg."""
         return starts_from(run, spec_of(ends, "openmm", seed=seed + 29), schedule, start, hybrid.system, n_atoms,
                            MINIMIZE_STEPS, START_MD_PS)
+
+    def als_of_leg() -> AlsSettings:
+        """The settings of a precalculation of this leg (``lambda_schedule.adaptive``)."""
+        a = rcfg.lambda_schedule.adaptive
+        return AlsSettings(overlap_threshold=a.overlap_threshold, overlap_matrix=a.overlap_matrix,
+                           candidates=a.candidates, initial_windows={"morph": a.initial_windows},
+                           window_ps=a.window(job.leg), equilibration_ps=a.equilibration(job.leg),
+                           sample_interval_ps=a.sample_interval_ps, start_configurations=a.start_configurations,
+                           walk_ps=a.walk_ps, max_windows=a.max_windows, rest2_scale=float(rest2_scale))
+
+    def starts_of_given_windows(schedule, backend: str) -> tuple[list, dict]:
+        """The start configurations of windows that the leg does not choose itself, and how they were made
+        (``lambda_schedule.start_configurations``): from the end of the pre-equilibration
+        (:func:`from_pre_equilibration`), or as a precalculation of adaptive lambda scheduling starts the windows
+        of its first iteration (:func:`cufep.engine.leg.starts_as_a_precalculation`: on the backend of the leg,
+        without a minimisation, as the precalculation), so that such windows and windows the precalculation chose
+        differ in their lambda values alone."""
+        if rcfg.lambda_schedule.start_configurations == "pre_equilibration":
+            return from_pre_equilibration(schedule), dict(starting)
+        als = als_of_leg()
+        pool_spec = spec_of(ends, backend, seed=seed + 23)
+        ctx, integ = leg_context(pool_spec, hybrid.system, start[1], start[0], start[2], run.device0, seed)
+        cfgs = starts_as_a_precalculation(run, pool_spec, ctx, integ, schedule, als, n_atoms)
+        del ctx, integ
+        return cfgs, {"start_configurations": PRECALCULATION_START, **precalculation_md_ps(als, timestep_fs)}
 
     def check_scale(schedule) -> None:
         if abs(schedule.rest2_scale - rest2_scale) > 1e-9:
@@ -449,8 +613,6 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         else:
             t0 = time.perf_counter()
             a = ls.adaptive
-            starting = {"start_configurations": PRE_EQUILIBRATION_START, "start_md_ps": START_MD_PS,
-                        "minimize_steps": MINIMIZE_STEPS, "start_backend": "openmm"}
             if (leg_dir / "schedule.yaml").exists():
                 # the windows this leg has, without start configurations of them (none, or of other windows): its
                 # samples are of these windows, so they are kept and only their start configurations are made
@@ -463,30 +625,26 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                 check_kept_windows(leg_dir, schedule, production.conditions())
                 record_of_kept_windows(leg_dir, schedule, settings, log)   # the settings the windows were chosen with
                 log(f"lambda schedule ({schedule.mode}): the {len(schedule.states)} windows this leg has, without "
-                    "the start configurations of them; they are made again for these windows (the settings of "
-                    "lambda_schedule are not applied to them; cufep rbfe run --reschedule determines the windows "
+                    "the start configurations of them; they are made again for these windows (the windows are "
+                    "kept whatever lambda_schedule asks now; cufep rbfe run --reschedule determines the windows "
                     "again)")
-                cfgs = from_pre_equilibration(schedule)
+                cfgs, made = starts_of_given_windows(schedule, backend)
                 # samples taken up as they were made keep their start (unknown without a record of these windows),
                 # and how the file was made now is said apart; samples started anew start from these (reviews of
                 # PR #18)
-                how = kept_start_record(leg_dir, schedule, settings, {**starting, "windows": "those this leg had"},
+                how = kept_start_record(leg_dir, schedule, settings, {**made, "windows": "those this leg had"},
                                         log)
             elif goes_on_from_its_samples(leg_dir):
                 refuse_samples_without_windows(leg_dir)
             elif ls.mode == "fixed":
-                values = ls.windows
+                values = ls.windows_of(job.leg)
                 schedule = schedule_from_windows(STAGES, {"morph": values},
                                                  {"morph": values if isinstance(values, int) else len(values)},
                                                  rest2_scale)
-                cfgs = from_pre_equilibration(schedule)
-                how = {**starting, "windows": "given"}
+                cfgs, made = starts_of_given_windows(schedule, backend)
+                how = {**made, "windows": "given"}
             elif a.legs == "each" or job.leg == "solvent":
-                als = AlsSettings(overlap_threshold=a.overlap_threshold, overlap_matrix=a.overlap_matrix,
-                                  candidates=a.candidates, initial_windows={"morph": a.initial_windows},
-                                  window_ps=a.window(job.leg), equilibration_ps=a.equilibration(job.leg),
-                                  sample_interval_ps=a.sample_interval_ps, start_configurations=a.start_configurations,
-                                  walk_ps=a.walk_ps, max_windows=a.max_windows, rest2_scale=float(rest2_scale))
+                als = als_of_leg()
                 pool_spec = spec_of(ends, backend, seed=seed + 23)
                 # the Context of this process, which walks through the windows of the first iteration
                 ctx, integ = leg_context(pool_spec, hybrid.system, start[1], start[0], start[2], run.device0, seed)
@@ -497,8 +655,8 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                        "windows": "chosen by this precalculation"}
             else:
                 schedule = _schedule_from_solvent(rcfg, edge_dir, job.repeat, log, job.control)
-                cfgs = from_pre_equilibration(schedule)
-                how = {**starting, "windows": "those of the solvent leg"}
+                cfgs, made = starts_of_given_windows(schedule, backend)
+                how = {**made, "windows": "those of the solvent leg"}
             record = {**how, "settings": settings, "states": [s.to_dict() for s in schedule.states]}
             configs = publish_windows(leg_dir, schedule, cfgs, record, leg=job.leg, edge=job.edge,
                                       repeat=job.repeat, seed=seed, backend=backend)
@@ -524,7 +682,8 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                   "prepared_systems_sha256": record_digest(built.info.get("made_from")),
                   "rest2": {"scale": float(rest2_scale), "hot_protein_atoms": len(built.hot_atoms),
                             "hot_residues": built.hot_residues, "torsion_terms_scaled": hybrid.rest2_torsions,
-                            "scale_of_window": [float(st.rest2_scale) for st in schedule.states]}}
+                            "scale_of_window": [float(st.rest2_scale) for st in schedule.states],
+                            **rest2_ligand_record(hybrid)}}
     result = hybrid_leg_result(leg_dir, rcfg, run_record, built, samples=samples, schedule=schedule)
     run.timed("analysis", t_analysis)
     finish_leg(run, result, backend_name, n_atoms, {"edge": job.edge})
@@ -533,6 +692,220 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         f"min overlap {a['min_overlap']:.3f}, fewest independent samples in a window "
         f"{a['effective_samples_per_state']:.0f}, round trips {a['round_trips']}")
     return result
+
+
+def rest2_ligand_record(hybrid) -> dict:
+    """With the perturbed region of REST2, the hot atoms of the ligand of a leg as numbers: how many of its atoms
+    are hot, which core atoms (atoms of the hybrid System), and the largest difference of the charge of a cold atom
+    between the two ligands (the charge does not decide which atoms are hot, cufep.rbfe.hybrid.perturbed_atoms)."""
+    if not hybrid.rest2 or hybrid.rest2_region != "perturbed":
+        return {}
+    hot = set(hybrid.rest2_ligand_atoms)
+    return {"region": "perturbed", "hot_ligand_atoms": len(hot), "ligand_atoms": len(hybrid.ligand_atoms),
+            "hot_core_atoms": sorted(int(i) for i in hot & set(hybrid.core)),
+            "largest_charge_change_of_a_cold_atom_e": float(hybrid.rest2_cold_charge_change)}
+
+
+#: how a leg treated the bonded terms of its dummies where the settings recorded with its samples do not name it:
+#: every version before ``alchemy.dummy_bonded_terms`` kept every term, and "all" is not named (hybrid_settings; the
+#: record of a pre-equilibration likewise, cufep.workflow.equil_made_with)
+DUMMY_TERMS_NOT_NAMED = DUMMY_TERMS_BEFORE_THE_SETTING
+
+
+def dummy_terms_of(conditions: dict | None) -> str | None:
+    """``alchemy.dummy_bonded_terms`` of a leg as the conditions recorded with its samples hold it: the value their
+    settings name, every term kept where they name none (:data:`DUMMY_TERMS_NOT_NAMED`); None for conditions
+    without recorded settings. The free energy of a leg holds the contribution of its dummies at both ends, which
+    is another one with each treatment: only legs of one treatment are subtracted (cufep.rbfe.run)."""
+    settings = (conditions or {}).get("settings")
+    if not isinstance(settings, dict):
+        return None
+    alchemy = (settings.get("rbfe") or {}).get("alchemy")
+    return str((alchemy if isinstance(alchemy, dict) else {}).get("dummy_bonded_terms", DUMMY_TERMS_NOT_NAMED))
+
+
+def same_bytes(one: Path, other: Path) -> bool:
+    """Whether two files hold the same bytes; False if either cannot be read."""
+    try:
+        if Path(one).stat().st_size != Path(other).stat().st_size:
+            return False
+        with open(one, "rb") as a, open(other, "rb") as b:
+            while True:
+                x, y = a.read(1 << 20), b.read(1 << 20)
+                if x != y:
+                    return False
+                if not x:
+                    return True
+    except OSError:
+        return False
+
+
+def records_of_the_equil(leg_dir: Path) -> list[tuple[str, str]]:
+    """Every record that was made from the pre-equilibration of a leg (``equil.npz`` in ``leg_dir``) and tells how
+    the bonded terms of the dummies were treated, as ``(the record, the treatment)``.
+
+    A record is the settings recorded with lambda windows (``start_configs.npz``) or with a replica exchange (its
+    samples, or the checkpoint of its start; :func:`dummy_terms_of`: none named, every term kept). The records
+    made from the file are wherever cuFEP has put them:
+
+    * in the leg directory: its windows and its replica exchange, and those of a cuPotential run that failed,
+      which the leg keeps in ``hrex_failed_cupotential*/`` when it is repeated on stock OpenMM
+      (:func:`cufep.workflow.set_aside_failed_backend`);
+    * the same in every archive of the leg (``previous_<n>/``, and ``.previous_<n>.partial/`` of a set-aside that
+      was interrupted) that holds a copy of the pre-equilibration identical to the file, byte for byte:
+      ``--reschedule`` copies the file into the archive before it moves the records there
+      (:func:`cufep.workflow.archive_leg`).
+
+    Both set-asides move a record and never copy or delete one, so the records are the same ones before a
+    set-aside, after it, and after an interruption at any step of it; only where they lie changes. An archive
+    without such a copy (of an earlier version, or of another pre-equilibration) is not known to be of this file
+    and tells nothing. A record that cannot be read tells nothing either: a damaged file of windows is one a leg
+    can set aside and make again."""
+    from cufep.sampling.storage import recorded_conditions
+    from cufep.workflow import FAILED_BACKEND_DIR, start_record_of
+
+    leg_dir = Path(leg_dir)
+    equil = leg_dir / "equil.npz"
+    archives = sorted(path for pattern in ("previous_*", ".previous_*.partial") for path in leg_dir.glob(pattern)
+                      if path.is_dir() and same_bytes(equil, path / "equil.npz"))
+    out = []
+
+    def told_in(windows: Path, exchange: Path, where: str) -> None:
+        for what, read in (("the lambda windows", lambda: start_record_of(windows) if windows.exists() else None),
+                           ("the replica exchange", lambda: recorded_conditions(exchange))):
+            try:
+                told = dummy_terms_of(read())
+            except Exception:  # noqa: BLE001  whatever is wrong with a record, it tells nothing
+                told = None
+            if told is not None:
+                out.append((f"{what} {where}", told))
+
+    for directory in (leg_dir, *archives):
+        told_in(directory / "start_configs.npz", directory / "hrex",
+                "of the leg" if directory == leg_dir else f"in {directory.name}")
+        for failed in sorted(path for path in directory.glob(f"{FAILED_BACKEND_DIR}*") if path.is_dir()):
+            told_in(failed / "start_configs.npz", failed, f"in {failed.relative_to(leg_dir)}")
+    return out
+
+
+def check_equil_terms(equil_file: Path, rcfg) -> None:
+    """Refuse the pre-equilibration of a leg (``equil.npz``) whose record does not name how the bonded terms of the
+    dummies were treated, unless every record made from the file tells that it was made as this run treats them.
+    Reads only; a leg without the file has nothing to check.
+
+    A record of this version names the treatment and is held against this run with its other settings
+    (:func:`cufep.workflow.check_equil_file`); nothing else is read for such a file. One without the name is of a
+    version that did not record it: every version before ``alchemy.dummy_bonded_terms`` kept every term, and the
+    versions between the setting and the record ran either. What such a file was made with is told by the records
+    that were made from it (:func:`records_of_the_equil`). If none tells it, or one tells another treatment than
+    that of this run, the file is not used. The check of the run before it writes anything and the check of the leg
+    before it sets anything aside read the same records, and so does a run after an interruption.
+
+    Second review of PR #28: a complex leg stopped after its pre-equilibration with separated terms, by a version
+    that did not name them, was continued by a run with every term kept, in the cell of that pre-equilibration.
+    Third: the configuration kept in the directory told it for a leg without records, and was that of a run of
+    another edge. Fourth: what the records told was handed to the leg by the run, so a leg interrupted after
+    ``--reschedule`` had set its windows aside could not be run again (its records were in ``previous_<n>/``, and
+    nothing read them there), and the run read the windows of every leg for it, also of a leg whose file names the
+    treatment, and stopped at windows that were damaged and to be set aside."""
+    import json
+
+    equil_file = Path(equil_file)
+    if not equil_file.exists():
+        return
+    with np.load(equil_file) as eq:
+        stored = json.loads(str(eq["made_with"])) if "made_with" in eq.files else None
+    if isinstance(stored, dict) and "dummy_bonded_terms" in stored:
+        return
+    told = records_of_the_equil(equil_file.parent)
+    now = str(rcfg.alchemy.dummy_bonded_terms)
+    what = (f"the pre-equilibration of this leg in {equil_file} cannot be used again: the file is of a version that "
+            "did not record how the bonded terms of the dummies were treated (alchemy.dummy_bonded_terms)")
+    if not told:
+        raise WorkflowError(
+            f"{what}, and no lambda windows or samples that were made from it tell it (those of the leg, or of an "
+            "archive previous_<n>/ of the leg that holds this file). Nothing was changed. Remove the file to have "
+            "the leg pre-equilibrated again, or run the calculation in a new output.dir.")
+    treatments = {treatment for _record, treatment in told}
+    records = "; ".join(f"{record}: {treatment}" for record, treatment in told)
+    if len(treatments) > 1:
+        # (a leg with samples is pre-equilibrated again only when it is started anew: check_leg_reuse)
+        raise WorkflowError(
+            f"{what}, and the records that were made from it do not tell one treatment ({records}). Nothing was "
+            "changed. Remove the file and start the leg anew (--reschedule) to have it pre-equilibrated again, or "
+            "run the calculation in a new output.dir.")
+    if treatments != {now}:
+        raise WorkflowError(
+            f"{what}; of the records made from it, {records}, and this run gives {now}. Nothing was changed. A "
+            "calculation with other settings needs a new output.dir.")
+
+
+def flip_numbers(samples: dict, start: int, conditions: dict | None = None) -> dict | None:
+    """The terminal flip moves of the iterations from ``start`` on, by lambda window, as numbers without a verdict:
+    attempted and accepted, with the rule, the interval and the groups the samples record. None for samples of a
+    leg without the moves."""
+    if "flips" not in samples:
+        return None
+    data = np.asarray(samples["flips"][int(start):], dtype=np.int64)
+    recorded = ((conditions or {}).get("settings") or {}).get("terminal_flip")
+    return {**(dict(recorded) if isinstance(recorded, dict) else {}),
+            "attempted": [int(n) for n in data[:, :, 0].sum(axis=0)],
+            "accepted": [int(n) for n in data[:, :, 1].sum(axis=0)]}
+
+
+def md_of_leg(leg_dir: Path, schedule, samples: dict) -> dict:
+    """The MD of a leg after its pre-equilibration, as its files record it, in ps as integrated (numbers, no
+    verdict): the lambda windows (what the record of the start configurations says made them and their starts: the
+    precalculation that chose the windows, with its walk, and the start of windows the leg did not choose or whose
+    start configurations were made again), the replica exchange (every window, equilibration and production, as
+    stored) and their sum. A part that the files do not record is None, and so is the sum then: the windows of a
+    leg that kept windows it had (their record says how the start configurations were made again, not what made
+    the windows before). With it a calculation with given windows can be given the MD of one whose precalculation
+    chose them (``sampling.production_ns`` of each leg); nothing is derived from it."""
+    from cufep.steps import md_steps
+    from cufep.workflow import start_record_of
+
+    def recorded(read):
+        try:
+            return read()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+
+    def windows():
+        file = Path(leg_dir) / "start_configs.npz"
+        made = start_record_of(file) if file.exists() else {}
+        n = len(schedule.states)
+        if made.get("windows") == "those this leg had" or "start_configurations_made_again" in made:
+            return None
+        ps = 0.0
+        if made.get("windows") == "chosen by this precalculation":
+            p = schedule.provenance
+            first = sum(int(v) for v in p["initial_windows"].values()) - (len(p["initial_windows"]) - 1)
+            if p.get("start_configurations") == "walk":
+                dt = float(samples["attrs"]["conditions"]["timestep_fs"])
+                ps += first * md_steps(float(p["walk_ps"]), dt) * dt / 1000.0
+            ps += int(p["windows_simulated"]) * (float(p["window_ps_integrated"])
+                                                 + float(p["equilibration_ps_integrated"]))
+        # the start of windows the leg did not choose, or start configurations made again for the windows it chose
+        # (the record then holds how they were made, cufep.engine.leg.record_the_start_used)
+        if "window_md_ps" in made:
+            ps += n * (float(made["walk_ps"]) + float(made["window_md_ps"]))
+        elif "start_md_ps" in made:
+            # the record holds the length that was asked for; each window got whole MD steps of it
+            # (cufep.engine.leg.starts_from; review of f3559f6: 10 ps at 3 fs are 3333 steps, 9.999 ps)
+            dt = float(samples["attrs"]["conditions"]["timestep_fs"])
+            ps += n * md_steps(float(made["start_md_ps"]), dt) * dt / 1000.0
+        elif made.get("windows") != "chosen by this precalculation":
+            return None
+        return float(ps)
+
+    def replica_exchange():
+        u = samples["u"]
+        return float(u.shape[0] * u.shape[1] * float(samples["attrs"]["iteration_ps"]))
+
+    parts = {"lambda_windows": recorded(windows), "replica_exchange": recorded(replica_exchange)}
+    known = all(v is not None for v in parts.values())
+    return {**parts, "total": float(sum(parts.values())) if known else None}
 
 
 def hybrid_leg_result(leg_dir: Path, analysis, run_record: dict, built: HybridLeg | None = None, samples=None,
@@ -550,9 +923,27 @@ def hybrid_leg_result(leg_dir: Path, analysis, run_record: dict, built: HybridLe
     # and what the samples were made with: whether the leg made the moves, and with which chemical potential and
     # standard volume of water. The complex legs of one network must agree in it (cufep.rbfe.run)
     result["water_moves"] = water_moves_of(of["attrs"].get("conditions"))
+    # the MD of the leg after its pre-equilibration, as its files record it (None: not recorded)
+    if schedule is None and (leg_dir / "schedule.yaml").exists():
+        from cufep.alchemy.schedule import Schedule
+
+        schedule = Schedule.load(leg_dir / "schedule.yaml")
+    result["md_ps"] = md_of_leg(leg_dir, schedule, of["samples"])
+    # the terminal flip moves of the production that is analysed, by lambda window, and what the samples record of
+    # the moves (None: the leg made none)
+    result["terminal_flip"] = flip_numbers(of["samples"], of["first"], of["conditions"])
+    # how the samples treated the bonded terms of the dummies: the two legs of an edge must agree in it before they
+    # are subtracted (cufep.rbfe.run.edge_result; review of f3559f6)
+    result["dummy_bonded_terms"] = dummy_terms_of(of["conditions"])
     if built is not None:
         h = built.hybrid
         result["hybrid"] = {"ligand_a": built.info["ligand_a"], "ligand_b": built.info["ligand_b"],
                             "core_atoms": len(h.core), "unique_old_atoms": len(h.unique_old),
-                            "unique_new_atoms": len(h.unique_new), "lomap_score": built.info.get("lomap_score")}
+                            "unique_new_atoms": len(h.unique_new), "lomap_score": built.info.get("lomap_score"),
+                            # with alchemy.dummy_bonded_terms: separated, the junctions, the torsion and angle
+                            # terms that go to zero at an end and the dihedrals added there
+                            # (cufep.rbfe.junctions)
+                            "junctions": list(h.junctions), "torsions_off_at_an_end": h.torsions_off_at_an_end,
+                            "angles_off_at_an_end": h.angles_off_at_an_end,
+                            "torsions_added_at_an_end": h.torsions_added_at_an_end}
     return result
