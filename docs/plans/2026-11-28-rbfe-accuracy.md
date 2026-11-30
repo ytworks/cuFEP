@@ -857,3 +857,13 @@ kcal/mol。記録(957a9cf)の設定(REST2 は `pocket`、末端回転 MC なし�
 - 流していないもの: TYK2 の残り 16 辺(dual の接合部が 12 辺、terminal だけが 3 辺、ダミーのない 1 辺)と A2A の 21 辺
   (dual の接合部が 16 辺。triple はない)。
 - 時間は各 run の `timing.json`(追跡しない)にあり、オーナーに報告した。このファイルには書かない。
+
+### 2026-11-30: 両セットを作り直した `separated` で流す(開始)
+オーナーの「進めて」(11/30。6 辺の報告で、両セットを流してから既定を決める、という推奨に対して)。
+- 設定: 対照(11/29 に流し直した両セット、`runs/rbfe_acc_full_{tyk2,a2a}_2151e81`: REST2 は `perturbed`、末端回転 MC と
+  第 2 の動き、適応 λ、各辺 1 回、A2A は複合体の production 4.825 ns、記録の準備・電荷・辺)の設定ファイルに
+  `alchemy.dummy_bonded_terms: separated` の 1 行を足したもの(2 つの設定ファイルの違いは、その行と出力先だけ)。
+- イメージ `cufep:4eaee31`、GPU 0〜5、TYK2(22 辺)→ A2A(21 辺)の順。`runs/rbfe_acc_full_{tyk2,a2a}_separated_4eaee31`。
+  TYK2 の開始は 2026-11-30T01:51:29Z。
+- 基準: `all` の hybrid System は、2 つのイメージで、両脚とも checksum が同じ(TYK2 `ejm_55~ejm_54` に加えて、末端回転 MC の
+  対象基がある A2A `4g~4l` で確かめた)。対照と同じ GPU の枚数と流し方なので、run 全体の時間も対照と比べられる。
