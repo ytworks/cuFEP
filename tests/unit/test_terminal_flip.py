@@ -153,55 +153,54 @@ def test_half_a_turn_twice_is_the_configuration_and_distances_within_the_group_s
     for i, j in ((1, 2), (2, 3), (0, 3)):                                         # to the axis and within the group
         assert np.isclose(np.linalg.norm(y[i] - y[j]), np.linalg.norm(x[i] - x[j]))
     assert np.allclose(half_turn(y, box, GROUP)[0], x)
-    # a ligand that lies across the edge of the cell is turned as one molecule: the atoms beyond the pivot are
-    # taken by their nearest image
-    across = x.copy()
-    across[[2, 3]] -= box[0]
-    z, _ = half_turn(across, box, GROUP)
-    assert np.allclose(z[[2, 3]], y[[2, 3]])
+    # a ligand that lies across the edge of the cell is whole in the coordinates of the Context and is turned where
+    # it is: the same molecule moved by a cell vector gives the same turn moved by it, in whatever cell
+    moved = x - box[1] + 0.5 * box[2]
+    for cell in (box, 0.2 * box):
+        assert np.allclose(half_turn(moved, cell, GROUP)[0], y - box[1] + 0.5 * box[2])
 
 
-def test_a_flip_that_the_same_move_does_not_bring_back_is_not_made():
-    """Review of f3559f6 (P2). The turn takes every atom by its nearest image to the pivot. In a cubic cell of 3 nm,
-    with the pivot at the origin and the axis at 22.5 degrees in the xy plane, an atom at (1.2, 1.2, 0) nm goes to
-    (1.6971, 0, 0); the same move from there takes it by its image at (-1.3029, 0, 0) and puts it at
-    (-0.9213, -0.9213, 0), which is no image of where it was. Accepted by the energies alone, such a move would
-    not keep the distribution. It is not made (attempted, not accepted, the Context as it was); a group within
-    half a cell of its pivot is turned as before."""
+def test_a_flip_of_a_long_group_keeps_its_constraints_and_is_undone_by_the_same_move():
+    """The two reviews of PR #28 (P2). The turn took every atom by its nearest image to the pivot, which is not the
+    coordinate OpenMM computes a constraint from. In a cubic cell of 3 nm, with the pivot at the origin and the axis
+    along x, the hydrogen of a constrained C-H at x = 1.45 and 1.55 nm (y and z alike) was put at x = -1.45: the
+    distance OpenMM constrains went from 0.10 to 2.90 nm, a check by nearest images took the move for brought back,
+    and with the constraint alone (no change of the energy) it was accepted. And with the axis at 22.5 degrees in
+    the xy plane an atom at (1.2, 1.2, 0) nm went to (1.6971, 0, 0) and from there, by its image, to
+    (-0.9213, -0.9213, 0). The turn is made in the coordinates as they are: it keeps the constrained distance,
+    made twice it gives the configuration it started from, and the mover accepts it and leaves the constraint what
+    it was."""
     import openmm as mm
+    import openmm.unit as u
 
-    from cufep.sampling.terminal_flip import brought_back, proposed
+    from cufep.sampling.terminal_flip import proposed
 
     box = 3.0 * np.eye(3)
-    angle = np.radians(22.5)
-    axis = np.array([np.cos(angle), np.sin(angle), 0.0])
-    long_group = np.array([-0.15 * axis, [0.0, 0.0, 0.0], [1.2, 1.2, 0.0], [1.2, 1.2, 0.1]])
-    first, _rotation, second = proposed(long_group, box, GROUP)
-    assert second is None and np.allclose(first[2], [1.6971, 0.0, 0.0], atol=1e-4)
-    again = proposed(first, box, GROUP)[0]
-    assert np.allclose(again[2], [-0.9213, -0.9213, 0.0], atol=1e-4)
-    assert not brought_back(long_group, box, GROUP, first)
-    short = np.array([-0.15 * axis, [0.0, 0.0, 0.0], [0.3, 0.3, 0.0], [0.3, 0.3, 0.1]])
-    assert brought_back(short, box, GROUP, proposed(short, box, GROUP)[0])
-    # across the edge of the cell the atoms are other images of the same places: brought back
-    across = short.copy()
-    across[[2, 3]] -= box[0]
-    assert brought_back(across, box, GROUP, proposed(across, box, GROUP)[0])
-
+    # the constrained pair of the second review: C (2) and H (3) of the group, on both sides of half the cell
+    constrained = np.array([[-0.15, 0.0, 0.0], [0.0, 0.0, 0.0], [1.45, 0.3, 0.0], [1.55, 0.3, 0.0]])
+    turned, _rotation, second = proposed(constrained, box, GROUP)
+    assert second is None and np.allclose(turned[[2, 3]], [[1.45, -0.3, 0.0], [1.55, -0.3, 0.0]])
+    assert np.linalg.norm(turned[3] - turned[2]) == pytest.approx(0.10, abs=1e-12)
+    assert np.allclose(proposed(turned, box, GROUP)[0], constrained, atol=1e-12)
     system = mm.System()
     for _ in range(4):
         system.addParticle(12.0)
     system.setDefaultPeriodicBoxVectors(mm.Vec3(3, 0, 0), mm.Vec3(0, 3, 0), mm.Vec3(0, 0, 3))
-    downhill = mm.CustomExternalForce("1000*y")                   # the turn lowers y of atom 2: always accepted
-    downhill.addParticle(2, [])
-    system.addForce(downhill)
-    for positions, made in ((long_group, False), (short, True)):
-        context = mm.Context(system, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
-        context.setPositions(positions)
-        move = FlipMover(FlipSpec(groups=[GROUP], temperature_K=300.0, interval_ps=1.0), context, seed=1).attempt()
-        after = context.getState(getPositions=True).getPositions(asNumpy=True)._value
-        assert move["accepted"] == made and bool(move.get("not_brought_back")) == (not made)
-        assert np.allclose(after, positions) == (not made)
+    system.addConstraint(2, 3, 0.10)                              # nothing else: the move changes no energy
+    context = mm.Context(system, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
+    context.setPositions(constrained)
+    move = FlipMover(FlipSpec(groups=[GROUP], temperature_K=300.0, interval_ps=1.0), context, seed=1).attempt()
+    assert move["accepted"] and move["log_r"] == pytest.approx(0.0, abs=1e-9)
+    after = context.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.nanometer)
+    assert np.linalg.norm(after[3] - after[2]) == pytest.approx(0.10, abs=1e-6)       # the distance OpenMM constrains
+    assert np.allclose(after, turned, atol=1e-6)
+    # the atom of the first review, more than half a cell from the pivot after the turn: undone by the same move
+    angle = np.radians(22.5)
+    axis = np.array([np.cos(angle), np.sin(angle), 0.0])
+    long_group = np.array([-0.15 * axis, [0.0, 0.0, 0.0], [1.2, 1.2, 0.0], [1.2, 1.2, 0.1]])
+    first = proposed(long_group, box, GROUP)[0]
+    assert np.allclose(first[2], [1.6971, 0.0, 0.0], atol=1e-4)
+    assert np.allclose(proposed(first, box, GROUP)[0], long_group, atol=1e-12)
 
 
 def _context(k_kj_per_nm: float, constraint: bool = False):
@@ -347,11 +346,11 @@ def test_the_second_move_turns_the_ring_and_leaves_the_atoms_beyond_the_substitu
         assert np.isclose(np.linalg.norm(y[i] - y[j]), np.linalg.norm(x[i] - x[j]))
     back = second_turn(half_turn(y, box, SECOND)[0], box, SECOND)[0]
     assert np.allclose(back, x, atol=1e-12)
-    # across the edge of the cell: the same configuration by the nearest image
-    across = x.copy()
-    across[[4, 5]] -= box[1]
+    # across the edge of the cell: the molecule is whole in the coordinates as they are, and the move of the molecule
+    # moved by a cell vector is the move moved by it
+    across = x - box[1]
     z = second_turn(half_turn(across, box, SECOND)[0], box, SECOND)[0]
-    assert np.allclose(z[[4, 5]], y[[4, 5]])
+    assert np.allclose(z, y - box[1])
 
 
 def test_the_second_move_is_accepted_where_the_plain_move_breaks_the_hold_of_the_hydrogen():
