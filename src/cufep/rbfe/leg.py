@@ -56,10 +56,6 @@ class EdgeLegJob(Job):
 
     edge: str
     edge_dir: str
-    #: how the records of the leg said its pre-equilibration treated the bonded terms of the dummies when the run
-    #: began, before the leg sets its lambda windows and samples aside (``--reschedule``); None: they said nothing.
-    #: For a pre-equilibration of a version that did not name it (:func:`check_equil_terms`)
-    equil_dummy_terms: str | None = None
 
     unit_key: ClassVar[str] = "edge"
 
@@ -509,6 +505,9 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
     )
 
     rcfg = RbfeConfig.model_validate(job.config)
+    # the pre-equilibration the leg has, before the leg sets anything aside (--reschedule): the check of the run
+    # before it wrote anything, made again here with the same records (check_equil_terms)
+    check_equil_terms(Path(job.leg_dir) / "equil.npz", rcfg)
     run = open_leg(job, rcfg)
     leg_dir, log, seed = run.leg_dir, run.log, run.seed
     edge_dir = Path(job.edge_dir)
@@ -529,7 +528,6 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
 
     # ---- 1. pre-equilibration of the hybrid System at lambda 0 ---------------------------------
     eq, _recorded = pre_equilibrated(run, prep, hybrid.system, barostat, built.membrane_info)
-    check_equil_terms(run.leg_dir / "equil.npz", rcfg, job.equil_dummy_terms)
     timestep_fs = float(eq["timestep_fs"])
     start = (np.asarray(eq["positions"]), np.asarray(eq["box"]), np.asarray(eq["velocities"]))
     # (with grand canonical moves of water the windows and the replica exchange have no barostat: they keep the cell
@@ -726,65 +724,120 @@ def dummy_terms_of(conditions: dict | None) -> str | None:
     return str((alchemy if isinstance(alchemy, dict) else {}).get("dummy_bonded_terms", DUMMY_TERMS_NOT_NAMED))
 
 
-def equil_terms_of_the_leg(leg_dir: Path) -> str | None:
-    """How the records of a leg tell that its pre-equilibration treated the bonded terms of the dummies: the
-    settings of its lambda windows, else of its samples, else of the checkpoint of the start of its replica
-    exchange (:func:`dummy_terms_of`: none named, every term kept); None for a leg without such records. The
-    records of the leg alone: the configuration kept in the directory is that of its last run, which can have
-    been a run of another edge with another treatment (third review of PR #28)."""
-    from cufep.engine.leg import start_conditions
+def same_bytes(one: Path, other: Path) -> bool:
+    """Whether two files hold the same bytes; False if either cannot be read."""
+    try:
+        if Path(one).stat().st_size != Path(other).stat().st_size:
+            return False
+        with open(one, "rb") as a, open(other, "rb") as b:
+            while True:
+                x, y = a.read(1 << 20), b.read(1 << 20)
+                if x != y:
+                    return False
+                if not x:
+                    return True
+    except OSError:
+        return False
+
+
+def records_of_the_equil(leg_dir: Path) -> list[tuple[str, str]]:
+    """Every record that was made from the pre-equilibration of a leg (``equil.npz`` in ``leg_dir``) and tells how
+    the bonded terms of the dummies were treated, as ``(the record, the treatment)``.
+
+    A record is the settings recorded with lambda windows (``start_configs.npz``) or with a replica exchange (its
+    samples, or the checkpoint of its start; :func:`dummy_terms_of`: none named, every term kept). The records
+    made from the file are wherever cuFEP has put them:
+
+    * in the leg directory: its windows and its replica exchange, and those of a cuPotential run that failed,
+      which the leg keeps in ``hrex_failed_cupotential*/`` when it is repeated on stock OpenMM
+      (:func:`cufep.workflow.set_aside_failed_backend`);
+    * the same in every archive of the leg (``previous_<n>/``, and ``.previous_<n>.partial/`` of a set-aside that
+      was interrupted) that holds a copy of the pre-equilibration identical to the file, byte for byte:
+      ``--reschedule`` copies the file into the archive before it moves the records there
+      (:func:`cufep.workflow.archive_leg`).
+
+    Both set-asides move a record and never copy or delete one, so the records are the same ones before a
+    set-aside, after it, and after an interruption at any step of it; only where they lie changes. An archive
+    without such a copy (of an earlier version, or of another pre-equilibration) is not known to be of this file
+    and tells nothing. A record that cannot be read tells nothing either: a damaged file of windows is one a leg
+    can set aside and make again."""
     from cufep.sampling.storage import recorded_conditions
-    from cufep.workflow import start_record_of
+    from cufep.workflow import FAILED_BACKEND_DIR, start_record_of
 
     leg_dir = Path(leg_dir)
-    told = None
-    if (leg_dir / "start_configs.npz").exists():
-        told = dummy_terms_of(start_record_of(leg_dir / "start_configs.npz"))
-    if told is None:
-        told = dummy_terms_of(recorded_conditions(leg_dir / "hrex"))
-    if told is None:
-        told = dummy_terms_of(start_conditions(leg_dir))
-    return told
+    equil = leg_dir / "equil.npz"
+    archives = sorted(path for pattern in ("previous_*", ".previous_*.partial") for path in leg_dir.glob(pattern)
+                      if path.is_dir() and same_bytes(equil, path / "equil.npz"))
+    out = []
+
+    def told_in(windows: Path, exchange: Path, where: str) -> None:
+        for what, read in (("the lambda windows", lambda: start_record_of(windows) if windows.exists() else None),
+                           ("the replica exchange", lambda: recorded_conditions(exchange))):
+            try:
+                told = dummy_terms_of(read())
+            except Exception:  # noqa: BLE001  whatever is wrong with a record, it tells nothing
+                told = None
+            if told is not None:
+                out.append((f"{what} {where}", told))
+
+    for directory in (leg_dir, *archives):
+        told_in(directory / "start_configs.npz", directory / "hrex",
+                "of the leg" if directory == leg_dir else f"in {directory.name}")
+        for failed in sorted(path for path in directory.glob(f"{FAILED_BACKEND_DIR}*") if path.is_dir()):
+            told_in(failed / "start_configs.npz", failed, f"in {failed.relative_to(leg_dir)}")
+    return out
 
 
-def check_equil_terms(equil_file: Path, rcfg, told: str | None = None) -> None:
+def check_equil_terms(equil_file: Path, rcfg) -> None:
     """Refuse the pre-equilibration of a leg (``equil.npz``) whose record does not name how the bonded terms of the
-    dummies were treated, unless the records of the leg tell that it was made as this run treats them.
+    dummies were treated, unless every record made from the file tells that it was made as this run treats them.
+    Reads only; a leg without the file has nothing to check.
 
     A record of this version names the treatment and is held against this run with its other settings
-    (:func:`cufep.workflow.check_equil_file`). One without the name is of a version that did not record it: every
-    version before ``alchemy.dummy_bonded_terms`` kept every term, and the versions between the setting and the
-    record ran either. What such a file was made with is told by the records of its leg
-    (:func:`equil_terms_of_the_leg`); ``told`` is what they said when the run began, for a leg that has set them
-    aside since (``--reschedule``). If they tell nothing, or another treatment than that of this run, the file is
-    not used.
+    (:func:`cufep.workflow.check_equil_file`); nothing else is read for such a file. One without the name is of a
+    version that did not record it: every version before ``alchemy.dummy_bonded_terms`` kept every term, and the
+    versions between the setting and the record ran either. What such a file was made with is told by the records
+    that were made from it (:func:`records_of_the_equil`). If none tells it, or one tells another treatment than
+    that of this run, the file is not used. The check of the run before it writes anything and the check of the leg
+    before it sets anything aside read the same records, and so does a run after an interruption.
 
     Second review of PR #28: a complex leg stopped after its pre-equilibration with separated terms, by a version
     that did not name them, was continued by a run with every term kept, in the cell of that pre-equilibration.
-    Third review: the configuration kept in the directory told it for a leg without records, and was that of a
-    run of another edge (edge A stopped so with separated terms, ``--edge B`` with every term kept, then A again
-    with every term kept: taken); and a leg started anew with ``--reschedule`` passed the check before the run by
-    its windows and failed it when it began, after it had set them aside."""
+    Third: the configuration kept in the directory told it for a leg without records, and was that of a run of
+    another edge. Fourth: what the records told was handed to the leg by the run, so a leg interrupted after
+    ``--reschedule`` had set its windows aside could not be run again (its records were in ``previous_<n>/``, and
+    nothing read them there), and the run read the windows of every leg for it, also of a leg whose file names the
+    treatment, and stopped at windows that were damaged and to be set aside."""
     import json
 
     equil_file = Path(equil_file)
+    if not equil_file.exists():
+        return
     with np.load(equil_file) as eq:
         stored = json.loads(str(eq["made_with"])) if "made_with" in eq.files else None
     if isinstance(stored, dict) and "dummy_bonded_terms" in stored:
         return
-    if told is None:
-        told = equil_terms_of_the_leg(equil_file.parent)
+    told = records_of_the_equil(equil_file.parent)
     now = str(rcfg.alchemy.dummy_bonded_terms)
     what = (f"the pre-equilibration of this leg in {equil_file} cannot be used again: the file is of a version that "
             "did not record how the bonded terms of the dummies were treated (alchemy.dummy_bonded_terms)")
-    if told is None:
+    if not told:
         raise WorkflowError(
-            f"{what}, and the leg has no lambda windows or samples that tell it. Nothing was changed. Remove the "
-            "file to have the leg pre-equilibrated again, or run the calculation in a new output.dir.")
-    if told != now:
+            f"{what}, and no lambda windows or samples that were made from it tell it (those of the leg, or of an "
+            "archive previous_<n>/ of the leg that holds this file). Nothing was changed. Remove the file to have "
+            "the leg pre-equilibrated again, or run the calculation in a new output.dir.")
+    treatments = {treatment for _record, treatment in told}
+    records = "; ".join(f"{record}: {treatment}" for record, treatment in told)
+    if len(treatments) > 1:
+        # (a leg with samples is pre-equilibrated again only when it is started anew: check_leg_reuse)
         raise WorkflowError(
-            f"{what}; by the lambda windows or samples of the leg it was made with {told}, and this run gives "
-            f"{now}. Nothing was changed. A calculation with other settings needs a new output.dir.")
+            f"{what}, and the records that were made from it do not tell one treatment ({records}). Nothing was "
+            "changed. Remove the file and start the leg anew (--reschedule) to have it pre-equilibrated again, or "
+            "run the calculation in a new output.dir.")
+    if treatments != {now}:
+        raise WorkflowError(
+            f"{what}; of the records made from it, {records}, and this run gives {now}. Nothing was changed. A "
+            "calculation with other settings needs a new output.dir.")
 
 
 def flip_numbers(samples: dict, start: int, conditions: dict | None = None) -> dict | None:

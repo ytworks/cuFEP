@@ -363,12 +363,17 @@ lipid patch and given the water of the run afterwards, as in the ABFE.
   differs). An edge without dummies (every atom of both ligands mapped) is the same System with either treatment
   and differs from no other in it, whatever its legs record. A run checks only the legs it runs before it starts, so legs made with another setting by an earlier
   `--leg` or `--edge` of the same directory are found here. The pre-equilibration of a leg (the hybrid System at
-  lambda 0, where the atoms unique to B are dummies) records the treatment too. A file of a version that did not
-  name it is used only if the records of its own leg, the settings of its lambda windows or of its samples, tell
-  that it was made as the run treats the dummies (what they tell when the run begins, also for a leg that
-  `--reschedule` then starts anew); the configuration kept in the directory does not tell it, since it is that of
-  the last run, which can have been one of another edge. If nothing tells it, the file is not used (the refusal
-  says so; without the file the leg is pre-equilibrated again).
+  lambda 0, where the atoms unique to B are dummies) records the treatment too, and nothing else is read for such
+  a file. A file of a version that did not name it is used only if every record that was made from it, the
+  settings of lambda windows or of a replica exchange (its samples, or the checkpoint of its start), tells that it
+  was made as the run treats the dummies. These records are read wherever they lie: in the directory of the leg
+  (also what a cuPotential run that failed left there, `hrex_failed_cupotential*/`) and in the archives of
+  `--reschedule` (`previous_<n>/`) that hold a copy of the pre-equilibration identical to the file. A leg that is
+  started anew, also one whose run was interrupted after it had set its windows aside, is so held to the same
+  records as before, by the run before it writes anything and by the leg before it sets anything aside. A record
+  that cannot be read tells nothing. The configuration kept in the directory does not tell it, since it is that of
+  the last run, which can have been one of another edge. If nothing tells it, or the records tell more than one
+  treatment, the file is not used (the refusal says so; without the file the leg is pre-equilibrated again).
 - The edges combined into cycle closures and dG must have been made under the same conditions (temperature,
   pressure, tail correction, and the grand canonical moves of water of their complex legs: with or without them,
   the same excess chemical potential and standard volume of water, as the samples record them) from the same

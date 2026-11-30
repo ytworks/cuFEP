@@ -497,8 +497,8 @@ def check_equil_file(eq, equil_file: Path, cfg: Config, leg: str, in_membrane: b
                                                   if key != "md_ns"}}
     if stored is not None and "dummy_bonded_terms" not in stored:
         # a file of a version that did not name how the bonded terms of the dummies were treated: the relative
-        # calculation tells it from the other records of the leg (cufep.rbfe.leg.check_equil_terms); here the
-        # other settings are held against this run
+        # calculation tells it by the records that were made from the file (cufep.rbfe.leg.check_equil_terms);
+        # here the other settings are held against this run
         current.pop("dummy_bonded_terms", None)
     recorded = check_made_from("the pre-equilibration of this leg", equil_file, stored, current, log,
                                contradictions=equil_contradictions(eq, cfg, leg, in_membrane))
@@ -1437,7 +1437,7 @@ def equil_made_with(cfg: Config, leg: str, in_membrane: bool, seed: int) -> dict
     # water also keeps its cell). The treatment is named in every record, also "all". A record without the key is
     # of a version that did not name it: every version before the setting kept every term, and the versions
     # between the setting and this record did not say which they used, so what such a file was made with is told
-    # from the other records of the leg and of the directory, or the file is not used
+    # by the records that were made from it, or the file is not used
     # (cufep.rbfe.leg.check_equil_terms; second review: a record without the key counted as "all", and a
     # pre-equilibration made with separated terms by such a version was used again by a run with all)
     terms = getattr(getattr(cfg, "alchemy", None), "dummy_bonded_terms", None)

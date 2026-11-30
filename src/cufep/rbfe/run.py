@@ -410,7 +410,7 @@ def run_rbfe(rcfg: RbfeConfig, reschedule: bool = False, log=None, only_edges=No
 
 def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None, only_legs=None,
          experiment: dict[str, float] | None = None) -> dict:
-    from cufep.rbfe.leg import EdgeLegJob, equil_terms_of_the_leg
+    from cufep.rbfe.leg import EdgeLegJob
     from cufep.rbfe.prep import prepare_edge, prepared_edge
     from cufep.run import execute_jobs, prepare_protein_and_settings, write_timing
 
@@ -457,13 +457,9 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
                                               out_dir / "edges" / edge_name(a, b), box_shape, log)
     cfg_dict = rcfg.model_dump(mode="json")
     repeats = rcfg.sampling.repeats
-    # each leg is given what its records tell of its pre-equilibration now, before it sets its windows and samples
-    # aside (--reschedule): the check before the run and the check of the leg read the same (third review of PR #28)
     jobs = [EdgeLegJob(edge=edge_name(a, b), leg=leg, repeat=r, edge_dir=str(out_dir / "edges" / edge_name(a, b)),
                          devices=[], config=cfg_dict, production_ns=rcfg.sampling.production(leg),
-                         reschedule=reschedule, n_atoms=int(infos[edge_name(a, b)]["legs"][leg]["n_atoms_a"]),
-                         equil_dummy_terms=equil_terms_of_the_leg(
-                             out_dir / "edges" / edge_name(a, b) / f"repeat_{r}" / leg))
+                         reschedule=reschedule, n_atoms=int(infos[edge_name(a, b)]["legs"][leg]["n_atoms_a"]))
             for a, b in selected for r in range(repeats) for leg in ("solvent", "complex")
             if not only_legs or leg in only_legs]
     t_prepared = time.time()
