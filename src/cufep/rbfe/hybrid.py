@@ -303,26 +303,6 @@ def _same_environment_term(what: str, key, in_a, in_b) -> None:
         raise AlchemyError(f"the environment {what} {key} has other parameters in B than in A: {in_b} and {in_a}")
 
 
-def same_torsion(atoms: tuple, periodicity: int, phase: float, k: float) -> tuple:
-    """One key for a periodic torsion in every order of its four atoms in which it is the same function of the
-    coordinates, with its parameters as given.
-
-    The dihedral of the points (p0, p1, p2, p3) is the angle between the half plane of p0 and that of p3 about the
-    line p1-p2. Listed in reverse, (p3, p2, p1, p0), it is the same angle. With the two middle atoms exchanged,
-    (p0, p2, p1, p3), the half planes are the same and the line is run through the other way: the angle changes its
-    sign, and a term whose phase is 0 or half a turn, k (1 + cos(n phi - phase)), is even in the angle and has the
-    energy it had. The improper torsions of a SMIRNOFF force field are such terms (periodicity 2, phase half a
-    turn), three for each centre with the centre first and the three other atoms in the cyclic orders of one
-    sense: two ligands that list the other atoms in the two senses list six different quadruples for one and the
-    same energy (A2A 4a -> 4o: seven centres, the sum of the 21 terms of each ligand the same to 2e-11 kJ/mol on
-    201 configurations; ``spikes/m51_why_core_atoms_are_hot.py``)."""
-    i, j, m, n = atoms
-    orders = [tuple(atoms), (n, m, j, i)]
-    if abs(math.sin(phase)) < 1.0e-9:
-        orders += [(i, m, j, n), (n, j, m, i)]
-    return (min(orders), periodicity, phase, k)
-
-
 def _differ(a, b) -> bool:
     """Whether two sets of parameters of a term differ (at 12 digits, as the key of a torsion term)."""
     return any(round(float(x), 12) != round(float(y), 12) for x, y in zip(a, b))
@@ -670,21 +650,23 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     # they are bonded terms with a unique atom, also where the force field has no torsion through their atoms
     # (review of 72f9e0e: the rule of the perturbed region of REST2 did not read them)
     of_unique += [atoms for atoms, *_rest in (*torsions_added["new"], *torsions_added["old"])]
-    # for the rule of the perturbed region of REST2 a torsion is the same term in every order of its four atoms
-    # in which it is the same function of the coordinates (same_torsion: in reverse, and for a term that is even
-    # in the angle with its two middle atoms exchanged): a term that the ligands list in two such orders, with the
-    # same parameters, is one both have, and its atoms are not heated for it. (Review of f3559f6: the order alone,
-    # which a force field is free in, put unchanged atoms away from the substituent into the hot region; then
-    # the impropers of the rings of the A2A ligands, listed in the two senses, 14 of the 21 hot core atoms of 4a ->
-    # 4o. The terms of the System are left as they are: such a term goes off for A and on for B, with the same
-    # energy in every configuration.)
+    # for the rule of the perturbed region of REST2 a torsion is the same term whichever way round its four atoms
+    # are listed (the dihedral of four points is that of the four in reverse): one that A lists as (i, j, m, n) and
+    # B as (n, m, j, i), with the same parameters, is a term both ligands have, and its atoms are not heated for
+    # it. (Review of f3559f6: the order alone, which a force field is free in, put four unchanged atoms away from
+    # the substituent into the hot region. The terms of the System are left as they are: such a term goes off for
+    # A and on for B, with the same energy in every configuration.)
+    def either_way(key):
+        atoms, per, phase, kk = key
+        return (min(atoms, atoms[::-1]), per, phase, kk)
+
     listed = {}
     for end, terms in (("old", old_terms), ("new", new_terms)):
         for key, same in terms.items():
-            listed[end, same_torsion(*key)] = listed.get((end, same_torsion(*key)), 0) + len(same)
+            listed[end, either_way(key)] = listed.get((end, either_way(key)), 0) + len(same)
 
     def both_have(key) -> bool:
-        return listed.get(("old", same_torsion(*key)), 0) == listed.get(("new", same_torsion(*key)), 0)
+        return listed.get(("old", either_way(key)), 0) == listed.get(("new", either_way(key)), 0)
 
     # a term both ends have (as many times as both have it) is standard; the others go from one end to the other
     for key in sorted(old_terms.keys() & new_terms.keys()):

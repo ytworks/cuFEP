@@ -7,10 +7,9 @@ set of hot atoms the reasons give is held against the one the hybrid has, and a 
 
 * ``unique``: a bonded term (a bond or a constraint, an angle, a torsion with a force constant) with a unique atom;
 * ``bond``, ``angle``: a bond or an angle among core atoms that the ligands do not both have with the same parameters;
-* a torsion among core atoms that the ligands do not both have (as many times, in the orders of its atoms that
-  the rule takes for one term, :func:`cufep.rbfe.hybrid.same_torsion`):
+* a torsion among core atoms that the ligands do not both have (as many times, whichever way round it is listed):
   ``torsion, other order``: the other ligand has a term of the same four atoms with the same periodicity, phase and
-  force constant, its atoms in an order the rule does not take for the same term; ``torsion, other parameters``: the
+  force constant, its atoms in an order that is neither this one nor its reverse; ``torsion, other parameters``: the
   other ligand has terms of the same four atoms, none with these parameters; ``torsion, one ligand``: the other ligand
   has no term of these four atoms;
 * ``lj``: other Lennard-Jones parameters in the two ligands.
@@ -73,11 +72,10 @@ def terms_of(system, to_hybrid: dict, ligand: set[int]) -> dict:
 
 
 def either_way(term: tuple) -> tuple:
-    """The key of a torsion under which the rule holds the terms of the two ligands against each other
-    (:func:`cufep.rbfe.hybrid.same_torsion`)."""
-    from cufep.rbfe.hybrid import same_torsion
-
-    return same_torsion(*term)
+    """The key under which the rule holds the torsions of the two ligands against each other: the atoms as listed
+    or in reverse, whichever is first, with the parameters (``make_hybrid_system``)."""
+    atoms, per, phase, kk = term
+    return (min(atoms, atoms[::-1]), per, phase, kk)
 
 
 def reasons_of(a: dict, b: dict, core: set[int], unique: set[int]) -> tuple[dict[int, set[str]], dict]:
