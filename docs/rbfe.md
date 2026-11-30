@@ -344,6 +344,13 @@ lipid patch and given the water of the run afterwards, as in the ABFE.
   2026 planned its networks): edges of score 0.4 or more, every ligand in a cycle.
 - Cycle closure: the sum of the ddG around every cycle of a cycle basis, with its standard error, as
   numbers without a verdict.
+- The two legs of an edge are subtracted only if they treated the bonded terms of their dummies alike
+  (`alchemy.dummy_bonded_terms`, as the result of a leg records it from its samples; samples of a version before
+  the setting kept every term): the free energy of a leg holds the contribution of its dummies, which is another
+  one with each treatment and cancels only between legs of one. A repeat whose legs differ gives no ddG, an edge
+  whose repeats differ gives none, and edges that differ give their ddG and no network (the run says what
+  differs). A run checks only the legs it runs before it starts, so legs made with another setting by an earlier
+  `--leg` or `--edge` of the same directory are found here.
 - The edges combined into cycle closures and dG must have been made under the same conditions (temperature,
   pressure, tail correction, and the grand canonical moves of water of their complex legs: with or without them,
   the same excess chemical potential and standard volume of water, as the samples record them) from the same

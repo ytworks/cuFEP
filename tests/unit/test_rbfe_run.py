@@ -1542,6 +1542,9 @@ def test_a_leg_with_the_perturbed_region_of_rest2_heats_the_same_atoms_in_both_l
     assert "error" not in result, result
     record = result["rest2"]
     assert record["region"] == "perturbed" and record["hot_protein_atoms"] == 0
+    # how the samples treated the bonded terms of the dummies, for the legs of an edge to be held against each
+    # other (review of f3559f6): the default, separated
+    assert result["dummy_bonded_terms"] == "separated"
     assert (record["hot_ligand_atoms"], record["ligand_atoms"]) == (8, 16)
     assert len(record["hot_core_atoms"]) == 4 and record["largest_charge_change_of_a_cold_atom_e"] > 0.0
     assert max(record["scale_of_window"]) == pytest.approx(1.5)

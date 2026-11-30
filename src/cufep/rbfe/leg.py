@@ -703,6 +703,23 @@ def rest2_ligand_record(hybrid) -> dict:
             "largest_charge_change_of_a_cold_atom_e": float(hybrid.rest2_cold_charge_change)}
 
 
+#: how a leg treated the bonded terms of its dummies where the settings recorded with its samples do not name it:
+#: every version before ``alchemy.dummy_bonded_terms`` kept every term, and "all" is not named (hybrid_settings)
+DUMMY_TERMS_NOT_NAMED = "all"
+
+
+def dummy_terms_of(conditions: dict | None) -> str | None:
+    """``alchemy.dummy_bonded_terms`` of a leg as the conditions recorded with its samples hold it: the value their
+    settings name, every term kept where they name none (:data:`DUMMY_TERMS_NOT_NAMED`); None for conditions
+    without recorded settings. The free energy of a leg holds the contribution of its dummies at both ends, which
+    is another one with each treatment: only legs of one treatment are subtracted (cufep.rbfe.run)."""
+    settings = (conditions or {}).get("settings")
+    if not isinstance(settings, dict):
+        return None
+    alchemy = (settings.get("rbfe") or {}).get("alchemy")
+    return str((alchemy if isinstance(alchemy, dict) else {}).get("dummy_bonded_terms", DUMMY_TERMS_NOT_NAMED))
+
+
 def flip_numbers(samples: dict, start: int, conditions: dict | None = None) -> dict | None:
     """The terminal flip moves of the iterations from ``start`` on, by lambda window, as numbers without a verdict:
     attempted and accepted, with the rule, the interval and the groups the samples record. None for samples of a
@@ -792,6 +809,9 @@ def hybrid_leg_result(leg_dir: Path, analysis, run_record: dict, built: HybridLe
     # the terminal flip moves of the production that is analysed, by lambda window, and what the samples record of
     # the moves (None: the leg made none)
     result["terminal_flip"] = flip_numbers(of["samples"], of["first"], of["conditions"])
+    # how the samples treated the bonded terms of the dummies: the two legs of an edge must agree in it before they
+    # are subtracted (cufep.rbfe.run.edge_result; review of f3559f6)
+    result["dummy_bonded_terms"] = dummy_terms_of(of["conditions"])
     if built is not None:
         h = built.hybrid
         result["hybrid"] = {"ligand_a": built.info["ligand_a"], "ligand_b": built.info["ligand_b"],
