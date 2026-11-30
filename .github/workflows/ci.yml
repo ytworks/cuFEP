@@ -34,7 +34,9 @@ jobs:
   unit:
     name: unit tests (CPU, stock OpenMM)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # the suite took 34 minutes on a4b5f4d; a run of 2026-11-30 on this runner was at 60 % of it when a limit of
+    # 45 minutes ended it
+    timeout-minutes: 60
     env:
       CONDA_OVERRIDE_CUDA: "13.4"
     defaults:

@@ -281,113 +281,29 @@ def test_the_configuration_windows_were_started_from_belongs_to_the_start_that_w
         assert "start_configurations_made_again" not in made and made["windows"] == "given"
 
 
-def test_given_windows_of_an_abfe_leg_start_as_a_precalculation_starts_them(tmp_path):
-    """Item 0 of the plan of 2026-11-30 (issue #26). ``lambda_schedule.start_configurations: precalculation``: the
-    windows an absolute leg is given (here those of mode fixed) are started as a precalculation of adaptive lambda
-    scheduling starts the windows of its first iteration, and the record of the start configurations and the
-    result say so, with the MD each window got; by default they start from the walk through them, as before the
-    setting. The same command again takes the windows and their record as they are."""
-    import dataclasses
+def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026_11_30(tmp_path):
+    """The settings of the plan of 2026-11-30 (issue #26) in the legs of one ligand of the ABFE, end to end on the
+    CPU platform (benzene next to an alanine dipeptide, a manual restraint; one preparation for both legs, which
+    is most of the time of such a test).
 
-    import openmm as mm
+    The complex leg: seven given windows started as a precalculation starts them
+    (``lambda_schedule.start_configurations: precalculation``, item 0; that given windows start from the walk
+    through them by default is in the test of the checks of the engine above).
+    ``lambda_schedule.decoupled_end_start`` (item 2): the three windows with the electrostatics off and
+    lambda_sterics 0.25 or less start from MD at the decoupled end, and the record of the start configurations and
+    the result say so. ``sampling.record_every_window`` (item 2'): the samples hold the numbers of the binding
+    site of every window in every iteration, a file beside them names the columns, and for the coupled window they
+    are those of the frames the leg stores; the conditions of the samples do not know of the record.
 
-    from cufep.config.schema import Config
-    from cufep.engine.leg import PRECALCULATION_START
-    from cufep.workflow import run_leg_safe, start_record_of
-
-    cpu = mm.Platform.getPlatformByName("CPU")
-    before_default = cpu.getPropertyDefaultValue("DeterministicForces")
-    cpu.setPropertyDefaultValue("DeterministicForces", "true")
-    try:
-        cfg, job, leg_dir = _abfe_solvent_leg(tmp_path)
-        data = cfg.model_dump(mode="json")
-
-        def given(**more) -> Config:
-            return Config.model_validate({**data, "lambda_schedule": {
-                **data["lambda_schedule"], "mode": "fixed", "fixed_walk_ps": 0.2,
-                "windows": {"solvent": {"discharge": 2, "vanish": 3}}, **more}})
-
-        walked = run_leg_safe(job(given()))
-        assert "error" not in walked, walked
-        assert walked["start_configurations"] == "walk of the given windows, 0.2 ps in each window"
-
-        # the other start in a leg of its own (another repeat of the same prepared ligand)
-        as_precalculation = dataclasses.replace(job(given(start_configurations="precalculation")), repeat=1)
-        started = run_leg_safe(as_precalculation)
-        assert "error" not in started, started
-        made = start_record_of(leg_dir.parent.parent / "repeat_1" / "solvent" / "start_configs.npz")
-        assert made["start_configurations"] == PRECALCULATION_START and made["windows"] == "given"
-        # the walk of the precalculation (adaptive.walk_ps) and the MD of one of its windows (window_ps)
-        assert (made["walk_ps"], made["window_md_ps"]) == pytest.approx((0.2, 0.5))
-        described = f"{PRECALCULATION_START}, 0.2 ps in each window, then 0.5 ps in each window"
-        assert started["start_configurations"] == described
-        assert started["lambda_windows"] == walked["lambda_windows"]
-        assert started["origin_not_recorded"] == walked["origin_not_recorded"] == []
-
-        again = run_leg_safe(as_precalculation)
-        assert "error" not in again, again
-        assert again["start_configurations"] == described
-        assert str(again["delta_g_decouple"]) == str(started["delta_g_decouple"])
-    finally:
-        cpu.setPropertyDefaultValue("DeterministicForces", before_default)
-
-
-def test_an_abfe_leg_places_its_windows_by_thermodynamic_length(tmp_path):
-    """Item 3 of the plan of 2026-11-30 (issue #26) in a solvent leg of the ABFE end to end on the CPU platform:
-    with ``lambda_schedule.mode: thermodynamic_length`` the leg has as many windows per stage as
+    The solvent leg: ``lambda_schedule.mode: thermodynamic_length`` (item 3). It has as many windows per stage as
     ``lambda_schedule.windows`` gives it, the two ends of every stage where they were, and its schedule and the
-    record of its start configurations say how the windows were placed. The same command again keeps them."""
-    import openmm as mm
-
-    from cufep.alchemy.schedule import Schedule
-    from cufep.config.schema import Config
-    from cufep.workflow import run_leg_safe, start_record_of
-
-    cpu = mm.Platform.getPlatformByName("CPU")
-    before_default = cpu.getPropertyDefaultValue("DeterministicForces")
-    cpu.setPropertyDefaultValue("DeterministicForces", "true")
-    try:
-        cfg, job, leg_dir = _abfe_solvent_leg(tmp_path)
-        data = cfg.model_dump(mode="json")
-        placed = Config.model_validate({**data, "lambda_schedule": {
-            **data["lambda_schedule"], "mode": {"complex": "fixed", "solvent": "thermodynamic_length"},
-            "windows": {"solvent": {"discharge": 3, "vanish": [0.0, 0.3, 0.6, 1.0]}},
-            "adaptive": {**data["lambda_schedule"]["adaptive"], "window_ps": 1.0}}})
-        result = run_leg_safe(job(placed))
-        assert "error" not in result, result
-        windows = result["lambda_windows"]
-        assert [len(windows[stage]) for stage in ("discharge", "vanish")] == [3, 4]
-        assert all((values[0], values[-1]) == (0.0, 1.0) and values == sorted(values) for values in windows.values())
-        schedule = Schedule.load(leg_dir / "schedule.yaml")
-        assert schedule.mode == "thermodynamic_length"
-        assert schedule.provenance["first_lambda"] == {"discharge": [0.0, 0.5, 1.0], "vanish": [0.0, 0.3, 0.6, 1.0]}
-        assert set(schedule.provenance["length_kT"]) == {"discharge", "vanish"}
-        made = start_record_of(leg_dir / "start_configs.npz")
-        assert made["windows"] == "placed by thermodynamic length in this precalculation"
-        assert result["start_configurations"] == "walk, 0.2 ps in each window"
-        assert result["lambda_windows_added"] is None and result["n_states"] == 6
-
-        again = run_leg_safe(job(placed))
-        assert "error" not in again, again
-        assert again["lambda_windows"] == windows
-        assert str(again["delta_g_decouple"]) == str(result["delta_g_decouple"])
-    finally:
-        cpu.setPropertyDefaultValue("DeterministicForces", before_default)
-
-
-def test_a_complex_leg_starts_its_decoupled_side_from_the_end_and_records_every_window(tmp_path):
-    """Items 2 and 2' of the plan of 2026-11-30 (issue #26) in a complex leg of the ABFE end to end on the CPU
-    platform (benzene next to an alanine dipeptide, a manual restraint, seven given windows started as a
-    precalculation starts them). ``lambda_schedule.decoupled_end_start``: the three windows with the electrostatics
-    off and lambda_sterics 0.25 or less start from MD at the decoupled end, and the record of the start
-    configurations and the result say so. ``sampling.record_every_window``: the samples hold the numbers of the
-    binding site of every window in every iteration, a file beside them names the columns, and for the coupled
-    window they are those of the frames the leg stores; the conditions of the samples do not know of the record."""
+    record of its start configurations say how the windows were placed; the same command again keeps them."""
     import json
 
     import numpy as np
     import openmm as mm
 
+    from cufep.alchemy.schedule import Schedule
     from cufep.config.schema import Config
     from cufep.engine.leg import PRECALCULATION_START
     from cufep.sampling.site import PROTEIN_NM
@@ -398,8 +314,9 @@ def test_a_complex_leg_starts_its_decoupled_side_from_the_end_and_records_every_
     before_default = cpu.getPropertyDefaultValue("DeterministicForces")
     cpu.setPropertyDefaultValue("DeterministicForces", "true")
     try:
-        cfg, _job, solvent_dir = _abfe_solvent_leg(tmp_path)
+        cfg, solvent_job, solvent_dir = _abfe_solvent_leg(tmp_path)
         lig_dir = solvent_dir.parent.parent
+        unchanged = cfg.model_dump(mode="json")
         prep = load_prepared(lig_dir / "prep", "complex")
         atoms = list(prep["topology"].atoms())
         host = [next(a.index for a in atoms if a.residue.name == "ALA" and a.name == n) for n in ("N", "CA", "C")]
@@ -446,6 +363,30 @@ def test_a_complex_leg_starts_its_decoupled_side_from_the_end_and_records_every_
         for row, frame in zip(samples["frame_iter"], samples["frames"]):
             apart = np.linalg.norm(frame[peptide][:, None, :] - frame[carbons][None, :, :], axis=2)
             assert site[row, 0, 1] == float((apart.min(axis=1) < PROTEIN_NM).sum())
+
+        # the solvent leg: its windows placed by thermodynamic length (it records nothing of a binding site)
+        placed = Config.model_validate({**unchanged, "lambda_schedule": {
+            **unchanged["lambda_schedule"], "mode": {"complex": "fixed", "solvent": "thermodynamic_length"},
+            "windows": {"solvent": {"discharge": 3, "vanish": [0.0, 0.3, 0.6, 1.0]}},
+            "adaptive": {**unchanged["lambda_schedule"]["adaptive"], "window_ps": 1.0}}})
+        of_solvent = run_leg_safe(solvent_job(placed))
+        assert "error" not in of_solvent, of_solvent
+        windows = of_solvent["lambda_windows"]
+        assert [len(windows[stage]) for stage in ("discharge", "vanish")] == [3, 4]
+        assert all((values[0], values[-1]) == (0.0, 1.0) and values == sorted(values) for values in windows.values())
+        schedule = Schedule.load(solvent_dir / "schedule.yaml")
+        assert schedule.mode == "thermodynamic_length"
+        assert schedule.provenance["first_lambda"] == {"discharge": [0.0, 0.5, 1.0], "vanish": [0.0, 0.3, 0.6, 1.0]}
+        assert set(schedule.provenance["length_kT"]) == {"discharge", "vanish"}
+        made = start_record_of(solvent_dir / "start_configs.npz")
+        assert made["windows"] == "placed by thermodynamic length in this precalculation"
+        assert of_solvent["start_configurations"] == "walk, 0.2 ps in each window"
+        assert of_solvent["lambda_windows_added"] is None and of_solvent["n_states"] == 6
+        assert "site" not in read_samples(solvent_dir / "hrex")
+        again = run_leg_safe(solvent_job(placed))
+        assert "error" not in again, again
+        assert again["lambda_windows"] == windows
+        assert str(again["delta_g_decouple"]) == str(of_solvent["delta_g_decouple"])
     finally:
         cpu.setPropertyDefaultValue("DeterministicForces", before_default)
 
