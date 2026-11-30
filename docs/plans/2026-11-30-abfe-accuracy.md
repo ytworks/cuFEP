@@ -93,3 +93,66 @@ PR と push: 最初にブランチ `feat/abfe-accuracy` を作り、この計画
 ### 2026-11-30: 計画の承認
 オーナーが計画を承認した(回答: ejm_49 → 4k、3 回ずつ、GPU 0〜5、未見の標的は既定の候補が出たとき。指示: ドラフト PR を
 作り、こまめに push する)。実装も run もまだない。
+
+### 2026-11-30: 項目 0 と 1 の実装(e70dcc5、62f18a0)
+- 項目 0: `lambda_schedule.start_configurations: walk | precalculation`(既定 `walk`)。与えた窓(mode fixed、
+  `lambda_schedule.file`、窓を保ったまま開始構造を作り直す脚)の開始を、予備計算の最初の反復と同じ MD で作れる。開始と
+  その記録は engine のもの(`starts_as_a_precalculation`、`precalculation_start_record`)で、relative の脚と共有する。
+- 項目 1: `lambda_schedule.start_from: pre_equilibration | restraint_md`(既定 `pre_equilibration`)。拘束用の MD の
+  軌跡ファイルは、今後どれも終点の全系(座標、速度、箱)を持つ。`restraint_md` では、複合体脚の窓を MD 0 の終点から
+  始める(箱もその構造のもの)。拘束の選定は変えない(`measure_anchors` に渡す開始は事前平衡化の終わりのまま。変えると
+  力定数と `start_values` が両群で変わるため)。System は事前平衡化の箱を既定の箱として持ち続けるので、checksum と
+  samples の条件は対照と同じ。開始構造の記録と脚の結果に `start_from`(構造の名前、digest、軌跡の終わりの time step と
+  バックエンド、その構造での拘束エネルギー)が入る。既定の脚の記録と結果には、このキーが無い。
+- 断るもの: 設定を読んだ時点で、`restraints.selection` が `interactions` 以外、`membrane.complex_leg: water`、
+  `sampling.gcmc`。run の前と構造を読む場所で、MD 0 が無い脚、この脚のものでない MD 0、終点を持たない以前の版の MD 0。
+  事前平衡化の終わりで代用しない。
+- 出典の確認: OpenFE v1.13.0 の `base_afe_units.py` を読んだ。`_pre_equilibrate` が MD のあとの Context から
+  `equilibrated_positions` と箱を返し、`_get_states` がそれで全 replica の `SamplerState(positions=positions)` を作る
+  (`box_vectors` 付き。速度は渡さない)。拘束用の MD をその MD として使うこと、軌跡 0 であること、速度も渡すことは
+  cuFEP 独自で、`docs/configuration.md` にそう書いた。
+- テスト: 項目 0 は触れたファイルの単体テスト 86 passed(absolute の solvent leg を CPU で端から端まで、両方の開始)。
+  項目 1 は触れたファイルの速い組 72 passed(軌跡ファイルと終点、TYK2 の脚での検査と記録、周期像をまたぐ拘束エネルギー、
+  断る場合、結果の文言)。`run_leg` の中で終点を Context に渡す 3 行は、単体テストではなく下の smoke run で確かめる。
+
+### 2026-11-30: ベースラインの確認(コードによる。run の前)
+`spikes/m52_same_system_as_an_abfe_record.py`(新規。読むだけ): 記録の `resolved_config.yaml` の設定で、この木が
+脚のファイル(準備した系、事前平衡化、拘束、schedule)から System と samples の条件を作り直し、記録の samples が持つ
+条件(λ 窓、熱力学と動力学の設定、バックエンド、alchemical System の checksum、tail、System の元の設定)と比べる。
+木は 62f18a0。
+
+| 記録(イメージ e77a6c5) | 脚 | 窓 | 結果 |
+|---|---|---|---|
+| `runs/acc_base_tyk2_ejm_49_1` | complex | 35 | System と条件が同じ(System 89920bebf1e9) |
+| | solvent | 20 | 同じ(c024a9e8c006) |
+| `runs/acc_base_a2a_4k_1` | complex | 33 | 同じ(a5ba629531cd) |
+| | solvent | 18 | 同じ(74d5bc8eec6a) |
+
+記録に無い設定は `lambda_schedule.adaptive.start_configurations` だけ(この木の既定 `walk` で読んだ。System には関係しない)。
+比べていないもの: 窓の開始の作り方と sampler(samples の条件に入らない)。これは同じイメージの対照で比べる。
+
+### 2026-11-30: smoke run(イメージ `cufep:62f18a0`、GPU 1・2、短い長さ、2 本とも exit 0)
+検証 run と同じ手順を、短い長さで 1 度通した(ejm_49、反復 1、拘束用の MD 2 本 × 0.3 ns、窓の MD 20 + 20 ps、
+production 0.05 ns。数値は結果として読まない)。設定は記録の `resolved_config.yaml` から作り、準備した系と電荷は
+`runs/acc_base_tyk2_ejm_49_1` のものを写した。窓は同じ run の `schedule.yaml`(complex 35、solvent 20)を与えた。
+
+| 確かめたこと | 対照 `runs/abfe_acc_smoke_ejm_49_62f18a0_control` | 変更側 `..._restraint_md`(対照のファイルから作成、`--leg complex`) |
+|---|---|---|
+| 窓の開始(結果の `start_configurations`) | walk, then the MD of a window of a precalculation, 5 ps …, then 40 ps … | 同じ文言 + `, from the last configuration of MD 0 for the restraint` |
+| `start_from`(開始構造の記録と結果) | キーが無い | 構造の名前、digest(MD 0 の終点の配列の digest と一致)、time step 4 fs、cupotential、拘束エネルギー |
+| `restraint.json` | – | 対照とバイト単位で同じ |
+| 窓(`schedule.yaml`) | 35 窓 | 対照と同じファイル内容 |
+| System の checksum、samples の条件 | 0d5894e67c6a | 同じ checksum、条件は全項目が同じ |
+| 開始の箱(対角、nm) | 事前平衡化の終わり 7.8129、7.8129、5.5245 | MD 0 の終点 7.8184、7.8184、5.5285 |
+
+道具: `spikes/m53_arms_of_a_ligand.py`(新規。両群の反復ごとの表)。run の設定と両群の作り方は、追跡しない
+`runs/configs/abfe_acc_item1_{configs.py,arm_b.sh,chain.sh}` にある(設定の差は下の表のとおり)。
+
+| 設定 | 記録(`acc_base_tyk2_ejm_49_1`) | 対照 | 変更側 |
+|---|---|---|---|
+| `lambda_schedule.file` | null(予備計算が窓を選んだ) | 記録の 2 脚の `schedule.yaml`(3 反復に同じもの) | 対照と同じ |
+| `lambda_schedule.start_configurations` | (設定が無い版) | precalculation | precalculation |
+| `lambda_schedule.start_from` | (設定が無い版) | pre_equilibration | restraint_md |
+| `sampling.repeats` | 1 | 3 | 3 |
+| GPU | 0〜3 | 0〜5 | 0〜5 |
+| ほかの設定 | – | 記録と同じ | 記録と同じ |
