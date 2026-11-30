@@ -43,8 +43,9 @@ PRE_EQUILIBRATION_START = "the end of the pre-equilibration, minimised in each w
 MINIMIZE_STEPS = 5000
 START_MD_PS = 10.0
 #: and with lambda_schedule.start_configurations: precalculation, as a precalculation of adaptive lambda scheduling
-#: starts the windows of its first iteration (cufep.alchemy.schedule.precalculation_starts)
-PRECALCULATION_START = "walk, then the MD of a window of a precalculation"
+#: starts the windows of its first iteration (cufep.alchemy.schedule.precalculation_starts): the start and its
+#: record are those of the engine (cufep.engine.leg.PRECALCULATION_START, precalculation_start_record), which
+#: the legs of an absolute calculation use too
 #: how the result of a leg tells the user to run it again
 RBFE_COMMAND = "cufep rbfe run CONFIG --edge NAME"
 
@@ -476,7 +477,7 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
 
 def run_hybrid_leg(job: EdgeLegJob) -> dict:
     """Run (or resume, or extend) one leg of an edge and return its result."""
-    from cufep.alchemy.schedule import AlsSettings, precalculation_md_ps, schedule_from_windows
+    from cufep.alchemy.schedule import AlsSettings, schedule_from_windows
     from cufep.engine.leg import (
         adaptive_windows,
         check_kept_windows,
@@ -487,6 +488,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         leg_context,
         open_leg,
         pre_equilibrated,
+        precalculation_start_record,
         record_of_kept_windows,
         refuse_samples_without_windows,
         starts_as_a_precalculation,
@@ -596,7 +598,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         ctx, integ = leg_context(pool_spec, hybrid.system, start[1], start[0], start[2], run.device0, seed)
         cfgs = starts_as_a_precalculation(run, pool_spec, ctx, integ, schedule, als, n_atoms)
         del ctx, integ
-        return cfgs, {"start_configurations": PRECALCULATION_START, **precalculation_md_ps(als, timestep_fs)}
+        return cfgs, precalculation_start_record(als, timestep_fs)
 
     def check_scale(schedule) -> None:
         if abs(schedule.rest2_scale - rest2_scale) > 1e-9:

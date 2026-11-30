@@ -473,7 +473,16 @@ class LambdaScheduleConfig(_Section):
     mode: Literal["adaptive", "fixed"] | LegModes = "adaptive"
     windows: WindowsConfig = Field(default_factory=WindowsConfig)
     adaptive: AdaptiveConfig = Field(default_factory=AdaptiveConfig)
-    #: fixed mode: MD in each window, one window after the other, that gives the replicas their
+    #: what the replicas of windows start from that the precalculation of a run does not choose: the windows of
+    #: fixed mode, those of ``file``, and windows a leg keeps whose start configurations are made again. walk: a
+    #: walk through the windows with ``fixed_walk_ps`` of MD in each. precalculation: what the windows of the
+    #: first iteration of adaptive lambda scheduling start from (a walk through the windows with
+    #: ``adaptive.walk_ps`` in each, then in each window the MD of a window of the precalculation,
+    #: ``adaptive.equilibration_ps`` and ``adaptive.window_ps``), so that given windows and windows that a
+    #: precalculation chose differ in their lambda values alone (with ``adaptive.start_configurations: walk``, the
+    #: start this is made as)
+    start_configurations: Literal["walk", "precalculation"] = "walk"
+    #: start_configurations walk: MD in each window, one window after the other, that gives the replicas their
     #: start configurations
     fixed_walk_ps: float = Field(default=50.0, gt=0.0)
     #: a schedule.yaml written by an earlier run (or a directory of them, as written by
@@ -492,7 +501,10 @@ class LambdaScheduleConfig(_Section):
 
     def window_md_legs(self) -> list[str]:
         """The legs whose windows get the MD of a window of the precalculation (``adaptive.equilibration_ps`` and
-        ``adaptive.window_ps``): those that run one."""
+        ``adaptive.window_ps``): those that run one, and with ``start_configurations: precalculation`` every leg,
+        whose given windows (fixed mode, a schedule of ``file``, windows a leg keeps) start with that MD."""
+        if self.start_configurations == "precalculation":
+            return ["complex", "solvent"]
         return self.precalculated_legs()
 
 
@@ -888,6 +900,14 @@ def configuration_problems(cfg: "Config") -> list[str]:
             "restraints.selection: interactions, or membrane.complex_leg: bilayer")
     problems += gcmc_problems(cfg)
     problems += initial_window_problems(cfg)
+    schedule = cfg.lambda_schedule
+    if schedule.start_configurations == "precalculation" and schedule.adaptive.start_configurations != "walk":
+        # the rule of a relative calculation (cufep.rbfe.config): such windows are started by the walk of a
+        # precalculation, whatever the precalculation is set to
+        problems.append("lambda_schedule.start_configurations: precalculation starts the windows as a "
+                        "precalculation with lambda_schedule.adaptive.start_configurations: walk starts "
+                        f"its first windows; with {schedule.adaptive.start_configurations} there is no such "
+                        "start for given windows")
     if cfg.restraints.selection == "interactions":
         # the thresholds of the rule are numbers of frames, rounded down: none of them may be no frame
         n = analysed_frames(cfg)

@@ -172,6 +172,21 @@ def window_workers(run: LegRun, pool_spec, ctx, n_windows: int, window_ps: float
             yield {"pool": pool}
 
 
+#: how windows that a leg does not choose itself get the configurations of their replicas with
+#: ``lambda_schedule.start_configurations: precalculation``: as a precalculation of adaptive lambda scheduling
+#: starts the windows of its first iteration (:func:`starts_as_a_precalculation`)
+PRECALCULATION_START = "walk, then the MD of a window of a precalculation"
+
+
+def precalculation_start_record(als, timestep_fs: float) -> dict:
+    """What the record of start configurations says of windows started by :func:`starts_as_a_precalculation`: the
+    start, and the MD each window got as integrated (its part of the walk, and the MD of a window of the
+    precalculation). One record for the legs of an absolute and of a relative calculation."""
+    from cufep.alchemy.schedule import precalculation_md_ps
+
+    return {"start_configurations": PRECALCULATION_START, **precalculation_md_ps(als, timestep_fs)}
+
+
 def starts_as_a_precalculation(run: LegRun, pool_spec, ctx, integ, schedule, als, n_atoms: int) -> list:
     """The start configurations of windows a leg does not choose itself, made as a precalculation of adaptive
     lambda scheduling makes those of the windows of its first iteration, from the configuration of ``ctx``

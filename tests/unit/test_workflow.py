@@ -1085,6 +1085,13 @@ def test_a_run_that_is_refused_leaves_the_record_of_the_directory_as_it_was(tmp_
     assert previous()[-1] == "resolved_config.previous_4.yaml"
     assert "start_configurations" not in read_settings(out / "resolved_config.previous_4.yaml")["lambda_schedule"][
         "adaptive"]
+    # a setting added since whose default is what every earlier run did (given windows were started by the
+    # walk through them, lambda_schedule.start_configurations): the record of an earlier version, which lacks
+    # it, is the same calculation
+    without(["lambda_schedule"], "start_configurations")
+    driver._run(config(sampling=longer), out, False, log.append)
+    assert previous()[-1] == "resolved_config.previous_4.yaml"
+    assert read_settings(out / "resolved_config.yaml")["lambda_schedule"]["start_configurations"] == "walk"
 
     # the checks of a leg, from its files alone
     prep_info = json.loads((lig_dir / "prep" / "prep.json").read_text())

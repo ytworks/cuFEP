@@ -257,6 +257,57 @@ def test_an_abfe_leg_keeps_its_windows_by_the_checks_of_the_engine(tmp_path, mon
         cpu.setPropertyDefaultValue("DeterministicForces", before_default)
 
 
+def test_given_windows_of_an_abfe_leg_start_as_a_precalculation_starts_them(tmp_path):
+    """Item 0 of the plan of 2026-11-30 (issue #26). ``lambda_schedule.start_configurations: precalculation``: the
+    windows an absolute leg is given (here those of mode fixed) are started as a precalculation of adaptive lambda
+    scheduling starts the windows of its first iteration, and the record of the start configurations and the
+    result say so, with the MD each window got; by default they start from the walk through them, as before the
+    setting. The same command again takes the windows and their record as they are."""
+    import dataclasses
+
+    import openmm as mm
+
+    from cufep.config.schema import Config
+    from cufep.engine.leg import PRECALCULATION_START
+    from cufep.workflow import run_leg_safe, start_record_of
+
+    cpu = mm.Platform.getPlatformByName("CPU")
+    before_default = cpu.getPropertyDefaultValue("DeterministicForces")
+    cpu.setPropertyDefaultValue("DeterministicForces", "true")
+    try:
+        cfg, job, leg_dir = _abfe_solvent_leg(tmp_path)
+        data = cfg.model_dump(mode="json")
+
+        def given(**more) -> Config:
+            return Config.model_validate({**data, "lambda_schedule": {
+                **data["lambda_schedule"], "mode": "fixed", "fixed_walk_ps": 0.2,
+                "windows": {"solvent": {"discharge": 2, "vanish": 3}}, **more}})
+
+        walked = run_leg_safe(job(given()))
+        assert "error" not in walked, walked
+        assert walked["start_configurations"] == "walk of the given windows, 0.2 ps in each window"
+
+        # the other start in a leg of its own (another repeat of the same prepared ligand)
+        as_precalculation = dataclasses.replace(job(given(start_configurations="precalculation")), repeat=1)
+        started = run_leg_safe(as_precalculation)
+        assert "error" not in started, started
+        made = start_record_of(leg_dir.parent.parent / "repeat_1" / "solvent" / "start_configs.npz")
+        assert made["start_configurations"] == PRECALCULATION_START and made["windows"] == "given"
+        # the walk of the precalculation (adaptive.walk_ps) and the MD of one of its windows (window_ps)
+        assert (made["walk_ps"], made["window_md_ps"]) == pytest.approx((0.2, 0.5))
+        described = f"{PRECALCULATION_START}, 0.2 ps in each window, then 0.5 ps in each window"
+        assert started["start_configurations"] == described
+        assert started["lambda_windows"] == walked["lambda_windows"]
+        assert started["origin_not_recorded"] == walked["origin_not_recorded"] == []
+
+        again = run_leg_safe(as_precalculation)
+        assert "error" not in again, again
+        assert again["start_configurations"] == described
+        assert str(again["delta_g_decouple"]) == str(started["delta_g_decouple"])
+    finally:
+        cpu.setPropertyDefaultValue("DeterministicForces", before_default)
+
+
 def test_samples_of_an_earlier_version_are_checked_against_the_windows_the_leg_is_given(tmp_path):
     """Sixth review of PR #18: samples that do not record their conditions but their states, of a leg without its
     schedule that is given one (lambda_schedule.file) with other lambda values in the middle: the check before the

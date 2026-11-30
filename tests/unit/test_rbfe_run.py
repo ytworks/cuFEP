@@ -1244,9 +1244,10 @@ def test_given_windows_start_as_a_precalculation_starts_them_and_the_md_of_a_leg
     configurations and the result say so; by default they start from the end of the pre-equilibration. The MD of a
     leg after its pre-equilibration is in its result (``md_ps``: what made its windows, and its replica exchange),
     for a leg with given windows and for one whose precalculation chose them."""
+    from cufep.engine.leg import PRECALCULATION_START
     from cufep.rbfe import leg as leg_module
     from cufep.rbfe.config import RbfeConfig
-    from cufep.rbfe.leg import PRE_EQUILIBRATION_START, PRECALCULATION_START, EdgeLegJob, run_hybrid_leg_safe
+    from cufep.rbfe.leg import PRE_EQUILIBRATION_START, EdgeLegJob, run_hybrid_leg_safe
     from cufep.rbfe.prep import prepare_edge
     from cufep.workflow import start_record_of
 

@@ -309,6 +309,16 @@ analysis").
 number of windows or the lambda values. The recommended values, which are the defaults, are
 those of OpenFE's ABFE protocol: 30 windows for the complex leg and 14 for the solvent leg.
 
+Windows that the precalculation of a run does not choose (these, the windows of
+`lambda_schedule.file`, and windows a leg keeps whose start configurations are made again) get
+the configurations of their replicas from a walk through them, `fixed_walk_ps` (50 ps) of MD in
+each (`lambda_schedule.start_configurations: walk`, the default). With `precalculation` they
+start as the windows of the first iteration of adaptive lambda scheduling do: a walk with
+`adaptive.walk_ps` in each window, then in each window the MD of a window of the precalculation
+(`adaptive.equilibration_ps` and `adaptive.window_ps`), so that given windows and windows a
+precalculation chose differ in their lambda values alone. The record of the start
+configurations and the result of the leg say which it was.
+
 ### Adaptive lambda scheduling
 
 `lambda_schedule.mode: adaptive` is the default. It is the method of Midgley, Bariami,

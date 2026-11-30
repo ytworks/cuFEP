@@ -181,6 +181,29 @@ def test_lambda_windows_have_recommended_defaults_and_can_be_set(tmp_path):
     assert cfg.lambda_schedule.adaptive.initial_windows.for_leg("complex") == ls.windows.for_leg("complex")
 
 
+def test_given_windows_start_by_a_walk_or_as_a_precalculation_starts_them(tmp_path):
+    """``lambda_schedule.start_configurations`` (plan of 2026-11-30, issue #26): windows that the precalculation of
+    a run does not choose start from the walk through them, as they always did, or as a precalculation starts the
+    windows of its first iteration. They then get the MD of a window of the precalculation, in whichever leg has
+    given windows, and that MD is held to the barostat as that of a precalculation is (it starts from a
+    configuration of its own in a Context that windows share). Where the precalculation is set not to walk there is
+    no such start (the rule of a relative calculation)."""
+    assert load_config(write(tmp_path, BASE)).lambda_schedule.start_configurations == "walk"
+    short = {"window_ps": 0.05, "equilibration_ps": 0.0, "sample_interval_ps": 0.025}
+    walked = load_config(write(tmp_path, {**BASE, "lambda_schedule": {"mode": "fixed", "adaptive": short}}))
+    assert walked.lambda_schedule.window_md_legs() == []
+    with pytest.raises(Exception, match="window_ps"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {
+            "mode": "fixed", "start_configurations": "precalculation", "adaptive": short}}))
+    started = load_config(write(tmp_path, {**BASE, "lambda_schedule": {
+        "mode": "fixed", "start_configurations": "precalculation"}}))
+    assert started.lambda_schedule.window_md_legs() == ["complex", "solvent"]
+    with pytest.raises(Exception, match="precalculation starts the windows as a precalculation with "
+                                        "lambda_schedule.adaptive.start_configurations: walk"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {
+            "start_configurations": "precalculation", "adaptive": {"start_configurations": "sequential"}}}))
+
+
 def test_initial_windows_are_a_number_or_lambda_values(tmp_path):
     """The start of adaptive lambda scheduling: evenly spaced windows by their number, or the
     lambda values themselves (the owner, 2026-11-21: the start need not be evenly spaced)."""

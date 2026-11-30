@@ -680,10 +680,16 @@ ANALYSIS_SETTINGS_ADDED = {"detect_equilibration": False}
 #: of a preparation (:func:`prep_made_from`)
 MEMBRANE_SETTINGS_ADDED = {"complex_leg": "bilayer", "water": None}
 
+#: settings of ``lambda_schedule`` that were added after start configurations were first recorded, with the
+#: value that gives what a leg did before it: given windows were started by the walk through them
+#: (``fixed_walk_ps``). At another value the record of the start configurations says how they were made
+#: (:func:`given_windows_record`)
+LAMBDA_SCHEDULE_SETTINGS_ADDED = {"start_configurations": "walk"}
+
 #: the settings added later, by section of the configuration: a record of a configuration that an
 #: earlier version wrote is read with these values where it lacks them (``write_run_record``)
 SETTINGS_ADDED = {"alchemy": ALCHEMY_SETTINGS_ADDED, "analysis": ANALYSIS_SETTINGS_ADDED,
-                  "membrane": MEMBRANE_SETTINGS_ADDED,
+                  "membrane": MEMBRANE_SETTINGS_ADDED, "lambda_schedule": LAMBDA_SCHEDULE_SETTINGS_ADDED,
                   # no water relocation moves and no grand canonical moves of water: the sections as
                   # they are by default
                   "sampling": {"relocation_mc": {"enabled": False, "interval_ps": 4.0, "trial_poses": 16384,
@@ -2824,7 +2830,9 @@ def run_leg(job: LegJob) -> dict:
         leg_context,
         open_leg,
         pre_equilibrated,
+        precalculation_start_record,
         refuse_samples_without_windows,
+        starts_as_a_precalculation,
         with_fallback,
     )
     from cufep.mps import thread_percentage
@@ -3106,8 +3114,18 @@ def run_leg(job: LegJob) -> dict:
                     schedule = schedule_from_windows(stages, ls.windows.for_leg(job.leg),
                                                      WindowsConfig().for_leg(job.leg), rest2.scale)
                 check_scale(schedule)                      # before anything is written for these windows
-                cfgs = _walk_schedule(ctx, integ, schedule, ls.fixed_walk_ps, timestep_fs)
-                made_with = given_windows_record(ls.fixed_walk_ps, schedule, found_in_leg)
+                if ls.start_configurations == "precalculation":
+                    # as a precalculation starts the windows of its first iteration (the walk, then the MD of
+                    # a window of the precalculation), on the backend of the leg and the GPUs it is granted:
+                    # given windows and windows a precalculation chose then differ in their lambda values alone
+                    als = als_settings(cfg, job.leg, rest2.scale)
+                    cfgs = starts_as_a_precalculation(run, pool_spec, ctx, integ, schedule, als,
+                                                      alch.system.getNumParticles())
+                    made_with = given_windows_record(ls.fixed_walk_ps, schedule, found_in_leg,
+                                                     precalculation_start_record(als, timestep_fs))
+                else:
+                    cfgs = _walk_schedule(ctx, integ, schedule, ls.fixed_walk_ps, timestep_fs)
+                    made_with = given_windows_record(ls.fixed_walk_ps, schedule, found_in_leg)
                 if keeps:
                     # samples taken up as they were made keep their start (unknown without a record of these
                     # windows); how the file was made now is said apart (reviews of PR #18)
@@ -3393,18 +3411,22 @@ def own_schedule(leg_dir: Path, leg: str, stages: list[str], **origin):
     return schedule
 
 
-def given_windows_record(walk_ps: float, schedule, found_in_leg: bool) -> dict:
-    """How start configurations were made by the walk through windows that the precalculation of
-    this run did not choose (:func:`start_record`): the windows of the configuration (mode
-    fixed), a schedule this run took from ``lambda_schedule.file``, or a schedule the leg had
-    before the run without start configurations (``found_in_leg``).
+def given_windows_record(walk_ps: float, schedule, found_in_leg: bool, start: dict | None = None) -> dict:
+    """How start configurations were made for windows that the precalculation of this run did not
+    choose (:func:`start_record`): the windows of the configuration (mode fixed), a schedule this
+    run took from ``lambda_schedule.file``, or a schedule the leg had before the run without start
+    configurations (``found_in_leg``). By the walk through them with ``walk_ps`` in each, or as
+    ``start`` says (``lambda_schedule.start_configurations: precalculation``,
+    :func:`cufep.engine.leg.precalculation_start_record`).
 
     Windows of the last kind that adaptive lambda scheduling chose come from an earlier run of
     the leg which left no start configurations with them, a version that wrote the schedule
     first: the settings they were chosen with are not recorded, and the record says so, whatever
     ``lambda_schedule.file`` names now (review of 8dc042e: with a file named, which a leg that has
     windows does not take, the note was left out)."""
-    record = {"start_configurations": "walk of the given windows", "walk_ps": float(walk_ps), "windows": "given"}
+    how = start if start is not None else {"start_configurations": "walk of the given windows",
+                                           "walk_ps": float(walk_ps)}
+    record = {**how, "windows": "given"}
     if found_in_leg and schedule.mode == "adaptive":
         record["origin_not_recorded"] = WINDOWS_ORIGINS[1]
     return record
