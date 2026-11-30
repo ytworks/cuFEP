@@ -48,10 +48,12 @@ published one: the standard deviation propagated from the three repeats of its c
 | A2A (`a2a`) | [a2a_rbfe](a2a_rbfe) | 21 of 21 | 17 of 17 | 2026-11-28, commit 957a9cf (grand canonical moves of water in the complex leg; started on three of the GPUs, resumed from its checkpoints on six with the same image) | of the run |
 
 - The defaults of that commit: REST2 on the whole hybrid ligand and the residues around it (`sampling.rest2.region:
-  pocket`), no terminal flip moves. Since 2026-11-30 the defaults of a relative run are `sampling.rest2.region:
-  perturbed` and the terminal flip moves (`docs/rbfe.md`); the records here are not of them. Both sets with these two
-  settings (image of 2151e81, the prepared edges and charges of these records, one calculation per edge, A2A with
-  4.825 ns of production in the complex leg) are in the record of `docs/plans/2026-11-28-rbfe-accuracy.md`.
+  pocket`), no terminal flip moves, every bonded term of a dummy kept (`alchemy.dummy_bonded_terms: all`). Since
+  2026-11-30 the defaults of a relative run are `sampling.rest2.region: perturbed`, the terminal flip moves and
+  `alchemy.dummy_bonded_terms: separated` (`docs/rbfe.md`); the records here are not of them. Both sets with the
+  first two settings (image of 2151e81) and with all three (image of 4eaee31), on the prepared edges and charges of
+  these records, one calculation per edge, A2A with 4.825 ns of production in the complex leg, are in the record of
+  `docs/plans/2026-11-28-rbfe-accuracy.md`.
 - Both sets were run again with the image of 957a9cf (the owner's decision of 2026-11-28, after the reviews of PR #21):
   the runs that were recorded before (TYK2 of faa65e0, A2A of cd15025) had been sampled before the fix of the
   velocities of an inserted water (c2f6903). Edge by edge the new ddG differ from those of the earlier run by +0.16

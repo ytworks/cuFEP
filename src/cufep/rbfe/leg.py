@@ -282,7 +282,7 @@ def hybrid_settings(rcfg, leg: str | None = None, edge_dir: Path | None = None) 
 
     alchemy = rcfg.alchemy.model_dump(mode="json")
     if alchemy.get("dummy_bonded_terms") == "all":
-        del alchemy["dummy_bonded_terms"]               # the default, which the records before the setting are of
+        del alchemy["dummy_bonded_terms"]               # what the records before the setting are of (not named)
     settings = {"rbfe": {"alchemy": alchemy,
                          "mapping": rcfg.mapping.model_dump(mode="json")},
                 "sampling.rest2": rcfg.sampling.rest2.model_dump(mode="json")}

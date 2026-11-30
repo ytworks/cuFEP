@@ -560,9 +560,10 @@ def test_a_dual_junction_of_a_real_ligand_is_anchored_and_the_evaluator_gives_it
     assert np.allclose(fast, slow, rtol=0, atol=2e-6 * np.max(np.abs(slow)))
 
 
-def test_the_default_keeps_every_term_and_builds_the_system_it_built():
-    """``dummy_bonded_terms: all`` (the default) is the hybrid as it was: the same System to the byte whether the
-    argument is given or not, and a value that is neither is refused."""
+def test_every_term_kept_builds_the_system_that_was_built_before_the_setting():
+    """``dummy_bonded_terms: all`` is the hybrid as it was before the setting (what a call without the argument
+    builds): the same System to the byte whether the argument is given or not, and a value that is neither is
+    refused."""
     from cufep.rbfe.hybrid import AlchemyError, make_hybrid_system
 
     system_a, system_b, positions = _toy_terminal(120.0)
@@ -575,19 +576,20 @@ def test_the_default_keeps_every_term_and_builds_the_system_it_built():
         make_hybrid_system(*args, dummy_bonded_terms="none")
 
 
-def test_the_settings_of_the_samples_name_separated_terms_and_say_nothing_of_the_default():
-    """The settings recorded with the samples of a leg: with every term kept (the default) they are those of the
-    records made before the setting existed, so that those samples are taken as they are; ``separated`` is named."""
+def test_the_settings_of_the_samples_name_separated_terms_and_say_nothing_of_every_term_kept():
+    """The settings recorded with the samples of a leg: with every term kept they are those of the records made
+    before the setting existed, so that those samples are taken as they are; ``separated``, the default since
+    2026-11-30 (the owner's decision), is named, so that a run of the default does not go on from them."""
     from cufep.rbfe.config import RbfeConfig
     from cufep.rbfe.leg import hybrid_settings
 
     system = {"protein": "p.pdb", "ligands": "l.sdf"}
     default = RbfeConfig.model_validate({"system": system})
-    assert default.alchemy.dummy_bonded_terms == "all"
-    assert hybrid_settings(default, "solvent")["rbfe"]["alchemy"] == {"softcore_alpha": 0.85}
-    separated = RbfeConfig.model_validate({"system": system, "alchemy": {"dummy_bonded_terms": "separated"}})
-    assert hybrid_settings(separated, "solvent")["rbfe"]["alchemy"] == {
+    assert default.alchemy.dummy_bonded_terms == "separated"
+    assert hybrid_settings(default, "solvent")["rbfe"]["alchemy"] == {
         "softcore_alpha": 0.85, "dummy_bonded_terms": "separated"}
+    kept = RbfeConfig.model_validate({"system": system, "alchemy": {"dummy_bonded_terms": "all"}})
+    assert hybrid_settings(kept, "solvent")["rbfe"]["alchemy"] == {"softcore_alpha": 0.85}
     with pytest.raises(ValueError, match="dummy_bonded_terms"):
         RbfeConfig.model_validate({"system": system, "alchemy": {"dummy_bonded_terms": "none"}})
 

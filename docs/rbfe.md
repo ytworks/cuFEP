@@ -108,13 +108,23 @@ The rules of the HybridTopologyFactory of OpenFE's relative protocol (openfe 1.1
 - a bonded term that a System has twice counts twice (OpenFE keeps one of them); the bonds, angles and torsions
   of the environment are those of A, and an edge whose B has other ones is refused.
 
-Junctions (`alchemy.dummy_bonded_terms`, default `all`; `src/cufep/rbfe/junctions.py`): at an end the atoms unique
+Junctions (`alchemy.dummy_bonded_terms`, default `separated` since 2026-11-30 by the owner's decision; until then
+`all`, every bonded term of a dummy kept, as OpenFE's hybrid topology keeps them; `src/cufep/rbfe/junctions.py`): at
+an end the atoms unique
 to the other ligand are dummies that keep their bonded terms. The free energy is that of the physical ligand only
 if the dummies contribute a constant to the partition function whatever the physical atoms do, and redundant terms
 between dummies and physical atoms break that (Fleck, Wieder and Boresch, J. Chem. Theory Comput. 2021, 17, 4403:
 "a dummy atom is attached to physical atoms by three nonredundant bonded energy terms"; a naive treatment gave
 errors of up to 0.6 kcal/mol in relative solvation free energies at triple junctions, and none that was apparent
-at terminal and dual ones). With `separated`:
+at terminal and dual ones). What was measured here (kcal/mol; the record of the plan of 2026-11-28): with `all` the
+physical atoms at the junctions of TYK2 ejm_55 -> ejm_54 have another distribution at both ends than in the ligand
+alone, with `separated` that of the ligand alone (`spikes/m47_core_distributions.py`); both recorded benchmark sets
+run with each, one calculation per edge, the other settings the same: root mean square difference from experiment
+over the 6 TYK2 edges with a triple junction 0.59 with `separated` against 0.91 with `all` (the same in two more
+calculations of each of those edges), over the edges with dual junctions 0.79 against 0.73 (TYK2, 12 edges) and 1.61
+against 1.68 (A2A, 16 edges; it has no triple junction), where the two differ by the spread between two
+calculations; over all edges 0.74 against 0.78 (TYK2, 22) and 1.47 against 1.52 (A2A, 21); round trips, overlap and
+the number of windows as with `all`. With `separated`:
 
 - what a junction is in this hybrid (cuFEP's reading): no term joins atoms unique to A with atoms unique to B, and
   the terms of a dummy are those of its own ligand, so the physical groups on the bridge atom that the rule counts
@@ -412,7 +422,7 @@ mapping:
   allow_bond_breaks: false
 alchemy:
   softcore_alpha: 0.85
-  dummy_bonded_terms: all
+  dummy_bonded_terms: separated   # separated (the terms of Fleck, Wieder and Boresch 2021) | all (every term kept)
 lambda_schedule:
   mode: adaptive
   windows: 11
@@ -466,7 +476,7 @@ output:
 |---|---|---|
 | `mapping.*` | Kartograf's defaults | Kartograf (Ries et al. 2024); the defaults of OpenFE's relative protocol (since openfe 1.7) |
 | `alchemy.softcore_alpha` | 0.85 | Gapsys et al. 2012; OpenFE's `softcore_alpha` |
-| `alchemy.dummy_bonded_terms` | all | every bonded term of a dummy kept, as OpenFE's hybrid topology keeps them; `separated` (the terms of Fleck, Wieder and Boresch 2021: three nonredundant terms per dummy) is off until the owner decides (plan of 2026-11-28, issue #27) |
+| `alchemy.dummy_bonded_terms` | separated | the owner's decision of 2026-11-30 (plan of 2026-11-28, issue #27): the terms of Fleck, Wieder and Boresch 2021 (three nonredundant terms per dummy), with the dihedral that anchors a dummy of a dual or triple junction counted from an atom on its bridge, which is cuFEP's own ("Hybrid topology" above, with what was measured); `all` keeps every bonded term of a dummy, as OpenFE's hybrid topology does, and was the default until then |
 | `network.*` | LOMAP, score 0.4, every ligand in a cycle, paths of at most 6 edges | lomap2's defaults of `generate_lomap_network`, with which the OpenFE benchmark (Baumann et al. 2026) planned its networks |
 | `lambda_schedule.adaptive.*` | 9 windows, 0.04, 101 candidates, the matrix of the stage | Midgley et al. 2025: the values and the rule of the paper, which is about relative transformations |
 | `lambda_schedule.adaptive.legs` | each | the owner's choice of 2026-11-25: the paper's (`solvent`, the windows of the ligand in solution for both legs) left a pair of windows of the ejm_31 -> ejm_49 complex leg of TYK2 at an overlap of 0.013 (where a precalculation of the solvent leg of another run had added a window); each leg its own precalculation, as the ABFE |
