@@ -187,18 +187,20 @@ def precalculation_start_record(als, timestep_fs: float) -> dict:
     return {"start_configurations": PRECALCULATION_START, **precalculation_md_ps(als, timestep_fs)}
 
 
-def starts_as_a_precalculation(run: LegRun, pool_spec, ctx, integ, schedule, als, n_atoms: int) -> list:
+def starts_as_a_precalculation(run: LegRun, pool_spec, ctx, integ, schedule, als, n_atoms: int,
+                               decoupled_end: dict | None = None) -> list:
     """The start configurations of windows a leg does not choose itself, made as a precalculation of adaptive
     lambda scheduling makes those of the windows of its first iteration, from the configuration of ``ctx``
     (:func:`cufep.alchemy.schedule.precalculation_starts`): on the backend of the leg, with its water moves, the
-    windows at the same time on the GPUs the scheduler grants."""
+    windows at the same time on the GPUs the scheduler grants. With ``decoupled_end`` the last windows start from
+    MD at the decoupled end (``lambda_schedule.decoupled_end_start`` of an absolute complex leg)."""
     from cufep.alchemy.schedule import precalculation_starts
 
     n = len(schedule.states)
     with window_workers(run, pool_spec, ctx, n, als.window_ps + als.equilibration_ps, n_atoms,
                         f"the start of {n} lambda windows as a precalculation starts them") as workers:
         return precalculation_starts(ctx, integ, list(schedule.states), pool_spec.temperature_K, pool_spec.timestep_fs,
-                                     als, **workers)
+                                     als, decoupled_end=decoupled_end, **workers)
 
 
 def starts_from(run: LegRun, start_spec, schedule, start: tuple, system, n_atoms: int, minimize_steps: int,
@@ -289,9 +291,10 @@ def start_conditions(leg_dir: Path) -> dict | None:
 
 
 #: the keys of the record of start configurations that say how they were made (``start_from``: the configuration
-#: the windows were started from where it is not the end of the pre-equilibration)
+#: the windows were started from where it is not the end of the pre-equilibration; ``decoupled_end_start``: the
+#: windows that were started from MD at the decoupled end, and that MD)
 START_KEYS = ("start_configurations", "walk_ps", "window_md_ps", "start_md_ps", "minimize_steps", "start_backend",
-              "start_from")
+              "start_from", "decoupled_end_start")
 
 
 def kept_start_record(leg_dir: Path, schedule, settings: dict, made_now: dict, log=print) -> dict:
@@ -572,10 +575,12 @@ def path_result(leg_dir: Path, analysis, run: dict, identity: dict, samples: dic
     # how the windows got the configurations their replicas started from (None: the files do not say)
     result["start_configurations"] = start_configurations_of(leg_dir)
     # where the windows were started from another configuration than the end of the pre-equilibration: which one
-    # (lambda_schedule.start_from), with its numbers; a result of windows started from there has no such key
-    begun = windows_start_of(leg_dir)
-    if begun is not None:
-        result["start_from"] = begun
+    # (lambda_schedule.start_from), with its numbers; and the windows that were started from MD at the decoupled
+    # end, with that MD (lambda_schedule.decoupled_end_start). A result of windows started as always has neither key
+    for key in ("start_from", "decoupled_end_start"):
+        begun = windows_start_of(leg_dir, key)
+        if begun is not None:
+            result[key] = begun
     result["rest2"] = run.get("rest2")
     return result, {"attrs": attrs, "temperature": temperature, "first": first, "samples": samples,
                     "conditions": conditions}

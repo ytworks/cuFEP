@@ -458,7 +458,8 @@ def walk_starts(context, integrator, states: list, walk_steps: int, start, mover
 
 
 def precalculation_starts(context, integrator, states: list, temperature_K: float, timestep_fs: float,
-                          settings: AlsSettings, pool=None, mover=None, interval_steps: int = 0) -> list:
+                          settings: AlsSettings, pool=None, mover=None, interval_steps: int = 0,
+                          decoupled_end: dict | None = None) -> list:
     """Start configurations of given lambda windows (``states``, in order), made as the first iteration of adaptive
     lambda scheduling makes those of its windows (:func:`adaptive_schedule` with ``start_configurations: walk``):
     a walk through the windows from the Context's current configuration (``settings.walk_ps`` in each), then in each
@@ -466,19 +467,76 @@ def precalculation_starts(context, integrator, states: list, temperature_K: floa
     many steps as the precalculation integrates, :func:`cufep.steps.precalculation_steps`), with the water moves a
     window of the precalculation makes; the last configuration of each. No energies are recorded and no window is
     added: given windows and windows the precalculation chose then differ in their lambda values alone. With
-    ``pool`` the windows run at the same time, else one after another in ``context``."""
+    ``pool`` the windows run at the same time, else one after another in ``context``.
+
+    ``decoupled_end`` (``lambda_schedule.decoupled_end_start``; ``windows``: how many of the last states, and
+    ``end_md_ps``, :func:`decoupled_end_steps`): those windows, the decoupled side of the leg, start from the other
+    end. The walk and the windows before them are as above. Beside them the last window, from where the walk left
+    it, runs the MD at the decoupled end; from its end a second walk goes back through the decoupled-side windows
+    towards the first of them (``walk_ps`` in each; the last one starts at that end itself), and each then runs its
+    MD. Nothing of the environment these windows start from has seen the coupled ligand since that MD."""
     from cufep.steps import md_steps, precalculation_steps
 
     equilibration_steps, n_samples, steps_per_sample = precalculation_steps(
         settings.window_ps, settings.equilibration_ps, settings.sample_interval_ps, timestep_fs)
+    walk_steps = md_steps(settings.walk_ps, timestep_fs)
+    whole = equilibration_steps + n_samples * steps_per_sample
     start = _snapshot(context, mover)
-    starts = walk_starts(context, integrator, states, md_steps(settings.walk_ps, timestep_fs), start, mover)
-    tasks = [{"state": state.to_dict(), "protocol": state.protocol, "config": config, "stages": [], "candidates": 2,
-              "temperature_K": temperature_K, "equilibration_steps": equilibration_steps + n_samples * steps_per_sample,
-              "n_samples": 0, "steps_per_sample": 1} for state, config in zip(states, starts)]
+    starts = walk_starts(context, integrator, states, walk_steps, start, mover)
     moves = {} if mover is None else {"mover": mover, "interval_steps": interval_steps}
-    done = pool.run(tasks) if pool is not None else [run_window(context, integrator, t, **moves) for t in tasks]
-    return [d["config"] for d in done]
+
+    def task(state, config, steps: int) -> dict:
+        return {"state": state.to_dict(), "protocol": state.protocol, "config": config, "stages": [], "candidates": 2,
+                "temperature_K": temperature_K, "equilibration_steps": int(steps), "n_samples": 0,
+                "steps_per_sample": 1}
+
+    def run(tasks: list[dict], longest: int) -> list:
+        if pool is None:
+            return [run_window(context, integrator, t, **moves) for t in tasks]
+        # the limit of a pool is one of a window of the precalculation: a longer MD gets as much more
+        return pool.run(tasks) if longest <= whole else pool.run(tasks, window_timeout=3600.0 * longest / whole)
+
+    if decoupled_end is None:
+        return [d["config"] for d in run([task(s, c, whole) for s, c in zip(states, starts)], whole)]
+    n = int(decoupled_end["windows"])
+    if not 2 <= n <= len(states):
+        raise ValueError(f"{n} decoupled-side windows of {len(states)}: at least two, at most all, start from the end")
+    steps = decoupled_end_steps(settings, timestep_fs, n, decoupled_end.get("end_md_ps"))
+    bound_side = [task(s, c, whole) for s, c in zip(states[:-n], starts[:-n])]
+    first = run([*bound_side, task(states[-1], starts[-1], steps["end"])], max(whole, steps["end"]))
+    end = first[-1]["config"]
+    back = walk_starts(context, integrator, list(reversed(states[-n:-1])), walk_steps, end, mover)
+    from_the_end = [*reversed(back), end]
+    second = run([task(s, c, steps["window"]) for s, c in zip(states[-n:], from_the_end)], steps["window"])
+    return [d["config"] for d in first[:-1]] + [d["config"] for d in second]
+
+
+def decoupled_end_steps(settings: AlsSettings, timestep_fs: float, n_windows: int, end_md_ps: float | None) -> dict:
+    """The MD steps of ``lambda_schedule.decoupled_end_start`` for ``n_windows`` decoupled-side windows: ``end``,
+    the MD in the last window before the walk back, and ``window``, the MD of each of those windows after it.
+    ``end_md_ps`` None (``pooled``): the windows give up the equilibration of a window of the precalculation
+    (``settings.equilibration_ps``), the sum of it is the MD at the end, and each then runs ``window_ps`` alone,
+    so the leg integrates what it does without the setting but for the walk back. A number: that much MD at the
+    end, and the windows keep their equilibration."""
+    from cufep.steps import md_steps, precalculation_steps
+
+    equilibration_steps, n_samples, steps_per_sample = precalculation_steps(
+        settings.window_ps, settings.equilibration_ps, settings.sample_interval_ps, timestep_fs)
+    sampled = n_samples * steps_per_sample
+    if end_md_ps is None:
+        return {"end": int(n_windows) * equilibration_steps, "window": sampled}
+    return {"end": md_steps(float(end_md_ps), timestep_fs), "window": equilibration_steps + sampled}
+
+
+def decoupled_end_md_ps(settings: AlsSettings, timestep_fs: float, n_windows: int, end_md_ps: float | None) -> dict:
+    """What the record of start configurations says of windows started from the decoupled end
+    (:func:`precalculation_starts` with ``decoupled_end``), as integrated (ps): how many windows, the MD at the
+    end, the walk back in each window but the last, and the MD each of them then ran."""
+    from cufep.steps import md_steps
+
+    steps, ps = decoupled_end_steps(settings, timestep_fs, n_windows, end_md_ps), float(timestep_fs) / 1000.0
+    return {"windows": int(n_windows), "end_md_ps": steps["end"] * ps,
+            "walk_back_ps": md_steps(settings.walk_ps, timestep_fs) * ps, "window_md_ps": steps["window"] * ps}
 
 
 def precalculation_md_ps(settings: AlsSettings, timestep_fs: float) -> dict:

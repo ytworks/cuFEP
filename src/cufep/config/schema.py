@@ -466,6 +466,30 @@ class AdaptiveConfig(_Section):
         return float(getattr(v, leg)) if isinstance(v, PrecalculationLengths) else float(v)
 
 
+class DecoupledEndStart(_Section):
+    """The decoupled-side windows of the complex leg started from MD at its decoupled end
+    (``lambda_schedule.decoupled_end_start``), for given windows that start as a precalculation starts them
+    (``lambda_schedule.start_configurations: precalculation``). By default every window of a leg starts from a walk
+    that begins at the coupled end, so the environment of the windows in which the ligand has vanished is the one
+    of the bound ligand. With this the last window runs MD first, and the decoupled-side windows start from a
+    walk back from its end; the windows before them start as always."""
+
+    enabled: bool = False
+    #: the decoupled-side windows: those whose electrostatics are off and whose ``lambda_sterics`` is at most this
+    sterics_at_most: float = Field(default=0.25, ge=0.0, lt=1.0)
+    #: the MD in the last window before the walk back. pooled: the decoupled-side windows give up
+    #: ``adaptive.equilibration_ps`` and their sum is that MD, so the leg integrates what it does without the setting
+    #: but for the walk back; a number (ps): that much, and those windows keep their equilibration
+    end_md_ps: Literal["pooled"] | float = "pooled"
+
+    @field_validator("end_md_ps")
+    @classmethod
+    def _positive(cls, value):
+        if value != "pooled" and float(value) <= 0.0:
+            raise ValueError("end_md_ps is 'pooled' or a positive number of ps")
+        return value
+
+
 class LambdaScheduleConfig(_Section):
     #: adaptive: the precalculation decides the number and the values of the lambda windows;
     #: fixed: the windows below are used as they are. One value for both legs, or one per leg
@@ -490,6 +514,8 @@ class LambdaScheduleConfig(_Section):
     #: ``restraints.interactions.length_ns`` of MD without restraints from there. The solvent leg has no such
     #: MD and starts from its pre-equilibration
     start_from: Literal["pre_equilibration", "restraint_md"] = "pre_equilibration"
+    #: the decoupled-side windows of the complex leg started from MD at its decoupled end (off by default)
+    decoupled_end_start: DecoupledEndStart = Field(default_factory=DecoupledEndStart)
     #: start_configurations walk: MD in each window, one window after the other, that gives the replicas their
     #: start configurations
     fixed_walk_ps: float = Field(default=50.0, gt=0.0)
@@ -793,6 +819,17 @@ def md_segments(cfg: "CommonConfig") -> list[tuple[str, int]]:
                 eq_steps + n_samples * per_sample,
             )
         )
+    end = getattr(ls, "decoupled_end_start", None)
+    if end is not None and end.enabled and not makes_water_moves(cfg, "complex"):
+        # the decoupled-side windows of the complex leg and the MD at its decoupled end, each a stretch that starts
+        # from a configuration of its own; with two such windows, the fewest there can be
+        eq_steps, n_samples, per_sample = precalculation_steps(a.window("complex"), a.equilibration("complex"),
+                                                               a.sample_interval_ps, dt)
+        pooled = end.end_md_ps == "pooled"
+        out.append(("lambda_schedule.adaptive.window_ps of the complex leg (a decoupled-side window of "
+                    "lambda_schedule.decoupled_end_start)", n_samples * per_sample + (0 if pooled else eq_steps)))
+        out.append(("lambda_schedule.decoupled_end_start.end_md_ps (the MD at the decoupled end)",
+                    2 * eq_steps if pooled else md_steps(float(end.end_md_ps), dt)))
     return out
 
 
@@ -930,6 +967,20 @@ def configuration_problems(cfg: "Config") -> list[str]:
         if cfg.sampling.gcmc.enabled:
             problems.append(f"{where}; with sampling.gcmc the leg keeps the cell of its pre-equilibration, which "
                             "is not the cell of that configuration")
+    end = schedule.decoupled_end_start
+    if end.enabled:
+        # the start is one of given windows that start as a precalculation starts them: windows a precalculation
+        # of this run chooses are not started so, and the setting would be on and do nothing
+        what = "lambda_schedule.decoupled_end_start starts the decoupled-side windows of the complex leg from its " \
+               "decoupled end"
+        if schedule.start_configurations != "precalculation" or "complex" in schedule.precalculated_legs():
+            problems.append(f"{what} where its windows are given and start as a precalculation starts them: it "
+                            "needs lambda_schedule.start_configurations: precalculation and windows of the complex "
+                            "leg from lambda_schedule.file or mode fixed")
+        if end.end_md_ps == "pooled" and schedule.adaptive.equilibration("complex") <= 0.0:
+            problems.append(f"{what} after MD there that those windows give up of their own "
+                            "(end_md_ps: pooled), and lambda_schedule.adaptive.equilibration_ps of the complex leg "
+                            "is 0: give end_md_ps as a number of ps")
     if cfg.restraints.selection == "interactions":
         # the thresholds of the rule are numbers of frames, rounded down: none of them may be no frame
         n = analysed_frames(cfg)

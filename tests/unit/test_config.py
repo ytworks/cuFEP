@@ -221,6 +221,38 @@ def test_the_complex_leg_can_start_from_the_md_for_its_restraint_only_where_that
             load_config(write(tmp_path, {**BASE, **on, **more}))
 
 
+def test_the_start_from_the_decoupled_end_is_a_setting_of_given_windows_that_start_as_a_precalculation(tmp_path):
+    """``lambda_schedule.decoupled_end_start`` (plan of 2026-11-30, issue #26) is off by default. It is a start of
+    given windows of the complex leg that start as a precalculation starts them: where the windows start by the
+    walk, or a precalculation of the run chooses them, it would be on and do nothing, and with ``pooled`` and no
+    equilibration there is no MD to pool: refused when read. Its two stretches of MD are held to the barostat."""
+    off = load_config(write(tmp_path, BASE)).lambda_schedule.decoupled_end_start
+    assert (off.enabled, off.sterics_at_most, off.end_md_ps) == (False, 0.25, "pooled")
+    on = {"decoupled_end_start": {"enabled": True}}
+    given = {"mode": {"complex": "fixed", "solvent": "adaptive"}, "start_configurations": "precalculation"}
+    assert load_config(write(tmp_path, {**BASE, "lambda_schedule": {**given, **on}}))
+    for schedule in ({"mode": "fixed", **on}, {"start_configurations": "precalculation", **on}):
+        with pytest.raises(Exception, match="decoupled_end_start .* needs lambda_schedule.start_configurations: "
+                                            "precalculation and windows of the complex leg"):
+            load_config(write(tmp_path, {**BASE, "lambda_schedule": schedule}))
+    no_equilibration = {"adaptive": {"equilibration_ps": 0.0}}
+    with pytest.raises(Exception, match="end_md_ps: pooled.* is 0"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {**given, **on, **no_equilibration}}))
+    explicit = {"decoupled_end_start": {"enabled": True, "end_md_ps": 2000.0}}
+    assert load_config(write(tmp_path, {**BASE, "lambda_schedule": {**given, **explicit, **no_equilibration}}))
+    with pytest.raises(ValidationError, match="end_md_ps"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {**given, "decoupled_end_start": {
+            "enabled": True, "end_md_ps": 0.0}}}))
+    # 0.05 ps at 4 fs are 12 steps, fewer than the 25 of the barostat: the MD at the end, and a decoupled-side
+    # window that has given up its equilibration (0.06 ps of it and 0.06 ps recorded: 15 steps each)
+    with pytest.raises(Exception, match="decoupled_end_start.end_md_ps"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {**given, "decoupled_end_start": {
+            "enabled": True, "end_md_ps": 0.05}}}))
+    with pytest.raises(Exception, match="a decoupled-side window of lambda_schedule.decoupled_end_start"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {**given, **on, "adaptive": {
+            "window_ps": 0.06, "equilibration_ps": 0.06, "sample_interval_ps": 0.02}}}))
+
+
 def test_initial_windows_are_a_number_or_lambda_values(tmp_path):
     """The start of adaptive lambda scheduling: evenly spaced windows by their number, or the
     lambda values themselves (the owner, 2026-11-21: the start need not be evenly spaced)."""

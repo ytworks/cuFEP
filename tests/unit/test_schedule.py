@@ -658,6 +658,104 @@ def test_given_windows_started_as_a_precalculation_start_as_its_first_iteration_
     assert precalculation_md_ps(settings, 2.0) == pytest.approx({"walk_ps": 0.02, "window_md_ps": 0.14})
 
 
+def test_decoupled_side_windows_start_from_md_at_the_decoupled_end_and_a_walk_back(water_ligand_system):
+    """Item 2 of the plan of 2026-11-30 (issue #26), ``lambda_schedule.decoupled_end_start``: of four given windows
+    started as a precalculation starts them, the last two start from the other end. The first two are handed what
+    they are without the setting (the configuration of the walk, the whole MD of a window). Beside them the last
+    window runs the MD at the decoupled end from where the walk left it: the equilibration the two windows give up
+    (``pooled``), or the length that is given. The last window then starts at the end of that MD and the one
+    before it from a walk back from there, and each runs the MD left to it. The configurations come back in the
+    order of the windows, the same with and without a pool."""
+    import cufep.alchemy.schedule as module
+    from cufep.alchemy.schedule import decoupled_end_md_ps, precalculation_starts, schedule_from_windows
+
+    system, pos, box, ligand = water_ligand_system
+    alch = make_alchemical_system(system, ligand)
+
+    def make():
+        integ = mm.LangevinMiddleIntegrator(300.0, 1.0, 0.002)
+        integ.setRandomNumberSeed(51)
+        ctx = mm.Context(alch.system, integ, mm.Platform.getPlatformByName("CPU"),
+                         {"Threads": "1", "DeterministicForces": "true"})
+        ctx.setPeriodicBoxVectors(*[mm.Vec3(*r) for r in box])
+        ctx.setPositions(pos)
+        ctx.setVelocitiesToTemperature(300.0, 52)
+        return ctx, integ
+
+    # 0.04 ps of equilibration and 0.1 ps recorded at 2 fs: 20 and 50 steps; the walk 10 steps in each window
+    settings = AlsSettings(candidates=21, window_ps=0.1, equilibration_ps=0.04, sample_interval_ps=0.02, walk_ps=0.02)
+    states = list(schedule_from_windows(["vanish"], {"vanish": 4}, {"vanish": 4}).states)
+    original = module.run_window
+    handed: list[dict] = []
+
+    def recording(context, integrator, task, **moves):
+        handed.append(task)
+        return original(context, integrator, task, **moves)
+
+    def same(a, b) -> bool:
+        return all(np.array_equal(x, y) for x, y in zip(a, b))
+
+    module.run_window = recording
+    try:
+        plain = precalculation_starts(*make(), states, 300.0, 2.0, settings)
+        of_the_plain, handed[:] = list(handed), []
+        pooled = precalculation_starts(*make(), states, 300.0, 2.0, settings,
+                                       decoupled_end={"windows": 2, "end_md_ps": None})
+        of_the_pooled, handed[:] = list(handed), []
+        given = precalculation_starts(*make(), states, 300.0, 2.0, settings,
+                                      decoupled_end={"windows": 2, "end_md_ps": 0.06})
+        of_the_given = list(handed)
+    finally:
+        module.run_window = original
+    assert [t["equilibration_steps"] for t in of_the_plain] == [70, 70, 70, 70]
+    for tasks, end_steps, window_steps in ((of_the_pooled, 40, 50), (of_the_given, 30, 70)):
+        head, end, branch = tasks[:2], tasks[2], tasks[3:]
+        # the windows before the decoupled side: as without the setting
+        for a, b in zip(of_the_plain[:2], head):
+            assert a["state"] == b["state"] and same(a["config"], b["config"]) and b["equilibration_steps"] == 70
+        # the MD at the end: in the last window, from where the walk left it
+        assert end["state"] == states[-1].to_dict() and same(end["config"], of_the_plain[-1]["config"])
+        assert end["equilibration_steps"] == end_steps and end["n_samples"] == 0
+        # the two decoupled-side windows, in their order, each with the MD left to it
+        assert [t["state"] for t in branch] == [s.to_dict() for s in states[2:]]
+        assert [t["equilibration_steps"] for t in branch] == [window_steps, window_steps]
+        # neither starts from the walk that came from the coupled end
+        assert not same(branch[0]["config"], of_the_plain[2]["config"])
+        assert not same(branch[1]["config"], of_the_plain[3]["config"])
+        assert not same(branch[0]["config"], branch[1]["config"])
+    assert len(plain) == len(pooled) == len(given) == 4
+    assert same(plain[0], pooled[0]) and same(plain[1], pooled[1]) and not same(plain[3], pooled[3])
+    # what the record says, as integrated
+    assert decoupled_end_md_ps(settings, 2.0, 2, None) == pytest.approx(
+        {"windows": 2, "end_md_ps": 0.08, "walk_back_ps": 0.02, "window_md_ps": 0.1})
+    assert decoupled_end_md_ps(settings, 2.0, 2, 0.06) == pytest.approx(
+        {"windows": 2, "end_md_ps": 0.06, "walk_back_ps": 0.02, "window_md_ps": 0.14})
+
+    leg = make()
+
+    class Pool:
+        longest = []
+
+        def run(self, tasks, window_timeout=3600.0):
+            self.longest.append(window_timeout)
+            return [run_window(*leg, t) for t in tasks]
+
+    in_a_pool = precalculation_starts(*leg, states, 300.0, 2.0, settings, pool=Pool(),
+                                      decoupled_end={"windows": 2, "end_md_ps": None})
+    for a, b in zip(pooled, in_a_pool):
+        assert same(a, b)
+    # the limit of a window of a pool: that of a window of the precalculation, also for the shorter MD at the end
+    assert Pool.longest == [3600.0, 3600.0]
+    Pool.longest.clear()
+    precalculation_starts(*leg, states, 300.0, 2.0, settings, pool=Pool(), decoupled_end={"windows": 2,
+                                                                                         "end_md_ps": 0.28})
+    assert Pool.longest == [pytest.approx(3600.0 * 140 / 70), 3600.0]
+    for n in (1, 5):
+        with pytest.raises(ValueError, match="decoupled-side windows"):
+            precalculation_starts(*make(), states, 300.0, 2.0, settings, decoupled_end={"windows": n,
+                                                                                        "end_md_ps": None})
+
+
 def test_a_schedule_is_accepted_only_for_its_own_leg(tmp_path):
     """Review of PR 1: a complex leg took the frozen schedule of a solvent leg and lost its restrain stage."""
     from dataclasses import replace
