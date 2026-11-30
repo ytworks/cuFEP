@@ -171,6 +171,15 @@ class HybridLambdaSchedule(_Section):
             return []
         return ["complex", "solvent"] if self.adaptive.legs == "each" else ["solvent"]
 
+    def window_md_legs(self) -> list[str]:
+        """The legs whose windows get the MD of a window of the precalculation (``adaptive.equilibration_ps`` and
+        ``adaptive.window_ps``): those that run one, and with ``start_configurations: precalculation`` every
+        leg, whose given windows (fixed mode, the windows the complex leg takes from the solvent leg, windows a leg
+        keeps) start with that MD."""
+        if self.start_configurations == "precalculation":
+            return ["complex", "solvent"]
+        return self.precalculated_legs()
+
     def windows_of(self, leg: str) -> int | list[float]:
         """The windows of ``leg`` in fixed mode."""
         return getattr(self.windows, leg) if isinstance(self.windows, LegWindows) else self.windows

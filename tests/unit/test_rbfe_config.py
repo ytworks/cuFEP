@@ -156,6 +156,32 @@ def test_the_windows_and_the_production_of_a_relative_run_are_given_for_both_leg
         RbfeConfig.model_validate(_minimal(lambda_schedule={"start_configurations": "walk"}))
 
 
+def test_given_windows_started_as_those_of_a_precalculation_are_held_to_the_barostat_too():
+    """Review of f3559f6 (P2). The MD one window of a precalculation gets must hold a move of the barostat (25 steps
+    by default). With ``lambda_schedule.start_configurations: precalculation`` given windows get that MD as well,
+    and only the legs that run a precalculation were looked at: fixed windows with a time step of 4 fs, 0.04 ps per
+    window, a sample every 0.02 ps and no equilibration (10 steps) were accepted. Every leg that gets the MD is
+    looked at; where no leg gets it (fixed windows started from the pre-equilibration) the settings are not used
+    and not refused."""
+    short = {"window_ps": 0.04, "sample_interval_ps": 0.02, "equilibration_ps": 0.0}
+
+    def read(mode: str, start: str, legs: str = "each"):
+        return RbfeConfig.model_validate(_minimal(
+            dynamics={"timestep_fs": 4.0},
+            lambda_schedule={"mode": mode, "start_configurations": start, "adaptive": {**short, "legs": legs}}))
+
+    for mode, legs in (("fixed", "each"), ("adaptive", "solvent"), ("adaptive", "each")):
+        with pytest.raises(ValueError) as refused:
+            read(mode, "precalculation", legs)
+        assert "barostat" in str(refused.value)
+        assert "of the complex leg" in str(refused.value) and "of the solvent leg" in str(refused.value)
+    # a precalculation of the solvent leg alone, the complex leg started from its pre-equilibration: that leg only
+    with pytest.raises(ValueError) as refused:
+        read("adaptive", "pre_equilibration", "solvent")
+    assert "of the solvent leg" in str(refused.value) and "of the complex leg" not in str(refused.value)
+    assert read("fixed", "pre_equilibration").lambda_schedule.window_md_legs() == []
+
+
 def test_the_defaults_of_a_relative_run_are_the_perturbed_region_of_rest2_and_the_terminal_flip_moves():
     """The owner's decision of 2026-11-30: a relative run heats the atoms of the ligand that the transformation
     changes (``sampling.rest2.region: perturbed``, a region of a relative run alone; the other REST2 settings are

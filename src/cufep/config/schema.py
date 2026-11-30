@@ -490,6 +490,11 @@ class LambdaScheduleConfig(_Section):
             return []
         return [leg for leg in ("complex", "solvent") if self.mode_of(leg) == "adaptive"]
 
+    def window_md_legs(self) -> list[str]:
+        """The legs whose windows get the MD of a window of the precalculation (``adaptive.equilibration_ps`` and
+        ``adaptive.window_ps``): those that run one."""
+        return self.precalculated_legs()
+
 
 class PreEquilibrationLeg(_Section):
     nvt_ns: float = Field(default=0.25, ge=0.0)
@@ -679,7 +684,8 @@ class CommonConfig(_Section):
     """The sections that mean the same in the configuration of an absolute (``cufep run``, :class:`Config`) and of
     a relative calculation (``cufep rbfe``, :class:`cufep.rbfe.config.RbfeConfig`): all that the preparation of a
     system and the engine of a leg (:mod:`cufep.engine`) read. Each configuration adds its own sections, among them
-    a ``lambda_schedule`` with ``precalculated_legs()`` and ``adaptive.window(leg)``, ``adaptive.equilibration(leg)``
+    a ``lambda_schedule`` with ``precalculated_legs()``, ``window_md_legs()`` and ``adaptive.window(leg)``,
+    ``adaptive.equilibration(leg)``
     and ``adaptive.sample_interval_ps``, and says what the pre-equilibration of its legs holds
     (:meth:`holds_solute`)."""
 
@@ -741,7 +747,9 @@ def md_segments(cfg: "CommonConfig") -> list[tuple[str, int]]:
     # the walks through the windows (fixed_walk_ps, adaptive.walk_ps) are one trajectory that goes from
     # window to window: no other configuration shares its Context, so it is not listed here
     a = ls.adaptive
-    for leg in ls.precalculated_legs():
+    # every leg whose windows get this MD: those of a precalculation, and windows that are given to a leg and
+    # started as those of one (review of f3559f6: only the legs that run a precalculation were looked at)
+    for leg in ls.window_md_legs():
         eq_steps, n_samples, per_sample = precalculation_steps(a.window(leg), a.equilibration(leg),
                                                                a.sample_interval_ps, dt)
         out.append(
