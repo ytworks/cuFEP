@@ -309,7 +309,11 @@ not read). cuFEP's rule is narrower, and where it differs it is cuFEP's own (the
   ligands and its orientations
   differ in at least one; the unique atoms of both ligands beyond the pivot turn with the ring;
 - the angle is half a turn for every group, fixed when the leg is set up (the exocyclic bond of an aromatic atom
-  lies in the plane of its ring); the velocities of the turned atoms are turned with them.
+  lies in the plane of its ring); the velocities of the turned atoms are turned with them;
+- a move is made only where the same move, made on what it proposes, leads back (the atoms are taken by their
+  nearest image to the pivot, so a turned atom more than half a cell from it would not be turned back): accepted
+  by the energies of two configurations alone, a move must be its own inverse. A terminal group of a ligand is far
+  shorter than half a cell; such a move would count as attempted and not accepted.
 
 One move per replica is attempted for every `interval_ps` of its MD (2.5 ps: one per iteration), in both legs,
 by the replica exchange (the windows of a precalculation and the start of given windows make none). The moves and

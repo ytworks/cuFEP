@@ -360,6 +360,40 @@ def second_turn(positions: np.ndarray, box: np.ndarray, group: FlipGroup) -> tup
     return x, rotation
 
 
+#: a move is made only from a configuration to which the same move, made on what it proposes, leads back: every
+#: atom it moved within this distance (nm) of where it was, or of a periodic image of that place
+BROUGHT_BACK_NM = 1.0e-6
+
+
+def proposed(positions: np.ndarray, box: np.ndarray, group: FlipGroup) -> tuple:
+    """What a move of ``group`` proposes from ``positions``: the configuration, the matrix the group was turned
+    with, and the matrix of the second turn (None for a group without one)."""
+    y, rotation = half_turn(positions, box, group)
+    if not group.second:
+        return y, rotation, None
+    y, rotation_back = second_turn(y, box, group)
+    return y, rotation, rotation_back
+
+
+def brought_back(positions: np.ndarray, box: np.ndarray, group: FlipGroup, proposal: np.ndarray) -> bool:
+    """Whether the move of ``group`` made on ``proposal`` gives ``positions`` again.
+
+    A move that is accepted by the energies of the two configurations alone must be its own inverse. The turns take
+    every atom by its nearest image to the pivot, so a turned atom that comes to lie more than half a cell from the
+    pivot is taken from another image the next time and is not turned back (review of f3559f6: in a cubic cell of
+    3 nm, an atom at (1.2, 1.2, 0) nm from a pivot whose axis lies at 22.5 degrees in the xy plane goes to
+    (1.6971, 0, 0), and from there, by its image at (-1.3029, 0, 0), to (-0.9213, -0.9213, 0)). Such a move is
+    not made: on the configurations from which it leads back the move is its own inverse, and the others it
+    leaves as they are, which keeps the distribution. A terminal group of a ligand is far shorter than half a
+    cell; this holds the rule whatever the group and the cell are."""
+    from cufep.alchemy.lrc import nearest_image
+
+    again = proposed(proposal, box, group)[0]
+    moved = np.asarray(sorted({*group.mobile, *group.second}), dtype=np.int64)
+    back = nearest_image(again[moved] - np.asarray(positions, dtype=float)[moved], np.asarray(box, dtype=float))
+    return bool(np.all(np.abs(back) < BROUGHT_BACK_NM))
+
+
 class FlipMover:
     """Attempts terminal flips in one OpenMM Context (the module's docstring)."""
 
@@ -379,7 +413,8 @@ class FlipMover:
     def attempt(self, state=None) -> dict:
         """One move on the configuration of the Context, in the state the Context is set to. Returns ``group``
         (its number), ``accepted`` and ``log_r`` (-(U' - U)/kT). The Context is changed only by a move that is
-        accepted."""
+        accepted. A move that the same move would not bring back (:func:`brought_back`) is not made: it counts
+        as attempted and not accepted, with ``not_brought_back``."""
         import openmm.unit as u
 
         st = self.context.getState(getPositions=True, getVelocities=True)
@@ -388,9 +423,9 @@ class FlipMover:
         box = np.asarray(st.getPeriodicBoxVectors(asNumpy=True).value_in_unit(u.nanometer), dtype=float)
         k = int(self.rng.integers(len(self.spec.groups)))
         group = self.spec.groups[k]
-        y, rotation = half_turn(x, box, group)
-        if group.second:
-            y, rotation_back = second_turn(y, box, group)
+        y, rotation, rotation_back = proposed(x, box, group)
+        if not brought_back(x, box, group, y):
+            return {"group": k, "accepted": False, "log_r": float("-inf"), "not_brought_back": True}
         u_x = self._potential()
         self.context.setPositions(y)
         log_r = -self.beta * (self._potential() - u_x)

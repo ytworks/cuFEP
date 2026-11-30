@@ -161,6 +161,49 @@ def test_half_a_turn_twice_is_the_configuration_and_distances_within_the_group_s
     assert np.allclose(z[[2, 3]], y[[2, 3]])
 
 
+def test_a_flip_that_the_same_move_does_not_bring_back_is_not_made():
+    """Review of f3559f6 (P2). The turn takes every atom by its nearest image to the pivot. In a cubic cell of 3 nm,
+    with the pivot at the origin and the axis at 22.5 degrees in the xy plane, an atom at (1.2, 1.2, 0) nm goes to
+    (1.6971, 0, 0); the same move from there takes it by its image at (-1.3029, 0, 0) and puts it at
+    (-0.9213, -0.9213, 0), which is no image of where it was. Accepted by the energies alone, such a move would
+    not keep the distribution. It is not made (attempted, not accepted, the Context as it was); a group within
+    half a cell of its pivot is turned as before."""
+    import openmm as mm
+
+    from cufep.sampling.terminal_flip import brought_back, proposed
+
+    box = 3.0 * np.eye(3)
+    angle = np.radians(22.5)
+    axis = np.array([np.cos(angle), np.sin(angle), 0.0])
+    long_group = np.array([-0.15 * axis, [0.0, 0.0, 0.0], [1.2, 1.2, 0.0], [1.2, 1.2, 0.1]])
+    first, _rotation, second = proposed(long_group, box, GROUP)
+    assert second is None and np.allclose(first[2], [1.6971, 0.0, 0.0], atol=1e-4)
+    again = proposed(first, box, GROUP)[0]
+    assert np.allclose(again[2], [-0.9213, -0.9213, 0.0], atol=1e-4)
+    assert not brought_back(long_group, box, GROUP, first)
+    short = np.array([-0.15 * axis, [0.0, 0.0, 0.0], [0.3, 0.3, 0.0], [0.3, 0.3, 0.1]])
+    assert brought_back(short, box, GROUP, proposed(short, box, GROUP)[0])
+    # across the edge of the cell the atoms are other images of the same places: brought back
+    across = short.copy()
+    across[[2, 3]] -= box[0]
+    assert brought_back(across, box, GROUP, proposed(across, box, GROUP)[0])
+
+    system = mm.System()
+    for _ in range(4):
+        system.addParticle(12.0)
+    system.setDefaultPeriodicBoxVectors(mm.Vec3(3, 0, 0), mm.Vec3(0, 3, 0), mm.Vec3(0, 0, 3))
+    downhill = mm.CustomExternalForce("1000*y")                   # the turn lowers y of atom 2: always accepted
+    downhill.addParticle(2, [])
+    system.addForce(downhill)
+    for positions, made in ((long_group, False), (short, True)):
+        context = mm.Context(system, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
+        context.setPositions(positions)
+        move = FlipMover(FlipSpec(groups=[GROUP], temperature_K=300.0, interval_ps=1.0), context, seed=1).attempt()
+        after = context.getState(getPositions=True).getPositions(asNumpy=True)._value
+        assert move["accepted"] == made and bool(move.get("not_brought_back")) == (not made)
+        assert np.allclose(after, positions) == (not made)
+
+
 def _context(k_kj_per_nm: float, constraint: bool = False):
     """Four particles on the Reference platform; the potential energy is ``k`` times the y of atom 2, so the two
     orientations of the group differ in energy by 2 k times its distance from the axis."""
