@@ -1750,36 +1750,48 @@ def windows_start_of(leg_dir: Path, key: str = "start_from") -> dict | None:
     return begun if isinstance(begun, dict) else None
 
 
-def decoupled_side_windows(schedule, sterics_at_most: float) -> int:
-    """How many of the last lambda windows of a leg are its decoupled side for
-    ``lambda_schedule.decoupled_end_start``: those whose electrostatics are off and whose ``lambda_sterics`` is at
-    most ``sterics_at_most``, from the last window back for as long as they are (a lambda value is stored as
-    1 - x and compared with a tolerance)."""
-    n = 0
-    for state in reversed(schedule.states):
-        if abs(state.lambda_electrostatics) > 1e-9 or state.lambda_sterics > float(sterics_at_most) + 1e-9:
-            break
-        n += 1
-    return n
+def decoupled_end_of(cfg: Config, leg: str, schedule=None) -> dict | None:
+    """What the windows of a leg are started with for ``lambda_schedule.decoupled_end_start``: the line of its
+    decoupled side (``sterics_at_most``) and the MD at its decoupled end (``end_md_ps``; None: ``pooled``), which
+    is what a precalculation is told (:func:`cufep.alchemy.schedule.adaptive_schedule`); with given windows
+    (``schedule``) also how many of its last windows are on that side (``windows``,
+    :func:`cufep.alchemy.schedule.decoupled_side`), which is what
+    :func:`cufep.alchemy.schedule.precalculation_starts` is told. None for the solvent leg and where the setting is
+    off. Windows of which fewer than two are on the decoupled side cannot be started so (one is the end itself):
+    refused, since the setting would be on and do nothing (the windows a precalculation starts with are held to
+    that by the configuration)."""
+    from cufep.alchemy.schedule import decoupled_side
 
-
-def decoupled_end_of(cfg: Config, leg: str, schedule) -> dict | None:
-    """What :func:`cufep.alchemy.schedule.precalculation_starts` is told for the windows ``schedule`` of a leg
-    with ``lambda_schedule.decoupled_end_start``: how many of its last windows start from the decoupled end, and
-    the MD there (None: ``pooled``). None for the solvent leg and where the setting is off. Windows of which
-    fewer than two are on the decoupled side cannot be started so (one is the end itself): refused, since the
-    setting would be on and do nothing."""
     end = cfg.lambda_schedule.decoupled_end_start
     if leg != "complex" or not end.enabled:
         return None
-    n = decoupled_side_windows(schedule, end.sterics_at_most)
+    setting = {"sterics_at_most": float(end.sterics_at_most),
+               "end_md_ps": None if end.end_md_ps == "pooled" else float(end.end_md_ps)}
+    if schedule is None:
+        return setting
+    n = decoupled_side(schedule.states, end.sterics_at_most)
     if n < 2:
         raise WorkflowError(
             f"lambda_schedule.decoupled_end_start: {n} of the {len(schedule.states)} lambda windows of this leg "
             f"have the electrostatics off and lambda_sterics at most {end.sterics_at_most:g}; at least two are "
             "needed (the last window and one that starts from the walk back). Nothing of the windows of the leg "
             "was written. Give a larger sterics_at_most, or windows with more of them there")
-    return {"windows": n, "end_md_ps": None if end.end_md_ps == "pooled" else float(end.end_md_ps)}
+    return {**setting, "windows": n}
+
+
+def refuse_a_walk_for_the_decoupled_end(cfg: Config, leg: str) -> None:
+    """Windows of a leg that are there already (the leg keeps them and has no start configurations of them) get
+    their start configurations by ``lambda_schedule.start_configurations``. With ``walk`` no window would start
+    from the decoupled end, and ``lambda_schedule.decoupled_end_start`` would be on and do nothing: refused. (A
+    configuration whose windows are given, ``file`` or mode fixed, cannot have the two together; this is a leg
+    whose windows a precalculation chose.) The one refusal of the check before a run and of the run of a leg."""
+    if decoupled_end_of(cfg, leg) is not None and cfg.lambda_schedule.start_configurations != "precalculation":
+        raise WorkflowError(
+            f"lambda_schedule.decoupled_end_start: the {leg} leg keeps its lambda windows and has no start "
+            "configurations of them; they would be made by a walk through the windows "
+            "(lambda_schedule.start_configurations: walk), which starts no window from the decoupled end. Nothing "
+            "of the windows of the leg was written. Set lambda_schedule.start_configurations: precalculation, or "
+            "start the leg anew with --reschedule")
 
 
 def check_decoupled_side(cfg: Config, lig_dir: Path, leg: str, repeat: int, reschedule: bool = False) -> None:
@@ -1787,13 +1799,16 @@ def check_decoupled_side(cfg: Config, lig_dir: Path, leg: str, repeat: int, resc
     decoupled end (``lambda_schedule.decoupled_end_start``) have at least two windows on that side
     (:func:`decoupled_end_of`). Those windows are the ones the leg has (unless it is started anew), else the ones
     it is given (``lambda_schedule.file``), else those of mode fixed; a leg that keeps its windows with their
-    start configurations starts nothing, and the setting is not applied to it."""
+    start configurations starts nothing, and the setting is not applied to it. Windows a leg keeps without start
+    configurations are started so only as a precalculation starts given windows
+    (:func:`refuse_a_walk_for_the_decoupled_end`). The windows a precalculation of this run starts with are held
+    to the rule by the configuration."""
     from cufep.alchemy.schedule import Schedule, schedule_from_windows
     from cufep.config.schema import WindowsConfig
     from cufep.sampling.states import STAGES_COMPLEX
 
     ls = cfg.lambda_schedule
-    if leg != "complex" or not ls.decoupled_end_start.enabled or ls.start_configurations != "precalculation":
+    if decoupled_end_of(cfg, leg) is None:
         return
     leg_dir = Path(lig_dir) / f"repeat_{repeat}" / leg
     own, given = leg_dir / "schedule.yaml", given_schedule_file(cfg, Path(lig_dir).name, leg, repeat)
@@ -1801,6 +1816,7 @@ def check_decoupled_side(cfg: Config, lig_dir: Path, leg: str, repeat: int, resc
         schedule = Schedule.load(own)
         if has_starts_of(leg_dir, schedule):
             return
+        refuse_a_walk_for_the_decoupled_end(cfg, leg)
     elif given is not None and given.exists():
         schedule = Schedule.load(given)
     elif ls.mode_of(leg) == "fixed":
@@ -3313,13 +3329,16 @@ def run_leg(job: LegJob) -> dict:
                         from cufep.alchemy.schedule import decoupled_end_md_ps
 
                         made_with["decoupled_end_start"] = {
-                            "sterics_at_most": float(ls.decoupled_end_start.sterics_at_most),
+                            "sterics_at_most": from_the_end["sterics_at_most"],
                             **decoupled_end_md_ps(als, timestep_fs, from_the_end["windows"],
                                                   from_the_end["end_md_ps"])}
                         log("lambda windows: the last {windows} (electrostatics off, lambda_sterics at most "
                             "{sterics_at_most:g}) started from {end_md_ps:g} ps of MD at the decoupled end and a "
                             "walk back from it".format(**made_with["decoupled_end_start"]))
                 else:
+                    # (windows a precalculation chose with lambda_schedule.decoupled_end_start, kept without their
+                    # start configurations: a walk would start none of them from the decoupled end)
+                    refuse_a_walk_for_the_decoupled_end(cfg, job.leg)
                     cfgs = _walk_schedule(ctx, integ, schedule, ls.fixed_walk_ps, timestep_fs)
                     made_with = given_windows_record(ls.fixed_walk_ps, schedule, found_in_leg)
                 if started_from is not None:
@@ -3347,12 +3366,17 @@ def run_leg(job: LegJob) -> dict:
                 als = als_settings(cfg, job.leg, rest2.scale)
 
                 # the windows of an iteration run at the same time on the GPUs the scheduler grants (in this
-                # process, with the water moves of the leg made on its Context, where it has no workers for them)
+                # process, with the water moves of the leg made on its Context, where it has no workers for them).
+                # lambda_schedule.decoupled_end_start: the decoupled-side windows of its first iteration start
+                # from MD at the decoupled end of the complex leg, and the record of the schedule says which
+                from_the_end = decoupled_end_of(cfg, job.leg)
                 schedule, cfgs = adaptive_windows(run, pool_spec, ctx, integ, stages, als,
-                                                  alch.system.getNumParticles())
+                                                  alch.system.getNumParticles(), decoupled_end=from_the_end)
                 made_with = {"start_configurations": als.start_configurations,
                              **({"walk_ps": float(als.walk_ps)} if als.start_configurations == "walk" else {}),
                              **({} if started_from is None else {"start_from": started_from}),
+                             **({} if from_the_end is None else
+                                {"decoupled_end_start": dict(schedule.provenance["decoupled_end_start"])}),
                              "windows": "chosen by this precalculation"}
             del ctx, integ
             configs = publish_windows(leg_dir, schedule, cfgs, start_record(cfg, schedule, made_with), leg=job.leg,
@@ -4209,8 +4233,11 @@ def start_configurations_of(leg_dir: Path) -> str | None:
                     else ""
                 # windows started from MD at the decoupled end (lambda_schedule.decoupled_end_start)
                 end = made.get("decoupled_end_start")
-                last = (f"; the last {end['windows']} windows from {end['end_md_ps']:g} ps of MD at the decoupled "
-                        f"end and a walk back, then {end['window_md_ps']:g} ps in each"
+                # (of a precalculation: those of the windows it started with)
+                last = (f"; the last {end['windows']} windows"
+                        + (f" of {end['windows_of']}" if "windows_of" in end else "")
+                        + f" from {end['end_md_ps']:g} ps of MD at the decoupled end and a walk back, then "
+                        f"{end['window_md_ps']:g} ps in each"
                         if isinstance(end, dict) and "windows" in end else "")
                 return f"{made['start_configurations']}{walk}{more}{where}{last}"
         except (OSError, ValueError, KeyError):

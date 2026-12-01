@@ -663,9 +663,10 @@ def test_decoupled_side_windows_start_from_md_at_the_decoupled_end_and_a_walk_ba
     started as a precalculation starts them, the last two start from the other end. The first two are handed what
     they are without the setting (the configuration of the walk, the whole MD of a window). Beside them the last
     window runs the MD at the decoupled end from where the walk left it: the equilibration the two windows give up
-    (``pooled``), or the length that is given. The last window then starts at the end of that MD and the one
-    before it from a walk back from there, and each runs the MD left to it. The configurations come back in the
-    order of the windows, the same with and without a pool."""
+    (``pooled``), or the length that is given. It is handed out first: it is the longest, and the workers of a
+    pool take the tasks in their order. The last window then starts at the end of that MD and the one before it
+    from a walk back from there, and each runs the MD left to it. The configurations come back in the order of the
+    windows, the same with and without a pool."""
     import cufep.alchemy.schedule as module
     from cufep.alchemy.schedule import decoupled_end_md_ps, precalculation_starts, schedule_from_windows
 
@@ -687,10 +688,12 @@ def test_decoupled_side_windows_start_from_md_at_the_decoupled_end_and_a_walk_ba
     states = list(schedule_from_windows(["vanish"], {"vanish": 4}, {"vanish": 4}).states)
     original = module.run_window
     handed: list[dict] = []
+    ended: list[tuple] = []
 
     def recording(context, integrator, task, **moves):
         handed.append(task)
-        return original(context, integrator, task, **moves)
+        ended.append(original(context, integrator, task, **moves)["config"])
+        return {"energies": {}, "config": ended[-1]}
 
     def same(a, b) -> bool:
         return all(np.array_equal(x, y) for x, y in zip(a, b))
@@ -698,10 +701,10 @@ def test_decoupled_side_windows_start_from_md_at_the_decoupled_end_and_a_walk_ba
     module.run_window = recording
     try:
         plain = precalculation_starts(*make(), states, 300.0, 2.0, settings)
-        of_the_plain, handed[:] = list(handed), []
+        of_the_plain, handed[:], ended[:] = list(handed), [], []
         pooled = precalculation_starts(*make(), states, 300.0, 2.0, settings,
                                        decoupled_end={"windows": 2, "end_md_ps": None})
-        of_the_pooled, handed[:] = list(handed), []
+        of_the_pooled, ends_of_the_pooled, handed[:] = list(handed), list(ended), []
         given = precalculation_starts(*make(), states, 300.0, 2.0, settings,
                                       decoupled_end={"windows": 2, "end_md_ps": 0.06})
         of_the_given = list(handed)
@@ -709,7 +712,7 @@ def test_decoupled_side_windows_start_from_md_at_the_decoupled_end_and_a_walk_ba
         module.run_window = original
     assert [t["equilibration_steps"] for t in of_the_plain] == [70, 70, 70, 70]
     for tasks, end_steps, window_steps in ((of_the_pooled, 40, 50), (of_the_given, 30, 70)):
-        head, end, branch = tasks[:2], tasks[2], tasks[3:]
+        end, head, branch = tasks[0], tasks[1:3], tasks[3:]
         # the windows before the decoupled side: as without the setting
         for a, b in zip(of_the_plain[:2], head):
             assert a["state"] == b["state"] and same(a["config"], b["config"]) and b["equilibration_steps"] == 70
@@ -723,8 +726,10 @@ def test_decoupled_side_windows_start_from_md_at_the_decoupled_end_and_a_walk_ba
         assert not same(branch[0]["config"], of_the_plain[2]["config"])
         assert not same(branch[1]["config"], of_the_plain[3]["config"])
         assert not same(branch[0]["config"], branch[1]["config"])
+    # what comes back: the configuration each window ended with, in the order of the windows (not the MD at the
+    # end, which was handed out first), and the last window is not where the walk from the coupled end took it
     assert len(plain) == len(pooled) == len(given) == 4
-    assert same(plain[0], pooled[0]) and same(plain[1], pooled[1]) and not same(plain[3], pooled[3])
+    assert all(same(a, b) for a, b in zip(pooled, ends_of_the_pooled[1:])) and not same(plain[3], pooled[3])
     # what the record says, as integrated
     assert decoupled_end_md_ps(settings, 2.0, 2, None) == pytest.approx(
         {"windows": 2, "end_md_ps": 0.08, "walk_back_ps": 0.02, "window_md_ps": 0.1})
@@ -754,6 +759,88 @@ def test_decoupled_side_windows_start_from_md_at_the_decoupled_end_and_a_walk_ba
         with pytest.raises(ValueError, match="decoupled-side windows"):
             precalculation_starts(*make(), states, 300.0, 2.0, settings, decoupled_end={"windows": n,
                                                                                         "end_md_ps": None})
+
+
+def test_the_windows_a_precalculation_starts_with_start_from_the_decoupled_end_as_given_windows_do(
+        water_ligand_system):
+    """``lambda_schedule.decoupled_end_start`` where adaptive lambda scheduling chooses the windows (the default
+    mode; plan of 2026-11-30, item 2): of the four windows of the first iteration, the two on the decoupled side
+    (electrostatics off, lambda_sterics at most 0.4 here: 0.35 and 0) start from MD at the decoupled end and a walk
+    back, by the routine of given windows. The two before them are handed what they are without the setting. The
+    MD at the end is in the last window from where the walk left it, records nothing and is handed out first. The
+    two decoupled-side windows record their energies as every window of a precalculation does, after the
+    equilibration left to them (none with ``pooled``, their own with a length that is given), and do not start
+    from the walk that came from the coupled end. The record of the schedule says how many windows of the first
+    iteration started so and with how much MD; without the setting it has no such key."""
+    import cufep.alchemy.schedule as module
+
+    system, pos, box, ligand = water_ligand_system
+    alch = make_alchemical_system(system, ligand)
+
+    def make():
+        integ = mm.LangevinMiddleIntegrator(300.0, 1.0, 0.002)
+        integ.setRandomNumberSeed(51)
+        ctx = mm.Context(alch.system, integ, mm.Platform.getPlatformByName("CPU"),
+                         {"Threads": "1", "DeterministicForces": "true"})
+        ctx.setPeriodicBoxVectors(*[mm.Vec3(*r) for r in box])
+        ctx.setPositions(pos)
+        ctx.setVelocitiesToTemperature(300.0, 52)
+        return ctx, integ
+
+    # a precalculation that adds no window; 0.04 ps of equilibration and 0.1 ps recorded at 2 fs: 20 and 50 steps
+    settings = AlsSettings(overlap_threshold=0.001, candidates=21, initial_windows={"vanish": 4}, window_ps=0.1,
+                           equilibration_ps=0.04, sample_interval_ps=0.02, walk_ps=0.02, max_windows=4)
+    original = module.run_window
+    handed: list[dict] = []
+
+    def recording(context, integrator, task, **moves):
+        handed.append(task)
+        return original(context, integrator, task, **moves)
+
+    def same(a, b) -> bool:
+        return all(np.array_equal(x, y) for x, y in zip(a, b))
+
+    def run(**end):
+        handed.clear()
+        schedule, configs = adaptive_schedule(*make(), ["vanish"], 300.0, 2.0, settings, lambda m: None, **end)
+        return schedule, configs, list(handed)
+
+    module.run_window = recording
+    try:
+        plain, _configs, of_the_plain = run()
+        pooled, configs, of_the_pooled = run(decoupled_end={"sterics_at_most": 0.4, "end_md_ps": None})
+        given, _configs, of_the_given = run(decoupled_end={"sterics_at_most": 0.4, "end_md_ps": 0.06})
+        with pytest.raises(ValueError, match="decoupled-side windows"):         # one window there: the end alone
+            run(decoupled_end={"sterics_at_most": 0.1, "end_md_ps": None})
+    finally:
+        module.run_window = original
+    with pytest.raises(ValueError, match="start_configurations: walk"):
+        adaptive_schedule(None, None, ["vanish"], 300.0, 2.0, AlsSettings(start_configurations="sequential"),
+                          decoupled_end={"sterics_at_most": 0.4, "end_md_ps": None})
+    assert [s.lambda_sterics for s in plain.states] == pytest.approx([1.0, 0.65, 0.35, 0.0])
+    assert plain.windows() == pooled.windows() == given.windows() and len(configs) == 4
+    assert len(of_the_plain) == 4 and "decoupled_end_start" not in plain.provenance
+    for tasks, end_steps, equilibration in ((of_the_pooled, 40, 0), (of_the_given, 30, 20)):
+        end, head, branch = tasks[0], tasks[1:3], tasks[3:]
+        assert len(tasks) == 5
+        for a, b in zip(of_the_plain[:2], head):                                # as without the setting
+            assert {k: v for k, v in a.items() if k != "config"} == {k: v for k, v in b.items() if k != "config"}
+            assert same(a["config"], b["config"])
+        assert end["state"] == of_the_plain[3]["state"] and same(end["config"], of_the_plain[3]["config"])
+        assert (end["equilibration_steps"], end["n_samples"], end["stages"]) == (end_steps, 0, [])
+        for a, b in zip(of_the_plain[2:], branch):
+            # the window of the precalculation, its energies recorded, but for its start and its equilibration
+            assert {k: v for k, v in a.items() if k not in ("config", "equilibration_steps")} == {
+                k: v for k, v in b.items() if k not in ("config", "equilibration_steps")}
+            assert (a["equilibration_steps"], b["equilibration_steps"]) == (20, equilibration)
+            assert b["stages"] == ["vanish"] and b["n_samples"] == 5
+            assert not same(a["config"], b["config"])
+        assert not same(branch[0]["config"], branch[1]["config"])
+    assert pooled.provenance["decoupled_end_start"] == pytest.approx({
+        "sterics_at_most": 0.4, "windows": 2, "end_md_ps": 0.08, "walk_back_ps": 0.02, "window_md_ps": 0.1,
+        "windows_of": "the first iteration of the precalculation"})
+    assert given.provenance["decoupled_end_start"]["end_md_ps"] == pytest.approx(0.06)
+    assert given.provenance["decoupled_end_start"]["window_md_ps"] == pytest.approx(0.14)
 
 
 def test_windows_are_placed_by_thermodynamic_length_with_their_number_and_their_md_kept(water_ligand_system):

@@ -133,12 +133,15 @@ def granted_devices(job, n_windows: int, work_per_window: float, what: str) -> l
     return devices
 
 
-def adaptive_windows(run: LegRun, pool_spec, ctx, integ, stages, als, n_atoms: int):
+def adaptive_windows(run: LegRun, pool_spec, ctx, integ, stages, als, n_atoms: int,
+                     decoupled_end: dict | None = None):
     """The lambda windows of a precalculation of adaptive lambda scheduling and the start configurations of their
     replicas, from the configuration of ``ctx``. The windows of an iteration run at the same time on the GPUs the
     scheduler grants; without workers one after another on ``ctx`` (the same windows from the same start
     configurations either way, :func:`cufep.alchemy.schedule.adaptive_schedule`), with the water moves of the leg
-    made on ``ctx`` as a worker makes them (:func:`cufep.sampling.worker.window_mover_on`)."""
+    made on ``ctx`` as a worker makes them (:func:`cufep.sampling.worker.window_mover_on`). With ``decoupled_end``
+    the decoupled-side windows of its first iteration start from MD at the decoupled end
+    (``lambda_schedule.decoupled_end_start`` of an absolute complex leg)."""
     from cufep.alchemy.candidates import initial_window_indices
     from cufep.alchemy.schedule import adaptive_schedule
 
@@ -147,7 +150,8 @@ def adaptive_windows(run: LegRun, pool_spec, ctx, integ, stages, als, n_atoms: i
         - (len(stages) - 1)
     with window_workers(run, pool_spec, ctx, n_first, als.window_ps + als.equilibration_ps, n_atoms,
                         f"the precalculation of the lambda schedule ({n_first} lambda windows)") as workers:
-        return adaptive_schedule(ctx, integ, stages, T, timestep_fs, als, run.log, **workers)
+        return adaptive_schedule(ctx, integ, stages, T, timestep_fs, als, run.log, decoupled_end=decoupled_end,
+                                 **workers)
 
 
 def length_windows(run: LegRun, pool_spec, ctx, integ, stages, als, first: dict, n_atoms: int):

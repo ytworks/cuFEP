@@ -2280,16 +2280,17 @@ def test_the_windows_started_from_the_decoupled_end_are_those_of_the_decoupled_s
     complex leg that start from MD at its decoupled end are the last ones with the electrostatics off and
     ``lambda_sterics`` at most ``sterics_at_most``. Windows with fewer than two of them cannot be started so (the
     setting would be on and do nothing): refused before a run writes anything, for the windows whose start
-    configurations the run would make (not for a leg that keeps its windows with theirs). The record of the start
-    configurations says which windows were started so, and the result of a leg has it."""
-    from cufep.alchemy.schedule import schedule_from_windows
+    configurations the run would make (not for a leg that keeps its windows with theirs). Windows a precalculation
+    chose that a leg keeps without their start configurations would get them by a walk, which starts none from the
+    decoupled end: refused as well, unless given windows start as a precalculation starts them. The record of the
+    start configurations says which windows were started so, and the result of a leg has it."""
+    from cufep.alchemy.schedule import decoupled_side, schedule_from_windows
     from cufep.config.schema import Config, WindowsConfig
     from cufep.sampling.states import STAGES_COMPLEX, STAGES_SOLVENT
     from cufep.workflow import (
         WorkflowError,
         check_decoupled_side,
         decoupled_end_of,
-        decoupled_side_windows,
         start_configurations_of,
         windows_start_of,
     )
@@ -2301,7 +2302,7 @@ def test_the_windows_started_from_the_decoupled_end_are_those_of_the_decoupled_s
                                         recommended.for_leg("solvent"), 1.5)
     # the recommended vanish stage: lambda 0.75, 0.8, 0.85, 0.9, 0.95 and 1.0 have lambda_sterics 0.25 or less
     assert len(complex_leg.states) == 30
-    assert [decoupled_side_windows(complex_leg, level) for level in (0.25, 0.2, 0.0, 0.95)] == [6, 5, 1, 14]
+    assert [decoupled_side(complex_leg.states, level) for level in (0.25, 0.2, 0.0, 0.95)] == [6, 5, 1, 14]
 
     base = {"system": {"protein": "p.pdb", "ligand": "l.sdf"}}
     given = {"mode": {"complex": "fixed", "solvent": "adaptive"}, "start_configurations": "precalculation"}
@@ -2310,9 +2311,12 @@ def test_the_windows_started_from_the_decoupled_end_are_those_of_the_decoupled_s
         return Config.model_validate({**base, "lambda_schedule": {
             **given, "decoupled_end_start": {"enabled": True, **end}}})
 
-    assert decoupled_end_of(config(), "complex", complex_leg) == {"windows": 6, "end_md_ps": None}
+    assert decoupled_end_of(config(), "complex", complex_leg) == {
+        "sterics_at_most": 0.25, "end_md_ps": None, "windows": 6}
     assert decoupled_end_of(config(sterics_at_most=0.2, end_md_ps=2000.0), "complex", complex_leg) == {
-        "windows": 5, "end_md_ps": 2000.0}
+        "sterics_at_most": 0.2, "end_md_ps": 2000.0, "windows": 5}
+    # what a precalculation is told: the line and the MD (it counts the windows it starts with itself)
+    assert decoupled_end_of(config(end_md_ps=2000.0), "complex") == {"sterics_at_most": 0.25, "end_md_ps": 2000.0}
     assert decoupled_end_of(config(), "solvent", solvent_leg) is None
     assert decoupled_end_of(Config.model_validate(base), "complex", complex_leg) is None
     too_few = config(sterics_at_most=0.0)
@@ -2338,6 +2342,16 @@ def test_the_windows_started_from_the_decoupled_end_are_those_of_the_decoupled_s
     with pytest.raises(WorkflowError, match="at least two are needed"):
         check_decoupled_side(too_few, lig_dir, "complex", 0)
 
+    # windows a precalculation chooses (the default mode): nothing to check before it runs; windows it chose that
+    # the leg keeps without start configurations would be started by a walk
+    chosen = Config.model_validate({**base, "lambda_schedule": {"decoupled_end_start": {"enabled": True}}})
+    with pytest.raises(WorkflowError, match="keeps its lambda windows and has no start configurations of them"):
+        check_decoupled_side(chosen, lig_dir, "complex", 0)
+    check_decoupled_side(chosen, lig_dir, "complex", 0, reschedule=True)        # the precalculation runs again
+    check_decoupled_side(chosen, lig_dir, "complex", 1)                         # a leg without windows
+    check_decoupled_side(Config.model_validate({**base, "lambda_schedule": {
+        "start_configurations": "precalculation", "decoupled_end_start": {"enabled": True}}}), lig_dir, "complex", 0)
+
     # the record and what is said of it
     end = {"sterics_at_most": 0.25, "windows": 6, "end_md_ps": 3000.0, "walk_back_ps": 5.0, "window_md_ps": 500.0}
     np.savez(tmp_path / "start_configs.npz", positions=np.zeros((1, 1, 3)), made_with=json.dumps({
@@ -2347,6 +2361,13 @@ def test_the_windows_started_from_the_decoupled_end_are_those_of_the_decoupled_s
         "walk, then the MD of a window of a precalculation, 5 ps in each window, then 1000 ps in each window; the "
         "last 6 windows from 3000 ps of MD at the decoupled end and a walk back, then 500 ps in each")
     assert windows_start_of(tmp_path, "decoupled_end_start") == end and windows_start_of(tmp_path) is None
+    # of a precalculation: the windows it started with
+    first = {**end, "windows_of": "the first iteration of the precalculation"}
+    np.savez(tmp_path / "start_configs.npz", positions=np.zeros((1, 1, 3)), made_with=json.dumps({
+        "start_configurations": "walk", "walk_ps": 5.0, "decoupled_end_start": first}))
+    assert start_configurations_of(tmp_path) == (
+        "walk, 5 ps in each window; the last 6 windows of the first iteration of the precalculation from 3000 ps "
+        "of MD at the decoupled end and a walk back, then 500 ps in each")
 
 
 def test_legs_with_and_without_annihilated_electrostatics_are_not_combined(tmp_path):

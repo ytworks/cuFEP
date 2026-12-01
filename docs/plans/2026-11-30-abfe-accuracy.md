@@ -417,3 +417,37 @@ production 4.4 ns)、`..._thermodynamic_length`(複合体脚の窓を、窓数 7
 4k は蛋白質原子が 1 ns で 2.7 → 3.8、3.5〜10 ns で 5.3〜6.6 になる。つまり `pooled`(3.5 ns)の予算では、50 ns の
 対照が ejm_49 で示した大きさ(5.65 kcal/mol)は期待できない。予算(`pooled` か、production を削って長くするか)は、
 項目 2 の run の前にオーナーに確認する。
+
+### 2026-12-01: オーナーの指示「進めて」(項目 2 を先へ進める)
+提案した順: (1) 既定のモード(adaptive lambda scheduling が窓を選ぶ)でも動くようにする。(2) 消去端の MD の長さと
+production の配分を、壁時計が現行以下になるように決め直す。(3) 未見の標的を決める。(4) 両セットの全系列を、対照と
+変更側で同じイメージで流す。(1) と (2) の最初の確認を始めた。(3) はオーナーが決め、(4) はその後に設計を確認する。
+
+### 2026-12-01: 項目 2 を既定のモードでも動くようにした(この記録のコミット)
+- `lambda_schedule.decoupled_end_start` は、precalculation(adaptive lambda scheduling)が窓を選ぶ複合体脚でも使える。
+  **最初の反復の窓**(既定では 30 窓)のうち消去側の窓(電荷 0、`lambda_sterics` 0.25 以下。既定の開始では vanish 段階の
+  λ 0.75〜1.0 の 6 窓)を、与えた窓と同じ手続き(`run_from_both_ends`: 消去端の MD → 結合側へ戻る walk → 各窓の MD)で
+  始め、その後でエネルギーを記録する。ALS の規則はそのエネルギーにそのまま適用する。規則が足す窓は、今までどおり
+  「それまでに走った最も近い窓」の終点から始まる(消去側では、消去端から始めた窓)。`pooled` は最初の反復の消去側の窓の
+  平衡化の合計(既定では 6 × 500 ps = 3 ns)。
+- 消去側の窓の数え方は 1 つの関数(`cufep.alchemy.schedule.decoupled_side`)で、与えた窓、precalculation の最初の窓、
+  run の前のチェック、設定のチェックが同じものを使う。消去端の MD は pool に最初に渡す(一番長いタスクなので、結合側の
+  窓がその横で走る。窓が何から始まるかは変わらない)。
+- 断る組み合わせ(何も書く前): 与えた窓で `start_configurations: precalculation` でない、precalculation の最初の窓が
+  walk で始まらない(`adaptive.start_configurations: sequential`)、最初の反復の消去側の窓が 2 つ未満、熱力学長で置く
+  モード、`pooled` で平衡化が 0、そして「precalculation が選んだ窓を持つが開始構造が無い脚」で開始構造が walk で作り
+  直される場合(`--reschedule` か `start_configurations: precalculation` を案内する)。
+- 記録: schedule の provenance、開始構造の記録、脚の結果の `decoupled_end_start` に、最初の反復で消去端から始めた窓の
+  数、線引き、消去端の MD、戻りの walk、各窓の MD(`windows_of: the first iteration of the precalculation`)。
+- 設定 off の経路は変えていない(precalculation のタスクとその順序は同じ)。解析の数値は変えていない。
+- テスト: precalculation の最初の反復で窓に渡る状態・開始構造・ステップ数(消去端の MD が先頭、消去側の窓は
+  エネルギーを記録)、設定の拒否、run の前のチェック、複合体脚を CPU で端から端まで(同じ脚を窓と標本なしで
+  もう一度、adaptive で)。GPU ではまだ動かしていない。
+
+### 2026-12-01: 消去端の MD を 3 ns にした確認(実行中)
+- 理由: 20 ns を 1 本で積分する時間は production を削っても埋まらない(計画の「残っていること」(3))。既定の開始では
+  `pooled` が 3 ns になるので、その長さで効果が残るかを先に測る。
+- 条件: これまでと同じ(ejm_49 → 4k、3 反復、GPU 0〜5、イメージ `cufep:32f4217`、同じ対照
+  `runs/abfe_acc_{ejm_49,4k}_32f4217_control` のファイルから作る)。変更側は `end_md_ps: 3000`(消去側の窓は平衡化を
+  保つ)、複合体脚の production は脚の MD の量が対照と同じになるよう 4.9125 ns(ejm_49)と 4.9075 ns(4k)。
+  run: `runs/abfe_acc_{ejm_49,4k}_32f4217_decoupled_end_3ns`。結果はこの下に書く。

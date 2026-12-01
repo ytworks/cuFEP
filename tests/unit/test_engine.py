@@ -295,10 +295,15 @@ def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026
     site of every window in every iteration, a file beside them names the columns, and for the coupled window they
     are those of the frames the leg stores; the conditions of the samples do not know of the record.
 
+    The complex leg again, its windows chosen by a precalculation (the default mode) with
+    ``lambda_schedule.decoupled_end_start``: the three decoupled-side windows of its first iteration start from the
+    decoupled end, and the record of the schedule, that of the start configurations and the result say so.
+
     The solvent leg: ``lambda_schedule.mode: thermodynamic_length`` (item 3). It has as many windows per stage as
     ``lambda_schedule.windows`` gives it, the two ends of every stage where they were, and its schedule and the
     record of its start configurations say how the windows were placed; the same command again keeps them."""
     import json
+    import shutil
 
     import numpy as np
     import openmm as mm
@@ -308,7 +313,7 @@ def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026
     from cufep.engine.leg import PRECALCULATION_START
     from cufep.sampling.site import PROTEIN_NM
     from cufep.sampling.storage import read_samples
-    from cufep.workflow import SITE_RECORD, LegJob, load_prepared, run_leg_safe, start_record_of
+    from cufep.workflow import LEG_RUN_FILES, SITE_RECORD, LegJob, load_prepared, run_leg_safe, start_record_of
 
     cpu = mm.Platform.getPlatformByName("CPU")
     before_default = cpu.getPropertyDefaultValue("DeterministicForces")
@@ -356,10 +361,13 @@ def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026
             "adaptive": {**data["lambda_schedule"]["adaptive"], "equilibration_ps": 0.2},
             "decoupled_end_start": {"enabled": True}}
         config = Config.model_validate(data)
-        leg = LegJob(ligand="benzene", leg="complex", repeat=0, lig_dir=str(lig_dir), devices=[None],
-                     config=config.model_dump(mode="json"), production_ns=config.sampling.production("complex"),
-                     inline=True)
-        result = run_leg_safe(leg)
+
+        def complex_job(of: Config) -> LegJob:
+            return LegJob(ligand="benzene", leg="complex", repeat=0, lig_dir=str(lig_dir), devices=[None],
+                          config=of.model_dump(mode="json"), production_ns=of.sampling.production("complex"),
+                          inline=True)
+
+        result = run_leg_safe(complex_job(config))
         assert "error" not in result, result
         leg_dir = lig_dir / "repeat_0" / "complex"
 
@@ -389,6 +397,31 @@ def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026
         for row, frame in zip(samples["frame_iter"], samples["frames"]):
             apart = np.linalg.norm(frame[peptide][:, None, :] - frame[carbons][None, :, :], axis=2)
             assert site[row, 0, 1] == float((apart.min(axis=1) < PROTEIN_NM).sum())
+
+        # the same leg without its windows and its samples, where a precalculation chooses the windows (it starts
+        # with the seven above): the three decoupled-side windows of its first iteration start from the decoupled
+        # end with the same MD, and the schedule, the record of the start configurations and the result say so
+        for name in LEG_RUN_FILES:
+            if (leg_dir / name).is_dir():
+                shutil.rmtree(leg_dir / name)
+            else:
+                (leg_dir / name).unlink(missing_ok=True)
+        adaptive = data["lambda_schedule"]["adaptive"]
+        chosen = Config.model_validate({**data, "lambda_schedule": {
+            **data["lambda_schedule"], "mode": "adaptive", "start_configurations": "walk",
+            "adaptive": {**adaptive, "initial_windows": {
+                **adaptive["initial_windows"],
+                "complex": {"restrain": 2, "discharge": 2, "vanish": [0.0, 0.5, 0.8, 0.9, 1.0]}}}}})
+        of_chosen = run_leg_safe(complex_job(chosen))
+        assert "error" not in of_chosen, of_chosen
+        first = {**end, "windows_of": "the first iteration of the precalculation"}
+        assert of_chosen["decoupled_end_start"] == first and of_chosen["n_states"] >= 7
+        schedule = Schedule.load(leg_dir / "schedule.yaml")
+        assert schedule.mode == "adaptive" and schedule.provenance["decoupled_end_start"] == first
+        assert start_record_of(leg_dir / "start_configs.npz")["decoupled_end_start"] == first
+        assert of_chosen["start_configurations"] == (
+            "walk, 0.2 ps in each window; the last 3 windows of the first iteration of the precalculation from "
+            "0.6 ps of MD at the decoupled end and a walk back, then 0.5 ps in each")
 
         # the solvent leg: its windows placed by thermodynamic length (it records nothing of a binding site)
         placed = Config.model_validate({**unchanged, "lambda_schedule": {

@@ -468,7 +468,8 @@ class AdaptiveConfig(_Section):
 
 class DecoupledEndStart(_Section):
     """The decoupled-side windows of the complex leg started from MD at its decoupled end
-    (``lambda_schedule.decoupled_end_start``), for given windows that start as a precalculation starts them
+    (``lambda_schedule.decoupled_end_start``): those of the windows a precalculation of adaptive lambda scheduling
+    starts with, or of given windows that start as a precalculation starts them
     (``lambda_schedule.start_configurations: precalculation``). By default every window of a leg starts from a walk
     that begins at the coupled end, so the environment of the windows in which the ligand has vanished is the one
     of the bound ligand. With this the last window runs MD first, and the decoupled-side windows start from a
@@ -995,15 +996,20 @@ def configuration_problems(cfg: "Config") -> list[str]:
     problems += placement_problems(cfg)
     end = schedule.decoupled_end_start
     if end.enabled:
-        # the start is one of given windows that start as a precalculation starts them: windows a precalculation
-        # of this run chooses are not started so, and the setting would be on and do nothing
+        # the start is one beside the walk of a precalculation: of the windows a precalculation of this run starts
+        # with, or of given windows that start as a precalculation starts them. Anywhere else the setting would be
+        # on and do nothing
         what = "lambda_schedule.decoupled_end_start starts the decoupled-side windows of the complex leg from its " \
                "decoupled end"
-        if schedule.start_configurations != "precalculation" or "complex" in schedule.precalculated_legs() \
-                or "complex" in schedule.placed_legs():
-            problems.append(f"{what} where its windows are given and start as a precalculation starts them: it "
-                            "needs lambda_schedule.start_configurations: precalculation and windows of the complex "
-                            "leg from lambda_schedule.file or mode fixed")
+        if "complex" in schedule.placed_legs():
+            problems.append(f"{what}, which windows placed by thermodynamic length are not started from: use "
+                            "lambda_schedule.mode adaptive or fixed for the complex leg")
+        elif "complex" in schedule.precalculated_legs():
+            problems += decoupled_side_of_a_precalculation_problems(cfg, what)
+        elif schedule.start_configurations != "precalculation":
+            problems.append(f"{what} where given windows (lambda_schedule.file, mode fixed) start as a "
+                            "precalculation starts them: it needs lambda_schedule.start_configurations: "
+                            "precalculation")
         if end.end_md_ps == "pooled" and schedule.adaptive.equilibration("complex") <= 0.0:
             problems.append(f"{what} after MD there that those windows give up of their own "
                             "(end_md_ps: pooled), and lambda_schedule.adaptive.equilibration_ps of the complex leg "
@@ -1021,6 +1027,33 @@ def configuration_problems(cfg: "Config") -> list[str]:
                     f"{ri.frame_interval_ps:g} ps) and {name} = {fraction:g} of them is less than one frame: an "
                     "interaction in no frame would be kept. Run longer trajectories or keep frames more often")
     return problems
+
+
+def decoupled_side_of_a_precalculation_problems(cfg: "Config", what: str) -> list[str]:
+    """Why the windows with which the precalculation of the complex leg starts could not be started from its
+    decoupled end (``lambda_schedule.decoupled_end_start`` with adaptive lambda scheduling): the precalculation
+    gives its first windows a walk (``adaptive.start_configurations: walk``), beside which that start is made, and
+    at least two of those windows are on the decoupled side (the last one and one that starts from the walk back),
+    by the count the precalculation makes (:func:`cufep.alchemy.schedule.decoupled_side`)."""
+    from cufep.alchemy.schedule import decoupled_side, first_iteration_states
+
+    a, end = cfg.lambda_schedule.adaptive, cfg.lambda_schedule.decoupled_end_start
+    if a.start_configurations != "walk":
+        return [f"{what} beside the walk that gives the first windows of the precalculation their start "
+                f"(lambda_schedule.adaptive.start_configurations: walk); with {a.start_configurations} there is no "
+                "such walk"]
+    try:
+        states = first_iteration_states(["restrain", "discharge", "vanish"], a.initial_windows.for_leg("complex"),
+                                        a.candidates_of("complex"))
+    except ValueError:
+        return []                                # a start that initial_window_problems refuses
+    n = decoupled_side(states, end.sterics_at_most)
+    if n >= 2:
+        return []
+    return [f"{what}: {n} of the windows the precalculation starts with "
+            "(lambda_schedule.adaptive.initial_windows.complex) have the electrostatics off and lambda_sterics at "
+            f"most {end.sterics_at_most:g}; at least two are needed (the last window and one that starts from the "
+            "walk back). Give a larger sterics_at_most, or a start with more windows there"]
 
 
 def placement_problems(cfg: "Config") -> list[str]:
