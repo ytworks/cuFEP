@@ -441,7 +441,8 @@ def path_samples(samples: dict) -> dict:
     replicas that were in them, in the order of the states, and the rows kept per state or per pair of neighbouring
     states for the path alone. What the replicas did is kept in ``replica_states``: the state of each replica in
     every iteration, a boosted state counted as the end it is attached to, for the round trips and the moves between
-    neighbouring windows. Samples without boosted states are returned as they are."""
+    neighbouring windows. The window a boosted state is attached to is the one with its lambda values. Samples
+    without boosted states are returned as they are."""
     attrs = samples.get("attrs", {})
     boosted = int(attrs.get("boosted_states", 0) or 0)
     if not boosted or "u" not in samples:
@@ -453,7 +454,15 @@ def path_samples(samples: dict) -> dict:
     path = k - boosted
     if path < 2 or boosted % 2:
         raise StorageError(f"{boosted} boosted states of {k}: the samples are damaged")
-    n = boosted // 2
+    every = list(attrs.get("states") or [])
+    keys = ("lambda_restraints", "lambda_electrostatics", "lambda_sterics")
+    attached = []
+    for state in every[path:]:
+        same = [i for i, window in enumerate(every[:path])
+                if all(abs(float(window.get(key, 1.0)) - float(state.get(key, 1.0))) < 1e-9 for key in keys)]
+        if not same:
+            raise StorageError(f"a boosted state of the samples has the lambda values of no window: {state}")
+        attached.append(same[0])
     order = np.argsort(states, axis=1)[:, :path]                    # the replica in each state of the path
     rows = np.arange(u.shape[0])[:, None]
     out = dict(samples)
@@ -465,8 +474,8 @@ def path_samples(samples: dict) -> dict:
             out[name] = np.asarray(samples[name])[:, :path]
     if "swaps" in samples:
         out["swaps"] = np.asarray(samples["swaps"])[:, :path - 1]
-    # the decoupled end is followed by its boosted states, then come those of the coupled end
-    out["replica_states"] = np.where(states < path, states, np.where(states < path + n, path - 1, 0))
+    # a replica in a boosted state is counted at the window that state is attached to
+    out["replica_states"] = np.where(states < path, states, np.asarray([0] * path + attached)[states])
     attrs = copy.deepcopy(attrs)
     attrs["boosted_states_dicts"] = list(attrs.get("states") or [])[path:]
     attrs["states"] = list(attrs.get("states") or [])[:path]

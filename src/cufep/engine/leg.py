@@ -450,7 +450,9 @@ def check_kept_windows(leg_dir: Path, schedule, conditions: dict, refuse_unrecor
         if refuse_unrecorded:
             raise WorkflowError(f"the samples in {hrex} do not record their conditions; nothing was changed")
         return
-    if not _same(stored.get("states"), [state.to_dict() for state in schedule.states]):
+    # (the states of the replica exchange of this run: with boosted replicas more than the windows, review of
+    # 110b246)
+    if not _same(stored.get("states"), conditions.get("states", [state.to_dict() for state in schedule.states])):
         raise WorkflowError(f"the lambda windows of {Path(leg_dir) / 'schedule.yaml'} are not those of its samples in "
                             f"{hrex}; nothing was changed (--reschedule starts the leg anew and keeps what it had)")
     differing = conditions_differences(stored, conditions)

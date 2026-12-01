@@ -881,40 +881,51 @@ def boosted_end_replicas(cfg: Config, leg: str | None) -> int:
     return int(cfg.sampling.boosted_end_replicas) if leg == "complex" else 0
 
 
-def boosted_scales(peak: float, n: int) -> list[float]:
-    """The REST2 scales of ``n`` boosted replicas at an end state, from the end outwards: the inverse temperature of
-    the hot region falls linearly from that of the end (1) to that of ``peak`` (Jiang, Thirman, Jo and Roux, J.
-    Phys. Chem. B 2018, 122, 9435: "linearly increasing biasing strengths", the rescaling 0.8125 to 0.25 in four
-    steps; the largest scale here is ``sampling.rest2.scale``, cuFEP's own: a stronger one isomerises amide bonds,
-    docs/configuration.md)."""
-    return [1.0 / (1.0 - (i + 1) * (1.0 - 1.0 / float(peak)) / int(n)) for i in range(int(n))]
+def boosted_scales(start: float, peak: float, n: int) -> list[float]:
+    """The REST2 scales of ``n`` boosted replicas attached to a window whose scale is ``start``, from it outwards:
+    the inverse temperature of the hot region falls linearly from that of the window to that of ``peak`` (Jiang,
+    Thirman, Jo and Roux, J. Phys. Chem. B 2018, 122, 9435: "linearly increasing biasing strengths", the rescaling
+    0.8125 to 0.25 in four steps from an unbiased end; the largest scale here is ``sampling.rest2.scale``, cuFEP's
+    own: a stronger one isomerises amide bonds, docs/configuration.md)."""
+    first, last = 1.0 / float(start), 1.0 / float(peak)
+    return [1.0 / (first - (i + 1) * (first - last) / int(n)) for i in range(int(n))]
+
+
+def boosted_windows(states: list) -> tuple[int, int]:
+    """The windows of the complex leg to which boosted replicas are attached: its decoupled end (the last window) and
+    its restrained coupled state, the first window with the restraint on (the end of the restrain stage). These are
+    the two ends of the replica exchange of the paper, whose holo end is restrained ("U(lambda_LJ=1, lambda_elec=1,
+    lambda_rstr=1)"; the restraint is released in a stage of its own): a boosted replica of the unrestrained first
+    window would let a heated ligand leave the site (review of 110b246)."""
+    holo = next(i for i, s in enumerate(states) if s.lambda_restraints >= 1.0 - 1e-9)
+    return len(states) - 1, holo
 
 
 def replica_states(cfg: Config, leg: str, schedule) -> list[dict]:
     """The states of the replica exchange of a leg: its lambda windows, then with ``sampling.boosted_end_replicas``
-    the boosted replicas of its decoupled end (the last window with the REST2 scales of :func:`boosted_scales`, from
-    the end outwards) and those of its coupled end (the first window). The one list for the run of a leg, the
-    conditions it is held to before a run, and its analysis (the samples record how many are boosted,
-    :func:`cufep.sampling.storage.path_samples`)."""
+    the boosted replicas of its decoupled end and those of its restrained coupled state (:func:`boosted_windows`),
+    each a copy of its window with the REST2 scales of :func:`boosted_scales` from the scale of that window outwards.
+    The one list for the run of a leg, the conditions it is held to before a run, and its analysis (the samples
+    record how many are boosted, :func:`cufep.sampling.storage.path_samples`)."""
     from dataclasses import replace
 
     states = list(schedule.states)
     n = boosted_end_replicas(cfg, leg)
     if n:
-        scales = boosted_scales(cfg.sampling.rest2.scale, n)
-        states += [replace(states[-1], rest2_scale=s) for s in scales] + [replace(states[0], rest2_scale=s)
-                                                                          for s in scales]
+        peak = cfg.sampling.rest2.scale
+        for index in boosted_windows(list(schedule.states)):
+            window = schedule.states[index]
+            states += [replace(window, rest2_scale=s) for s in boosted_scales(window.rest2_scale, peak, n)]
     return [state.to_dict() for state in states]
 
 
-def with_boosted_starts(cfg: Config, leg: str, configs: tuple) -> tuple:
+def with_boosted_starts(cfg: Config, leg: str, schedule, configs: tuple) -> tuple:
     """The start configurations of the replicas of :func:`replica_states`: those of the windows, then for the
-    boosted replicas of each end the one of its end window."""
+    boosted replicas of each window they are attached to the one of that window."""
     n = boosted_end_replicas(cfg, leg)
     if not n:
         return configs
-    last = len(configs[0]) - 1
-    rows = [last] * n + [0] * n
+    rows = [index for index in boosted_windows(list(schedule.states)) for _ in range(n)]
     return tuple(np.concatenate([np.asarray(a), np.asarray(a)[rows]]) for a in configs)
 
 
@@ -1301,8 +1312,9 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
     windows = sched_file if sched_file.exists() else (src if src is not None and src.exists() else None)
 
     def samples_have_their_windows() -> None:
+        # (the states of the replica exchange: with boosted replicas more than the windows, review of 110b246)
         check_samples_have_their_windows(leg_dir, None if windows is None
-                                         else [state.to_dict() for state in Schedule.load(windows).states])
+                                         else replica_states(cfg, leg, Schedule.load(windows)))
 
     has_starts = False                               # the start configurations of the windows of the leg
     if sched_file.exists():
@@ -1346,7 +1358,7 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
             float(np.load(equil_file)["timestep_fs"]) if equil_file.exists() else float(cfg.dynamics.timestep_fs)
         )
         # the windows the leg will use: its own, or those it is given (sixth review of PR #18)
-        states = None if windows is None else [state.to_dict() for state in Schedule.load(windows).states]
+        states = None if windows is None else replica_states(cfg, leg, Schedule.load(windows))
         problems = unrecorded_samples_problems(stored_attributes(leg_dir / "hrex")[1], n_stored, leg_dir, cfg, leg,
                                                production_ns, states, used_timestep)
         if problems:
@@ -3468,7 +3480,7 @@ def run_leg(job: LegJob) -> dict:
             if "the samples" not in origin_not_recorded:
                 origin_not_recorded.append("the samples")
 
-        samples = sample_leg(spec, hrex_dir, job, with_boosted_starts(cfg, job.leg, configs), n_equil,
+        samples = sample_leg(spec, hrex_dir, job, with_boosted_starts(cfg, job.leg, schedule, configs), n_equil,
                              n_equil + n_prod, cfg, log, timing, timed, ckpt_stride, unrecorded)
         # what the record of the start configurations says now (the replica exchange may have started from start
         # configurations made again, whose start is known: seventh review of PR #18)
@@ -3489,10 +3501,11 @@ def run_leg(job: LegJob) -> dict:
                   "hot_residues": hot_residues, "torsion_terms_scaled": alch.rest2_torsions,
                   "scale_of_window": [float(st.rest2_scale) for st in schedule.states],
                   # sampling.boosted_end_replicas: the replicas at each end state and their scales, outwards
-                  **({"boosted_end_replicas": {"per_end": boosted_end_replicas(cfg, job.leg),
-                                               "scales": boosted_scales(rest2.scale,
-                                                                        boosted_end_replicas(cfg, job.leg))}}
-                     if boosted_end_replicas(cfg, job.leg) else {})}}
+                  **({"boosted_end_replicas": {
+                      "per_end": boosted_end_replicas(cfg, job.leg),
+                      "attached_to_windows": list(boosted_windows(list(schedule.states))),
+                      "scales": [s["rest2_scale"] for s in replica_states(cfg, job.leg, schedule)
+                                 [len(schedule.states):]]}} if boosted_end_replicas(cfg, job.leg) else {})}}
     result = leg_result_from_samples(leg_dir, cfg, run_record, samples=samples, schedule=schedule)
     analysis_dict, correction, total = result["analysis"], result["lrc"], result["delta_g_decouple"]
     timed("analysis", t_analysis)

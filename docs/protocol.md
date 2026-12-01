@@ -691,10 +691,11 @@ results on TYK2.
 
 Boosted replicas at the end states. By the rule above the windows next to the ends are hardly
 heated: at lambda_sterics 0.25 or less of the vanish stage the scale is 1.08 to 1.0. With
-`sampling.boosted_end_replicas` (off by default) the complex leg also has, at each end state,
-that many replicas at the lambda of the end whose hot region is scaled more the farther they
-are from it, up to `scale` (the reduced FEP/(λ,H)-REMD of Jiang, Thirman, Jo and Roux, J.
-Phys. Chem. B 2018, 122, 9435). They exchange with the windows; the free energy is that of the
+`sampling.boosted_end_replicas` (off by default) the complex leg also has that many replicas at
+the lambda of its decoupled end and as many at that of its restrained coupled state (the end of
+the restrain stage), whose hot region is scaled more the farther they are from their window, up
+to `scale` (the reduced FEP/(λ,H)-REMD of Jiang, Thirman, Jo and Roux, J. Phys. Chem. B 2018,
+122, 9435, whose replica exchange ends at the restrained bound state). They exchange with the windows; the free energy is that of the
 windows alone, as in the paper (configuration.md).
 
 With the pocket in the hot region (the residues within 0.4 nm of the ligand), an ALS threshold

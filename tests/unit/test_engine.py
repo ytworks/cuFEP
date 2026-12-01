@@ -446,17 +446,25 @@ def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026
         of_boosted = run_leg_safe(complex_job(boosted))
         assert "error" not in of_boosted, of_boosted
         assert of_boosted["n_states"] == 7
-        assert of_boosted["rest2"]["boosted_end_replicas"] == {"per_end": 1, "scales": [pytest.approx(1.5)]}
+        assert of_boosted["rest2"]["boosted_end_replicas"] == {"per_end": 1, "attached_to_windows": [6, 1],
+                                                               "scales": [pytest.approx(1.5)] * 2}
         from cufep.sampling.storage import stored_layout
 
         stored = stored_layout(leg_dir / "hrex")[1]
         assert stored["boosted_states"] == 2 and len(stored["states"]) == 9
         assert [s["rest2_scale"] for s in stored["states"][7:]] == [pytest.approx(1.5)] * 2
-        assert stored["states"][7]["lambda_sterics"] == 0.0 and stored["states"][8]["lambda_sterics"] == 1.0
+        assert stored["states"][7]["lambda_sterics"] == 0.0
+        assert (stored["states"][8]["lambda_restraints"], stored["states"][8]["lambda_sterics"]) == (1.0, 1.0)
         assert stored["conditions"]["boosted_states"] == 2
         assert read_samples(leg_dir / "hrex")["u"].shape[1:] == (7, 7)
         again = run_leg_safe(complex_job(boosted))
         assert "error" not in again and str(again["delta_g_decouple"]) == str(of_boosted["delta_g_decouple"])
+        # review of 110b246: the check a run makes before it takes up a leg compared the states of its samples with
+        # the windows alone and refused every boosted leg (a resumed or repeated run)
+        from cufep.workflow import check_leg_reuse
+
+        prep_info = json.loads((lig_dir / "prep" / "prep.json").read_text())
+        check_leg_reuse(boosted, lig_dir, "complex", 0, prep_info, boosted.sampling.production("complex"))
 
         # the solvent leg: its windows placed by thermodynamic length (it records nothing of a binding site)
         placed = Config.model_validate({**unchanged, "lambda_schedule": {

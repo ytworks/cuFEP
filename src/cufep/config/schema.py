@@ -977,6 +977,11 @@ def configuration_problems(cfg: "Config") -> list[str]:
             "restraints.selection: interactions, or membrane.complex_leg: bilayer")
     problems += gcmc_problems(cfg)
     problems += initial_window_problems(cfg)
+    if cfg.sampling.boosted_end_replicas and cfg.sampling.exchange == "none":
+        # independent windows: the boosted replicas would run and give nothing to any window (review of 110b246)
+        problems.append(f"sampling.boosted_end_replicas: {cfg.sampling.boosted_end_replicas} replicas at each end "
+                        "state reach the windows by replica exchange, which sampling.exchange: none switches off. "
+                        "Use sampling.exchange: hrex, or boosted_end_replicas 0")
     if cfg.sampling.boosted_end_replicas and cfg.sampling.rest2.scale <= 1.0:
         # the replicas are boosted by the REST2 scaling of the hot region: without it they are the end states again
         problems.append(f"sampling.boosted_end_replicas: {cfg.sampling.boosted_end_replicas} replicas at each end "
