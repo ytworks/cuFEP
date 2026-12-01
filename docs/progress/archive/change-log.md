@@ -5,6 +5,29 @@ Frozen history: entries are inserted at the marker and never edited or deleted.
 
 <!-- ARCHIVE-INSERT-POINT -->
 
+### 2026-11-30 — [progress] ABFE accuracy: the two settings of the start (items 0 and 1 of the plan, issue #26)
+- What: `lambda_schedule.start_configurations: walk | precalculation`: given windows of an absolute leg can start as
+  the first iteration of adaptive lambda scheduling starts its windows (the start and its record are those of the
+  engine, shared with the relative leg). `lambda_schedule.start_from: pre_equilibration | restraint_md`: the windows
+  of the complex leg can start from the last configuration of MD 0 for the restraint, which every trajectory file
+  holds from now on (the whole system, velocities, cell); the choice of the restraint and the System are unchanged;
+  refused with another selection, `membrane.complex_leg: water`, `sampling.gcmc` and a trajectory file without it.
+- Why: the plan. Both defaults are what a leg did before; the verification of item 1 compares the two starts.
+- Refs: e70dcc5 and the commit of this entry; `docs/configuration.md`, `docs/protocol.md` ("Fixed windows", "Steps
+  of one leg"). Unit tests of the files touched passed; whole suite, GPU tests, runs: not run yet
+
+### 2026-11-30 — [design] ABFE accuracy (issue #26): the plan
+- What: plan `docs/plans/2026-11-30-abfe-accuracy.md`, approved by the owner. Every item of the issue becomes a
+  setting whose default is the present behaviour: given windows of an absolute leg started as a precalculation starts
+  them; the windows of the complex leg started from the last configuration of trajectory 0 of the MD for the
+  restraint (the whole system, stored from now on); the decoupled-side windows started from MD at the decoupled end
+  within the MD of the precalculation, with a record of every window; a fixed number of windows placed by
+  thermodynamic length. Atom groups vanished in turn: only under a condition, as a plan of its own. No new run for
+  annihilated electrostatics and the water moves (measured) or for stronger restraints (no source).
+- Why: issue #26. The complex leg does not use the system the MD for the restraint relaxed, and the decoupled-side
+  windows depend on where they start (ejm_49: 5.65 kcal/mol, plan of 2026-11-22). Nothing implemented or run yet.
+- Refs: issue #26; the plan (the owner's answers on ligands, repeats, GPUs and the held-out target)
+
 ### 2026-11-30 — [amendment] RBFE: the owner's fourth review (6241d2b), two findings fixed; the branch is in main
 - What: P2: a leg interrupted after `--reschedule` had set its windows aside could not be run again (nothing was
   handed to a new start, and the check read the leg directory alone while the records were in `previous_<n>/`). P2:
