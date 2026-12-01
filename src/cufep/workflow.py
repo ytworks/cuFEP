@@ -3306,6 +3306,11 @@ def run_leg(job: LegJob) -> dict:
                     kept = _schedule_of_this_leg(sched_file, job.leg, stages)
                     check_scale(kept)
                     check_kept_windows(leg_dir, kept, production_conditions(kept), refuse_unrecorded=False)
+                    # lambda_schedule.decoupled_end_start: refused before own_schedule writes the file again
+                    # (review of 7d9b4eb: the refusal said nothing was written)
+                    refuse_a_walk_for_the_decoupled_end(cfg, job.leg)
+                    if ls.start_configurations == "precalculation":
+                        decoupled_end_of(cfg, job.leg, kept)
                     schedule = own_schedule(leg_dir, job.leg, stages, ligand=job.ligand, repeat=job.repeat,
                                             seed=seed, backend=backend_name)
                     keeps = True
@@ -3336,9 +3341,6 @@ def run_leg(job: LegJob) -> dict:
                             "{sterics_at_most:g}) started from {end_md_ps:g} ps of MD at the decoupled end and a "
                             "walk back from it".format(**made_with["decoupled_end_start"]))
                 else:
-                    # (windows a precalculation chose with lambda_schedule.decoupled_end_start, kept without their
-                    # start configurations: a walk would start none of them from the decoupled end)
-                    refuse_a_walk_for_the_decoupled_end(cfg, job.leg)
                     cfgs = _walk_schedule(ctx, integ, schedule, ls.fixed_walk_ps, timestep_fs)
                     made_with = given_windows_record(ls.fixed_walk_ps, schedule, found_in_leg)
                 if started_from is not None:

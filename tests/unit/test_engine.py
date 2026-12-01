@@ -422,6 +422,17 @@ def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026
         assert of_chosen["start_configurations"] == (
             "walk, 0.2 ps in each window; the last 3 windows of the first iteration of the precalculation from "
             "0.6 ps of MD at the decoupled end and a walk back, then 0.5 ps in each")
+        # those windows kept without their start configurations and samples: a walk through them would start none
+        # from the decoupled end. Refused, and the schedule is not written again (review of 7d9b4eb)
+        for name in ("start_configs.npz", "hrex", "result.json"):
+            if (leg_dir / name).is_dir():
+                shutil.rmtree(leg_dir / name)
+            else:
+                (leg_dir / name).unlink(missing_ok=True)
+        written = (leg_dir / "schedule.yaml").read_bytes()
+        refused = run_leg_safe(complex_job(chosen))
+        assert "keeps its lambda windows and has no start configurations of them" in refused["error"], refused
+        assert (leg_dir / "schedule.yaml").read_bytes() == written and not (leg_dir / "start_configs.npz").exists()
 
         # the solvent leg: its windows placed by thermodynamic length (it records nothing of a binding site)
         placed = Config.model_validate({**unchanged, "lambda_schedule": {

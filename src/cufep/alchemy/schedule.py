@@ -388,6 +388,12 @@ def _snapshot(context, mover=None):
 def _load(context, config, mover=None) -> None:
     import openmm as mm
     pos, box, vel, *water_on = config
+    if water_on and not hasattr(mover, "set_on"):
+        # a configuration of a leg with grand canonical moves of water says which waters interact in it; a Context
+        # that cannot be given them would run it with the waters it has (review of 7d9b4eb: the walk back from the
+        # decoupled end, in the Context of a leg whose windows ran on workers, ran with the ghosts of the start)
+        raise ValueError("this configuration says which waters interact in it, and this Context has nothing that "
+                         "switches its waters: it would be run with other waters than its own")
     context.setPeriodicBoxVectors(*[mm.Vec3(*row) for row in np.asarray(box)])
     context.setPositions(pos)
     context.setVelocities(vel)

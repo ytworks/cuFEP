@@ -188,7 +188,18 @@ def window_workers(run: LegRun, pool_spec, ctx, n_windows: int, window_ps: float
         yield {"mover": mover, "interval_steps": interval_steps}
     else:
         with WindowPool(pool_spec, devices[:n_windows], run.log) as pool:
-            yield {"pool": pool}
+            yield pool_workers(pool, pool_spec, ctx)
+
+
+def pool_workers(pool, pool_spec, ctx) -> dict:
+    """The keyword arguments for windows that run on the workers of ``pool`` while ``ctx``, the Context of the leg,
+    walks through them: the pool, and what keeps which waters interact in ``ctx`` where the leg makes grand canonical
+    moves of water (:func:`cufep.sampling.worker.walk_waters_on`), so that a walk from a configuration a worker made
+    (the walk back from the decoupled end) has the waters of that configuration (review of 7d9b4eb: it had the
+    ghosts of the start, and the windows it started were given those)."""
+    from cufep.sampling.worker import walk_waters_on
+
+    return {"pool": pool, "mover": walk_waters_on(pool_spec, ctx)}
 
 
 #: how windows that a leg does not choose itself get the configurations of their replicas with
