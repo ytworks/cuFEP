@@ -434,6 +434,30 @@ def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026
         assert "keeps its lambda windows and has no start configurations of them" in refused["error"], refused
         assert (leg_dir / "schedule.yaml").read_bytes() == written and not (leg_dir / "start_configs.npz").exists()
 
+        # sampling.boosted_end_replicas (hypothesis B, plan of 2026-11-30): one boosted replica at each end of the
+        # seven given windows. The samples hold nine states and say two are boosted; the result is that of the seven
+        # windows, and its record of REST2 names the replicas and their scales. The same command again keeps the leg.
+        for name in LEG_RUN_FILES:
+            if (leg_dir / name).is_dir():
+                shutil.rmtree(leg_dir / name)
+            else:
+                (leg_dir / name).unlink(missing_ok=True)
+        boosted = Config.model_validate({**data, "sampling": {**data["sampling"], "boosted_end_replicas": 1}})
+        of_boosted = run_leg_safe(complex_job(boosted))
+        assert "error" not in of_boosted, of_boosted
+        assert of_boosted["n_states"] == 7
+        assert of_boosted["rest2"]["boosted_end_replicas"] == {"per_end": 1, "scales": [pytest.approx(1.5)]}
+        from cufep.sampling.storage import stored_layout
+
+        stored = stored_layout(leg_dir / "hrex")[1]
+        assert stored["boosted_states"] == 2 and len(stored["states"]) == 9
+        assert [s["rest2_scale"] for s in stored["states"][7:]] == [pytest.approx(1.5)] * 2
+        assert stored["states"][7]["lambda_sterics"] == 0.0 and stored["states"][8]["lambda_sterics"] == 1.0
+        assert stored["conditions"]["boosted_states"] == 2
+        assert read_samples(leg_dir / "hrex")["u"].shape[1:] == (7, 7)
+        again = run_leg_safe(complex_job(boosted))
+        assert "error" not in again and str(again["delta_g_decouple"]) == str(of_boosted["delta_g_decouple"])
+
         # the solvent leg: its windows placed by thermodynamic length (it records nothing of a binding site)
         placed = Config.model_validate({**unchanged, "lambda_schedule": {
             **unchanged["lambda_schedule"], "mode": {"complex": "fixed", "solvent": "thermodynamic_length"},

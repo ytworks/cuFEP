@@ -109,6 +109,14 @@ Open items:
 
 ## Change Log
 
+### 2026-12-01 — [progress] ABFE accuracy: boosted replicas at the end states (hypothesis B)
+- What: `sampling.boosted_end_replicas` (0, off): replicas at the lambda of each end of the complex leg with the REST2
+  hot region scaled more outwards, up to `sampling.rest2.scale`, exchanging with the windows; the free energy of the
+  windows alone (reduced FEP/(lambda,H)-REMD, Jiang et al. 2018). Diagnosis first: on the TYK2 set the start
+  dependence sat at lambda_sterics <= 0.25 (up to 2.8 kcal/mol), where REST2 is 1.08 to 1.0.
+- Why: the owner's order of 2026-12-01 to test the remaining hypotheses in the recommended order (B, A, C, D).
+- Refs: the plan's record of 2026-12-01; `docs/configuration.md`, `docs/protocol.md` (REST2); `spikes/m55`.
+
 ### 2026-12-01 — [progress] ABFE accuracy: the decoupled-end start on the whole TYK2 set is worse; A2A not run
 - What: TYK2, 16 compounds, image bbad9a1, control and the arm (20 ns at the decoupled end, 4.33 ns of production),
   one calculation each: mean signed error -0.72 / +0.34, RMSE after the offset 1.45 / 2.25, R^2 0.10 / 0.00, Kendall

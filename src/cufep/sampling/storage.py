@@ -422,8 +422,56 @@ def stored_tail_iterations(directory: str | Path) -> np.ndarray:
 def read_samples(directory: str | Path) -> dict:
     """Load everything analysis needs from a leg directory: the stored parts, each to its count
     (:func:`stored_layout`), also while the leg is being sampled (then up to its last checkpoint)
-    and after a write that failed or a writer that was killed at any point."""
-    return _read(directory, ROW_DATASETS + OPTIONAL_ROW_DATASETS + TAIL_DATASETS + FRAME_DATASETS)
+    and after a write that failed or a writer that was killed at any point. Samples with boosted
+    replicas at the end states (``boosted_states`` in their attributes, ``sampling.boosted_end_replicas``)
+    are given as the samples of the alchemical path alone (:func:`path_samples`)."""
+    return path_samples(_read(directory, ROW_DATASETS + OPTIONAL_ROW_DATASETS + TAIL_DATASETS + FRAME_DATASETS))
+
+
+#: the rows whose second axis is the state (one entry per lambda window), and the one whose second axis is the pair
+#: of neighbouring states
+STATE_ROWS = ("relocations", "gcmc", "flips", "site")
+
+
+def path_samples(samples: dict) -> dict:
+    """The samples of the alchemical path of a leg whose last ``boosted_states`` states (its attributes) are those of
+    boosted replicas at its end states (reduced FEP/(lambda,H)-REMD of Jiang, Thirman, Jo and Roux, J. Phys. Chem. B
+    2018, 122, 9435: "only lambda-windows with zero bias are taken into account"). Every iteration has one replica in
+    every state, so the path has one in each of its states: the reduced potentials at the states of the path of the
+    replicas that were in them, in the order of the states, and the rows kept per state or per pair of neighbouring
+    states for the path alone. What the replicas did is kept in ``replica_states``: the state of each replica in
+    every iteration, a boosted state counted as the end it is attached to, for the round trips and the moves between
+    neighbouring windows. Samples without boosted states are returned as they are."""
+    attrs = samples.get("attrs", {})
+    boosted = int(attrs.get("boosted_states", 0) or 0)
+    if not boosted or "u" not in samples:
+        return samples
+    import copy
+
+    u, states = np.asarray(samples["u"]), np.asarray(samples["states"])
+    k = u.shape[2]
+    path = k - boosted
+    if path < 2 or boosted % 2:
+        raise StorageError(f"{boosted} boosted states of {k}: the samples are damaged")
+    n = boosted // 2
+    order = np.argsort(states, axis=1)[:, :path]                    # the replica in each state of the path
+    rows = np.arange(u.shape[0])[:, None]
+    out = dict(samples)
+    out["u"] = np.ascontiguousarray(u[rows, order][:, :, :path])
+    out["states"] = np.broadcast_to(np.arange(path, dtype=states.dtype), (u.shape[0], path)).copy()
+    out["volume"] = np.asarray(samples["volume"])[rows, order]
+    for name in STATE_ROWS:
+        if name in samples:
+            out[name] = np.asarray(samples[name])[:, :path]
+    if "swaps" in samples:
+        out["swaps"] = np.asarray(samples["swaps"])[:, :path - 1]
+    # the decoupled end is followed by its boosted states, then come those of the coupled end
+    out["replica_states"] = np.where(states < path, states, np.where(states < path + n, path - 1, 0))
+    attrs = copy.deepcopy(attrs)
+    attrs["boosted_states_dicts"] = list(attrs.get("states") or [])[path:]
+    attrs["states"] = list(attrs.get("states") or [])[:path]
+    out["attrs"] = attrs
+    return out
 
 
 class _Memory(NamedTuple):

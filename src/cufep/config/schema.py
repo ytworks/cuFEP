@@ -671,6 +671,12 @@ class SamplingConfig(_Section):
     #: pocket. By default the production stores the solute of the coupled window alone. It changes nothing of the
     #: sampling and is not a condition of the samples
     record_every_window: bool = False
+    #: boosted replicas at the end states of the complex leg (reduced FEP/(lambda,H)-REMD of Jiang, Thirman, Jo and
+    #: Roux, J. Phys. Chem. B 2018, 122, 9435; the paper: 4): this many replicas at the lambda of the coupled end and
+    #: as many at that of the decoupled end, with the REST2 hot region scaled more the farther they are from the end,
+    #: up to ``rest2.scale``. They exchange with the lambda windows; the free energy is that of the windows alone.
+    #: 0 = none
+    boosted_end_replicas: int = Field(default=0, ge=0)
 
     @field_validator("equilibration_ns", "production_ns")
     @classmethod
@@ -971,6 +977,11 @@ def configuration_problems(cfg: "Config") -> list[str]:
             "restraints.selection: interactions, or membrane.complex_leg: bilayer")
     problems += gcmc_problems(cfg)
     problems += initial_window_problems(cfg)
+    if cfg.sampling.boosted_end_replicas and cfg.sampling.rest2.scale <= 1.0:
+        # the replicas are boosted by the REST2 scaling of the hot region: without it they are the end states again
+        problems.append(f"sampling.boosted_end_replicas: {cfg.sampling.boosted_end_replicas} replicas at each end "
+                        "state boosted by REST2, which sampling.rest2.scale 1 switches off: they would be copies of "
+                        "the end states. Give sampling.rest2.scale above 1, or boosted_end_replicas 0")
     schedule = cfg.lambda_schedule
     if schedule.start_configurations == "precalculation" and schedule.adaptive.start_configurations != "walk":
         # the rule of a relative calculation (cufep.rbfe.config): such windows are started by the walk of a

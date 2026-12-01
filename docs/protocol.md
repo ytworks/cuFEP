@@ -689,6 +689,14 @@ ends, with or without REST2: with the few windows that adaptive lambda schedulin
 neighbours exchange too rarely for what is sampled in the hot windows to reach the ends. REST2 has not been shown to improve cuFEP's
 results on TYK2.
 
+Boosted replicas at the end states. By the rule above the windows next to the ends are hardly
+heated: at lambda_sterics 0.25 or less of the vanish stage the scale is 1.08 to 1.0. With
+`sampling.boosted_end_replicas` (off by default) the complex leg also has, at each end state,
+that many replicas at the lambda of the end whose hot region is scaled more the farther they
+are from it, up to `scale` (the reduced FEP/(λ,H)-REMD of Jiang, Thirman, Jo and Roux, J.
+Phys. Chem. B 2018, 122, 9435). They exchange with the windows; the free energy is that of the
+windows alone, as in the paper (configuration.md).
+
 With the pocket in the hot region (the residues within 0.4 nm of the ligand), an ALS threshold
 of 0.18 and 5 ns of production per window, one calculation of each example gave -8.94 ± 0.77
 kcal/mol for TYK2 ejm_31 (experiment -9.54; with the ligand alone as the hot region and

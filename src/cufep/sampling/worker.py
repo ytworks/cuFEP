@@ -72,6 +72,9 @@ class LegSpec:
     #: (``sampling.record_every_window``; :func:`cufep.sampling.site.site_spec`), or None. A record of the
     #: configurations, not a condition of the samples
     site: dict | None = None
+    #: how many of the last ``states`` are those of boosted replicas at the end states (reduced FEP/(lambda,H)-REMD,
+    #: ``sampling.boosted_end_replicas``): they exchange with the others and are not of the alchemical path
+    boosted_states: int = 0
 
     def __post_init__(self) -> None:
         self.check_segment(self.steps_per_iteration, "the MD of one replica in one iteration")
@@ -125,6 +128,8 @@ class LegSpec:
                 "system_sha256": hashlib.sha256(self.system_xml.encode()).hexdigest(),
                 "lrc": None if self.lrc is None else tail_summary(self.lrc),
                 **({"settings": dict(self.settings)} if self.settings else {}),
+                # (only where there are boosted replicas: the conditions of every other leg are as they were)
+                **({"boosted_states": int(self.boosted_states)} if self.boosted_states else {}),
                 # the protocol of a leg that is not of the ABFE (the conditions of the ABFE name none)
                 **({"protocol": self.protocol} if self.protocol != ABFE else {})}
 

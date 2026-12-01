@@ -1210,6 +1210,7 @@ def analyze_leg(samples: dict, temperature_K: float, n_equilibration: int | None
             + ("" if planned is None else f" (the run was planned for {int(planned)})")
             + f": {max(0, stored - n_equilibration)} iteration(s) of production, and 4 are the least for an analysis")
     n, n_states = u.shape[0], u.shape[2]
+    moved = np.asarray(samples.get("replica_states", samples["states"]))[n_equilibration:]
     series = tail_series(samples, tail, n_equilibration, n, temperature_K)
     # the overlap matrix: equal numbers of samples per window, so that its elements mean the
     # same for every window (statistical inefficiency of the summed reduced potential)
@@ -1356,7 +1357,8 @@ def analyze_leg(samples: dict, temperature_K: float, n_equilibration: int | None
         slowest_window=slowest,
         f_k=(f_k * kt).tolist(), df_k=(df_k * kt).tolist(), stage_delta_g=stages,
         overlap_neighbour=neighbour, min_overlap=float(min(neighbour)) if neighbour else 1.0,
-        round_trips=count_round_trips(states), neighbour_transition_fraction=neighbour_swap_fraction(states),
+        # (with boosted replicas at the end states, what each replica did: cufep.sampling.storage.path_samples)
+        round_trips=count_round_trips(moved), neighbour_transition_fraction=neighbour_swap_fraction(moved),
         swap_acceptance_neighbour=swap_acceptance(samples, n_equilibration, n),
         overlap_matrix=np.round(overlap, 4).tolist(),
         overlap_used_matrix=[] if used is None else np.round(used, 4).tolist(),

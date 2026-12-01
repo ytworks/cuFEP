@@ -437,6 +437,9 @@ class ReplicaExchangeSampler:
                               backend=spec.backend, leg=spec.name,
                               iteration_ps=spec.steps_per_iteration * spec.timestep_fs * 1e-3,
                               frame_ligand=list(spec.frame_ligand), frame_ca=list(spec.frame_ca))
+        if getattr(spec, "boosted_states", 0):
+            # the samples of the alchemical path are read without them (cufep.sampling.storage.path_samples)
+            self.storage.set_meta(boosted_states=int(spec.boosted_states))
         if spec.lrc is not None:
             from cufep.alchemy.lrc import TailEnergy
             tail = TailEnergy.from_dict(spec.lrc)
