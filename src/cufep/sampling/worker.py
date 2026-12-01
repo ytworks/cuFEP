@@ -334,8 +334,7 @@ def window_mover_on(spec, context) -> tuple:
 def walk_waters_on(spec, context):
     """What keeps which waters interact in ``context``, the Context of a leg that walks through its lambda windows
     while workers run the windows (:class:`cufep.sampling.gcmc.WatersThatInteract`; it makes no move): a
-    configuration a worker made, from which a walk starts (the walk back from the decoupled end,
-    :func:`cufep.alchemy.schedule.run_from_both_ends`), is walked with its own waters, and every configuration of
+    configuration a worker made, from which a walk starts, is walked with its own waters, and every configuration of
     the walk says which they are. None for a leg without grand canonical moves of water, whose configurations say
     nothing of that."""
     if spec.gcmc is None:

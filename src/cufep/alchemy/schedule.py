@@ -495,47 +495,76 @@ def decoupled_side(states: list, sterics_at_most: float) -> int:
     return n
 
 
-def first_iteration_states(stages: list[str], initial_windows: dict, candidates: int) -> list:
+def first_iteration_states(stages: list[str], initial_windows: dict, candidates: int,
+                           rest2_scale: float = 1.0) -> list:
     """The states of the windows with which a precalculation of adaptive lambda scheduling starts, in the order of
-    the leg (the window at the end of a stage is the one at the start of the next; without REST2, which changes
-    nothing of the lambda values): what a check before a run reads of them."""
+    the leg, as :func:`adaptive_schedule` makes them (the window at the end of a stage is the one at the start of
+    the next; the REST2 scale of each window from its place along the leg): what a check before a run reads of them,
+    and the windows whose starts are made from both ends before the precalculation runs them
+    (:func:`starts_from_both_ends`)."""
     stages = [canonical_stage(name) for name in stages]
-    top, states = int(candidates) - 1, []
+    top = int(candidates) - 1
+    nodes = set()
     for k, name in enumerate(stages):
         for i in initial_window_indices(initial_windows.get(name, 3), candidates):
-            if k == 0 or i > 0:
-                states.append(stage_state(name, i / top))
-    return states
+            nodes.add((k + 1, 0) if (i == top and k + 1 < len(stages)) else (k, i))
+    return [stage_state(stages[k], i / top, stages, rest2_scale)
+            for k, i in sorted(nodes, key=lambda n: n[0] + n[1] / top)]
 
 
-def run_from_both_ends(context, integrator, states: list, starts: list, decoupled_end: dict, steps: dict,
-                       walk_steps: int, run, window_task, mover=None) -> list:
-    """Run the windows ``states`` of a leg (in order; ``starts``: the configurations a walk from the coupled end
-    left them) with those of its decoupled side started from the other end (``lambda_schedule.decoupled_end_start``;
-    ``decoupled_end``: ``windows``, how many of the last states, and ``steps``, :func:`decoupled_end_steps` for
-    them). The MD at the decoupled end runs in the last window from where the walk left it, and beside it the windows
-    before the decoupled side run as they do without the setting. From the end of that MD a second walk goes back
-    through the decoupled-side windows towards the first of them (``walk_steps`` in each; the last one starts at
-    that end itself), and each then runs its MD. Nothing of the environment these windows start from has seen the
-    coupled ligand since the MD at the end.
+def starts_from_both_ends(context, integrator, states: list, temperature_K: float, timestep_fs: float,
+                          settings: AlsSettings, decoupled_end: dict, mover=None, interval_steps: int = 0) -> dict:
+    """The start configurations of the windows ``states`` of a leg (in order) with those of its decoupled side
+    started from the other end (``lambda_schedule.decoupled_end_start``; ``decoupled_end``: ``sterics_at_most``,
+    or ``windows``, how many of the last states are on that side, :func:`decoupled_side`; and ``end_md_ps``,
+    :func:`decoupled_end_steps`). All of it runs in ``context`` (the process of the leg, with the water moves of
+    ``mover`` there), which holds one GPU, before workers are taken for the windows: a walk through the windows from
+    the Context's configuration (``settings.walk_ps`` in each; the windows before the decoupled side start where it
+    leaves them), then the MD at the decoupled end in the last window from where the walk left it, then a second
+    walk from the end of that MD back through the decoupled-side windows towards the first of them (the last one
+    starts at that end itself). Nothing of the environment those windows start from has seen the coupled ligand
+    since the MD at the end. (Until 2026-12-01 the MD at the end ran on a worker beside the other windows, and the
+    workers of the leg waited for it.)
 
-    ``window_task(i, config, equilibration_steps)``: the task of window ``i`` from a configuration (None: the
-    equilibration of a window that starts from the walk); ``run(tasks)``: the results of tasks run at the same time
-    or one after another (:func:`run_tasks`). The MD at the end is handed out first: it is the longest, and workers
-    take tasks in their order. Returns the results of the windows, in their order. The one routine for given
-    windows (:func:`precalculation_starts`) and for the windows a precalculation starts with
-    (:func:`adaptive_schedule`)."""
-    n = int(decoupled_end["windows"])
+    Returns ``starts`` (one configuration per window), ``windows`` (how many are on the decoupled side), ``steps``
+    (:func:`decoupled_end_steps`) and ``states`` (those of the windows, as dicts). The one routine for given windows
+    (:func:`precalculation_starts`) and for the windows a precalculation starts with (:func:`adaptive_schedule`)."""
+    from cufep.steps import md_steps
+
+    n = int(decoupled_end["windows"]) if "windows" in decoupled_end else \
+        decoupled_side(states, decoupled_end["sterics_at_most"])
     if not 2 <= n <= len(states):
         raise ValueError(f"{n} decoupled-side windows of {len(states)}: at least two, at most all, start from the end")
+    steps = decoupled_end_steps(settings, timestep_fs, n, decoupled_end.get("end_md_ps"))
+    walk_steps = md_steps(settings.walk_ps, timestep_fs)
+    starts = walk_starts(context, integrator, states, walk_steps, _snapshot(context, mover), mover)
+    last = states[-1]
+    at_the_end = {"state": last.to_dict(), "protocol": last.protocol, "config": starts[-1], "stages": [],
+                  "candidates": 2, "temperature_K": temperature_K, "equilibration_steps": steps["end"],
+                  "n_samples": 0, "steps_per_sample": 1}
+    moves = {} if mover is None else {"mover": mover, "interval_steps": interval_steps}
+    end = run_window(context, integrator, at_the_end, **moves)["config"]
     bound = len(states) - n
-    at_the_end = {**window_task(len(states) - 1, starts[-1], steps["end"]), "stages": [], "n_samples": 0}
-    first = run([at_the_end, *[window_task(i, starts[i], None) for i in range(bound)]])
-    end = first[0]["config"]
     back = walk_starts(context, integrator, list(reversed(states[bound:-1])), walk_steps, end, mover)
-    second = run([window_task(bound + j, config, steps["equilibration"])
-                  for j, config in enumerate([*reversed(back), end])])
-    return [*first[1:], *second]
+    return {**decoupled_end, "starts": [*starts[:bound], *reversed(back), end], "windows": n, "steps": steps,
+            "states": [state.to_dict() for state in states]}
+
+
+def made_from_both_ends(context, integrator, states: list, temperature_K: float, timestep_fs: float,
+                        settings: AlsSettings, decoupled_end: dict, pool, mover, interval_steps: int) -> dict:
+    """``decoupled_end`` as :func:`starts_from_both_ends` returns it for ``states``: as it is where it holds the
+    starts (made in the process of the leg before its workers were taken), else made here, which only a leg
+    without workers can (with workers the MD at the end would run while they wait, and without the water moves of
+    the leg). The starts must be those of ``states``."""
+    if "starts" not in decoupled_end:
+        if pool is not None:
+            raise ValueError("the starts from the decoupled end are made in the process of the leg before workers are "
+                             "taken for its windows (starts_from_both_ends)")
+        return starts_from_both_ends(context, integrator, states, temperature_K, timestep_fs, settings, decoupled_end,
+                                     mover, interval_steps)
+    if decoupled_end["states"] != [state.to_dict() for state in states]:
+        raise ValueError("the starts from the decoupled end were made for other windows than these")
+    return decoupled_end
 
 
 def precalculation_starts(context, integrator, states: list, temperature_K: float, timestep_fs: float,
@@ -550,35 +579,33 @@ def precalculation_starts(context, integrator, states: list, temperature_K: floa
     added: given windows and windows the precalculation chose then differ in their lambda values alone. With
     ``pool`` the windows run at the same time, else one after another in ``context``.
 
-    ``decoupled_end`` (``lambda_schedule.decoupled_end_start``; ``windows``: how many of the last states,
-    :func:`decoupled_side`, and ``end_md_ps``, :func:`decoupled_end_steps`): those windows, the decoupled side of
-    the leg, start from the other end (:func:`run_from_both_ends`). The walk and the windows before them are as
-    above."""
+    ``decoupled_end`` (``lambda_schedule.decoupled_end_start``): the windows of the decoupled side of the leg start
+    from the other end (:func:`starts_from_both_ends`, whose result it is where the leg has workers); the windows
+    before them start from the walk as above. Each decoupled-side window then integrates the MD left to it
+    (:func:`decoupled_end_steps`), all windows at the same time."""
     from cufep.steps import md_steps, precalculation_steps
 
     equilibration_steps, n_samples, steps_per_sample = precalculation_steps(
         settings.window_ps, settings.equilibration_ps, settings.sample_interval_ps, timestep_fs)
-    walk_steps = md_steps(settings.walk_ps, timestep_fs)
     whole = equilibration_steps + n_samples * steps_per_sample
-    start = _snapshot(context, mover)
-    starts = walk_starts(context, integrator, states, walk_steps, start, mover)
 
-    def task(i: int, config, steps: int | None) -> dict:
+    def task(i: int, config, steps: int) -> dict:
         # nothing is recorded: the whole MD of the window is integrated in one go
         return {"state": states[i].to_dict(), "protocol": states[i].protocol, "config": config, "stages": [],
-                "candidates": 2, "temperature_K": temperature_K,
-                "equilibration_steps": whole if steps is None else int(steps), "n_samples": 0, "steps_per_sample": 1}
-
-    def run(tasks: list[dict]) -> list:
-        return run_tasks(context, integrator, tasks, whole, pool, mover, interval_steps)
+                "candidates": 2, "temperature_K": temperature_K, "equilibration_steps": int(steps), "n_samples": 0,
+                "steps_per_sample": 1}
 
     if decoupled_end is None:
-        return [d["config"] for d in run([task(i, c, None) for i, c in enumerate(starts)])]
-    steps = decoupled_end_steps(settings, timestep_fs, int(decoupled_end["windows"]), decoupled_end.get("end_md_ps"))
-    # (a window from the end integrates its equilibration and its recorded MD in one go as well)
-    steps = {**steps, "equilibration": steps["window"]}
-    return [d["config"] for d in run_from_both_ends(context, integrator, states, starts, decoupled_end, steps,
-                                                    walk_steps, run, task, mover)]
+        starts = walk_starts(context, integrator, states, md_steps(settings.walk_ps, timestep_fs),
+                             _snapshot(context, mover), mover)
+        tasks = [task(i, c, whole) for i, c in enumerate(starts)]
+    else:
+        made = made_from_both_ends(context, integrator, states, temperature_K, timestep_fs, settings, decoupled_end,
+                                   pool, mover, interval_steps)
+        bound = len(states) - made["windows"]
+        # (a window from the end integrates its equilibration and its recorded MD in one go as well)
+        tasks = [task(i, c, whole if i < bound else made["steps"]["window"]) for i, c in enumerate(made["starts"])]
+    return [d["config"] for d in run_tasks(context, integrator, tasks, whole, pool, mover, interval_steps)]
 
 
 def decoupled_end_steps(settings: AlsSettings, timestep_fs: float, n_windows: int, end_md_ps: float | None) -> dict:
@@ -642,7 +669,9 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
     ``decoupled_end`` (``lambda_schedule.decoupled_end_start`` of an absolute complex leg; ``sterics_at_most`` and
     ``end_md_ps``): the windows of the first iteration that are on the decoupled side of the leg
     (:func:`decoupled_side`) start from MD at its decoupled end and a walk back from it, as given windows do
-    (:func:`run_from_both_ends`), and record their energies after that. The rule of the paper is applied to those
+    (:func:`starts_from_both_ends`, whose result it is where the leg has workers: those starts are made in the process
+    of the leg before the workers are taken), and record their energies after that, all windows of the first
+    iteration at the same time. The rule of the paper is applied to those
     energies as to any; a window it adds starts from the nearest window that had been run, as always, which on the
     decoupled side is one that started from that end. The record of the schedule says how many windows started so
     and with how much MD (``decoupled_end_start``).
@@ -716,21 +745,16 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
         """The first iteration: a short walk gives the starts; with ``decoupled_end`` it gives those of the windows
         before the decoupled side, and the others start from MD at the decoupled end."""
         states = [state_of(nd) for nd in todo]
-        walk_steps = md_steps(s.walk_ps, timestep_fs)
-        starts = walk_starts(context, integrator, states, walk_steps, start, mover)
         if decoupled_end is None:
-            run_from(todo, starts)
+            run_from(todo, walk_starts(context, integrator, states, md_steps(s.walk_ps, timestep_fs), start, mover))
             return
-        n = decoupled_side(states, decoupled_end["sterics_at_most"])
-        steps = decoupled_end_steps(s, timestep_fs, n, decoupled_end.get("end_md_ps"))
-
-        def window_task(i: int, config, equilibration: int | None) -> dict:
-            task = task_for(todo[i], config)
-            return task if equilibration is None else {**task, "equilibration_steps": int(equilibration)}
-
-        results = run_from_both_ends(context, integrator, states, starts, {"windows": n}, steps, walk_steps, run,
-                                     window_task, mover)
-        for nd, result in zip(todo, results):
+        made = made_from_both_ends(context, integrator, states, temperature_K, timestep_fs, s, decoupled_end, pool,
+                                   mover, interval_steps)
+        n, bound = made["windows"], len(todo) - made["windows"]
+        tasks = [task_for(nd, config) for nd, config in zip(todo, made["starts"])]
+        for task in tasks[bound:]:
+            task["equilibration_steps"] = int(made["steps"]["equilibration"])
+        for nd, result in zip(todo, run(tasks)):
             runs[nd] = result
         from_the_end.update({"sterics_at_most": float(decoupled_end["sterics_at_most"]),
                              **decoupled_end_md_ps(s, timestep_fs, n, decoupled_end.get("end_md_ps")),

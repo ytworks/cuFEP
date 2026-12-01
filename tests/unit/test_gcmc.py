@@ -397,18 +397,26 @@ def test_a_window_of_the_precalculation_starts_with_the_waters_of_its_configurat
 
 def test_the_walk_back_from_the_decoupled_end_has_the_waters_of_the_md_there(water_ligand_system):
     """Review of 7d9b4eb: windows started from the decoupled end (``lambda_schedule.decoupled_end_start``) in a leg
-    with grand canonical moves of water whose windows run on workers. The MD at the end runs on a worker, which
-    makes the moves (here insertions); the walk back from its end runs in the Context of the leg. That Context had
-    nothing that switches waters: the walk ran with the ghosts of the start, its configurations said nothing of
-    the waters, and the workers gave the windows it started the ghosts of the start (only the last window, which
-    starts at the end itself, had the waters of the MD there). Now the Context of the leg is given what keeps its
-    waters (:func:`cufep.engine.leg.pool_workers`): every decoupled-side window starts with the waters the MD at
-    the end left. A configuration that says which waters interact is refused by a Context that cannot be given
-    them."""
+    with grand canonical moves of water whose windows run on workers. The MD at the end ran on a worker, which made
+    the moves (insertions), and the walk back from its end ran in the Context of the leg, which had nothing that
+    switches waters: the walk ran with the ghosts of the start, and the workers gave the windows it started the
+    ghosts of the start (reproduced on 7d9b4eb: 245 -> 247 waters after the MD at the end, the window at
+    lambda_sterics 0.33 given no list of waters). Now the walk, the MD at the end and the walk back run in the
+    process of the leg before workers are taken (:func:`cufep.engine.leg.from_both_ends`), with the moves the leg
+    makes, by the one mover of its Context, which the workers' batch is given too: every decoupled-side window starts
+    with the waters the MD at the end left. A configuration that says which waters interact is refused by a Context
+    that cannot be given them."""
     import dataclasses
+    import types
 
-    from cufep.alchemy.schedule import AlsSettings, precalculation_starts, run_window, schedule_from_windows
-    from cufep.engine.leg import pool_workers
+    from cufep.alchemy.schedule import (
+        AlsSettings,
+        precalculation_starts,
+        run_window,
+        schedule_from_windows,
+        walk_starts,
+    )
+    from cufep.engine.leg import from_both_ends, pool_workers
     from cufep.sampling.worker import LegSpec
 
     system, pos, box, ligand = water_ligand_system
@@ -433,35 +441,30 @@ def test_the_walk_back_from_the_decoupled_end_has_the_waters_of_the_md_there(wat
     worker = context(61)
     worker_mover = GcmcMover(moves, worker[0], seed=7)
     handed: list[dict] = []
-    ended: list[tuple] = []
 
     class Pool:                                     # a worker of a pool: its own Context, with the moves
         def run(self, tasks, window_timeout=3600.0):
             handed.extend(tasks)
-            done = [run_window(*worker, task, worker_mover, 10) for task in tasks]
-            ended.extend(d["config"] for d in done)
-            return done
+            return [run_window(*worker, task, worker_mover, 10) for task in tasks]
 
     # 0.04 ps of equilibration and 0.1 ps recorded at 2 fs: the MD at the end is the 2 x 20 steps the two
-    # decoupled-side windows give up, a move every 10 steps
+    # decoupled-side windows give up, a move every 20 steps (sampling.gcmc.interval_ps of the spec, 0.04 ps)
     settings = AlsSettings(window_ps=0.1, equilibration_ps=0.04, sample_interval_ps=0.02, walk_ps=0.02)
-    end = {"windows": 2, "end_md_ps": None}
     leg = context(62)
-    with pytest.raises(ValueError, match="says which waters interact in it"):       # as the engine ran it
-        precalculation_starts(*leg, states, 300.0, 2.0, settings, pool=Pool(), decoupled_end=end)
-    handed.clear()
-    ended.clear()
-    leg = context(62)
-    workers = pool_workers(Pool(), spec, leg[0])
-    precalculation_starts(*leg, states, 300.0, 2.0, settings, decoupled_end=end, **workers)
-    at_the_end, branch = handed[0], handed[3:]
-    assert at_the_end["state"] == states[-1].to_dict() and at_the_end["equilibration_steps"] == 40
-    waters = ended[0][3]                            # what the MD at the end left
+    made, (leg_mover, _steps) = from_both_ends(types.SimpleNamespace(log=lambda line: None), spec, *leg, states,
+                                               settings, {"windows": 2, "end_md_ps": None})
+    waters = made["starts"][-1][3]                  # what the MD at the end left (the last window starts there)
     assert int(waters.sum()) > int(moves.initial_on().sum())                     # (insertions were made)
+    workers = pool_workers(Pool(), spec, leg[0], leg_mover)
+    assert workers["mover"] is leg_mover                                         # one mover of the Context
+    precalculation_starts(*leg, states, 300.0, 2.0, settings, decoupled_end=made, **workers)
+    branch = handed[2:]
     assert [task["state"] for task in branch] == [s.to_dict() for s in states[2:]]
     for task in branch:
         assert len(task["config"]) == 4 and np.array_equal(task["config"][3], waters)
-    assert np.array_equal(workers["mover"].on, waters)
+    # a configuration with a list of its waters in a Context that cannot be given them
+    with pytest.raises(ValueError, match="says which waters interact in it"):
+        walk_starts(*context(63), states[:1], 1, made["starts"][-1], None)
     # a leg without the moves: nothing keeps waters in its Context, and its configurations say nothing of them
     assert pool_workers(Pool(), dataclasses.replace(spec, gcmc=None), leg[0])["mover"] is None
 

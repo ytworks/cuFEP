@@ -348,7 +348,8 @@ lambda scheduling starts) the decoupled-side windows, those with the
 electrostatics off and `lambda_sterics` at most `sterics_at_most` (0.25), start from the other
 end: the last window runs MD first (`end_md_ps`; `pooled`: the `adaptive.equilibration_ps` those
 windows give up), a second walk goes back from the end of that MD through those windows, and
-each then runs its MD. The windows before them start as always, and one replica exchange
+each then runs its MD. The walks and the MD at the end run in the process of the leg on one GPU
+before workers are taken for the windows. The windows before them start as always, and one replica exchange
 samples them all. In a precalculation those are windows of its first iteration: they record
 their energies after that start, and a window the rule adds starts from the nearest window that
 had been run, as always. The record of the start configurations and the result of the leg name

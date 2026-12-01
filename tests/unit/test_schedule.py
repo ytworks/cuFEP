@@ -661,14 +661,21 @@ def test_given_windows_started_as_a_precalculation_start_as_its_first_iteration_
 def test_decoupled_side_windows_start_from_md_at_the_decoupled_end_and_a_walk_back(water_ligand_system):
     """Item 2 of the plan of 2026-11-30 (issue #26), ``lambda_schedule.decoupled_end_start``: of four given windows
     started as a precalculation starts them, the last two start from the other end. The first two are handed what
-    they are without the setting (the configuration of the walk, the whole MD of a window). Beside them the last
-    window runs the MD at the decoupled end from where the walk left it: the equilibration the two windows give up
-    (``pooled``), or the length that is given. It is handed out first: it is the longest, and the workers of a
-    pool take the tasks in their order. The last window then starts at the end of that MD and the one before it
-    from a walk back from there, and each runs the MD left to it. The configurations come back in the order of the
-    windows, the same with and without a pool."""
+    they are without the setting (the configuration of the walk, the whole MD of a window). Before any window runs,
+    the last window runs the MD at the decoupled end from where the walk left it, in the Context of the leg: the
+    equilibration the two windows give up (``pooled``), or the length that is given. The last window then starts at
+    the end of that MD and the one before it from a walk back from there, and all four windows run at the same time,
+    each with the MD left to it. The configurations come back in the order of the windows, the same with and without
+    a pool; a pool runs one batch of windows of the length of a window of the precalculation, and is not given the
+    windows unless their starts were made before it (with a pool the MD at the end would run while its workers
+    wait: the measured 4k arm of 2026-12-01)."""
     import cufep.alchemy.schedule as module
-    from cufep.alchemy.schedule import decoupled_end_md_ps, precalculation_starts, schedule_from_windows
+    from cufep.alchemy.schedule import (
+        decoupled_end_md_ps,
+        precalculation_starts,
+        schedule_from_windows,
+        starts_from_both_ends,
+    )
 
     system, pos, box, ligand = water_ligand_system
     alch = make_alchemical_system(system, ligand)
@@ -727,7 +734,7 @@ def test_decoupled_side_windows_start_from_md_at_the_decoupled_end_and_a_walk_ba
         assert not same(branch[1]["config"], of_the_plain[3]["config"])
         assert not same(branch[0]["config"], branch[1]["config"])
     # what comes back: the configuration each window ended with, in the order of the windows (not the MD at the
-    # end, which was handed out first), and the last window is not where the walk from the coupled end took it
+    # end, which ran before them), and the last window is not where the walk from the coupled end took it
     assert len(plain) == len(pooled) == len(given) == 4
     assert all(same(a, b) for a, b in zip(pooled, ends_of_the_pooled[1:])) and not same(plain[3], pooled[3])
     # what the record says, as integrated
@@ -745,16 +752,23 @@ def test_decoupled_side_windows_start_from_md_at_the_decoupled_end_and_a_walk_ba
             self.longest.append(window_timeout)
             return [run_window(*leg, t) for t in tasks]
 
-    in_a_pool = precalculation_starts(*leg, states, 300.0, 2.0, settings, pool=Pool(),
-                                      decoupled_end={"windows": 2, "end_md_ps": None})
+    pooled_end = {"windows": 2, "end_md_ps": None}
+    with pytest.raises(ValueError, match="before workers are taken"):
+        precalculation_starts(*leg, states, 300.0, 2.0, settings, pool=Pool(), decoupled_end=pooled_end)
+    leg = make()
+    made = starts_from_both_ends(*leg, states, 300.0, 2.0, settings, pooled_end)
+    assert made["windows"] == 2 and made["states"] == [s.to_dict() for s in states] and len(made["starts"]) == 4
+    in_a_pool = precalculation_starts(*leg, states, 300.0, 2.0, settings, pool=Pool(), decoupled_end=made)
     for a, b in zip(pooled, in_a_pool):
         assert same(a, b)
-    # the limit of a window of a pool: that of a window of the precalculation, also for the shorter MD at the end
-    assert Pool.longest == [3600.0, 3600.0]
+    # one batch, whose longest window is one of the precalculation, also with a long MD at the end (made before it)
+    assert Pool.longest == [3600.0]
     Pool.longest.clear()
-    precalculation_starts(*leg, states, 300.0, 2.0, settings, pool=Pool(), decoupled_end={"windows": 2,
-                                                                                         "end_md_ps": 0.28})
-    assert Pool.longest == [pytest.approx(3600.0 * 140 / 70), 3600.0]
+    long_end = starts_from_both_ends(*leg, states, 300.0, 2.0, settings, {"windows": 2, "end_md_ps": 0.28})
+    precalculation_starts(*leg, states, 300.0, 2.0, settings, pool=Pool(), decoupled_end=long_end)
+    assert Pool.longest == [3600.0]
+    with pytest.raises(ValueError, match="other windows"):
+        precalculation_starts(*leg, states[1:], 300.0, 2.0, settings, pool=Pool(), decoupled_end=long_end)
     for n in (1, 5):
         with pytest.raises(ValueError, match="decoupled-side windows"):
             precalculation_starts(*make(), states, 300.0, 2.0, settings, decoupled_end={"windows": n,
