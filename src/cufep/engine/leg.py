@@ -183,9 +183,10 @@ def from_both_ends(run: LegRun, pool_spec, ctx, integ, states, als, decoupled_en
     if decoupled_end is None:
         return None, None
     from cufep.alchemy.schedule import starts_from_both_ends
-    from cufep.sampling.worker import window_mover_on
+    from cufep.sampling.worker import LEG_PROCESS_WORKER, window_mover_on
 
-    moves = window_mover_on(pool_spec, ctx)
+    # (a random stream of its own: workers of a pool may run the windows of this start afterwards)
+    moves = window_mover_on(pool_spec, ctx, worker_id=LEG_PROCESS_WORKER)
     run.log(f"lambda windows: the walk, the MD at the decoupled end and the walk back in this process, before workers "
             f"are taken for the {len(states)} windows")
     made = starts_from_both_ends(ctx, integ, list(states), pool_spec.temperature_K, pool_spec.timestep_fs, als,

@@ -461,6 +461,83 @@ def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026
         cpu.setPropertyDefaultValue("DeterministicForces", before_default)
 
 
+def test_the_md_at_the_decoupled_end_runs_before_workers_are_taken_with_the_one_mover_of_the_leg(monkeypatch):
+    """Review of bbad9a1: with ``lambda_schedule.decoupled_end_start`` the walk, the MD at the decoupled end and the
+    walk back run in the process of the leg before the scheduler is asked for the GPUs of the windows (the workers it
+    grants are pinned and waited for the MD at the end), for given windows and for the windows a precalculation
+    starts with. The Context of the leg has one mover, which knows which waters interact in it: the one made for the
+    MD at the end, with a random stream no worker of a pool has, is the one the windows are run or walked with,
+    inline or beside a pool."""
+    import types
+
+    import cufep.alchemy.schedule as schedule_module
+    import cufep.engine.leg as leg_module
+    import cufep.sampling.hrex as hrex_module
+    import cufep.sampling.worker as worker_module
+    from cufep.alchemy.schedule import AlsSettings, schedule_from_windows
+    from cufep.sampling.worker import LEG_PROCESS_WORKER
+
+    order, handed = [], {}
+    mover = object()
+
+    def window_mover_on(spec, ctx, worker_id=0):
+        order.append(("mover", worker_id))
+        return mover, 7
+
+    def starts_from_both_ends(ctx, integ, states, *rest):
+        order.append("both ends")
+        return {"starts": [None] * len(states), "states": [s.to_dict() for s in states], "windows": 2}
+
+    def granted(job, n, work, what):
+        order.append("GPUs")
+        return devices
+
+    class Pool:
+        def __init__(self, spec, devices, log):
+            order.append("pool")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+    def capture(name):
+        def run(*args, **kwargs):
+            handed[name] = kwargs
+            return name
+        return run
+
+    monkeypatch.setattr(worker_module, "window_mover_on", window_mover_on)
+    monkeypatch.setattr(schedule_module, "starts_from_both_ends", starts_from_both_ends)
+    monkeypatch.setattr(schedule_module, "precalculation_starts", capture("given"))
+    monkeypatch.setattr(schedule_module, "adaptive_schedule", capture("adaptive"))
+    monkeypatch.setattr(leg_module, "granted_devices", granted)
+    monkeypatch.setattr(hrex_module, "WindowPool", Pool)
+    spec = types.SimpleNamespace(temperature_K=300.0, timestep_fs=2.0, gcmc=None)
+    stages = ["restrain", "discharge", "vanish"]
+    als = AlsSettings(initial_windows={"restrain": 2, "discharge": 2, "vanish": 3})
+    schedule = schedule_from_windows(stages, {"restrain": 2, "discharge": 2, "vanish": 3},
+                                     {"restrain": 2, "discharge": 2, "vanish": 3})
+    end = {"sterics_at_most": 0.5, "end_md_ps": None}
+    for inline, devices in ((True, [0]), (False, [0, 1])):
+        run = types.SimpleNamespace(job=types.SimpleNamespace(inline=inline, devices=devices, control=None),
+                                    cfg=types.SimpleNamespace(sampling=types.SimpleNamespace(time_per_iteration_ps=1.0)),
+                                    log=lambda line: None)
+        for call in (lambda leg: leg_module.starts_as_a_precalculation(leg, spec, None, None, schedule, als, 10,
+                                                                       decoupled_end=end),
+                     lambda leg: leg_module.adaptive_windows(leg, spec, None, None, stages, als, 10,
+                                                             decoupled_end=end)):
+            order.clear()
+            handed.clear()
+            call(run)
+            assert order[:3] == [("mover", LEG_PROCESS_WORKER), "both ends", "GPUs"], order
+            assert order[3:] == ([] if inline else ["pool"]), order
+            kwargs = next(iter(handed.values()))
+            assert kwargs["mover"] is mover and kwargs["decoupled_end"]["windows"] == 2
+            assert ("pool" in kwargs) is not inline
+
+
 def test_samples_of_an_earlier_version_are_checked_against_the_windows_the_leg_is_given(tmp_path):
     """Sixth review of PR #18: samples that do not record their conditions but their states, of a leg without its
     schedule that is given one (lambda_schedule.file) with other lambda values in the middle: the check before the

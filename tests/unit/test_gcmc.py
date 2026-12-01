@@ -405,10 +405,13 @@ def test_the_walk_back_from_the_decoupled_end_has_the_waters_of_the_md_there(wat
     process of the leg before workers are taken (:func:`cufep.engine.leg.from_both_ends`), with the moves the leg
     makes, by the one mover of its Context, which the workers' batch is given too: every decoupled-side window starts
     with the waters the MD at the end left. A configuration that says which waters interact is refused by a Context
-    that cannot be given them."""
+    that cannot be given them. Review of bbad9a1: that mover had the random stream of worker 0 of a pool (seed 5,
+    start 0, worker 0, the stream of the moves), whose first window drew the numbers of the MD at the end again; it
+    has a stream of its own."""
     import dataclasses
     import types
 
+    import cufep.sampling.worker as worker_module
     from cufep.alchemy.schedule import (
         AlsSettings,
         precalculation_starts,
@@ -417,7 +420,7 @@ def test_the_walk_back_from_the_decoupled_end_has_the_waters_of_the_md_there(wat
         walk_starts,
     )
     from cufep.engine.leg import from_both_ends, pool_workers
-    from cufep.sampling.worker import LegSpec
+    from cufep.sampling.worker import GCMC_STREAM, LEG_PROCESS_WORKER, LegSpec
 
     system, pos, box, ligand = water_ligand_system
     moves, alch, tail = leg_with_moves(system, pos, box, ligand)
@@ -451,8 +454,15 @@ def test_the_walk_back_from_the_decoupled_end_has_the_waters_of_the_md_there(wat
     # decoupled-side windows give up, a move every 20 steps (sampling.gcmc.interval_ps of the spec, 0.04 ps)
     settings = AlsSettings(window_ps=0.1, equilibration_ps=0.04, sample_interval_ps=0.02, walk_ps=0.02)
     leg = context(62)
-    made, (leg_mover, _steps) = from_both_ends(types.SimpleNamespace(log=lambda line: None), spec, *leg, states,
-                                               settings, {"windows": 2, "end_md_ps": None})
+    streams = []
+    original = worker_module.stream_seed
+    worker_module.stream_seed = lambda *key: streams.append(key) or original(*key)
+    try:
+        made, (leg_mover, _steps) = from_both_ends(types.SimpleNamespace(log=lambda line: None), spec, *leg, states,
+                                                   settings, {"windows": 2, "end_md_ps": None})
+    finally:
+        worker_module.stream_seed = original
+    assert streams == [(5, 0, LEG_PROCESS_WORKER, GCMC_STREAM)]          # no worker of a pool has it
     waters = made["starts"][-1][3]                  # what the MD at the end left (the last window starts there)
     assert int(waters.sum()) > int(moves.initial_on().sum())                     # (insertions were made)
     workers = pool_workers(Pool(), spec, leg[0], leg_mover)

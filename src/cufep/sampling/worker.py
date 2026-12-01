@@ -321,13 +321,22 @@ def flip_mover(spec, context, start: int = 0, worker_id: int = 0) -> tuple:
             md_steps(spec.flip.interval_ps, spec.timestep_fs))
 
 
-def window_mover_on(spec, context) -> tuple:
+#: the ``worker_id`` of the random streams of the water moves the process of a leg makes on its own Context while
+#: workers of a pool run windows of the same start (the MD at the decoupled end,
+#: :func:`cufep.engine.leg.from_both_ends`): no worker has it (a pool numbers its workers from 0, one per window at
+#: most). Review of bbad9a1: that mover had the stream of worker 0, and the first window worker 0 ran drew the
+#: numbers the MD at the end had drawn.
+LEG_PROCESS_WORKER = 1_000_000
+
+
+def window_mover_on(spec, context, worker_id: int = 0) -> tuple:
     """(mover, MD steps between its moves) for windows that the process of a leg runs itself on ``context``, where
     it has no workers for them: the moves a worker makes in its windows (:meth:`Worker.window_mover`), with the
-    random stream of worker 0. (None, 0) for a leg without water moves. Whether the windows of a leg run on workers
+    random stream of worker 0, or of ``worker_id`` (:data:`LEG_PROCESS_WORKER` where workers of a pool may run
+    windows of the same start). (None, 0) for a leg without water moves. Whether the windows of a leg run on workers
     or in its own process depends on the GPUs it is granted, and the moves must not (review of PR #21: the start of
     given windows made the grand canonical moves on workers and none in the process of the leg)."""
-    mover, relocation_steps, gcmc, gcmc_steps = water_movers(spec, context)
+    mover, relocation_steps, gcmc, gcmc_steps = water_movers(spec, context, worker_id=worker_id)
     return (gcmc, gcmc_steps) if gcmc is not None else (mover, relocation_steps)
 
 

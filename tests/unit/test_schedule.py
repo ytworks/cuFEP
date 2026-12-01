@@ -781,8 +781,9 @@ def test_the_windows_a_precalculation_starts_with_start_from_the_decoupled_end_a
     mode; plan of 2026-11-30, item 2): of the four windows of the first iteration, the two on the decoupled side
     (electrostatics off, lambda_sterics at most 0.4 here: 0.35 and 0) start from MD at the decoupled end and a walk
     back, by the routine of given windows. The two before them are handed what they are without the setting. The
-    MD at the end is in the last window from where the walk left it, records nothing and is handed out first. The
-    two decoupled-side windows record their energies as every window of a precalculation does, after the
+    MD at the end is in the last window from where the walk left it, records nothing and runs before the windows,
+    in the Context of the leg. The two decoupled-side windows record their energies as every window of a
+    precalculation does, after the
     equilibration left to them (none with ``pooled``, their own with a length that is given), and do not start
     from the walk that came from the coupled end. The record of the schedule says how many windows of the first
     iteration started so and with how much MD; without the setting it has no such key."""
@@ -855,6 +856,51 @@ def test_the_windows_a_precalculation_starts_with_start_from_the_decoupled_end_a
         "windows_of": "the first iteration of the precalculation"})
     assert given.provenance["decoupled_end_start"]["end_md_ps"] == pytest.approx(0.06)
     assert given.provenance["decoupled_end_start"]["window_md_ps"] == pytest.approx(0.14)
+
+
+def test_the_starts_from_the_decoupled_end_are_made_for_the_windows_the_precalculation_starts_with():
+    """Review of bbad9a1: the starts from the decoupled end of the windows of the first iteration of a precalculation
+    are made before the precalculation runs, for the states :func:`first_iteration_states` gives
+    (:func:`cufep.engine.leg.adaptive_windows`); the precalculation refuses starts made for other states. Those states
+    are the ones it runs in its first iteration: the three stages of the complex leg, the default start (30 windows)
+    and a start given as values, without REST2 and with it (the scale of each window from its place along the
+    leg)."""
+    import cufep.alchemy.schedule as module
+    from cufep.alchemy.schedule import first_iteration_states
+    from cufep.config.schema import InitialWindows
+    from cufep.engine.protocol import stage_parameter
+
+    stages = ["restrain", "discharge", "vanish"]
+    system = mm.System()
+    system.addParticle(1.0)
+    force = mm.CustomExternalForce("0")                 # a System with the parameters of the three stages
+    for name in stages:
+        force.addGlobalParameter(stage_parameter(name), 1.0)
+    force.addParticle(0, [])
+    system.addForce(force)
+    context = mm.Context(system, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
+    context.setPositions([[0.0, 0.0, 0.0]])
+
+    class Seen(Exception):
+        pass
+
+    def seen(context, integrator, states, *rest):
+        raise Seen([state.to_dict() for state in states])
+
+    original, module.made_from_both_ends = module.made_from_both_ends, seen
+    try:
+        for initial in (InitialWindows().for_leg("complex"),
+                        {"restrain": 3, "discharge": [0.0, 0.3, 1.0], "vanish": [0.0, 0.5, 0.8, 0.9, 1.0]}):
+            for scale in (1.0, 2.0):
+                settings = AlsSettings(initial_windows=initial, rest2_scale=scale)
+                with pytest.raises(Seen) as ran:
+                    adaptive_schedule(context, None, stages, 300.0, 2.0, settings, lambda m: None,
+                                      decoupled_end={"sterics_at_most": 0.25, "end_md_ps": None})
+                made = [state.to_dict() for state in first_iteration_states(stages, initial, 101, scale)]
+                assert ran.value.args[0] == made
+                assert len(made) == (30 if initial == InitialWindows().for_leg("complex") else 9)
+    finally:
+        module.made_from_both_ends = original
 
 
 def test_windows_are_placed_by_thermodynamic_length_with_their_number_and_their_md_kept(water_ligand_system):

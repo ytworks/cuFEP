@@ -473,7 +473,8 @@ def run_tasks(context, integrator, tasks: list[dict], whole: int, pool=None, mov
     """Run windows whose start configurations are known (:func:`run_window` tasks): at the same time on the workers
     of ``pool``, or one after another in ``context`` (with the water moves of ``mover`` there). ``whole``: the MD
     steps of a window of the precalculation, which the time limit of a window of a pool is one of; a task with a
-    longer MD (the MD at the decoupled end) gets as much more."""
+    longer MD gets as much more (no caller hands a pool one since the MD at the decoupled end runs before the
+    workers are taken, :func:`starts_from_both_ends`)."""
     if pool is None:
         moves = {} if mover is None else {"mover": mover, "interval_steps": interval_steps}
         return [run_window(context, integrator, t, **moves) for t in tasks]
