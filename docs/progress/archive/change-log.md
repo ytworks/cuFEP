@@ -5,6 +5,57 @@ Frozen history: entries are inserted at the marker and never edited or deleted.
 
 <!-- ARCHIVE-INSERT-POINT -->
 
+### 2026-12-01 — [progress] ABFE accuracy: 3 ns at the decoupled end (ejm_49), and the review of 7d9b4eb
+- What: decoupled-side windows from 3 ns at the decoupled end (image 32f4217, three repeats, the shared control):
+  dG -8.95 (SD 1.10) for -10.81 (0.80), complex leg per repeat -2.28, -3.43, +0.12. Review: with grand canonical
+  moves and workers, the walk back ran with the ghosts of the start (reproduced: 245 -> 247 waters at the end, a
+  window given none of them); the Context of the leg now keeps its waters, and a Context that cannot is refused.
+- Why: the owner's order to take item 2 further. Refs: the plan's record of 2026-12-01; PR #30.
+
+### 2026-12-01 — [progress] ABFE accuracy: the decoupled-end start where a precalculation chooses the windows
+- What: `lambda_schedule.decoupled_end_start` also in the default mode (adaptive lambda scheduling): the windows of
+  the first iteration of the complex leg that are on the decoupled side (six of the default start) start from MD at
+  the decoupled end and a walk back, by the one routine of given windows, and record their energies after that; a
+  window the rule adds starts from the nearest window run before, as always. The schedule, the record of the start
+  configurations and the result say which windows started so. Refused: a first iteration without a walk or with
+  fewer than two windows there, windows placed by thermodynamic length, kept windows that a walk would start.
+- Why: the owner's order of 2026-12-01 to take item 2 further; before, the setting worked for given windows only.
+- Refs: `docs/configuration.md`, `docs/protocol.md` (Fixed windows); the plan's record of 2026-12-01; PR #30.
+  Verified: unit tests of the schedule, the configuration, the workflow and one complex leg end to end (CPU).
+
+### 2026-12-01 — [progress] ABFE accuracy: the three items on 4k, and the two ligands together (issue #26)
+- What: 4k (image 32f4217, GPUs 0 to 5, three calculations each, one control for the three arms; kcal/mol,
+  experiment -11.54). Control -14.44 (standard deviation 0.04; complex leg 38.83). From the end of MD 0: -15.54
+  (1.28), complex leg per repeat +1.65, +1.97, -0.33. Decoupled-side windows from 20 ns at the decoupled end, 4.39 ns
+  of production: -12.91 (0.69), -2.30, -1.04, -1.24. Placed by thermodynamic length: -14.84 (0.54), +0.75, +0.65,
+  -0.18, overlap unchanged. With ejm_49: the start from MD 0 lowers neither spread nor drift; the decoupled-end start
+  lowers the vanish stage in all six repeats (0.8 to 2.6); the placement by length has no common direction.
+- Why: the plan. The owner's decision of 2026-12-01: the difference between the two controls of ejm_49 is not
+  investigated. No default is changed; the decoupled-end start works for given windows only.
+- Refs: the plan's record of 2026-12-01 (tables of 4k, the two ligands together); `runs/abfe_acc_4k_32f4217_*`
+
+### 2026-12-01 — [progress] ABFE accuracy: the decoupled-end start and the placement by length, ejm_49 (items 2, 3)
+- What: three calculations each (image 32f4217, GPUs 0 to 5; kcal/mol, experiment -7.75). A new control (record of
+  every window, the 35 and 20 windows as values): -11.31, -11.23, -9.88, mean -10.81, standard deviation 0.80
+  (complex leg 42.07, 0.93). Decoupled-side windows from 20 ns at the decoupled end, 4.4 ns of production: -7.87,
+  -8.42, -8.00, mean -8.10, 0.29 (39.36, 0.18); complex leg per repeat -3.45, -2.81, -1.89. Windows placed by
+  thermodynamic length: -9.87, -10.83, -10.69, mean -10.46, 0.52 (41.73, 0.27); per repeat -1.44, -0.40, +0.80.
+- Why: the plan and the owner's decision of 2026-12-01. The control of item 1 (image 62f18a0, the same conditions
+  by the records of the samples) has a complex leg of 39.55 where this one has 42.07: not explained, and the shift
+  of the decoupled-end start is of that size. One ligand; 4k is running.
+- Refs: the plan's record of 2026-12-01 (tables, the record of the binding site); `runs/abfe_acc_ejm_49_32f4217_*`
+
+### 2026-12-01 — [progress] ABFE accuracy: the complex leg started from the end of MD 0, ejm_49 (item 1)
+- What: three calculations of each arm (image 62f18a0, GPUs 0 to 5; the 35 and 20 windows of a recorded run given to
+  both arms and started as a precalculation starts them; per repeat the same restraint in both; 5 ns per window;
+  kcal/mol, experiment -7.75). From the end of the pre-equilibration: -8.65, -8.87, -7.27, mean -8.26, standard
+  deviation 0.87 (complex leg 39.55, 1.09). From the end of MD 0 for the restraint: -8.49, -8.05, -6.84, mean -7.79,
+  0.85 (39.08, 1.01). The complex leg of each repeat differs by -0.16, -0.83, -0.43. Restrain stage, standard
+  deviation 0.28 and 0.96; second half minus first half of the complex leg +0.63, -0.86, +0.93 and +1.95, -0.77,
+  +1.83; fewest independent samples of a window 103, 48, 83 and 30, 38, 34. No leg NOT RELIABLE.
+- Why: the plan (the hypothesis: the spread between repeats and the drift fall). One ligand; 4k is not run.
+- Refs: the plan's record of 2026-12-01 (tables); `runs/abfe_acc_item1_ejm_49_62f18a0_{control,restraint_md}`
+
 ### 2026-12-01 — [progress] ABFE accuracy: windows placed by thermodynamic length, their number fixed (item 3)
 - What: `lambda_schedule.mode: thermodynamic_length` (the default stays `adaptive`): the windows of
   `lambda_schedule.windows`, as many per stage, at equal steps of the thermodynamic length of the stage, by the rule
