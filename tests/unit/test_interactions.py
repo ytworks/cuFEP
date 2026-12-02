@@ -797,7 +797,7 @@ def test_the_legs_can_start_from_the_representative_frame_of_md_0(tyk2, tmp_path
     import json
 
     from cufep import workflow
-    from cufep.alchemy.representative import representative_frame, rotatable_torsions
+    from cufep.alchemy.representative import representative_frame, rotatable_torsions, torsion_symmetries
     from cufep.alchemy.restraints import BoreschRestraint
     from cufep.config.schema import Config
     from cufep.files import publish_npz
@@ -851,11 +851,18 @@ def test_the_legs_can_start_from_the_representative_frame_of_md_0(tyk2, tmp_path
     with np.load(file) as stored:
         kept = {key: stored[key] for key in stored.files}
     boxes = np.array([BOX] * 3)
-    publish_npz(file, **kept, whole_positions=np.asarray(frames, dtype=np.float32),
-                whole_velocities=np.asarray(velocities, dtype=np.float32), whole_boxes=boxes.astype(np.float32),
-                whole_time_ps=np.array([110.0, 150.0, 200.0]))
+    whole = dict(whole_positions=np.asarray(frames, dtype=np.float32),
+                 whole_velocities=np.asarray(velocities, dtype=np.float32), whole_boxes=boxes.astype(np.float32),
+                 whole_time_ps=np.array([110.0, 150.0, 200.0]))
+    # review of 1c2ce58: frames stored after another time than the analysis of this run leaves out are refused
+    publish_npz(file, **kept, **whole, whole_after_ps=50.0)
+    with pytest.raises(workflow.WorkflowError, match="holds the whole system after 50 ps where"):
+        workflow.check_leg_reuse(on, lig_dir, "complex", 0, prep_info, 5.0)
+    publish_npz(file, **kept, **whole, whole_after_ps=100.0)
     workflow.check_leg_reuse(on, lig_dir, "complex", 0, prep_info, 5.0)
-    expected = representative_frame(np.asarray(frames, dtype=np.float32)[:, ligand], rotatable_torsions(rdmol))
+    torsions = rotatable_torsions(rdmol)
+    expected = representative_frame(np.asarray(frames, dtype=np.float32)[:, ligand], torsions,
+                                    torsion_symmetries(rdmol, torsions))
     lines = []
     begin, record = workflow.start_at_representative_frame(leg_dir, made_with, restraint, rdmol, list(ligand),
                                                            lines.append)
@@ -868,6 +875,24 @@ def test_the_legs_can_start_from_the_representative_frame_of_md_0(tyk2, tmp_path
     assert np.isfinite(record["restraint_energy_kJ_per_mol"]) and len(lines) == 1
     # the solvent leg now has what it needs
     workflow.check_leg_reuse(on, lig_dir, "solvent", 0, prep_info, 5.0)
+    # review of 1c2ce58: a solvent leg that keeps starts made from another frame than its complex leg's is refused
+    from cufep.alchemy.schedule import schedule_from_windows
+
+    solvent_dir = lig_dir / "repeat_0" / "solvent"
+    solvent_dir.mkdir(parents=True, exist_ok=True)
+    windows = schedule_from_windows(["discharge", "vanish"], {"discharge": 2, "vanish": 2},
+                                    {"discharge": 2, "vanish": 2})
+    windows.save(solvent_dir / "schedule.yaml", leg="solvent")
+    states = [s.to_dict() for s in windows.states]
+    np.savez(solvent_dir / "start_configs.npz", positions=np.zeros((len(states), 1, 3)),
+             made_with=json.dumps({"states": states, "start_from": {"digest": "another"}}))
+    np.savez(leg_dir / "start_configs.npz", positions=np.zeros((1, 1, 3)),
+             made_with=json.dumps({"start_from": {"digest": record["digest"]}}))
+    with pytest.raises(workflow.WorkflowError, match="ligand of another frame than the one its complex leg"):
+        workflow.check_solvent_start_of_the_representative_frame(on, lig_dir, "solvent", 0, False, prep_info)
+    np.savez(solvent_dir / "start_configs.npz", positions=np.zeros((len(states), 1, 3)),
+             made_with=json.dumps({"states": states, "start_from": {"digest": record["digest"]}}))
+    workflow.check_solvent_start_of_the_representative_frame(on, lig_dir, "solvent", 0, False, prep_info)
     # the placement: a turned and moved copy lands on what it was taken from
     turn = np.linalg.qr(rng.normal(size=(3, 3)))[0]
     turn *= np.sign(np.linalg.det(turn))

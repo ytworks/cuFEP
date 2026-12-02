@@ -14,13 +14,17 @@ taken, or how "closest" is measured over several torsions. cuFEP's choices: the 
 not next to a triple bond); the torsion of a bond j-k through the heavy neighbour of j and of k with the lowest
 index (a bond with no heavy atom beyond one end, a methyl or a hydroxyl, has no torsion of heavy atoms and is left
 out); the circular mean of each torsion; the frame with the least sum of the squared differences from the means,
-each wrapped to [-180, 180) degrees, the first of equal ones; without any torsion, the last frame.
+each wrapped to [-180, 180) degrees, the first of equal ones; without any torsion, the last frame. An end of a bond
+whose other neighbours (hydrogens counted) are all of one class of graph symmetry, n of them, turns into itself every
+360/n degrees (the ring of a phenyl: 2; a CF3 or a tert-butyl: 3): a torsion is then taken modulo 360/m, m the least
+common multiple of its two ends, as the mean of m times the angle (review of 1c2ce58: without it the frames of a ring
+flipped by 180 degrees averaged to a perpendicular ring, and the rarest frame was chosen).
 """
 from __future__ import annotations
 
 import numpy as np
 
-__all__ = ["rotatable_torsions", "torsion_angles", "representative_frame"]
+__all__ = ["rotatable_torsions", "torsion_symmetries", "torsion_angles", "representative_frame"]
 
 
 def rotatable_torsions(rdmol) -> list[tuple[int, int, int, int]]:
@@ -37,6 +41,23 @@ def rotatable_torsions(rdmol) -> list[tuple[int, int, int, int]]:
     return sorted(set(out), key=lambda t: (t[1], t[2]))
 
 
+def torsion_symmetries(rdmol, torsions: list[tuple[int, int, int, int]]) -> list[int]:
+    """For every torsion (i, j, k, l) the number of times it turns into itself in a whole turn: the least common
+    multiple of the symmetry of the two ends (an end j: the neighbours of j other than k, hydrogens counted, all of
+    one class of graph symmetry, ``CanonicalRankAtoms`` without breaking ties; 1 otherwise)."""
+    from math import lcm
+
+    from rdkit import Chem
+
+    ranks = list(Chem.CanonicalRankAtoms(rdmol, breakTies=False))
+
+    def end(a: int, other: int) -> int:
+        beyond = [n.GetIdx() for n in rdmol.GetAtomWithIdx(a).GetNeighbors() if n.GetIdx() != other]
+        return len(beyond) if len(beyond) > 1 and len({ranks[n] for n in beyond}) == 1 else 1
+
+    return [lcm(end(j, k), end(k, j)) for _i, j, k, _l in torsions]
+
+
 def torsion_angles(positions: np.ndarray, torsions: list[tuple[int, int, int, int]]) -> np.ndarray:
     """The torsion angles (radians, IUPAC sign) of ``torsions`` in every frame of ``positions`` (frames, atoms, 3):
     shape (frames, torsions)."""
@@ -51,20 +72,23 @@ def torsion_angles(positions: np.ndarray, torsions: list[tuple[int, int, int, in
     return np.arctan2(np.einsum("ftd,ftd->ft", np.cross(b1, v), w), np.einsum("ftd,ftd->ft", v, w))
 
 
-def representative_frame(ligand_positions: np.ndarray, torsions: list[tuple[int, int, int, int]]) -> dict:
+def representative_frame(ligand_positions: np.ndarray, torsions: list[tuple[int, int, int, int]],
+                         symmetries: list[int] | None = None) -> dict:
     """The representative frame of the frames of a ligand (``ligand_positions``, frames x atoms of the ligand x 3,
     the atoms in the order of ``torsions``): ``index``, the circular ``means`` of the torsions and the ``angles`` of
-    that frame (degrees), and its ``distance_deg`` (root of the mean squared difference from the means)."""
-    angles = torsion_angles(ligand_positions, torsions)
+    that frame (degrees), and its ``distance_deg`` (root of the mean squared difference from the means). A torsion
+    with ``symmetries`` m is compared modulo 360/m (:func:`torsion_symmetries`)."""
+    m = np.ones(len(torsions)) if symmetries is None else np.asarray(symmetries, dtype=float)
+    angles = torsion_angles(ligand_positions, torsions) * m
     n = angles.shape[0]
     if n == 0:
         raise ValueError("no frame to choose from")
     if not torsions:
         return {"index": n - 1, "torsions": 0, "means": [], "angles": [], "distance_deg": 0.0}
     means = np.arctan2(np.sin(angles).mean(axis=0), np.cos(angles).mean(axis=0))
-    diff = (angles - means + np.pi) % (2 * np.pi) - np.pi
+    diff = ((angles - means + np.pi) % (2 * np.pi) - np.pi) / m          # back to degrees of the torsion
     score = (diff ** 2).sum(axis=1)
     index = int(np.argmin(score))
-    return {"index": index, "torsions": len(torsions), "means": np.degrees(means).round(2).tolist(),
-            "angles": np.degrees(angles[index]).round(2).tolist(),
+    return {"index": index, "torsions": len(torsions), "means": np.degrees(means / m).round(2).tolist(),
+            "angles": np.degrees(angles[index] / m).round(2).tolist(), "symmetries": [int(x) for x in m],
             "distance_deg": float(np.degrees(np.sqrt(score[index] / len(torsions))))}

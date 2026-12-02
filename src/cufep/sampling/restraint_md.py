@@ -59,6 +59,19 @@ END_ARRAYS = ("end_positions", "end_velocities", "end_box")
 WHOLE_ARRAYS = ("whole_positions", "whole_velocities", "whole_boxes", "whole_time_ps")
 
 
+def has_whole_frames(leg_dir: Path | str, index: int) -> float | None:
+    """Whether trajectory ``index`` holds the whole system at its frames: the time (ps) after which it stored them
+    (-1 for a file that does not say), or None for a file without them (or none). Reads the names of the arrays and
+    that number alone."""
+    path = trajectory_file(leg_dir, index)
+    if not path.exists():
+        return None
+    with np.load(path) as data:
+        if any(key not in data.files for key in WHOLE_ARRAYS):
+            return None
+        return float(data["whole_after_ps"]) if "whole_after_ps" in data.files else -1.0
+
+
 def whole_frames(leg_dir: Path | str, index: int) -> dict | None:
     """The whole system at the frames of trajectory ``index`` that it holds (positions, velocities, boxes, time_ps;
     ``sampling.record_whole_system_frames``), or None for a file without them."""
@@ -156,7 +169,9 @@ def run_trajectory(task: TrajectoryTask, device, log=print) -> dict:
                 end_positions=np.asarray(result.positions, dtype=np.float64),
                 end_velocities=np.asarray(result.velocities, dtype=np.float64),
                 end_box=np.asarray(result.box, dtype=np.float64),
-                **({} if result.whole is None else {f"whole_{key}": value for key, value in result.whole.items()}))
+                **({} if result.whole is None else {f"whole_{key}": value for key, value in result.whole.items()}),
+                # the time after which the whole system was stored (restraints.interactions.discard_ns of the run)
+                **({} if result.whole is None else {"whole_after_ps": float(task.settings.whole_frames_after_ps)}))
     return {"index": int(task.index), "backend": result.backend, "timestep_fs": float(result.timestep_fs),
             "frames": int(result.frames.shape[0]), "notes": notes}
 

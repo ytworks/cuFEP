@@ -25,6 +25,7 @@ from cufep.workflow import (
     check_leg_reuse,
     check_partner_legs,
     check_prepared,
+    check_solvent_start_of_the_representative_frame,
     combine_ligand,
     ligand_directories,
     ligands_of_run,
@@ -175,6 +176,9 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
             for r, leg in sorted(mine):
                 # a schedule the leg is to be given: also for a ligand that has no prepared systems yet
                 check_given_schedule(resolved, lig_dirs[lig.name], leg, r, reschedule)
+                # also for a ligand that has no prepared systems yet: a solvent leg started from the representative
+                # frame of MD 0 needs its complex leg to have run that MD (review of 1c2ce58)
+                check_solvent_start_of_the_representative_frame(resolved, lig_dirs[lig.name], leg, r, reschedule, info)
                 if info is not None:
                     check_leg_reuse(resolved, lig_dirs[lig.name], leg, r, info, resolved.sampling.production(leg),
                                     reschedule, log)

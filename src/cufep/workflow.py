@@ -1256,7 +1256,7 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
             "--reschedule again to complete that (--ligand and --leg restrict a run to it).")
     # the schedule the leg is to be given, if it will take one (lambda_schedule.file)
     check_given_schedule(cfg, lig_dir, leg, repeat, reschedule)
-    check_solvent_start_of_the_representative_frame(cfg, lig_dir, leg, repeat, reschedule)
+    check_solvent_start_of_the_representative_frame(cfg, lig_dir, leg, repeat, reschedule, prep_info)
     # and, of the windows this run would start from the decoupled end, enough on that side
     check_decoupled_side(cfg, lig_dir, leg, repeat, reschedule)
     equil_file = leg_dir / "equil.npz"
@@ -1301,7 +1301,7 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
                                     "in a new output.dir")
             check_start_trajectory(leg_dir, restraint_md_made_with(cfg, leg_seed(cfg, repeat, leg), md_in_membrane,
                                                                    np.load(md_equil)), quiet,
-                                   cfg.lambda_schedule.start_from)
+                                   cfg.lambda_schedule.start_from, float(cfg.restraints.interactions.discard_ns) * 1000)
     if reschedule:
         return                           # the windows and samples the leg has are set aside; it starts anew
     rest2_scale = cfg.sampling.rest2.scale if cfg.sampling.rest2.scale > 1.0 else 1.0
@@ -1756,28 +1756,44 @@ def starts_from_restraint_md(cfg: Config, leg: str) -> bool:
 
 
 def check_solvent_start_of_the_representative_frame(cfg: Config, lig_dir: Path, leg: str, repeat: int,
-                                                    reschedule: bool = False) -> None:
+                                                    reschedule: bool = False, prep_info: dict | None = None) -> None:
     """Before a run writes anything: a solvent leg that would make the start configurations of its windows with
     ``lambda_schedule.start_from: representative_frame`` takes the ligand of a frame of MD ``START_TRAJECTORY`` of
     the complex leg of its repeat, which must be there with the whole system (the complex leg runs it first; a run
     of both legs at once that has no such MD yet is refused). A solvent leg that keeps its start configurations
     starts nothing."""
     from cufep.alchemy.schedule import Schedule
-    from cufep.sampling.restraint_md import trajectory_file, whole_frames
+    from cufep.sampling.restraint_md import trajectory_file
 
     if leg != "solvent" or cfg.lambda_schedule.start_from != "representative_frame":
         return
     leg_dir = Path(lig_dir) / f"repeat_{repeat}" / leg
+    complex_dir = Path(lig_dir) / f"repeat_{repeat}" / "complex"
     own = leg_dir / "schedule.yaml"
     if own.exists() and not reschedule and has_starts_of(leg_dir, Schedule.load(own)):
+        # starts the solvent leg keeps: of the frame its complex leg started from, where both say (review of
+        # 1c2ce58: a complex leg run again with a new MD 0 left the solvent leg with the ligand of another frame)
+        mine = windows_start_of(leg_dir) or {}
+        theirs = windows_start_of(complex_dir) or {}
+        if mine.get("digest") and theirs.get("digest") and mine["digest"] != theirs["digest"]:
+            raise WorkflowError(
+                f"the solvent leg of repeat {repeat} was started with the ligand of another frame than the one its "
+                "complex leg was started from (the two records name different configurations). Nothing was changed. "
+                "Start the solvent leg anew (--reschedule --leg solvent)")
         return
-    complex_dir = Path(lig_dir) / f"repeat_{repeat}" / "complex"
-    if whole_frames(complex_dir, START_TRAJECTORY) is None:
+    md0 = trajectory_file(complex_dir, START_TRAJECTORY)
+    if not md0.exists() or not (complex_dir / "equil.npz").exists():
         raise WorkflowError(
             f"lambda_schedule.start_from: representative_frame starts the solvent leg of repeat {repeat} with the "
-            f"ligand of a frame of MD {START_TRAJECTORY} for the restraint of its complex leg, and "
-            f"{trajectory_file(complex_dir, START_TRAJECTORY)} is not there or holds no frames of the whole system. "
+            f"ligand of a frame of MD {START_TRAJECTORY} for the restraint of its complex leg, and {md0} is not there. "
             "Nothing was changed. Run the complex leg first (--leg complex), then the solvent leg")
+    # MD 0 of this run (review of 1c2ce58: one of other settings was read), with the frames of the whole system that
+    # the analysis of this run reads
+    in_membrane = (prep_info or {}).get("complex_barostat") == "membrane"       # as check_leg_reuse has it
+    check_start_trajectory(complex_dir, restraint_md_made_with(cfg, leg_seed(cfg, repeat, "complex"), in_membrane,
+                                                               np.load(complex_dir / "equil.npz")),
+                           lambda line: None, "representative_frame",
+                           float(cfg.restraints.interactions.discard_ns) * 1000.0)
 
 
 def representative_of_md0(complex_dir: Path, rdmol, ligand: list[int]) -> tuple[dict, dict]:
@@ -1786,7 +1802,7 @@ def representative_of_md0(complex_dir: Path, rdmol, ligand: list[int]) -> tuple[
     stores (``sampling.record_whole_system_frames``), with ``ligand`` the indices of the ligand in that system in
     the order of the atoms of ``rdmol``: the whole system there (positions, velocities, cell) and what the record
     of a start says of it. The one choice for the complex and the solvent leg."""
-    from cufep.alchemy.representative import representative_frame, rotatable_torsions
+    from cufep.alchemy.representative import representative_frame, rotatable_torsions, torsion_symmetries
     from cufep.sampling.restraint_md import start_digest, trajectory_file, whole_frames
 
     frames = whole_frames(complex_dir, START_TRAJECTORY)
@@ -1795,8 +1811,9 @@ def representative_of_md0(complex_dir: Path, rdmol, ligand: list[int]) -> tuple[
                             f"{START_TRAJECTORY} for the restraint, and "
                             f"{trajectory_file(complex_dir, START_TRAJECTORY)} "
                             "holds no frames of the whole system (sampling.record_whole_system_frames was off when it "
-                            "was made, or it is not there). Nothing was changed")
-    chosen = representative_frame(frames["positions"][:, ligand], rotatable_torsions(rdmol))
+                            "was made, or it is not there); the leg is not run further")
+    torsions = rotatable_torsions(rdmol)
+    chosen = representative_frame(frames["positions"][:, ligand], torsions, torsion_symmetries(rdmol, torsions))
     i = chosen["index"]
     state = {"positions": np.asarray(frames["positions"][i], dtype=float),
              "velocities": np.asarray(frames["velocities"][i], dtype=float),
@@ -1804,19 +1821,20 @@ def representative_of_md0(complex_dir: Path, rdmol, ligand: list[int]) -> tuple[
     record = {"configuration": f"the frame of MD {START_TRAJECTORY} for the restraint whose ligand torsions are "
                                "nearest their means", "trajectory": START_TRAJECTORY,
               "frame_time_ps": float(frames["time_ps"][i]), "frames_compared": int(len(frames["time_ps"])),
-              "rotatable_torsions": int(chosen["torsions"]), "rms_from_the_means_deg": round(chosen["distance_deg"], 3),
+              "rotatable_torsions": int(chosen["torsions"]), "torsion_symmetries": chosen.get("symmetries", []),
+              "rms_from_the_means_deg": round(chosen["distance_deg"], 3),
               "digest": start_digest(state["positions"], state["velocities"], state["box"])}
     return state, record
 
 
 def start_at_representative_frame(leg_dir: Path, made_with: dict, restraint, rdmol, ligand: list[int],
-                                  log=print) -> tuple[dict, dict]:
+                                  log=print, discard_ps: float | None = None) -> tuple[dict, dict]:
     """The configuration the lambda windows of a complex leg start from with ``lambda_schedule.start_from:
     representative_frame`` (:func:`representative_of_md0`) and the record of it, with the energy of the restraint
     of the leg there as a number. MD ``START_TRAJECTORY`` is held to :func:`check_start_trajectory` first."""
     from cufep.alchemy.restraints import energy_as_the_force_measures
 
-    check_start_trajectory(leg_dir, made_with, log, "representative_frame")
+    check_start_trajectory(leg_dir, made_with, log, "representative_frame", discard_ps)
     state, record = representative_of_md0(leg_dir, rdmol, ligand)
     energy = energy_as_the_force_measures(restraint, state["positions"], state["box"])
     record["restraint_energy_kJ_per_mol"] = float(energy)
@@ -1837,26 +1855,53 @@ def superposed(moving: np.ndarray, onto: np.ndarray) -> tuple[np.ndarray, float]
     return placed, float(np.sqrt(((placed - onto) ** 2).sum(axis=1).mean()))
 
 
-def ligand_of_the_representative_frame(ctx, lig_dir: Path, repeat: int, rdmol, solvent_ligand: list[int],
-                                       log=print) -> dict:
-    """``lambda_schedule.start_from: representative_frame`` in the solvent leg: the ligand of the representative
-    frame of MD ``START_TRAJECTORY`` of the complex leg of the same repeat (:func:`representative_of_md0`) put in
-    place of the ligand of ``ctx`` (superposed on it, all its atoms), and the Context minimised. The paper takes
-    the ligand of that frame and solvates it anew; cuFEP puts it into the pre-equilibrated box of the solvent leg
-    (cuFEP's own). The complex leg must have that MD: its files are read, so a solvent leg started so needs the
-    complex leg of its repeat to have run its MD for the restraint first. Returns the record of the start."""
+def place_ligand(ctx, system, stages: list[str], conformation: np.ndarray, ligand: list[int]) -> float:
+    """Put the ligand ``conformation`` (atoms x 3, nm, in the order of ``ligand``) in place of the ligand of
+    ``ctx``, superposed on it over all its atoms (:func:`superposed`), and minimise in a Context of stock OpenMM on
+    the processor (``system``: the alchemical System of the leg) with the ligand's interactions switched on in
+    stages (the last stage of ``stages`` from its end to its start, then the first stage to its start: decoupled,
+    its Lennard-Jones at half and whole through the soft-core, then its charges); the minimised configuration is
+    given to ``ctx`` (its velocities are kept). Returns the RMSD of the superposition (nm)."""
     import openmm as mm
     import openmm.unit as unit
+
+    from cufep.engine.protocol import stage_state
+    from cufep.sampling.states import set_state
+
+    now = np.asarray(ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(unit.nanometer))
+    placed, rmsd = superposed(np.asarray(conformation, dtype=float), now[ligand])
+    now[ligand] = placed
+    plain = mm.Context(system, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("CPU"))
+    plain.setPeriodicBoxVectors(*ctx.getState().getPeriodicBoxVectors())
+    plain.setPositions(now)
+    last = stages[-1]
+    for state in (stage_state(last, 1.0, stages), stage_state(last, 0.5, stages), stage_state(last, 0.0, stages),
+                  stage_state(stages[0], 0.0, stages)):
+        set_state(plain, state)
+        mm.LocalEnergyMinimizer.minimize(plain, 10.0, 2000)
+    ctx.setPositions(plain.getState(getPositions=True).getPositions())
+    return rmsd
+
+
+def ligand_of_the_representative_frame(ctx, system, stages: list[str], lig_dir: Path, repeat: int, rdmol,
+                                       solvent_ligand: list[int], log=print) -> dict:
+    """``lambda_schedule.start_from: representative_frame`` in the solvent leg: the ligand of the representative
+    frame of MD ``START_TRAJECTORY`` of the complex leg of the same repeat (:func:`representative_of_md0`) put in
+    place of the ligand of ``ctx`` (superposed on it, all its atoms). The paper takes the ligand of that frame and
+    solvates it anew; cuFEP puts it into the pre-equilibrated box of the solvent leg (cuFEP's own), where waters
+    may overlap its moved atoms: the box is minimised in a Context of stock OpenMM on the processor (the solvent
+    leg is small) with the ligand's interactions switched on in stages (decoupled, its Lennard-Jones at half and
+    whole through the soft-core, then its charges), as the windows of the leg switch them, and the minimised
+    configuration is given to ``ctx`` (on the plugin a kernel failed with the overlaps, 2026-12-02). ``system`` is
+    the alchemical System of the leg, ``stages`` its stages. The complex leg must have that MD: its files are
+    read, so a solvent leg started so needs the complex leg of its repeat to have run its MD for the restraint
+    first. Returns the record of the start."""
+
 
     complex_dir = Path(lig_dir) / f"repeat_{int(repeat)}" / "complex"
     complex_ligand = load_prepared(Path(lig_dir) / "prep", "complex")["ligand"]
     state, record = representative_of_md0(complex_dir, rdmol, complex_ligand)
-    target = state["positions"][complex_ligand]
-    now = np.asarray(ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(unit.nanometer))
-    placed, rmsd = superposed(target, now[solvent_ligand])
-    now[solvent_ligand] = placed
-    ctx.setPositions(now)
-    mm.LocalEnergyMinimizer.minimize(ctx, 10.0, 2000)
+    rmsd = place_ligand(ctx, system, stages, state["positions"][complex_ligand], solvent_ligand)
     out = {"configuration": f"the ligand of {record['configuration']} of the complex leg",
            "trajectory": START_TRAJECTORY,
            "frame_time_ps": record["frame_time_ps"], "rotatable_torsions": record["rotatable_torsions"],
@@ -1868,7 +1913,8 @@ def ligand_of_the_representative_frame(ctx, lig_dir: Path, repeat: int, rdmol, s
     return out
 
 
-def check_start_trajectory(leg_dir: Path, made_with: dict, log=print, start_from: str = "restraint_md") -> None:
+def check_start_trajectory(leg_dir: Path, made_with: dict, log=print, start_from: str = "restraint_md",
+                           discard_ps: float | None = None) -> None:
     """Refuse a complex leg whose lambda windows are to start from the end of MD ``START_TRAJECTORY`` for its
     restraint (``lambda_schedule.start_from: restraint_md``) when that trajectory cannot give it: the file is not
     there, is not one of this leg and run (:func:`check_restraint_md_file`, ``made_with`` from
@@ -1889,11 +1935,17 @@ def check_start_trajectory(leg_dir: Path, made_with: dict, log=print, start_from
         raise WorkflowError(f"{what}, and {path} is not there. {advice}")
     check_restraint_md_file(path, START_TRAJECTORY, made_with, log)
     if start_from == "representative_frame":
-        from cufep.sampling.restraint_md import whole_frames
+        from cufep.sampling.restraint_md import has_whole_frames
 
-        if whole_frames(leg_dir, START_TRAJECTORY) is None:
+        after = has_whole_frames(leg_dir, START_TRAJECTORY)
+        if after is None:
             raise WorkflowError(f"{what}, and {path} holds no frames of the whole system (it was made with "
                                 f"sampling.record_whole_system_frames off). {advice}")
+        if discard_ps is not None and abs(after - float(discard_ps)) > 1e-6:
+            # the frames compared are the frames the analysis reads (review of 1c2ce58: discard_ns is not part of
+            # what the trajectory is made with)
+            raise WorkflowError(f"{what}, and {path} holds the whole system after {after:g} ps where "
+                                f"restraints.interactions.discard_ns leaves out {float(discard_ps):g} ps. {advice}")
         return
     if end_state(leg_dir, START_TRAJECTORY) is None:
         raise WorkflowError(f"{what}, and {path} was written by a version that stored the frames of protein and "
@@ -3476,8 +3528,9 @@ def run_leg(job: LegJob) -> dict:
                 md_made_with = restraint_md_made_with(cfg, seed, in_membrane, eq)
                 if cfg.lambda_schedule.start_from == "representative_frame":
                     # the frame of MD 0 whose ligand torsions are nearest their means (Chen et al. 2023)
-                    begin, started_from = start_at_representative_frame(leg_dir, md_made_with, restraint, rdmol,
-                                                                        prep["ligand"], log)
+                    begin, started_from = start_at_representative_frame(
+                        leg_dir, md_made_with, restraint, rdmol, prep["ligand"], log,
+                        float(cfg.restraints.interactions.discard_ns) * 1000.0)
                 else:
                     begin, started_from = start_at_restraint_md(leg_dir, md_made_with, restraint, log)
                 ctx, integ = leg_context(pool_spec, alch.system, begin["box"], begin["positions"],
@@ -3493,8 +3546,9 @@ def run_leg(job: LegJob) -> dict:
                     from openff.toolkit import Molecule
 
                     started_from = ligand_of_the_representative_frame(
-                        ctx, lig_dir, job.repeat, Molecule.from_json((lig_dir / "prep" / "ligand.json").read_text())
-                        .to_rdkit(), prep["ligand"], log)
+                        ctx, alch.system, stages, lig_dir, job.repeat,
+                        Molecule.from_json((lig_dir / "prep" / "ligand.json").read_text()).to_rdkit(), prep["ligand"],
+                        log)
             t0 = time.perf_counter()
             # a replica exchange that goes on from samples (or the checkpoint of their start) keeps their windows:
             # checked before anything is written, as the replica exchange would refuse them only afterwards

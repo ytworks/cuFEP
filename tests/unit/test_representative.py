@@ -64,3 +64,60 @@ def test_md_0_stores_the_whole_system_at_its_analysed_frames_and_the_md_is_the_s
         assert np.array_equal(a["frames"], b["frames"]) and np.array_equal(a["end_positions"], b["end_positions"])
         assert np.allclose(b["whole_positions"][-1], b["end_positions"], atol=1e-5)
         assert np.allclose(b["whole_positions"][:, 1:8], b["frames"][1:], atol=1e-6)
+
+
+def test_a_symmetric_end_is_compared_modulo_its_symmetry():
+    """Review of 1c2ce58: a phenyl ring flipped by 180 degrees is the same conformation. For
+    FC(F)(F)c1ccc(cc1)CCO the torsions are those of the CF3 on the ring (3-fold at one end, 2-fold at the other:
+    6-fold), of the ring to its CH2 (2-fold) and of C-C-C-O (none); 100 frames of a ring torsion at 30 and 100
+    at 210 degrees with one at 120 (the ring
+    perpendicular): the plain circular mean, 120 degrees, chose that one frame; taken modulo 180 the mean is 30 and a
+    frame of the two populated ones is chosen."""
+    from rdkit import Chem
+
+    mol = Chem.AddHs(Chem.MolFromSmiles("FC(F)(F)c1ccc(cc1)CCO"))
+    torsions = rotatable_torsions(mol)
+    from cufep.alchemy.representative import torsion_symmetries
+
+    by_bond = dict(zip([(t[1], t[2]) for t in torsions], torsion_symmetries(mol, torsions)))
+    assert sorted(by_bond.values()) == [1, 2, 6]
+    degrees = np.concatenate([np.full(100, 30.0), np.full(100, 210.0), [120.0]])
+    frames = np.array([_with_torsion(d) for d in degrees])
+    plain = representative_frame(frames, [(0, 1, 2, 3)])
+    assert plain["index"] == 200 and plain["means"][0] == pytest.approx(120.0, abs=0.01)   # the rare frame
+    folded = representative_frame(frames, [(0, 1, 2, 3)], [2])
+    assert folded["index"] < 200 and folded["symmetries"] == [2]          # one of the two populated: the same
+    assert folded["means"][0] == pytest.approx(30.0, abs=0.5)
+
+
+def test_the_ligand_is_put_in_place_and_the_box_minimised_on_the_processor(water_ligand_system):
+    """The solvent leg of ``start_from: representative_frame``: another conformation of the ligand is superposed on
+    the ligand of the box (all its atoms), the box is minimised on the processor with the ligand's interactions
+    switched on in stages, and the Context of the leg gets the minimised configuration: the ligand where the
+    superposition put it, within what the minimisation of a strained conformation moves it (0.07 nm here), and a
+    finite energy lower than that of the conformation dropped in."""
+    import openmm as mm
+    import openmm.unit as unit
+
+    from cufep.alchemy.factory import make_alchemical_system
+    from cufep.workflow import place_ligand, superposed
+
+    system, pos, box, ligand = water_ligand_system
+    alch = make_alchemical_system(system, ligand)
+    ctx = mm.Context(alch.system, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
+    ctx.setPeriodicBoxVectors(*[mm.Vec3(*r) for r in box])
+    ctx.setPositions(pos)
+    rng = np.random.default_rng(9)
+    other = np.asarray(pos)[ligand] + rng.normal(0.0, 0.03, size=(len(ligand), 3))      # another conformation
+    dropped, _rmsd = superposed(other, np.asarray(pos)[ligand])
+    naive = np.asarray(pos, dtype=float).copy()
+    naive[ligand] = dropped
+    ctx.setPositions(naive)
+    before = ctx.getState(getEnergy=True).getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
+    ctx.setPositions(pos)
+    rmsd = place_ligand(ctx, alch.system, ["discharge", "vanish"], other, list(ligand))
+    after = ctx.getState(getEnergy=True, getPositions=True)
+    energy = after.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
+    placed = np.asarray(after.getPositions(asNumpy=True).value_in_unit(unit.nanometer))[ligand]
+    assert rmsd > 0.0 and np.isfinite(energy) and energy < before
+    assert float(np.sqrt(((placed - dropped) ** 2).sum(axis=1).mean())) < 0.1
