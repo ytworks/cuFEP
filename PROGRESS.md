@@ -109,6 +109,13 @@ Open items:
 
 ## Change Log
 
+### 2026-12-01 — [progress] ABFE accuracy: boosted end replicas (B) on ejm_49 and 4k: not a candidate
+- What: image 4aae3d8, three repeats, 4 boosted replicas per end, the production shortened: ejm_49 -9.20 (SD 1.46) ->
+  -9.75 (0.64), 4k -15.18 (0.19) -> -14.27 (0.58) (experiment -7.75, -11.54); complex leg per repeat +1.23, -1.76,
+  +2.21 and -0.78, -0.36, -1.59; no round trip in any leg. Opposite directions on the two ligands.
+- Why: hypothesis B of the owner's order of 2026-12-01; not a default candidate; A follows.
+- Refs: the plan's record of 2026-12-01; `runs/abfe_acc_b_{ejm_49,4k}_4aae3d8_*`.
+
 ### 2026-12-01 — [progress] ABFE accuracy: boosted replicas at the end states (hypothesis B)
 - What: `sampling.boosted_end_replicas` (0, off): replicas at the lambda of each end of the complex leg with the REST2
   hot region scaled more outwards, up to `sampling.rest2.scale`, exchanging with the windows; the free energy of the
