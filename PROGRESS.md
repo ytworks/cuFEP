@@ -109,6 +109,14 @@ Open items:
 
 ## Change Log
 
+### 2026-12-03 — [progress] TYK2 full set, three calculations of 5 ns per ligand (the owner's order)
+- What: image 8465a80 (main), GPUs 0-7, no failed leg: mean of three, by the definitions of the Felis paper, R^2 0.55,
+  Kendall tau 0.43, offset 1.04, RMSE after offset 0.88, correct order ratio 0.94 (Felis 5 ns x 3: 0.69, 0.68, 0.04,
+  0.82, 0.97; FEP+ 0.86, 0.81, 0.00, 0.47, 1.00; OpenFE 0.80, 0.68, 0.00, 0.59, 1.00); one calculation alone 1.00 to
+  1.43 after offset; SD of three, median 0.83; 47 of 48 complex legs without a round trip. A2A runs.
+- Why: the owner's order of 2026-12-03 (three calculations, as the Felis paper averages; a benchmark otherwise runs one).
+- Refs: the plan's record of 2026-12-03; `spikes/m57_benchmark_repeats.py`; `runs/bench3_tyk2_full_8465a80`.
+
 ### 2026-12-02 — [progress] ABFE accuracy: 10 ns of complex production (D) moves away from experiment
 - What: complex legs only, made from the files of the control of A (image f5ea0f0), three repeats: ejm_49 -8.94
   (SD 0.24) -> -10.24 (0.89), 4k -13.26 (0.61) -> -15.13 (1.47) (experiment -7.75, -11.54); the complex leg larger in
