@@ -625,3 +625,22 @@ openmmtools・OpenFE と同じ)。REST2 の強さは脚に沿った SOMD2 の規
 - 4k は 3 反復とも実験値に近づいた(平均 +0.91)。ejm_49 は平均で実験値から遠ざかり(-0.55)、反復ごとの向きが揃わない。
   反復間の標準偏差は ejm_49 で減り(1.46 → 0.64)、4k で増えた(0.19 → 0.58)。往復はどの脚も 0 のまま。
 - 判断: B は既定の候補にしない(往復が 0 のままで、向きがリガンドで逆)。次は A。
+
+### 2026-12-02: A の実装(Chen ら 2023 の代表構造。出典はオーナーから受け取った ChemRxiv v3 の全文を読んだ)
+- 出典の規則("Simulation details"): 1 ns の GCMC/μVT(300 K、蛋白質の主鎖の重原子を拘束)の後、その MD から拘束の
+  原子を選び、"a representative structure from the MD trajectory was used as the input for the following FEP
+  simulations. To select the representative structure, the mean value of each rotatable bond in the ligand sampled
+  during the MD trajectory was calculated, and the representative structure had the ligand torsions closest to the
+  corresponding mean values"。溶媒脚は "the ligand was extracted from the representative structure selected above and
+  then solvated"。複合体 68 窓(中性)、溶媒 60 窓、各 5 ns。
+- 実装: `lambda_schedule.start_from: representative_frame`(既定は変えない)と、その元になる記録
+  `sampling.record_whole_system_frames`(拘束のための MD 0 が、解析するフレーム(`discard_ns` の後)で全系を保存する。
+  MD は同じで、軌跡の made_with にも入らない)。複合体脚は選んだフレームの全系(速度と箱つき)から窓を始める。溶媒脚は
+  そのフレームのリガンドを、前平衡化した箱のリガンドに全原子で重ね合わせて置き換え、最小化してから始める(論文は溶媒和
+  し直す。これは cuFEP 独自)。規則の未定の点は cuFEP 独自: RDKit の回転可能結合、結合の両端の番号の最も小さい重原子で
+  決めるねじれ(端の先に重原子がない結合は除く)、円周平均、二乗差の和が最小、ねじれのないリガンドは最後のフレーム。
+  溶媒脚は同じ反復の複合体脚の MD 0 を読むので、それがないうちは実行前に断る。
+- テスト: 規則(円周平均で選ぶフレームが変わる例)、回転可能結合、MD 0 の全系のフレーム(記録の有無で MD が同じ)、
+  両脚の開始とその拒否、重ね合わせ。
+- 検証の計画: ejm_49 → 4k、各 3 反復、GPU 0〜5。対照(いまの既定、全系のフレームの記録つき)と変更側(対照のファイル
+  から、両脚を計算)。production は同じ(開始は MD を増やさない)。

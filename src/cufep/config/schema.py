@@ -516,7 +516,11 @@ class LambdaScheduleConfig(_Section):
     #: (trajectory 0; the whole system with its velocities and its cell), which has had
     #: ``restraints.interactions.length_ns`` of MD without restraints from there. The solvent leg has no such
     #: MD and starts from its pre-equilibration
-    start_from: Literal["pre_equilibration", "restraint_md"] = "pre_equilibration"
+    #: representative_frame: the frame of MD 0 for the restraint whose ligand torsions are nearest their means over
+    #: the frames that are analysed (Chen et al., J. Chem. Inf. Model. 2023, 63, 3171), the whole system with its
+    #: velocities and its cell; the solvent leg then starts with the ligand of that frame
+    #: (:mod:`cufep.alchemy.representative`; it needs ``sampling.record_whole_system_frames``)
+    start_from: Literal["pre_equilibration", "restraint_md", "representative_frame"] = "pre_equilibration"
     #: the decoupled-side windows of the complex leg started from MD at its decoupled end (off by default)
     decoupled_end_start: DecoupledEndStart = Field(default_factory=DecoupledEndStart)
     #: start_configurations walk: MD in each window, one window after the other, that gives the replicas their
@@ -677,6 +681,11 @@ class SamplingConfig(_Section):
     #: up to ``rest2.scale``. They exchange with the lambda windows; the free energy is that of the windows alone.
     #: 0 = none
     boosted_end_replicas: int = Field(default=0, ge=0)
+    #: MD 0 for the restraint of the complex leg also stores the whole system (positions, velocities, cell, float32)
+    #: at its frames after ``restraints.interactions.discard_ns``: what ``lambda_schedule.start_from:
+    #: representative_frame`` starts from. A record: the MD is the same, and it is not part of what the trajectory is
+    #: made with
+    record_whole_system_frames: bool = False
 
     @field_validator("equilibration_ns", "production_ns")
     @classmethod
@@ -995,11 +1004,15 @@ def configuration_problems(cfg: "Config") -> list[str]:
                         "precalculation with lambda_schedule.adaptive.start_configurations: walk starts "
                         f"its first windows; with {schedule.adaptive.start_configurations} there is no such "
                         "start for given windows")
-    if schedule.start_from == "restraint_md":
-        # the configuration is one of the system of the complex leg, with its cell, at the end of an MD that only
-        # this selection of the restraint makes
-        where = "lambda_schedule.start_from: restraint_md starts the complex leg from the end of an MD for the " \
-                "restraint"
+    if schedule.start_from == "representative_frame" and not cfg.sampling.record_whole_system_frames:
+        problems.append("lambda_schedule.start_from: representative_frame starts the legs from a frame of MD 0 for "
+                        "the restraint, of which only sampling.record_whole_system_frames: true stores the whole "
+                        "system")
+    if schedule.start_from in ("restraint_md", "representative_frame"):
+        # the configuration is one of the system of the complex leg, with its cell, in an MD that only this
+        # selection of the restraint makes
+        where = f"lambda_schedule.start_from: {schedule.start_from} starts the complex leg from a configuration of " \
+                "an MD for the restraint"
         if cfg.restraints.selection != "interactions":
             problems.append(f"{where}, which only restraints.selection: interactions makes (it is "
                             f"'{cfg.restraints.selection}')")

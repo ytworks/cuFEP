@@ -784,3 +784,92 @@ def test_stored_trajectories_are_checked_before_any_job_of_a_run(tyk2, tmp_path,
     (leg_dir / "equil.npz").unlink()
     with pytest.raises(workflow.WorkflowError, match="which it started from, is not there"):
         workflow.check_leg_reuse(cfg, lig_dir, "complex", 0, prep_info, 5.0)
+
+
+def test_the_legs_can_start_from_the_representative_frame_of_md_0(tyk2, tmp_path, monkeypatch):
+    """``lambda_schedule.start_from: representative_frame`` (hypothesis A of the owner's order of 2026-12-01; Chen et
+    al. 2023): the windows of the complex leg start from the frame of MD 0 for the restraint whose ligand torsions
+    are nearest their means, the whole system with its velocities and cell, which MD 0 stores with
+    ``sampling.record_whole_system_frames``; the record names the frame and the energy of the restraint there. A
+    trajectory without such frames is refused before a run and where it is read. The solvent leg is refused before
+    a run until the complex leg of its repeat has that MD. The ligand of the frame is placed on the ligand of a box
+    by the least squares over all its atoms."""
+    import json
+
+    from cufep import workflow
+    from cufep.alchemy.representative import representative_frame, rotatable_torsions
+    from cufep.alchemy.restraints import BoreschRestraint
+    from cufep.config.schema import Config
+    from cufep.files import publish_npz
+    from cufep.sampling import restraint_md
+
+    topology, pos, ligand, rdmol, _protein = tyk2
+    cfg, job, leg_dir, prep, eq = leg_inputs(tyk2, tmp_path)
+    data = cfg.model_dump(mode="json")
+    on = Config.model_validate({**data, "lambda_schedule": {**data["lambda_schedule"],
+                                                             "start_from": "representative_frame"},
+                                "sampling": {**data["sampling"], "record_whole_system_frames": True}})
+    with pytest.raises(Exception, match="representative_frame starts the legs from a frame of MD 0"):
+        Config.model_validate({**data, "lambda_schedule": {**data["lambda_schedule"],
+                                                           "start_from": "representative_frame"}})
+    assert workflow.starts_from_restraint_md(on, "complex") and not workflow.starts_from_restraint_md(on, "solvent")
+    seed = workflow.leg_seed(cfg, 0, "complex")
+    lig_dir, prep_info = tmp_path / "ejm_31", {"complex_barostat": "isotropic"}
+    np.savez(leg_dir / "equil.npz", positions=eq["positions"], velocities=eq["velocities"], box=eq["box"],
+             timestep_fs=4.0, simulated_ns=5.0, simulated_ns_is_integrated=True, notes="[]",
+             made_with=json.dumps(workflow.equil_made_with(cfg, "complex", False, seed)))
+    # the solvent leg before its complex leg has MD 0: refused before a run
+    with pytest.raises(workflow.WorkflowError, match="Run the complex leg first"):
+        workflow.check_leg_reuse(on, lig_dir, "solvent", 0, prep_info, 5.0)
+
+    atoms = list(topology.atoms())
+    host = [next(a.index for a in atoms if a.residue.index == hinge(topology) and a.name == name)
+            for name in ("N", "CA", "C")]
+    guest = [i for i in ligand if atoms[i].element.symbol != "H"][:3]
+    probe = BoreschRestraint(tuple(host), tuple(guest), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    restraint = BoreschRestraint(tuple(host), tuple(guest), *[float(v) for v in probe.values(pos)])
+    made_with = workflow.restraint_md_made_with(on, seed, False, eq)
+
+    # trajectories without the frames of the whole system: refused
+    trajectories_by_hand(monkeypatch, pos)
+    workflow.restraint_trajectories(cfg, job, leg_dir, prep, eq, False, seed, lambda line: None)
+    with pytest.raises(workflow.WorkflowError, match="holds no frames of the whole system"):
+        workflow.check_leg_reuse(on, lig_dir, "complex", 0, prep_info, 5.0)
+    with pytest.raises(workflow.WorkflowError, match="holds no frames of the whole system"):
+        workflow.start_at_representative_frame(leg_dir, made_with, restraint, rdmol, list(ligand), lambda line: None)
+
+    # MD 0 with three frames of the whole system: the ligand turned a little in each, about its centre
+    rng = np.random.default_rng(5)
+    frames, velocities = [], []
+    centre = pos[ligand].mean(axis=0)
+    for k in range(3):
+        frame = pos.copy()
+        frame[ligand] = centre + (pos[ligand] - centre) + rng.normal(0.0, 0.01, size=(len(ligand), 3))
+        frames.append(frame)
+        velocities.append(np.full_like(pos, 0.1 * (k + 1)))
+    file = restraint_md.trajectory_file(leg_dir, 0)
+    with np.load(file) as stored:
+        kept = {key: stored[key] for key in stored.files}
+    boxes = np.array([BOX] * 3)
+    publish_npz(file, **kept, whole_positions=np.asarray(frames, dtype=np.float32),
+                whole_velocities=np.asarray(velocities, dtype=np.float32), whole_boxes=boxes.astype(np.float32),
+                whole_time_ps=np.array([110.0, 150.0, 200.0]))
+    workflow.check_leg_reuse(on, lig_dir, "complex", 0, prep_info, 5.0)
+    expected = representative_frame(np.asarray(frames, dtype=np.float32)[:, ligand], rotatable_torsions(rdmol))
+    lines = []
+    begin, record = workflow.start_at_representative_frame(leg_dir, made_with, restraint, rdmol, list(ligand),
+                                                           lines.append)
+    i = expected["index"]
+    assert np.allclose(begin["positions"], frames[i], atol=1e-6) and np.allclose(begin["velocities"], velocities[i])
+    assert record["frame_time_ps"] == [110.0, 150.0, 200.0][i] and record["frames_compared"] == 3
+    assert record["rotatable_torsions"] == len(rotatable_torsions(rdmol)) > 0
+    assert record["configuration"] == (
+        "the frame of MD 0 for the restraint whose ligand torsions are nearest their means")
+    assert np.isfinite(record["restraint_energy_kJ_per_mol"]) and len(lines) == 1
+    # the solvent leg now has what it needs
+    workflow.check_leg_reuse(on, lig_dir, "solvent", 0, prep_info, 5.0)
+    # the placement: a turned and moved copy lands on what it was taken from
+    turn = np.linalg.qr(rng.normal(size=(3, 3)))[0]
+    turn *= np.sign(np.linalg.det(turn))
+    placed, rmsd = workflow.superposed(pos[ligand] @ turn.T + 1.5, pos[ligand])
+    assert np.allclose(placed, pos[ligand], atol=1e-9) and rmsd < 1e-9

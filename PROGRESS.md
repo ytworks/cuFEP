@@ -109,6 +109,14 @@ Open items:
 
 ## Change Log
 
+### 2026-12-02 — [progress] ABFE accuracy: the representative frame of MD 0 (hypothesis A)
+- What: `lambda_schedule.start_from: representative_frame` (off): the complex leg starts from the frame of MD 0 for
+  the restraint whose ligand torsions are nearest their means, and the solvent leg with the ligand of that frame
+  (Chen et al., J. Chem. Inf. Model. 2023, 63, 3171); `sampling.record_whole_system_frames` stores the whole system
+  at the analysed frames of MD 0 (the MD is the same). The rule's open points are cuFEP's own.
+- Why: hypothesis A of the owner's order of 2026-12-01; the paper as the owner gave it (ChemRxiv v3).
+- Refs: the plan's record of 2026-12-02; `docs/configuration.md` (start_from), `src/cufep/alchemy/representative.py`.
+
 ### 2026-12-01 — [progress] ABFE accuracy: boosted end replicas (B) on ejm_49 and 4k: not a candidate
 - What: image 4aae3d8, three repeats, 4 boosted replicas per end, the production shortened: ejm_49 -9.20 (SD 1.46) ->
   -9.75 (0.64), 4k -15.18 (0.19) -> -14.27 (0.58) (experiment -7.75, -11.54); complex leg per repeat +1.23, -1.76,

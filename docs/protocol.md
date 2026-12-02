@@ -302,6 +302,15 @@ and the correction for releasing it are the ABFE's.
      is refused with `restraints.selection: auto` or `manual` (no such MD), with
      `membrane.complex_leg: water` (the MD is of another system) and with `sampling.gcmc`
      (the leg keeps the cell of its pre-equilibration).
+   - With `lambda_schedule.start_from: representative_frame` (and
+     `sampling.record_whole_system_frames`, which makes MD 0 store the whole system at the
+     frames it is analysed by) the windows of the complex leg start from the frame of MD 0
+     whose ligand torsions are nearest their means, the representative structure of Chen et
+     al. (J. Chem. Inf. Model. 2023, 63, 3171), and the solvent leg starts with the ligand of
+     that frame, superposed on the ligand of its pre-equilibrated box, the box then
+     minimised. The open points of the rule are cuFEP's own (`docs/configuration.md`). The
+     solvent leg reads the MD of the complex leg of its repeat: it is refused before a run
+     until that MD is there.
 3. Lambda windows: adaptive lambda scheduling, or the windows given in the configuration.
 4. Hamiltonian replica exchange, one replica per lambda window, 2.5 ps per iteration: 1 ns
    equilibration and 10 ns production per window. The samples hold the solute of the coupled

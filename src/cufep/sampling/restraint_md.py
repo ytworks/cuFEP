@@ -55,6 +55,20 @@ def trajectory_file(leg_dir: Path | str, index: int) -> Path:
 #: the arrays of a trajectory file that hold the last configuration of the whole system. A file written before
 #: 2026-11-30 holds the frames of the analysed atoms alone and has none of them
 END_ARRAYS = ("end_positions", "end_velocities", "end_box")
+#: the whole system at the frames after the discarded part (sampling.record_whole_system_frames, MD 0)
+WHOLE_ARRAYS = ("whole_positions", "whole_velocities", "whole_boxes", "whole_time_ps")
+
+
+def whole_frames(leg_dir: Path | str, index: int) -> dict | None:
+    """The whole system at the frames of trajectory ``index`` that it holds (positions, velocities, boxes, time_ps;
+    ``sampling.record_whole_system_frames``), or None for a file without them."""
+    path = trajectory_file(leg_dir, index)
+    if not path.exists():
+        return None
+    with np.load(path) as data:
+        if any(key not in data.files for key in WHOLE_ARRAYS):
+            return None
+        return {key[len("whole_"):]: np.asarray(data[key]) for key in WHOLE_ARRAYS}
 
 
 def end_state(leg_dir: Path | str, index: int) -> dict | None:
@@ -141,7 +155,8 @@ def run_trajectory(task: TrajectoryTask, device, log=print) -> dict:
                 made_with=json.dumps(task.made_with),
                 end_positions=np.asarray(result.positions, dtype=np.float64),
                 end_velocities=np.asarray(result.velocities, dtype=np.float64),
-                end_box=np.asarray(result.box, dtype=np.float64))
+                end_box=np.asarray(result.box, dtype=np.float64),
+                **({} if result.whole is None else {f"whole_{key}": value for key, value in result.whole.items()}))
     return {"index": int(task.index), "backend": result.backend, "timestep_fs": float(result.timestep_fs),
             "frames": int(result.frames.shape[0]), "notes": notes}
 
