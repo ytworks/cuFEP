@@ -745,3 +745,14 @@ openmmtools・OpenFE と同じ)。REST2 の強さは脚に沿った SOMD2 の規
   共有する対照との差で読む(2026-12-01 のオーナーの決定)。
 - 既定はどれも変えていない。issue #26 の項目と、2026-12-01 の指示の仮説 B〜D は、これで全部 run した。次に何を
   行うかはオーナーが決める。
+
+### 2026-12-03: オーナーの指示「5ns を 3 回リピートで全ベンチマークを流し直して FEP+ や FELIS と比較表を作って」
+- 両セットの全リガンド(TYK2 16、A2A 17)を、main の既定(イメージ `cufep:8465a80`、main の 8465a80 のきれいな
+  worktree から作った)で、production 5 ns(既定)、1 リガンド 3 回(`cufep benchmark run SET --tier full --repeats 3`)、
+  GPU 0〜5。TYK2 → A2A の順に、それぞれ `cufep benchmark report` まで(`runs/configs/bench3_chain.sh`、
+  `runs/bench3_{tyk2,a2a}_full_8465a80`、経過は `runs/bench3.chain.log`)。2026-12-02T15:16Z に開始。
+- ベンチマークは 1 リガンド 1 回という規則(`.claude/rules/fep-invariants.md`)に対し、3 回はオーナーの指示による。
+  Felis の論文の数値も 1 リガンド 3 回、5 ns の平均である。
+- 比較表: `spikes/m57_benchmark_repeats.py`(リガンドごとに 3 回の値、平均、標準偏差、実験値、FEP+、OpenFE。
+  3 回の平均と各回だけの値について Felis の論文の定義の統計量と `cufep benchmark report` の統計量、同じリガンドの
+  FEP+ と OpenFE、論文が公開した Felis の行)。
