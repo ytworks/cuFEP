@@ -109,6 +109,13 @@ Open items:
 
 ## Change Log
 
+### 2026-12-02 — [progress] ABFE accuracy: crystal waters near the ligand (C) on ejm_49 and 4k: not a candidate
+- What: the input protein with the crystal waters of 4GIH / 5OLZ within 5 A of the ligand (4 and 12), image f5ea0f0,
+  three repeats from the start: ejm_49 -8.94 (SD 0.24) -> -9.36 (1.13), 4k -13.26 (0.61) -> -16.74 (1.26)
+  (experiment -7.75, -11.54); the complex leg of 4k larger by 2.4 to 4.6 in every repeat.
+- Why: hypothesis C of the owner's order of 2026-12-01; not a default candidate. D (10 ns) runs.
+- Refs: the plan's record of 2026-12-02; `spikes/m56_crystal_waters.py`; `runs/abfe_acc_c_{ejm_49,4k}_f5ea0f0_*`.
+
 ### 2026-12-02 — [progress] ABFE accuracy: the representative frame (A) on ejm_49 and 4k: not a candidate
 - What: image f5ea0f0, three repeats: ejm_49 -8.94 (SD 0.24) -> -8.99 (0.71), 4k -13.26 (0.61) -> -15.08 (0.02)
   (experiment -7.75, -11.54); the solvent leg moved by 0.2 or less, the complex leg of 4k by +1.5 to +2.5.
