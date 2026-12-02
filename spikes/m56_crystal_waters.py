@@ -6,8 +6,9 @@ The entry's protein is superposed on the input protein by the C-alpha atoms of t
 number and name; its waters whose oxygen lies within CUTOFF (A) of a heavy atom of the ligand of the input (the SDF
 record of LIGAND) are kept, except those within CLASH (A) of a heavy atom of the input protein or of that ligand.
 Both numbers are cuFEP's own (5 A is the distance from a ligand within which crystal waters are commonly kept when a
-structure is prepared; 2.2 A is closer than any hydrogen bond of a water oxygen). Writes OUT: the input protein as it
-is, then the kept waters as residues HOH of a chain of their own. Reads only otherwise.
+structure is prepared; 2.2 A is closer than any hydrogen bond of a water oxygen). Writes OUT: the input protein with
+every record as it is, the kept waters as residues HOH of a chain of their own inserted before its first CONECT,
+MASTER or END record. Reads only otherwise.
 
     scripts/in_docker.sh python spikes/m56_crystal_waters.py ENTRY.pdb PROTEIN.pdb LIGANDS.sdf LIGAND OUT.pdb \
         [--cutoff 5.0] [--clash 2.2] [--chain A]
@@ -78,14 +79,15 @@ def main() -> None:
             clashing += 1
             continue
         kept.append(x)
-    lines = [line for line in Path(args.protein).read_text().splitlines()
-             if line.startswith(("ATOM", "HETATM", "TER"))]
-    serial = 90000
-    for i, x in enumerate(kept, start=1):
-        serial += 1
-        lines.append(f"HETATM{serial % 100000:5d}  O   HOH W{i:4d}    {x[0]:8.3f}{x[1]:8.3f}{x[2]:8.3f}  1.00  0.00"
-                     "           O")
-    lines += ["TER", "END"]
+    # the input as it is, every record (the CONECT records name the bonds of capping groups), with the waters and a
+    # TER inserted before the first CONECT, MASTER or END
+    lines = Path(args.protein).read_text().splitlines()
+    at = next((k for k, line in enumerate(lines) if line.startswith(("CONECT", "MASTER", "END"))), len(lines))
+    water_lines = [f"HETATM{(90000 + i) % 100000:5d}  O   HOH W{i:4d}    {x[0]:8.3f}{x[1]:8.3f}{x[2]:8.3f}  1.00  0.00"
+                   "           O" for i, x in enumerate(kept, start=1)]
+    lines = lines[:at] + water_lines + (["TER"] if water_lines else []) + lines[at:]
+    if not any(line.startswith("END") for line in lines):
+        lines.append("END")
     Path(args.out).write_text("\n".join(lines) + "\n")
     print(f"{args.ligand}: {len(common)} C-alpha atoms superposed (RMSD {rmsd:.2f} A); {len(waters)} crystal waters, "
           f"{len(kept) + clashing} within {args.cutoff:g} A of the ligand, {clashing} of them within {args.clash:g} A "

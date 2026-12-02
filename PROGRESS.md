@@ -109,6 +109,13 @@ Open items:
 
 ## Change Log
 
+### 2026-12-02 — [progress] ABFE accuracy: the representative frame (A) on ejm_49 and 4k: not a candidate
+- What: image f5ea0f0, three repeats: ejm_49 -8.94 (SD 0.24) -> -8.99 (0.71), 4k -13.26 (0.61) -> -15.08 (0.02)
+  (experiment -7.75, -11.54); the solvent leg moved by 0.2 or less, the complex leg of 4k by +1.5 to +2.5.
+- Why: hypothesis A of the owner's order of 2026-12-01; not a default candidate. C (crystal waters near the ligand,
+  `spikes/m56_crystal_waters.py`) and D (10 ns of production, a measurement) run next on the same image.
+- Refs: the plan's record of 2026-12-02; `runs/abfe_acc_a_{ejm_49,4k}_f5ea0f0_*`.
+
 ### 2026-12-02 — [progress] ABFE accuracy: the representative frame of MD 0 (hypothesis A)
 - What: `lambda_schedule.start_from: representative_frame` (off): the complex leg starts from the frame of MD 0 for
   the restraint whose ligand torsions are nearest their means, and the solvent leg with the ligand of that frame
