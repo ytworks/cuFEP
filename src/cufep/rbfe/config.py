@@ -258,6 +258,9 @@ class RbfeSampling(SamplingConfig):
     #: per lambda window, used for the estimate: 5 ns, the default of OpenFE's relative protocol; one number or
     #: {complex: ..., solvent: ...}
     production_ns: float | LegLengths = 5.0
+    #: one calculation per edge, as the relative benchmark records were made (the three of the absolute calculation,
+    #: the owner's decision of 2026-12-05, are not the relative one's)
+    repeats: int = Field(default=1, ge=1)
     rest2: RbfeRest2Config = Field(default_factory=RbfeRest2Config)
     gcmc: RbfeGcmcConfig = Field(default_factory=RbfeGcmcConfig)
     terminal_flip: TerminalFlipConfig = Field(default_factory=TerminalFlipConfig)

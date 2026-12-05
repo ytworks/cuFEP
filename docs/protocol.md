@@ -322,11 +322,12 @@ and the correction for releasing it are the ABFE's.
 5. MBAR on samples that are decorrelated lambda window by lambda window ("Checks of the
    analysis").
 
-One calculation is run by default (`sampling.repeats: 1`), and the
-reported uncertainty is then the standard error of that calculation, from blocks of its
-production ("Checks of the analysis"). With more repeats, every repeat is a
-completely independent run of steps 1-5 with a different seed, and the reported uncertainty
-is the standard deviation over the repeats, as in OpenFE.
+Three calculations are run by default (`sampling.repeats: 3`, the owner's decision of
+2026-12-05, as OpenFE's default and the Felis paper): every repeat is a completely independent
+run of steps 1-5 with a different seed, the binding free energy is their mean and the reported
+uncertainty the standard deviation over the repeats, as in OpenFE. With one repeat the reported
+uncertainty is the standard error of that calculation, from blocks of its production ("Checks of
+the analysis").
 
 The lengths are fixed: nothing extends a run automatically. The analysis checks every leg,
 the overlap of its lambda windows first, and the result says what it found ("Checks of the
@@ -1478,8 +1479,8 @@ The absolute binding protocol of OpenFE, from its documentation and source code 
 | lambda windows are given as | lambda values | a number or lambda values, per leg and stage |
 | default windows | complex 30, solvent 14 | adaptive; fixed mode: complex 30, solvent 14 |
 | time per lambda window | 1 ns equilibration + 10 ns | 1 ns equilibration + 10 ns |
-| runs per calculation | 3 repeats | 1; `sampling.repeats` for more |
-| reported uncertainty | standard deviation over repeats | standard error from blocks of time common to all lambda windows (delete-one-block jackknife of MBAR minus the tail correction, on samples decorrelated window by window), not below the analytical one; standard deviation over repeats if more than one |
+| runs per calculation | 3 repeats | 3 repeats (`sampling.repeats`) |
+| reported uncertainty | standard deviation over repeats | standard deviation over repeats; with one repeat, the standard error from blocks of time common to all lambda windows (delete-one-block jackknife of MBAR minus the tail correction, on samples decorrelated window by window), not below the analytical one |
 | checks after the run | plots of the MBAR overlap matrix, the replica exchange matrix, the forward and reverse convergence and the replica states; no verdict | overlap below 0.03 and fewer than 50 independent samples per window, the levels of the literature; the series, halves and BAR shown without a verdict; messages in the result |
 | a calculation that is not good enough | left to the user | the user runs the leg concerned again, longer or with more lambda windows |
 | replica exchange | Hamiltonian, 2.5 ps per iteration | Hamiltonian, 2.5 ps per iteration; REST2 on the ligand and the residues within 0.4 nm of it (`sampling.rest2`) |

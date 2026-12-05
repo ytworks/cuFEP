@@ -18,7 +18,7 @@ def test_minimal_config_only_needs_protein_and_ligand(tmp_path):
     assert cfg.lambda_schedule.mode == "adaptive"
     assert cfg.membrane.enabled is False and cfg.membrane.orientation == "auto"
     assert cfg.resources.gpus == "auto"
-    assert cfg.sampling.repeats == 1                       # one run per compound
+    assert cfg.sampling.repeats == 3                       # three calculations per compound (2026-12-05)
     # 1 ns of equilibration and 10 ns of production per lambda window, as OpenFE's ABFE protocol
     assert cfg.sampling.equilibration("complex") == 1.0 and cfg.sampling.production("solvent") == 10.0
     assert cfg.sampling.production("complex") == 10.0

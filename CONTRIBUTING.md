@@ -58,8 +58,8 @@ contribution meets most often:
   is reported as a number. One stop of the code has no such source yet and waits for a decision
   (the agreement of the membrane orientation methods, see the rules file).
 - **Defaults and terms follow the literature and published open methods**; give the source of a
-  new default in [docs/configuration.md](docs/configuration.md). One calculation per ligand is
-  the default.
+  new default in [docs/configuration.md](docs/configuration.md). Three independent calculations
+  per ligand are the default (`sampling.repeats: 3`); a relative calculation runs one per edge.
 - **Every setting has a recommended default** with its basis in
   [docs/configuration.md](docs/configuration.md); a unit test keeps the block of all defaults
   there identical to the code.

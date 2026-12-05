@@ -72,10 +72,11 @@ Never relax a criterion to make a run pass. A criterion changes only with its so
   OpenFE's ABFE protocol). `docs/configuration.md` ("Basis of the recommended values") gives the
   source of each default and says which values are cuFEP's own. Use the field's words
   (`docs/protocol.md`, "Terms"); do not coin new ones.
-- One calculation per ligand by default (`sampling.repeats: 1`). Repeats are
-  an option and a tool for validating the protocol; they are not offered as the remedy for a
-  result, nor used for the examples or the benchmarks. A problem of one run is solved within one
-  run: longer production, more lambda windows, better sampling (REST2).
+- Three independent calculations per ligand by default (`sampling.repeats: 3`, the owner's
+  decision of 2026-12-05, as OpenFE's default and the Felis paper), for the examples and the
+  benchmarks too; the result is their mean. A relative calculation runs one per edge. More
+  repeats are not offered as the remedy for a result: a problem of a calculation is solved within
+  it: longer production, more lambda windows, better sampling (REST2).
 - Every setting can be set in the YAML and has a recommended default with its basis in
   `docs/configuration.md` (`test_every_setting_has_a_default`,
   `test_documented_defaults_are_the_defaults_of_the_code` in `test_config.py`).

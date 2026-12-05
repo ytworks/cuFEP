@@ -864,3 +864,11 @@ Felis の論文の定義(TYK2 の記録と同じ)。Felis の行は論文の公�
 
 - どちらのセットでも、cuFEP は Felis より τ が低く、補正後の誤差が大きく、平均して強く結合側にずれる(b が大きい)。
 - 公式のベンチマークの記録(`benchmarks/results/`)は 1 化合物 1 回のままで、変えていない。
+
+### 2026-12-05: オーナーの決定「3回を規定してpush」
+- `sampling.repeats` の既定を 1 → 3(絶対結合自由エネルギーの計算)。化合物の値は 3 回の平均、不確かさはその標準偏差
+  (今までの複数回のときの扱いのまま)。例とベンチマークのセットも 3 回(smoke は 1 回のまま)。
+- 相対計算(`cufep rbfe`)は辺ごとに 1 回のまま(`RbfeSampling.repeats` の既定を 1 に固定)。指示は絶対計算の結果に
+  対するもので、相対計算のベンチマークの記録は辺ごとに 1 回で作られている。
+- 変えた文書: `docs/configuration.md`(既定の表と根拠)、`docs/protocol.md`、README(英日)、`CONTRIBUTING.md`、
+  `.claude/rules/fep-invariants.md`(1 化合物 1 回の規則を 3 回に)、`PROGRESS.md`。

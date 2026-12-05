@@ -665,8 +665,9 @@ class SamplingConfig(_Section):
     #: window with the fewest independent samples of a TYK2 complex leg held about 29, where
     #: 50 are recommended for MBAR (docs/protocol.md, "Checks of the analysis")
     production_ns: float | LegLengths = 10.0
-    #: number of completely independent repeats of the whole calculation (as OpenFE's protocol_repeats)
-    repeats: int = Field(default=1, ge=1)
+    #: number of completely independent repeats of the whole calculation (as OpenFE's protocol_repeats, whose default
+    #: is 3); three by the owner's decision of 2026-12-05 (docs/configuration.md): the result is their mean
+    repeats: int = Field(default=3, ge=1)
     seed: int = 20261118
     checkpoint_interval_ps: float = 250.0
     #: a record of the binding site in every lambda window of the complex leg, as numbers without a verdict
