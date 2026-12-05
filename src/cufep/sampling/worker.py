@@ -68,6 +68,13 @@ class LegSpec:
     relocation: object | None = None
     #: terminal flip moves of the ligand (:class:`cufep.sampling.terminal_flip.FlipSpec`), or None
     flip: object | None = None
+    #: the numbers of the binding site that every replica records in the state it is simulated in
+    #: (``sampling.record_every_window``; :func:`cufep.sampling.site.site_spec`), or None. A record of the
+    #: configurations, not a condition of the samples
+    site: dict | None = None
+    #: how many of the last ``states`` are those of boosted replicas at the end states (reduced FEP/(lambda,H)-REMD,
+    #: ``sampling.boosted_end_replicas``): they exchange with the others and are not of the alchemical path
+    boosted_states: int = 0
 
     def __post_init__(self) -> None:
         self.check_segment(self.steps_per_iteration, "the MD of one replica in one iteration")
@@ -121,6 +128,8 @@ class LegSpec:
                 "system_sha256": hashlib.sha256(self.system_xml.encode()).hexdigest(),
                 "lrc": None if self.lrc is None else tail_summary(self.lrc),
                 **({"settings": dict(self.settings)} if self.settings else {}),
+                # (only where there are boosted replicas: the conditions of every other leg are as they were)
+                **({"boosted_states": int(self.boosted_states)} if self.boosted_states else {}),
                 # the protocol of a leg that is not of the ABFE (the conditions of the ABFE name none)
                 **({"protocol": self.protocol} if self.protocol != ABFE else {})}
 
@@ -317,14 +326,36 @@ def flip_mover(spec, context, start: int = 0, worker_id: int = 0) -> tuple:
             md_steps(spec.flip.interval_ps, spec.timestep_fs))
 
 
-def window_mover_on(spec, context) -> tuple:
+#: the ``worker_id`` of the random streams of the water moves the process of a leg makes on its own Context while
+#: workers of a pool run windows of the same start (the MD at the decoupled end,
+#: :func:`cufep.engine.leg.from_both_ends`): no worker has it (a pool numbers its workers from 0, one per window at
+#: most). Review of bbad9a1: that mover had the stream of worker 0, and the first window worker 0 ran drew the
+#: numbers the MD at the end had drawn.
+LEG_PROCESS_WORKER = 1_000_000
+
+
+def window_mover_on(spec, context, worker_id: int = 0) -> tuple:
     """(mover, MD steps between its moves) for windows that the process of a leg runs itself on ``context``, where
     it has no workers for them: the moves a worker makes in its windows (:meth:`Worker.window_mover`), with the
-    random stream of worker 0. (None, 0) for a leg without water moves. Whether the windows of a leg run on workers
+    random stream of worker 0, or of ``worker_id`` (:data:`LEG_PROCESS_WORKER` where workers of a pool may run
+    windows of the same start). (None, 0) for a leg without water moves. Whether the windows of a leg run on workers
     or in its own process depends on the GPUs it is granted, and the moves must not (review of PR #21: the start of
     given windows made the grand canonical moves on workers and none in the process of the leg)."""
-    mover, relocation_steps, gcmc, gcmc_steps = water_movers(spec, context)
+    mover, relocation_steps, gcmc, gcmc_steps = water_movers(spec, context, worker_id=worker_id)
     return (gcmc, gcmc_steps) if gcmc is not None else (mover, relocation_steps)
+
+
+def walk_waters_on(spec, context):
+    """What keeps which waters interact in ``context``, the Context of a leg that walks through its lambda windows
+    while workers run the windows (:class:`cufep.sampling.gcmc.WatersThatInteract`; it makes no move): a
+    configuration a worker made, from which a walk starts, is walked with its own waters, and every configuration of
+    the walk says which they are. None for a leg without grand canonical moves of water, whose configurations say
+    nothing of that."""
+    if spec.gcmc is None:
+        return None
+    from cufep.sampling.gcmc import WatersThatInteract
+
+    return WatersThatInteract(spec.gcmc, context)
 
 
 def stream_seed(seed: int, start: int, worker_id: int, purpose: int = INTEGRATOR_STREAM) -> int:
@@ -481,6 +512,12 @@ class ReplicaWorker:
                 on = self.gcmc.on
                 arrays.won[nxt, replica] = on
                 off = self.gcmc.waters[~on].reshape(-1)
+            if self.spec.site is not None:
+                # the numbers of the binding site of this configuration, by the state it was simulated in
+                from cufep.sampling.site import site_numbers
+
+                out.setdefault("site", []).append(
+                    (int(state_index), site_numbers(np.asarray(pos), np.asarray(new_box), self.spec.site, off)))
             if record and state_index == 0:
                 rec = {"replica": replica}
                 if self.lrc is not None:

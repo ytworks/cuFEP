@@ -18,7 +18,7 @@ def test_minimal_config_only_needs_protein_and_ligand(tmp_path):
     assert cfg.lambda_schedule.mode == "adaptive"
     assert cfg.membrane.enabled is False and cfg.membrane.orientation == "auto"
     assert cfg.resources.gpus == "auto"
-    assert cfg.sampling.repeats == 1                       # one run per compound
+    assert cfg.sampling.repeats == 3                       # three calculations per compound (2026-12-05)
     # 1 ns of equilibration and 10 ns of production per lambda window, as OpenFE's ABFE protocol
     assert cfg.sampling.equilibration("complex") == 1.0 and cfg.sampling.production("solvent") == 10.0
     assert cfg.sampling.production("complex") == 10.0
@@ -179,6 +179,126 @@ def test_lambda_windows_have_recommended_defaults_and_can_be_set(tmp_path):
     assert cfg.lambda_schedule.adaptive.initial_windows.for_leg("solvent") == {"discharge": 5, "vanish": 5}
     # the start of the complex leg is a setting of its own: it does not follow `windows`
     assert cfg.lambda_schedule.adaptive.initial_windows.for_leg("complex") == ls.windows.for_leg("complex")
+
+
+def test_given_windows_start_by_a_walk_or_as_a_precalculation_starts_them(tmp_path):
+    """``lambda_schedule.start_configurations`` (plan of 2026-11-30, issue #26): windows that the precalculation of
+    a run does not choose start from the walk through them, as they always did, or as a precalculation starts the
+    windows of its first iteration. They then get the MD of a window of the precalculation, in whichever leg has
+    given windows, and that MD is held to the barostat as that of a precalculation is (it starts from a
+    configuration of its own in a Context that windows share). Where the precalculation is set not to walk there is
+    no such start (the rule of a relative calculation)."""
+    assert load_config(write(tmp_path, BASE)).lambda_schedule.start_configurations == "walk"
+    short = {"window_ps": 0.05, "equilibration_ps": 0.0, "sample_interval_ps": 0.025}
+    walked = load_config(write(tmp_path, {**BASE, "lambda_schedule": {"mode": "fixed", "adaptive": short}}))
+    assert walked.lambda_schedule.window_md_legs() == []
+    with pytest.raises(Exception, match="window_ps"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {
+            "mode": "fixed", "start_configurations": "precalculation", "adaptive": short}}))
+    started = load_config(write(tmp_path, {**BASE, "lambda_schedule": {
+        "mode": "fixed", "start_configurations": "precalculation"}}))
+    assert started.lambda_schedule.window_md_legs() == ["complex", "solvent"]
+    with pytest.raises(Exception, match="precalculation starts the windows as a precalculation with "
+                                        "lambda_schedule.adaptive.start_configurations: walk"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {
+            "start_configurations": "precalculation", "adaptive": {"start_configurations": "sequential"}}}))
+
+
+def test_the_complex_leg_can_start_from_the_md_for_its_restraint_only_where_that_md_is_of_its_system(tmp_path):
+    """``lambda_schedule.start_from`` (plan of 2026-11-30, issue #26): the windows start from the end of the
+    pre-equilibration, as they always did, or the complex leg from the last configuration of an MD for its
+    restraint. That configuration exists only with ``restraints.selection: interactions``, is one of another
+    system with ``membrane.complex_leg: water``, and has another cell than a leg with grand canonical moves of
+    water keeps: such configurations are refused when read."""
+    assert load_config(write(tmp_path, BASE)).lambda_schedule.start_from == "pre_equilibration"
+    on = {"lambda_schedule": {"start_from": "restraint_md"}}
+    assert load_config(write(tmp_path, {**BASE, **on})).lambda_schedule.start_from == "restraint_md"
+    for more, why in (({"restraints": {"selection": "auto"}}, "only restraints.selection: interactions makes"),
+                      ({"membrane": {"enabled": True, "complex_leg": "water"}}, "another system than the one of"),
+                      ({"sampling": {"gcmc": {"enabled": True}}}, "keeps the cell of its pre-equilibration")):
+        load_config(write(tmp_path, {**BASE, **more}))                      # the other setting alone is one
+        with pytest.raises(Exception, match=f"start_from: restraint_md .*{why}"):
+            load_config(write(tmp_path, {**BASE, **on, **more}))
+
+
+def test_the_start_from_the_decoupled_end_is_made_beside_the_walk_of_a_precalculation(tmp_path):
+    """``lambda_schedule.decoupled_end_start`` (plan of 2026-11-30, issue #26) is off by default. It is a start
+    beside the walk of a precalculation: of the windows a precalculation of the complex leg starts with (the
+    default mode), or of given windows that start as a precalculation starts them. Where it would be on and do
+    nothing it is refused when read: given windows that start by the walk through them, a precalculation whose
+    first windows have no walk or fewer than two windows on the decoupled side, and ``pooled`` with no
+    equilibration to pool (windows placed by thermodynamic length: in the test of that mode). Its two stretches of
+    MD are held to the barostat."""
+    off = load_config(write(tmp_path, BASE)).lambda_schedule.decoupled_end_start
+    assert (off.enabled, off.sterics_at_most, off.end_md_ps) == (False, 0.25, "pooled")
+    on = {"decoupled_end_start": {"enabled": True}}
+    given = {"mode": {"complex": "fixed", "solvent": "adaptive"}, "start_configurations": "precalculation"}
+    assert load_config(write(tmp_path, {**BASE, "lambda_schedule": {**given, **on}}))
+    # the default mode: the precalculation starts with six windows of the complex leg on the decoupled side
+    assert load_config(write(tmp_path, {**BASE, "lambda_schedule": on}))
+    for schedule in ({"mode": "fixed", **on}, {"file": "schedule.yaml", **on}):
+        with pytest.raises(Exception, match="decoupled_end_start .* needs lambda_schedule.start_configurations: "
+                                            "precalculation"):
+            load_config(write(tmp_path, {**BASE, "lambda_schedule": schedule}))
+    with pytest.raises(Exception, match="decoupled_end_start .* with sequential there is no such walk"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {
+            **on, "adaptive": {"start_configurations": "sequential"}}}))
+    three = {"adaptive": {"initial_windows": {"complex": {"vanish": 3}}}}       # lambda_sterics 1, 0.5 and 0
+    with pytest.raises(Exception, match="1 of the windows the precalculation starts with .* at least two"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {**on, **three}}))
+    assert load_config(write(tmp_path, {**BASE, "lambda_schedule": {
+        **three, "decoupled_end_start": {"enabled": True, "sterics_at_most": 0.5}}}))
+    no_equilibration = {"adaptive": {"equilibration_ps": 0.0}}
+    with pytest.raises(Exception, match="end_md_ps: pooled.* is 0"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {**given, **on, **no_equilibration}}))
+    explicit = {"decoupled_end_start": {"enabled": True, "end_md_ps": 2000.0}}
+    assert load_config(write(tmp_path, {**BASE, "lambda_schedule": {**given, **explicit, **no_equilibration}}))
+    with pytest.raises(ValidationError, match="end_md_ps"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {**given, "decoupled_end_start": {
+            "enabled": True, "end_md_ps": 0.0}}}))
+    # 0.05 ps at 4 fs are 12 steps, fewer than the 25 of the barostat: the MD at the end, and a decoupled-side
+    # window that has given up its equilibration (0.06 ps of it and 0.06 ps recorded: 15 steps each)
+    with pytest.raises(Exception, match="decoupled_end_start.end_md_ps"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {**given, "decoupled_end_start": {
+            "enabled": True, "end_md_ps": 0.05}}}))
+    with pytest.raises(Exception, match="a decoupled-side window of lambda_schedule.decoupled_end_start"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {**given, **on, "adaptive": {
+            "window_ps": 0.06, "equilibration_ps": 0.06, "sample_interval_ps": 0.02}}}))
+
+
+def test_windows_placed_by_thermodynamic_length_are_a_mode_of_their_own(tmp_path):
+    """``lambda_schedule.mode: thermodynamic_length`` (plan of 2026-11-30, issue #26), for both legs or one: the
+    windows of ``lambda_schedule.windows`` are its first placement. It runs no adaptive lambda scheduling (the legs
+    of a precalculation are those of mode adaptive). Refused when read where it could not do what it says: with a
+    schedule that is given, and for values that are not candidates; each of its two placements is held to the
+    barostat."""
+    from cufep.cli import lambda_window_table
+
+    both = load_config(write(tmp_path, {**BASE, "lambda_schedule": {"mode": "thermodynamic_length"}}))
+    assert both.lambda_schedule.placed_legs() == ["complex", "solvent"]
+    assert both.lambda_schedule.precalculated_legs() == []
+    assert "mode thermodynamic_length in the complex and the solvent leg" in lambda_window_table(both)
+    assert "mode fixed" not in lambda_window_table(both)
+    one = load_config(write(tmp_path, {**BASE, "lambda_schedule": {
+        "mode": {"complex": "thermodynamic_length", "solvent": "adaptive"}}}))
+    assert (one.lambda_schedule.placed_legs(), one.lambda_schedule.precalculated_legs()) == (["complex"], ["solvent"])
+    assert load_config(write(tmp_path, BASE)).lambda_schedule.placed_legs() == []
+    placed = {"mode": "thermodynamic_length"}
+    with pytest.raises(Exception, match="with lambda_schedule.file the windows of the file are used as they are"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {**placed, "file": "schedule.yaml"}}))
+    with pytest.raises(Exception, match=r"windows.solvent.vanish, the windows mode thermodynamic_length starts "
+                                        "with: 0.125 is not one of the 101 candidate"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {**placed, "windows": {
+            "solvent": {"vanish": [0.0, 0.125, 1.0]}}}}))
+    # half of 0.1 ps recorded and no equilibration: 12 steps of 4 fs, fewer than the 25 of the barostat
+    with pytest.raises(Exception, match="one of the two placements of lambda_schedule.mode: thermodynamic_length"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {**placed, "adaptive": {
+            "window_ps": 0.1, "equilibration_ps": 0.0, "sample_interval_ps": 0.025}}}))
+    # the start from the decoupled end is made beside the walk of a precalculation: not for windows this mode places
+    with pytest.raises(Exception, match="decoupled_end_start .* windows placed by thermodynamic length are not"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": {
+            "mode": {"complex": "thermodynamic_length", "solvent": "adaptive"},
+            "start_configurations": "precalculation", "decoupled_end_start": {"enabled": True}}}))
 
 
 def test_initial_windows_are_a_number_or_lambda_values(tmp_path):

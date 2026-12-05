@@ -155,10 +155,10 @@ RESULT ejm_31: dG_bind = ... ± ... kcal/mol (standard error from time blocks, 1
 | `<ligand>/repeat_<n>/<leg>/` | leg の restraint、lambda window (`schedule.yaml`)、標本、結果 (`result.json`)、ログ。complex leg には restraint を選んだ軌跡 (`restraint_md/`) とその相互作用 (`interactions.json`、`interactions.csv`、`interactions.png`) も |
 | `<ligand>/repeat_<n>/analysis.png` | 両 leg の forward と reverse の系列、production の前半と後半とブロック、overlap matrix |
 
-既定では、リガンドごとに 1 回だけ計算します。不確かさは、報告する自由
-エネルギー (MBAR からテール補正を引いたもの) の標準誤差で、すべての lambda window に共通な
-production の時間ブロックから求め、解析的な値より小さくはしません。MBAR 自身の標準誤差も並べて
-残します (`mbar_error`)。`sampling.repeats` を使うと計算を独立に複数回行い、そのばらつきを報告します。
+既定では、リガンドごとに独立な計算を 3 回行います (`sampling.repeats: 3`)。結合自由エネルギーはその
+平均、不確かさはその標準偏差です。1 回ごとの計算の不確かさは、報告する自由エネルギー (MBAR から
+テール補正を引いたもの) の標準誤差で、すべての lambda window に共通な production の時間ブロックから
+求め、解析的な値より小さくはしません。MBAR 自身の標準誤差も並べて残します (`mbar_error`)。
 
 ## 結果の読み方
 
@@ -229,7 +229,7 @@ membrane: {enabled: false}           # true でタンパク質の周りに POPC 
 backend: {name: cupotential}         # または openmm (stock)。必要なら openmm に退避する
 sampling:
   production_ns: 10                  # lambda window あたり。{complex: 20, solvent: 10} とも書ける
-  repeats: 1                         # 計算全体の独立な repeat の数
+  repeats: 3                         # 計算全体の独立な repeat の数 (結果はその平均)
 lambda_schedule:
   mode: adaptive                     # adaptive lambda scheduling。固定にするなら fixed:
   windows:                           # stage ごとに window の数、または lambda の値の列
@@ -310,7 +310,7 @@ cufep benchmark report tyk2 runs/benchmark_tyk2_subset
 
 セットは、その example の設定 (`examples/kinase_tyk2/config.yaml`、`examples/membrane_a2a/config.yaml`:
 lambda window あたり 5 ns の production、それ以外は既定値) で動きます。違うのは入力ファイル、計算するリガンドの
-選び方と出力先だけで (smoke はさらにサンプリングを短くする)、example のリガンドはセットのリガンドの 1 つです。リガンドごとに 1 回計算します。`--repeats` で回数を増やせます。入力は
+選び方と出力先だけで (smoke はさらにサンプリングを短くする)、example のリガンドはセットのリガンドの 1 つです。リガンドごとに 3 回計算します (既定値)。`--repeats` で回数を変えられます。入力は
 [Schrödinger の公開結合自由エネルギーベンチマーク](https://github.com/schrodinger/public_binding_free_energy_benchmark)
 (Ross ら 2023、MIT ライセンス。[benchmarks/README.md](benchmarks/README.md)) のものです。レポートは
 cuFEP を、実験値と、セットとともに公開されている FEP+ の予測値と比較します。FEP+ の値は相対計算を

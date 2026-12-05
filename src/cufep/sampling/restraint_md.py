@@ -52,6 +52,52 @@ def trajectory_file(leg_dir: Path | str, index: int) -> Path:
     return Path(leg_dir) / DIRECTORY / f"trajectory_{int(index)}.npz"
 
 
+#: the arrays of a trajectory file that hold the last configuration of the whole system. A file written before
+#: 2026-11-30 holds the frames of the analysed atoms alone and has none of them
+END_ARRAYS = ("end_positions", "end_velocities", "end_box")
+#: the whole system at the frames after the discarded part (sampling.record_whole_system_frames, MD 0)
+WHOLE_ARRAYS = ("whole_positions", "whole_velocities", "whole_boxes", "whole_time_ps")
+
+
+def has_whole_frames(leg_dir: Path | str, index: int) -> float | None:
+    """Whether trajectory ``index`` holds the whole system at its frames: the time (ps) after which it stored them
+    (-1 for a file that does not say), or None for a file without them (or none). Reads the names of the arrays and
+    that number alone."""
+    path = trajectory_file(leg_dir, index)
+    if not path.exists():
+        return None
+    with np.load(path) as data:
+        if any(key not in data.files for key in WHOLE_ARRAYS):
+            return None
+        return float(data["whole_after_ps"]) if "whole_after_ps" in data.files else -1.0
+
+
+def whole_frames(leg_dir: Path | str, index: int) -> dict | None:
+    """The whole system at the frames of trajectory ``index`` that it holds (positions, velocities, boxes, time_ps;
+    ``sampling.record_whole_system_frames``), or None for a file without them."""
+    path = trajectory_file(leg_dir, index)
+    if not path.exists():
+        return None
+    with np.load(path) as data:
+        if any(key not in data.files for key in WHOLE_ARRAYS):
+            return None
+        return {key[len("whole_"):]: np.asarray(data[key]) for key in WHOLE_ARRAYS}
+
+
+def end_state(leg_dir: Path | str, index: int) -> dict | None:
+    """The last configuration of trajectory ``index`` of a leg, of the whole system: ``positions`` (nm),
+    ``velocities`` (nm/ps) and ``box`` (nm), with the ``timestep_fs`` and the ``backend`` the trajectory ended
+    with (a trajectory that was repeated at 2 fs, or on stock OpenMM, says so). None for a file of a version that
+    stored the frames alone: no configuration is made up for it."""
+    with np.load(trajectory_file(leg_dir, index)) as data:
+        if any(key not in data.files for key in END_ARRAYS):
+            return None
+        return {"positions": np.asarray(data["end_positions"], dtype=float),
+                "velocities": np.asarray(data["end_velocities"], dtype=float),
+                "box": np.asarray(data["end_box"], dtype=float),
+                "timestep_fs": float(data["timestep_fs"]), "backend": str(data["backend"])}
+
+
 def trajectory_seeds(seed: int, index: int) -> tuple[int, int]:
     """The seeds of the integrator and of the barostat of trajectory ``index`` of a leg with
     ``seed``: never zero, which the cuPotential plugin reads as "a new seed every time"."""
@@ -114,10 +160,18 @@ def run_trajectory(task: TrajectoryTask, device, log=print) -> dict:
     notes = [*task.notes, *result.notes]
     times = frame_times_ps(result.frames.shape[0], task.settings.production_ns, task.settings.frame_interval_ps,
                            result.timestep_fs)
+    # with the frames of the atoms that are analysed: the last configuration of the whole system (positions,
+    # velocities, cell), which the alchemical run of the leg can go on from (:func:`end_state`)
     publish_npz(Path(task.path), frames=result.frames, frame_boxes=result.frame_boxes,
                 frame_atoms=np.array(result.frame_atoms), time_ps=times, timestep_fs=result.timestep_fs,
                 simulated_ns=result.simulated_ns, backend=result.backend, notes=json.dumps(notes),
-                made_with=json.dumps(task.made_with))
+                made_with=json.dumps(task.made_with),
+                end_positions=np.asarray(result.positions, dtype=np.float64),
+                end_velocities=np.asarray(result.velocities, dtype=np.float64),
+                end_box=np.asarray(result.box, dtype=np.float64),
+                **({} if result.whole is None else {f"whole_{key}": value for key, value in result.whole.items()}),
+                # the time after which the whole system was stored (restraints.interactions.discard_ns of the run)
+                **({} if result.whole is None else {"whole_after_ps": float(task.settings.whole_frames_after_ps)}))
     return {"index": int(task.index), "backend": result.backend, "timestep_fs": float(result.timestep_fs),
             "frames": int(result.frames.shape[0]), "notes": notes}
 

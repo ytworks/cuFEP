@@ -37,7 +37,23 @@ def test_a_trajectory_is_one_file_with_its_frames_their_times_and_what_made_it(t
         assert data["time_ps"].tolist() == pytest.approx([0.2, 0.4, 0.5])
         assert float(data["simulated_ns"]) == pytest.approx(0.0005) and str(data["backend"]) == "openmm"
         assert json.loads(str(data["made_with"]))["trajectory"] == 0 and json.loads(str(data["notes"])) == []
+        # the last configuration of the whole system, which an MD can go on from (plan of 2026-11-30): all eight
+        # particles where the frames hold seven, with their velocities and the cell of the last frame
+        assert data["end_positions"].shape == (8, 3) and data["end_velocities"].shape == (8, 3)
+        assert np.allclose(data["end_box"], data["frame_boxes"][-1], atol=1e-6)
+        apart = (data["end_positions"][1:8] - data["frames"][-1]) @ np.linalg.inv(data["end_box"])
+        assert np.allclose(apart, np.round(apart), atol=1e-5)          # the same particles, up to whole cells
+        assert np.all(np.isfinite(data["end_velocities"])) and np.any(data["end_velocities"] != 0.0)
+        kept = {key: data[key] for key in data.files}
     assert not list(restraint_md.trajectory_file(tmp_path, 0).parent.glob(".*"))        # nothing half written
+    end = restraint_md.end_state(tmp_path, 0)
+    assert np.array_equal(end["positions"], kept["end_positions"]) and np.array_equal(end["box"], kept["end_box"])
+    assert np.array_equal(end["velocities"], kept["end_velocities"])
+    assert (end["timestep_fs"], end["backend"]) == (4.0, "openmm")
+    # a file of a version that stored the frames alone has no such configuration, and none is made up for it
+    np.savez(restraint_md.trajectory_file(tmp_path, 0),
+             **{key: value for key, value in kept.items() if not key.startswith("end_")})
+    assert restraint_md.end_state(tmp_path, 0) is None
 
 
 def test_the_trajectories_differ_by_their_random_numbers_only_wherever_they_run(tmp_path):

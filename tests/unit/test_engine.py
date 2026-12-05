@@ -257,6 +257,319 @@ def test_an_abfe_leg_keeps_its_windows_by_the_checks_of_the_engine(tmp_path, mon
         cpu.setPropertyDefaultValue("DeterministicForces", before_default)
 
 
+def test_the_configuration_windows_were_started_from_belongs_to_the_start_that_was_made(tmp_path):
+    """``start_from`` (the configuration the windows of a leg were started from where it is not the end of the
+    pre-equilibration, plan of 2026-11-30) is one of the keys that say how start configurations were made: when a
+    replica exchange starts from configurations that were made again, their record becomes the start made again,
+    with the configuration that one was started from, and not the one of the earlier samples."""
+    import json
+
+    import numpy as np
+
+    from cufep.engine.leg import record_the_start_used
+    from cufep.workflow import start_record_of
+
+    md = {"configuration": "the last configuration of MD 0 for the restraint", "trajectory": 0}
+    walk = {"start_configurations": "walk of the given windows", "walk_ps": 50.0}
+    for earlier, again, expected in (({"start_from": md}, {}, None), ({}, {"start_from": md}, md)):
+        np.savez(tmp_path / "start_configs.npz", positions=np.zeros((1, 1, 3)), made_with=json.dumps({
+            "start_configurations": "walk", "walk_ps": 5.0, **earlier, "windows": "given", "states": [],
+            "start_configurations_made_again": {**walk, **again}}))
+        record_the_start_used(tmp_path)
+        made = start_record_of(tmp_path / "start_configs.npz")
+        assert made.get("start_from") == expected and made["start_configurations"] == walk["start_configurations"]
+        assert "start_configurations_made_again" not in made and made["windows"] == "given"
+
+
+def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026_11_30(tmp_path):
+    """The settings of the plan of 2026-11-30 (issue #26) in the legs of one ligand of the ABFE, end to end on the
+    CPU platform (benzene next to an alanine dipeptide, a manual restraint; one preparation for both legs, which
+    is most of the time of such a test).
+
+    The complex leg: seven given windows started as a precalculation starts them
+    (``lambda_schedule.start_configurations: precalculation``, item 0; that given windows start from the walk
+    through them by default is in the test of the checks of the engine above).
+    ``lambda_schedule.decoupled_end_start`` (item 2): the three windows with the electrostatics off and
+    lambda_sterics 0.25 or less start from MD at the decoupled end, and the record of the start configurations and
+    the result say so. ``sampling.record_every_window`` (item 2'): the samples hold the numbers of the binding
+    site of every window in every iteration, a file beside them names the columns, and for the coupled window they
+    are those of the frames the leg stores; the conditions of the samples do not know of the record.
+
+    The complex leg again, its windows chosen by a precalculation (the default mode) with
+    ``lambda_schedule.decoupled_end_start``: the three decoupled-side windows of its first iteration start from the
+    decoupled end, and the record of the schedule, that of the start configurations and the result say so.
+
+    The solvent leg: ``lambda_schedule.mode: thermodynamic_length`` (item 3). It has as many windows per stage as
+    ``lambda_schedule.windows`` gives it, the two ends of every stage where they were, and its schedule and the
+    record of its start configurations say how the windows were placed; the same command again keeps them."""
+    import json
+    import shutil
+
+    import numpy as np
+    import openmm as mm
+
+    from cufep.alchemy.schedule import Schedule
+    from cufep.config.schema import Config
+    from cufep.engine.leg import PRECALCULATION_START
+    from cufep.sampling.site import PROTEIN_NM
+    from cufep.sampling.storage import read_samples
+    from cufep.workflow import LEG_RUN_FILES, SITE_RECORD, LegJob, load_prepared, run_leg_safe, start_record_of
+
+    cpu = mm.Platform.getPlatformByName("CPU")
+    before_default = cpu.getPropertyDefaultValue("DeterministicForces")
+    cpu.setPropertyDefaultValue("DeterministicForces", "true")
+    try:
+        cfg, solvent_job, solvent_dir = _abfe_solvent_leg(tmp_path)
+        lig_dir = solvent_dir.parent.parent
+        unchanged = cfg.model_dump(mode="json")
+        prep = load_prepared(lig_dir / "prep", "complex")
+        atoms = list(prep["topology"].atoms())
+        # the anchors: the backbone of ALA in one of its two orders, the carbon of benzene nearest to H0 and two
+        # carbons along the ring from it, whichever choice has both anchor angles nearest to a right angle in the
+        # prepared pose. Benzene is not bound to the peptide: anchors near a straight line there (the first three
+        # carbons that came, on another machine) leave the rule of the flat angle in the frames of the
+        # pre-equilibration, whose MD is not the same to the bit on every machine (CI, 4285e73: theta_B 10.8 to
+        # 32.1 degrees). The free MD of that pre-equilibration is short for the same reason.
+        at = np.asarray(prep["positions"], dtype=float)
+        backbone = [next(a.index for a in atoms if a.residue.name == "ALA" and a.name == n) for n in ("N", "CA", "C")]
+        carbons = [i for i in prep["ligand"] if atoms[i].element.symbol == "C"]
+
+        def angle(a: int, b: int, c: int) -> float:
+            u, v = at[a] - at[b], at[c] - at[b]
+            return float(np.degrees(np.arccos(np.dot(u, v) / (np.linalg.norm(u) * np.linalg.norm(v)))))
+
+        def along_the_ring(i: int) -> list[int]:
+            return sorted((j for j in carbons if j != i), key=lambda j: float(np.linalg.norm(at[j] - at[i])))[:2]
+
+        choices = []
+        for h0, h1, h2 in (backbone, backbone[::-1]):
+            g0 = min(carbons, key=lambda i: float(np.linalg.norm(at[i] - at[h0])))
+            for g1 in along_the_ring(g0):
+                g2 = next(i for i in along_the_ring(g1) if i != g0)
+                from_a_right_angle = max(abs(90.0 - angle(h1, h0, g0)), abs(90.0 - angle(h0, g0, g1)))
+                choices.append((from_a_right_angle, [h0, h1, h2], [g0, g1, g2]))
+        from_a_right_angle, host, guest = min(choices)
+        assert from_a_right_angle < 40.0, choices
+        data = cfg.model_dump(mode="json")
+        data["restraints"] = {**data["restraints"], "selection": "manual", "host_atoms": host, "guest_atoms": guest}
+        data["sampling"] = {**data["sampling"], "record_every_window": True, "pre_equilibration": {
+            **data["sampling"]["pre_equilibration"],
+            "complex": {**data["sampling"]["pre_equilibration"]["complex"], "md_ns": 0.001}}}
+        data["lambda_schedule"] = {
+            **data["lambda_schedule"], "mode": "fixed", "start_configurations": "precalculation",
+            "windows": {"complex": {"restrain": 2, "discharge": 2, "vanish": [0.0, 0.5, 0.8, 0.9, 1.0]}},
+            "adaptive": {**data["lambda_schedule"]["adaptive"], "equilibration_ps": 0.2},
+            "decoupled_end_start": {"enabled": True}}
+        config = Config.model_validate(data)
+
+        def complex_job(of: Config) -> LegJob:
+            return LegJob(ligand="benzene", leg="complex", repeat=0, lig_dir=str(lig_dir), devices=[None],
+                          config=of.model_dump(mode="json"), production_ns=of.sampling.production("complex"),
+                          inline=True)
+
+        result = run_leg_safe(complex_job(config))
+        assert "error" not in result, result
+        leg_dir = lig_dir / "repeat_0" / "complex"
+
+        # the three decoupled-side windows: 3 x 0.2 ps at the end, then 0.5 ps each (the others 0.2 + 0.5 ps)
+        assert result["n_states"] == 7
+        end = result["decoupled_end_start"]
+        assert (end["windows"], end["sterics_at_most"]) == (3, 0.25)
+        assert (end["end_md_ps"], end["walk_back_ps"], end["window_md_ps"]) == pytest.approx((0.6, 0.2, 0.5))
+        assert start_record_of(leg_dir / "start_configs.npz")["decoupled_end_start"] == end
+        assert result["start_configurations"] == (
+            f"{PRECALCULATION_START}, 0.2 ps in each window, then 0.7 ps in each window; the last 3 windows from "
+            "0.6 ps of MD at the decoupled end and a walk back, then 0.5 ps in each")
+        assert "start_from" not in result
+
+        # the record of every window
+        samples = read_samples(leg_dir / "hrex")
+        columns = json.loads((leg_dir / SITE_RECORD).read_text())["columns"]
+        site = samples["site"]
+        assert site.shape == (samples["u"].shape[0], 7, len(columns)) and columns[:2] == ["waters", "protein_atoms"]
+        assert np.isfinite(site).all() and (site[:, :, 0] >= 0).all()
+        assert "site" not in json.dumps(samples["attrs"]["conditions"]) and "record_every_window" not in json.dumps(
+            samples["attrs"]["conditions"])
+        # the coupled window: the atoms of the peptide within 0.20 nm of a carbon of benzene, from its frames
+        where = {int(a): i for i, a in enumerate(prep["solute"])}
+        carbons = [where[i] for i in prep["ligand"] if atoms[i].element.symbol != "H"]
+        peptide = [where[i] for i in prep["protein"] if atoms[i].element.symbol != "H"]
+        for row, frame in zip(samples["frame_iter"], samples["frames"]):
+            apart = np.linalg.norm(frame[peptide][:, None, :] - frame[carbons][None, :, :], axis=2)
+            assert site[row, 0, 1] == float((apart.min(axis=1) < PROTEIN_NM).sum())
+
+        # the same leg without its windows and its samples, where a precalculation chooses the windows (it starts
+        # with the seven above): the three decoupled-side windows of its first iteration start from the decoupled
+        # end with the same MD, and the schedule, the record of the start configurations and the result say so
+        for name in LEG_RUN_FILES:
+            if (leg_dir / name).is_dir():
+                shutil.rmtree(leg_dir / name)
+            else:
+                (leg_dir / name).unlink(missing_ok=True)
+        adaptive = data["lambda_schedule"]["adaptive"]
+        chosen = Config.model_validate({**data, "lambda_schedule": {
+            **data["lambda_schedule"], "mode": "adaptive", "start_configurations": "walk",
+            "adaptive": {**adaptive, "initial_windows": {
+                **adaptive["initial_windows"],
+                "complex": {"restrain": 2, "discharge": 2, "vanish": [0.0, 0.5, 0.8, 0.9, 1.0]}}}}})
+        of_chosen = run_leg_safe(complex_job(chosen))
+        assert "error" not in of_chosen, of_chosen
+        first = {**end, "windows_of": "the first iteration of the precalculation"}
+        assert of_chosen["decoupled_end_start"] == first and of_chosen["n_states"] >= 7
+        schedule = Schedule.load(leg_dir / "schedule.yaml")
+        assert schedule.mode == "adaptive" and schedule.provenance["decoupled_end_start"] == first
+        assert start_record_of(leg_dir / "start_configs.npz")["decoupled_end_start"] == first
+        assert of_chosen["start_configurations"] == (
+            "walk, 0.2 ps in each window; the last 3 windows of the first iteration of the precalculation from "
+            "0.6 ps of MD at the decoupled end and a walk back, then 0.5 ps in each")
+        # those windows kept without their start configurations and samples: a walk through them would start none
+        # from the decoupled end. Refused, and the schedule is not written again (review of 7d9b4eb)
+        for name in ("start_configs.npz", "hrex", "result.json"):
+            if (leg_dir / name).is_dir():
+                shutil.rmtree(leg_dir / name)
+            else:
+                (leg_dir / name).unlink(missing_ok=True)
+        written = (leg_dir / "schedule.yaml").read_bytes()
+        refused = run_leg_safe(complex_job(chosen))
+        assert "keeps its lambda windows and has no start configurations of them" in refused["error"], refused
+        assert (leg_dir / "schedule.yaml").read_bytes() == written and not (leg_dir / "start_configs.npz").exists()
+
+        # sampling.boosted_end_replicas (hypothesis B, plan of 2026-11-30): one boosted replica at each end of the
+        # seven given windows. The samples hold nine states and say two are boosted; the result is that of the seven
+        # windows, and its record of REST2 names the replicas and their scales. The same command again keeps the leg.
+        for name in LEG_RUN_FILES:
+            if (leg_dir / name).is_dir():
+                shutil.rmtree(leg_dir / name)
+            else:
+                (leg_dir / name).unlink(missing_ok=True)
+        boosted = Config.model_validate({**data, "sampling": {**data["sampling"], "boosted_end_replicas": 1}})
+        of_boosted = run_leg_safe(complex_job(boosted))
+        assert "error" not in of_boosted, of_boosted
+        assert of_boosted["n_states"] == 7
+        assert of_boosted["rest2"]["boosted_end_replicas"] == {"per_end": 1, "attached_to_windows": [6, 1],
+                                                               "scales": [pytest.approx(1.5)] * 2}
+        from cufep.sampling.storage import stored_layout
+
+        stored = stored_layout(leg_dir / "hrex")[1]
+        assert stored["boosted_states"] == 2 and len(stored["states"]) == 9
+        assert [s["rest2_scale"] for s in stored["states"][7:]] == [pytest.approx(1.5)] * 2
+        assert stored["states"][7]["lambda_sterics"] == 0.0
+        assert (stored["states"][8]["lambda_restraints"], stored["states"][8]["lambda_sterics"]) == (1.0, 1.0)
+        assert stored["conditions"]["boosted_states"] == 2
+        assert read_samples(leg_dir / "hrex")["u"].shape[1:] == (7, 7)
+        again = run_leg_safe(complex_job(boosted))
+        assert "error" not in again and str(again["delta_g_decouple"]) == str(of_boosted["delta_g_decouple"])
+        # review of 110b246: the check a run makes before it takes up a leg compared the states of its samples with
+        # the windows alone and refused every boosted leg (a resumed or repeated run)
+        from cufep.workflow import check_leg_reuse
+
+        prep_info = json.loads((lig_dir / "prep" / "prep.json").read_text())
+        check_leg_reuse(boosted, lig_dir, "complex", 0, prep_info, boosted.sampling.production("complex"))
+
+        # the solvent leg: its windows placed by thermodynamic length (it records nothing of a binding site)
+        placed = Config.model_validate({**unchanged, "lambda_schedule": {
+            **unchanged["lambda_schedule"], "mode": {"complex": "fixed", "solvent": "thermodynamic_length"},
+            "windows": {"solvent": {"discharge": 3, "vanish": [0.0, 0.3, 0.6, 1.0]}},
+            "adaptive": {**unchanged["lambda_schedule"]["adaptive"], "window_ps": 1.0}}})
+        of_solvent = run_leg_safe(solvent_job(placed))
+        assert "error" not in of_solvent, of_solvent
+        windows = of_solvent["lambda_windows"]
+        assert [len(windows[stage]) for stage in ("discharge", "vanish")] == [3, 4]
+        assert all((values[0], values[-1]) == (0.0, 1.0) and values == sorted(values) for values in windows.values())
+        schedule = Schedule.load(solvent_dir / "schedule.yaml")
+        assert schedule.mode == "thermodynamic_length"
+        assert schedule.provenance["first_lambda"] == {"discharge": [0.0, 0.5, 1.0], "vanish": [0.0, 0.3, 0.6, 1.0]}
+        assert set(schedule.provenance["length_kT"]) == {"discharge", "vanish"}
+        made = start_record_of(solvent_dir / "start_configs.npz")
+        assert made["windows"] == "placed by thermodynamic length in this precalculation"
+        assert of_solvent["start_configurations"] == "walk, 0.2 ps in each window"
+        assert of_solvent["lambda_windows_added"] is None and of_solvent["n_states"] == 6
+        assert "site" not in read_samples(solvent_dir / "hrex")
+        again = run_leg_safe(solvent_job(placed))
+        assert "error" not in again, again
+        assert again["lambda_windows"] == windows
+        assert str(again["delta_g_decouple"]) == str(of_solvent["delta_g_decouple"])
+    finally:
+        cpu.setPropertyDefaultValue("DeterministicForces", before_default)
+
+
+def test_the_md_at_the_decoupled_end_runs_before_workers_are_taken_with_the_one_mover_of_the_leg(monkeypatch):
+    """Review of bbad9a1: with ``lambda_schedule.decoupled_end_start`` the walk, the MD at the decoupled end and the
+    walk back run in the process of the leg before the scheduler is asked for the GPUs of the windows (the workers it
+    grants are pinned and waited for the MD at the end), for given windows and for the windows a precalculation
+    starts with. The Context of the leg has one mover, which knows which waters interact in it: the one made for the
+    MD at the end, with a random stream no worker of a pool has, is the one the windows are run or walked with,
+    inline or beside a pool."""
+    import types
+
+    import cufep.alchemy.schedule as schedule_module
+    import cufep.engine.leg as leg_module
+    import cufep.sampling.hrex as hrex_module
+    import cufep.sampling.worker as worker_module
+    from cufep.alchemy.schedule import AlsSettings, schedule_from_windows
+    from cufep.sampling.worker import LEG_PROCESS_WORKER
+
+    order, handed = [], {}
+    mover = object()
+
+    def window_mover_on(spec, ctx, worker_id=0):
+        order.append(("mover", worker_id))
+        return mover, 7
+
+    def starts_from_both_ends(ctx, integ, states, *rest):
+        order.append("both ends")
+        return {"starts": [None] * len(states), "states": [s.to_dict() for s in states], "windows": 2}
+
+    def granted(job, n, work, what):
+        order.append("GPUs")
+        return devices
+
+    class Pool:
+        def __init__(self, spec, devices, log):
+            order.append("pool")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+    def capture(name):
+        def run(*args, **kwargs):
+            handed[name] = kwargs
+            return name
+        return run
+
+    monkeypatch.setattr(worker_module, "window_mover_on", window_mover_on)
+    monkeypatch.setattr(schedule_module, "starts_from_both_ends", starts_from_both_ends)
+    monkeypatch.setattr(schedule_module, "precalculation_starts", capture("given"))
+    monkeypatch.setattr(schedule_module, "adaptive_schedule", capture("adaptive"))
+    monkeypatch.setattr(leg_module, "granted_devices", granted)
+    monkeypatch.setattr(hrex_module, "WindowPool", Pool)
+    spec = types.SimpleNamespace(temperature_K=300.0, timestep_fs=2.0, gcmc=None)
+    stages = ["restrain", "discharge", "vanish"]
+    als = AlsSettings(initial_windows={"restrain": 2, "discharge": 2, "vanish": 3})
+    schedule = schedule_from_windows(stages, {"restrain": 2, "discharge": 2, "vanish": 3},
+                                     {"restrain": 2, "discharge": 2, "vanish": 3})
+    end = {"sterics_at_most": 0.5, "end_md_ps": None}
+    for inline, devices in ((True, [0]), (False, [0, 1])):
+        run = types.SimpleNamespace(job=types.SimpleNamespace(inline=inline, devices=devices, control=None),
+                                    cfg=types.SimpleNamespace(sampling=types.SimpleNamespace(time_per_iteration_ps=1.0)),
+                                    log=lambda line: None)
+        for call in (lambda leg: leg_module.starts_as_a_precalculation(leg, spec, None, None, schedule, als, 10,
+                                                                       decoupled_end=end),
+                     lambda leg: leg_module.adaptive_windows(leg, spec, None, None, stages, als, 10,
+                                                             decoupled_end=end)):
+            order.clear()
+            handed.clear()
+            call(run)
+            assert order[:3] == [("mover", LEG_PROCESS_WORKER), "both ends", "GPUs"], order
+            assert order[3:] == ([] if inline else ["pool"]), order
+            kwargs = next(iter(handed.values()))
+            assert kwargs["mover"] is mover and kwargs["decoupled_end"]["windows"] == 2
+            assert ("pool" in kwargs) is not inline
+
+
 def test_samples_of_an_earlier_version_are_checked_against_the_windows_the_leg_is_given(tmp_path):
     """Sixth review of PR #18: samples that do not record their conditions but their states, of a leg without its
     schedule that is given one (lambda_schedule.file) with other lambda values in the middle: the check before the

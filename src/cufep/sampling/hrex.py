@@ -437,6 +437,9 @@ class ReplicaExchangeSampler:
                               backend=spec.backend, leg=spec.name,
                               iteration_ps=spec.steps_per_iteration * spec.timestep_fs * 1e-3,
                               frame_ligand=list(spec.frame_ligand), frame_ca=list(spec.frame_ca))
+        if getattr(spec, "boosted_states", 0):
+            # the samples of the alchemical path are read without them (cufep.sampling.storage.path_samples)
+            self.storage.set_meta(boosted_states=int(spec.boosted_states))
         if spec.lrc is not None:
             from cufep.alchemy.lrc import TailEnergy
             tail = TailEnergy.from_dict(spec.lrc)
@@ -673,8 +676,16 @@ class ReplicaExchangeSampler:
                         for state_index, _group, accepted in (res or {}).get("flip", ()):
                             flips[state_index, 0] += 1
                             flips[state_index, 1] += int(accepted)
+                # the numbers of the binding site of every configuration of this iteration, by the state it was
+                # simulated in (sampling.record_every_window)
+                site = None
+                if self.spec.site is not None:
+                    site = np.full((len(sampled_states), len(self.spec.site["columns"])), np.nan, dtype="f4")
+                    for res in results:
+                        for state_index, numbers in (res or {}).get("site", ()):
+                            site[state_index] = numbers
                 row = self.storage.append(u, sampled_states, self.arrays.vol.copy(), swaps=swaps,
-                                          relocations=relocations, gcmc=gcmc, flips=flips)
+                                          relocations=relocations, gcmc=gcmc, flips=flips, site=site)
                 for res in results:
                     if res.get("recorded"):
                         self.storage.append_record(row, res["recorded"])

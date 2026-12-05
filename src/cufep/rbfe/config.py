@@ -258,6 +258,9 @@ class RbfeSampling(SamplingConfig):
     #: per lambda window, used for the estimate: 5 ns, the default of OpenFE's relative protocol; one number or
     #: {complex: ..., solvent: ...}
     production_ns: float | LegLengths = 5.0
+    #: one calculation per edge, as the relative benchmark records were made (the three of the absolute calculation,
+    #: the owner's decision of 2026-12-05, are not the relative one's)
+    repeats: int = Field(default=1, ge=1)
     rest2: RbfeRest2Config = Field(default_factory=RbfeRest2Config)
     gcmc: RbfeGcmcConfig = Field(default_factory=RbfeGcmcConfig)
     terminal_flip: TerminalFlipConfig = Field(default_factory=TerminalFlipConfig)
@@ -269,6 +272,15 @@ class RbfeSampling(SamplingConfig):
                              "(it has sampling.gcmc)")
         if not isinstance(self.equilibration_ns, (int, float)):
             raise ValueError("sampling.equilibration_ns is one value for both legs")
+        if self.record_every_window:
+            raise ValueError("sampling.record_every_window is a record of the complex leg of the ABFE; a relative "
+                             "calculation does not make it")
+        if self.record_whole_system_frames:
+            raise ValueError("sampling.record_whole_system_frames is a record of the MD for the restraint of the ABFE; "
+                             "a relative calculation does not make that MD")
+        if self.boosted_end_replicas:
+            raise ValueError("sampling.boosted_end_replicas are replicas of the complex leg of the ABFE; a relative "
+                             "calculation does not have them")
         return self
 
     def production_text(self) -> str:

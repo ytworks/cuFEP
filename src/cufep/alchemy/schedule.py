@@ -388,6 +388,12 @@ def _snapshot(context, mover=None):
 def _load(context, config, mover=None) -> None:
     import openmm as mm
     pos, box, vel, *water_on = config
+    if water_on and not hasattr(mover, "set_on"):
+        # a configuration of a leg with grand canonical moves of water says which waters interact in it; a Context
+        # that cannot be given them would run it with the waters it has (review of 7d9b4eb: the walk back from the
+        # decoupled end, in the Context of a leg whose windows ran on workers, ran with the ghosts of the start)
+        raise ValueError("this configuration says which waters interact in it, and this Context has nothing that "
+                         "switches its waters: it would be run with other waters than its own")
     context.setPeriodicBoxVectors(*[mm.Vec3(*row) for row in np.asarray(box)])
     context.setPositions(pos)
     context.setVelocities(vel)
@@ -457,8 +463,114 @@ def walk_starts(context, integrator, states: list, walk_steps: int, start, mover
     return starts
 
 
+def _task_steps(task: dict) -> int:
+    """The MD steps of one window task of :func:`run_window`."""
+    return int(task["equilibration_steps"]) + int(task["n_samples"]) * int(task["steps_per_sample"])
+
+
+def run_tasks(context, integrator, tasks: list[dict], whole: int, pool=None, mover=None,
+              interval_steps: int = 0) -> list:
+    """Run windows whose start configurations are known (:func:`run_window` tasks): at the same time on the workers
+    of ``pool``, or one after another in ``context`` (with the water moves of ``mover`` there). ``whole``: the MD
+    steps of a window of the precalculation, which the time limit of a window of a pool is one of; a task with a
+    longer MD gets as much more (no caller hands a pool one since the MD at the decoupled end runs before the
+    workers are taken, :func:`starts_from_both_ends`)."""
+    if pool is None:
+        moves = {} if mover is None else {"mover": mover, "interval_steps": interval_steps}
+        return [run_window(context, integrator, t, **moves) for t in tasks]
+    longest = max((_task_steps(t) for t in tasks), default=0)        # (an iteration may have no window to run)
+    return pool.run(tasks) if longest <= whole else pool.run(tasks, window_timeout=3600.0 * longest / whole)
+
+
+def decoupled_side(states: list, sterics_at_most: float) -> int:
+    """How many of the last of ``states`` (the lambda windows of a leg of the ABFE, in order) are its decoupled side
+    for ``lambda_schedule.decoupled_end_start``: those whose electrostatics are off and whose ``lambda_sterics`` is
+    at most ``sterics_at_most``, from the last window back for as long as they are (a lambda value is stored as
+    1 - x and compared with a tolerance). The one count for given windows, for the windows a precalculation starts
+    with and for the checks before a run."""
+    n = 0
+    for state in reversed(states):
+        if abs(state.lambda_electrostatics) > 1e-9 or state.lambda_sterics > float(sterics_at_most) + 1e-9:
+            break
+        n += 1
+    return n
+
+
+def first_iteration_states(stages: list[str], initial_windows: dict, candidates: int,
+                           rest2_scale: float = 1.0) -> list:
+    """The states of the windows with which a precalculation of adaptive lambda scheduling starts, in the order of
+    the leg, as :func:`adaptive_schedule` makes them (the window at the end of a stage is the one at the start of
+    the next; the REST2 scale of each window from its place along the leg): what a check before a run reads of them,
+    and the windows whose starts are made from both ends before the precalculation runs them
+    (:func:`starts_from_both_ends`)."""
+    stages = [canonical_stage(name) for name in stages]
+    top = int(candidates) - 1
+    nodes = set()
+    for k, name in enumerate(stages):
+        for i in initial_window_indices(initial_windows.get(name, 3), candidates):
+            nodes.add((k + 1, 0) if (i == top and k + 1 < len(stages)) else (k, i))
+    return [stage_state(stages[k], i / top, stages, rest2_scale)
+            for k, i in sorted(nodes, key=lambda n: n[0] + n[1] / top)]
+
+
+def starts_from_both_ends(context, integrator, states: list, temperature_K: float, timestep_fs: float,
+                          settings: AlsSettings, decoupled_end: dict, mover=None, interval_steps: int = 0) -> dict:
+    """The start configurations of the windows ``states`` of a leg (in order) with those of its decoupled side
+    started from the other end (``lambda_schedule.decoupled_end_start``; ``decoupled_end``: ``sterics_at_most``,
+    or ``windows``, how many of the last states are on that side, :func:`decoupled_side`; and ``end_md_ps``,
+    :func:`decoupled_end_steps`). All of it runs in ``context`` (the process of the leg, with the water moves of
+    ``mover`` there), which holds one GPU, before workers are taken for the windows: a walk through the windows from
+    the Context's configuration (``settings.walk_ps`` in each; the windows before the decoupled side start where it
+    leaves them), then the MD at the decoupled end in the last window from where the walk left it, then a second
+    walk from the end of that MD back through the decoupled-side windows towards the first of them (the last one
+    starts at that end itself). Nothing of the environment those windows start from has seen the coupled ligand
+    since the MD at the end. (Until 2026-12-01 the MD at the end ran on a worker beside the other windows, and the
+    workers of the leg waited for it.)
+
+    Returns ``starts`` (one configuration per window), ``windows`` (how many are on the decoupled side), ``steps``
+    (:func:`decoupled_end_steps`) and ``states`` (those of the windows, as dicts). The one routine for given windows
+    (:func:`precalculation_starts`) and for the windows a precalculation starts with (:func:`adaptive_schedule`)."""
+    from cufep.steps import md_steps
+
+    n = int(decoupled_end["windows"]) if "windows" in decoupled_end else \
+        decoupled_side(states, decoupled_end["sterics_at_most"])
+    if not 2 <= n <= len(states):
+        raise ValueError(f"{n} decoupled-side windows of {len(states)}: at least two, at most all, start from the end")
+    steps = decoupled_end_steps(settings, timestep_fs, n, decoupled_end.get("end_md_ps"))
+    walk_steps = md_steps(settings.walk_ps, timestep_fs)
+    starts = walk_starts(context, integrator, states, walk_steps, _snapshot(context, mover), mover)
+    last = states[-1]
+    at_the_end = {"state": last.to_dict(), "protocol": last.protocol, "config": starts[-1], "stages": [],
+                  "candidates": 2, "temperature_K": temperature_K, "equilibration_steps": steps["end"],
+                  "n_samples": 0, "steps_per_sample": 1}
+    moves = {} if mover is None else {"mover": mover, "interval_steps": interval_steps}
+    end = run_window(context, integrator, at_the_end, **moves)["config"]
+    bound = len(states) - n
+    back = walk_starts(context, integrator, list(reversed(states[bound:-1])), walk_steps, end, mover)
+    return {**decoupled_end, "starts": [*starts[:bound], *reversed(back), end], "windows": n, "steps": steps,
+            "states": [state.to_dict() for state in states]}
+
+
+def made_from_both_ends(context, integrator, states: list, temperature_K: float, timestep_fs: float,
+                        settings: AlsSettings, decoupled_end: dict, pool, mover, interval_steps: int) -> dict:
+    """``decoupled_end`` as :func:`starts_from_both_ends` returns it for ``states``: as it is where it holds the
+    starts (made in the process of the leg before its workers were taken), else made here, which only a leg
+    without workers can (with workers the MD at the end would run while they wait, and without the water moves of
+    the leg). The starts must be those of ``states``."""
+    if "starts" not in decoupled_end:
+        if pool is not None:
+            raise ValueError("the starts from the decoupled end are made in the process of the leg before workers are "
+                             "taken for its windows (starts_from_both_ends)")
+        return starts_from_both_ends(context, integrator, states, temperature_K, timestep_fs, settings, decoupled_end,
+                                     mover, interval_steps)
+    if decoupled_end["states"] != [state.to_dict() for state in states]:
+        raise ValueError("the starts from the decoupled end were made for other windows than these")
+    return decoupled_end
+
+
 def precalculation_starts(context, integrator, states: list, temperature_K: float, timestep_fs: float,
-                          settings: AlsSettings, pool=None, mover=None, interval_steps: int = 0) -> list:
+                          settings: AlsSettings, pool=None, mover=None, interval_steps: int = 0,
+                          decoupled_end: dict | None = None) -> list:
     """Start configurations of given lambda windows (``states``, in order), made as the first iteration of adaptive
     lambda scheduling makes those of its windows (:func:`adaptive_schedule` with ``start_configurations: walk``):
     a walk through the windows from the Context's current configuration (``settings.walk_ps`` in each), then in each
@@ -466,19 +578,65 @@ def precalculation_starts(context, integrator, states: list, temperature_K: floa
     many steps as the precalculation integrates, :func:`cufep.steps.precalculation_steps`), with the water moves a
     window of the precalculation makes; the last configuration of each. No energies are recorded and no window is
     added: given windows and windows the precalculation chose then differ in their lambda values alone. With
-    ``pool`` the windows run at the same time, else one after another in ``context``."""
+    ``pool`` the windows run at the same time, else one after another in ``context``.
+
+    ``decoupled_end`` (``lambda_schedule.decoupled_end_start``): the windows of the decoupled side of the leg start
+    from the other end (:func:`starts_from_both_ends`, whose result it is where the leg has workers); the windows
+    before them start from the walk as above. Each decoupled-side window then integrates the MD left to it
+    (:func:`decoupled_end_steps`), all windows at the same time."""
     from cufep.steps import md_steps, precalculation_steps
 
     equilibration_steps, n_samples, steps_per_sample = precalculation_steps(
         settings.window_ps, settings.equilibration_ps, settings.sample_interval_ps, timestep_fs)
-    start = _snapshot(context, mover)
-    starts = walk_starts(context, integrator, states, md_steps(settings.walk_ps, timestep_fs), start, mover)
-    tasks = [{"state": state.to_dict(), "protocol": state.protocol, "config": config, "stages": [], "candidates": 2,
-              "temperature_K": temperature_K, "equilibration_steps": equilibration_steps + n_samples * steps_per_sample,
-              "n_samples": 0, "steps_per_sample": 1} for state, config in zip(states, starts)]
-    moves = {} if mover is None else {"mover": mover, "interval_steps": interval_steps}
-    done = pool.run(tasks) if pool is not None else [run_window(context, integrator, t, **moves) for t in tasks]
-    return [d["config"] for d in done]
+    whole = equilibration_steps + n_samples * steps_per_sample
+
+    def task(i: int, config, steps: int) -> dict:
+        # nothing is recorded: the whole MD of the window is integrated in one go
+        return {"state": states[i].to_dict(), "protocol": states[i].protocol, "config": config, "stages": [],
+                "candidates": 2, "temperature_K": temperature_K, "equilibration_steps": int(steps), "n_samples": 0,
+                "steps_per_sample": 1}
+
+    if decoupled_end is None:
+        starts = walk_starts(context, integrator, states, md_steps(settings.walk_ps, timestep_fs),
+                             _snapshot(context, mover), mover)
+        tasks = [task(i, c, whole) for i, c in enumerate(starts)]
+    else:
+        made = made_from_both_ends(context, integrator, states, temperature_K, timestep_fs, settings, decoupled_end,
+                                   pool, mover, interval_steps)
+        bound = len(states) - made["windows"]
+        # (a window from the end integrates its equilibration and its recorded MD in one go as well)
+        tasks = [task(i, c, whole if i < bound else made["steps"]["window"]) for i, c in enumerate(made["starts"])]
+    return [d["config"] for d in run_tasks(context, integrator, tasks, whole, pool, mover, interval_steps)]
+
+
+def decoupled_end_steps(settings: AlsSettings, timestep_fs: float, n_windows: int, end_md_ps: float | None) -> dict:
+    """The MD steps of ``lambda_schedule.decoupled_end_start`` for ``n_windows`` decoupled-side windows: ``end``,
+    the MD in the last window before the walk back; ``window``, the MD of each of those windows after it, and
+    ``equilibration``, how much of that is before the MD a precalculation records.
+    ``end_md_ps`` None (``pooled``): the windows give up the equilibration of a window of the precalculation
+    (``settings.equilibration_ps``), the sum of it is the MD at the end, and each then runs ``window_ps`` alone,
+    so the leg integrates what it does without the setting but for the walk back. A number: that much MD at the
+    end, and the windows keep their equilibration."""
+    from cufep.steps import md_steps, precalculation_steps
+
+    equilibration_steps, n_samples, steps_per_sample = precalculation_steps(
+        settings.window_ps, settings.equilibration_ps, settings.sample_interval_ps, timestep_fs)
+    sampled = n_samples * steps_per_sample
+    if end_md_ps is None:
+        return {"end": int(n_windows) * equilibration_steps, "window": sampled, "equilibration": 0}
+    return {"end": md_steps(float(end_md_ps), timestep_fs), "window": equilibration_steps + sampled,
+            "equilibration": equilibration_steps}
+
+
+def decoupled_end_md_ps(settings: AlsSettings, timestep_fs: float, n_windows: int, end_md_ps: float | None) -> dict:
+    """What the record of start configurations says of windows started from the decoupled end
+    (:func:`precalculation_starts` with ``decoupled_end``), as integrated (ps): how many windows, the MD at the
+    end, the walk back in each window but the last, and the MD each of them then ran."""
+    from cufep.steps import md_steps
+
+    steps, ps = decoupled_end_steps(settings, timestep_fs, n_windows, end_md_ps), float(timestep_fs) / 1000.0
+    return {"windows": int(n_windows), "end_md_ps": steps["end"] * ps,
+            "walk_back_ps": md_steps(settings.walk_ps, timestep_fs) * ps, "window_md_ps": steps["window"] * ps}
 
 
 def precalculation_md_ps(settings: AlsSettings, timestep_fs: float) -> dict:
@@ -495,7 +653,7 @@ def precalculation_md_ps(settings: AlsSettings, timestep_fs: float) -> dict:
 
 def adaptive_schedule(context, integrator, stages: list[str], temperature_K: float, timestep_fs: float,
                       settings: AlsSettings | None = None, log=print, pool=None, mover=None,
-                      interval_steps: int = 0):
+                      interval_steps: int = 0, decoupled_end: dict | None = None):
     """Adaptive lambda scheduling for one leg, starting from the Context's current configuration.
 
     The windows of the first iteration get their start configurations as
@@ -509,6 +667,16 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
     2026-11-22 a leg without a pool made every window start from the end of the one before it,
     so that the number of workers a leg happened to get decided how its windows were started).
 
+    ``decoupled_end`` (``lambda_schedule.decoupled_end_start`` of an absolute complex leg; ``sterics_at_most`` and
+    ``end_md_ps``): the windows of the first iteration that are on the decoupled side of the leg
+    (:func:`decoupled_side`) start from MD at its decoupled end and a walk back from it, as given windows do
+    (:func:`starts_from_both_ends`, whose result it is where the leg has workers: those starts are made in the process
+    of the leg before the workers are taken), and record their energies after that, all windows of the first
+    iteration at the same time. The rule of the paper is applied to those
+    energies as to any; a window it adds starts from the nearest window that had been run, as always, which on the
+    decoupled side is one that started from that end. The record of the schedule says how many windows started so
+    and with how much MD (``decoupled_end_start``).
+
     Returns ``(schedule, configurations)`` with one ``(positions_nm, box_nm, velocities)``
     tuple per window: the last configuration of that window's precalculation run.
     """
@@ -519,6 +687,9 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
     if s.start_configurations not in START_CONFIGURATIONS:
         raise ValueError(f"start_configurations is one of {', '.join(START_CONFIGURATIONS)}, "
                          f"not {s.start_configurations!r}")
+    if decoupled_end is not None and s.start_configurations != "walk":
+        raise ValueError("windows start from the decoupled end beside a walk from the coupled end "
+                         f"(start_configurations: walk), not with {s.start_configurations!r}")
     by_pair = s.overlap_matrix == "pair"
     params = context.getParameters()
     stages = [st for st in (canonical_stage(x) for x in stages) if stage_parameter(st) in params]
@@ -557,26 +728,47 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
         return runs[min(runs, key=lambda other: abs(path(other) - path(nd)))]["config"] if runs else start
 
     concurrent = []                              # the numbers of windows a pool was given at a time
+    whole = equilibration_steps + n_samples * steps_per_sample
+    from_the_end: dict = {}                      # windows started from the decoupled end, as the record says it
 
-    # the water relocation moves of a window, where this process runs it (a pool's workers have their own)
-    moves = {} if mover is None else {"mover": mover, "interval_steps": interval_steps}
-
-    def run_from(todo: list[tuple[int, int]], starts: list) -> None:
-        """Run windows whose start configurations are known: at the same time, or one by one."""
-        tasks = [task_for(nd, config) for nd, config in zip(todo, starts)]
+    def run(tasks: list[dict]) -> list:
+        """Run windows whose start configurations are known: at the same time, or one by one (with the water
+        relocation moves of a window, where this process runs it; a pool's workers have their own)."""
         if pool is not None:
             concurrent.append(len(tasks))
-        results = pool.run(tasks) if pool is not None else [run_window(context, integrator, t, **moves)
-                                                              for t in tasks]
-        for nd, result in zip(todo, results):
+        return run_tasks(context, integrator, tasks, whole, pool, mover, interval_steps)
+
+    def run_from(todo: list[tuple[int, int]], starts: list) -> None:
+        for nd, result in zip(todo, run([task_for(nd, config) for nd, config in zip(todo, starts)])):
             runs[nd] = result
+
+    def run_from_the_walk(todo: list[tuple[int, int]]) -> None:
+        """The first iteration: a short walk gives the starts; with ``decoupled_end`` it gives those of the windows
+        before the decoupled side, and the others start from MD at the decoupled end."""
+        states = [state_of(nd) for nd in todo]
+        if decoupled_end is None:
+            run_from(todo, walk_starts(context, integrator, states, md_steps(s.walk_ps, timestep_fs), start, mover))
+            return
+        made = made_from_both_ends(context, integrator, states, temperature_K, timestep_fs, s, decoupled_end, pool,
+                                   mover, interval_steps)
+        n, bound = made["windows"], len(todo) - made["windows"]
+        tasks = [task_for(nd, config) for nd, config in zip(todo, made["starts"])]
+        for task in tasks[bound:]:
+            task["equilibration_steps"] = int(made["steps"]["equilibration"])
+        for nd, result in zip(todo, run(tasks)):
+            runs[nd] = result
+        from_the_end.update({"sterics_at_most": float(decoupled_end["sterics_at_most"]),
+                             **decoupled_end_md_ps(s, timestep_fs, n, decoupled_end.get("end_md_ps")),
+                             "windows_of": "the first iteration of the precalculation"})
+        log(f"lambda schedule: the last {n} windows of the first iteration (electrostatics off, lambda_sterics at "
+            f"most {from_the_end['sterics_at_most']:g}) started from {from_the_end['end_md_ps']:g} ps of MD at the "
+            "decoupled end and a walk back from it")
 
     def run_all(todo: list[tuple[int, int]]) -> None:
         if runs:                                          # a later iteration: from what had been run before it
             run_from(todo, [nearest(nd) for nd in todo])
         elif s.start_configurations == "walk":            # first iteration: a short walk gives the starts
-            run_from(todo, walk_starts(context, integrator, [state_of(nd) for nd in todo],
-                                       md_steps(s.walk_ps, timestep_fs), start, mover))
+            run_from_the_walk(todo)
         else:                                             # first iteration: each from the end of the one before
             # run where every other window is run (a pool, if there is one): its workers make the
             # water relocation moves of a window (review of 723b12f: these windows ran in the
@@ -654,6 +846,9 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
                                      # window starts from)
                                      "start_configurations": s.start_configurations,
                                      **({"walk_ps": s.walk_ps} if s.start_configurations == "walk" else {}),
+                                     # the windows of the first iteration that started from MD at the decoupled
+                                     # end (lambda_schedule.decoupled_end_start), with that MD as integrated
+                                     **({"decoupled_end_start": dict(from_the_end)} if from_the_end else {}),
                                      "windows_run_concurrently": any(n > 1 for n in concurrent),
                                      # the start, as a number per stage and as its lambda values
                                      "initial_windows": {n: len(first[k]) for k, n in enumerate(stages)},
@@ -670,3 +865,120 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
         + ", ".join(f"{name} {len(windows[k])}" for k, name in enumerate(stages))
         + f"), {len(runs)} window runs of {s.window_ps:g} ps in {iteration} iteration(s)")
     return schedule, configs
+
+
+def placement_steps(settings: AlsSettings, timestep_fs: float) -> tuple[int, int, int]:
+    """The MD of one window in each of the two placements of :func:`length_schedule`: half the equilibration and
+    half the recorded MD of a window of the precalculation, as (equilibration steps, samples, steps per sample;
+    two samples at least, as in every window of a precalculation). Two such stretches are the MD a window of the
+    precalculation gets (to a sample, where the recorded MD is an odd number of sample intervals)."""
+    from cufep.steps import precalculation_steps
+
+    return precalculation_steps(settings.window_ps / 2.0, settings.equilibration_ps / 2.0,
+                                settings.sample_interval_ps, timestep_fs)
+
+
+def length_schedule(context, integrator, stages: list[str], temperature_K: float, timestep_fs: float,
+                    settings: AlsSettings, first: dict[str, list[float]], log=print, pool=None, mover=None,
+                    interval_steps: int = 0):
+    """Lambda windows of one leg placed at equal steps of the thermodynamic length of each stage, their number
+    fixed (``lambda_schedule.mode: thermodynamic_length``; :mod:`cufep.alchemy.thermodynamic_length`), starting
+    from the Context's current configuration.
+
+    ``first``: the lambda values each stage starts with, which must be candidates. In the first placement a walk
+    goes through these windows (``walk_ps`` in each, as the first iteration of adaptive lambda scheduling walks)
+    and each runs half the MD of a window of the precalculation (:func:`placement_steps`), recording the energies
+    at the candidates of its stages. From them: the standard deviation of the gradient in every window, the
+    length of every stage, and as many lambda values per stage at equal steps of it; the two ends of a stage
+    stay. In the second placement every window runs the other half of that MD at its new value, from the last
+    configuration of the window of the first placement that is nearest to it in its stage (the windows at the
+    ends of a stage go on from their own). No window is added or removed, and a window gets the MD a window of
+    the precalculation gets.
+
+    Returns ``(schedule, configurations)``, one configuration per window: the last one of its second run."""
+    from cufep.alchemy.candidates import candidate_indices
+    from cufep.alchemy.thermodynamic_length import equal_length_values, gradient_sd, integrated_length
+    from cufep.steps import md_steps
+
+    s = settings
+    params = context.getParameters()
+    stages = [st for st in (canonical_stage(x) for x in stages) if stage_parameter(st) in params]
+    if not stages:
+        raise ValueError("the Context has no alchemical parameters")
+    top = s.candidates - 1
+    equilibration_steps, n_samples, steps_per_sample = placement_steps(s, timestep_fs)
+    indices = {k: candidate_indices(first[name], s.candidates) for k, name in enumerate(stages)}
+
+    def node(k: int, idx: int) -> tuple[int, int]:
+        """The window at the end of a stage is the window at the start of the next one."""
+        return (k + 1, 0) if (idx == top and k + 1 < len(stages)) else (k, idx)
+
+    def path(nd: tuple[int, int]) -> float:
+        return nd[0] + nd[1] / top
+
+    moves = {} if mover is None else {"mover": mover, "interval_steps": interval_steps}
+    concurrent = []
+
+    def run(tasks: list[dict]) -> list:
+        if pool is not None:
+            concurrent.append(len(tasks))
+            return pool.run(tasks)
+        return [run_window(context, integrator, t, **moves) for t in tasks]
+
+    def task(state, config, member: list[str], samples: int) -> dict:
+        return {"state": state.to_dict(), "protocol": state.protocol, "config": config, "stages": member,
+                "candidates": s.candidates, "temperature_K": temperature_K,
+                "equilibration_steps": equilibration_steps + (0 if samples else n_samples * steps_per_sample),
+                "n_samples": samples, "steps_per_sample": steps_per_sample if samples else 1,
+                "leg_stages": list(stages), "rest2_scale": s.rest2_scale}
+
+    # ---- the first placement: the windows that were given, with the energies at the candidates
+    nodes = sorted({node(k, i) for k in indices for i in indices[k]}, key=path)
+    states = [stage_state(stages[nd[0]], nd[1] / top, stages, s.rest2_scale) for nd in nodes]
+    start = _snapshot(context, mover)
+    starts = walk_starts(context, integrator, states, md_steps(s.walk_ps, timestep_fs), start, mover)
+    members = [[stages[k] for k in range(len(stages)) if nd in (node(k, 0), node(k, top)) or nd[0] == k]
+               for nd in nodes]
+    done = run([task(state, config, member, n_samples) for state, config, member in zip(states, starts, members)])
+    runs = dict(zip(nodes, done))
+
+    # ---- the length of every stage, and the same number of windows at equal steps of it
+    values, sds, lengths = {}, {}, {}
+    for k, name in enumerate(stages):
+        lam = [i / top for i in indices[k]]
+        sds[name] = [gradient_sd(runs[node(k, i)]["energies"][name], i, 1.0 / top) for i in indices[k]]
+        try:
+            values[name] = equal_length_values(lam, sds[name], len(lam))
+        except ValueError as exc:
+            raise ValueError(f"the lambda windows of the {name} stage cannot be placed by thermodynamic length: "
+                             f"{exc}") from exc
+        lengths[name] = float(integrated_length(lam, sds[name])[-1])
+        log(f"lambda schedule, {name}: {len(lam)} windows placed over a length of {lengths[name]:.2f} kT: "
+            + " ".join(f"{v:g}" for v in values[name]))
+
+    # ---- the second placement: every window at its new value, from the nearest window of the first one
+    placed, sources = [], []
+    for k, name in enumerate(stages):
+        for j, value in enumerate(values[name]):
+            if k > 0 and j == 0:
+                continue                                  # shared with the end of the stage before
+            nearest = min(indices[k], key=lambda i, value=value: (abs(i / top - value), i))
+            placed.append(stage_state(name, value, stages, s.rest2_scale))
+            sources.append(runs[node(k, nearest)]["config"])
+    again = run([task(state, config, [], 0) for state, config in zip(placed, sources)])
+    ps = float(timestep_fs) / 1000.0
+    stretch = (equilibration_steps + n_samples * steps_per_sample) * ps
+    schedule = _assemble(stages, values, "thermodynamic_length", s.rest2_scale, provenance={
+        "method": "thermodynamic length, the number of lambda windows fixed", "candidates": s.candidates,
+        "window_ps": s.window_ps, "equilibration_ps": s.equilibration_ps,
+        "sample_interval_ps": s.sample_interval_ps, "walk_ps": s.walk_ps,
+        # the MD every window ran in each of the two placements, as integrated, and what was recorded of the first
+        "placement_md_ps_integrated": stretch, "samples_of_the_first_placement": int(n_samples),
+        "first_lambda": {name: [round(i / top, 6) for i in indices[k]] for k, name in enumerate(stages)},
+        "gradient_sd_kT": {name: [round(float(v), 4) for v in sds[name]] for name in stages},
+        "length_kT": {name: round(lengths[name], 4) for name in stages},
+        "windows_run_concurrently": any(n > 1 for n in concurrent)})
+    log(f"lambda schedule: {len(schedule.states)} windows ("
+        + ", ".join(f"{name} {len(values[name])}" for name in stages)
+        + f"), placed by thermodynamic length; {stretch:g} ps of MD per window in each of two placements")
+    return schedule, [d["config"] for d in again]

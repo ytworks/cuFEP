@@ -395,6 +395,90 @@ def test_a_window_of_the_precalculation_starts_with_the_waters_of_its_configurat
     assert np.array_equal(plain["config"][3], moves.initial_on())
 
 
+def test_the_walk_back_from_the_decoupled_end_has_the_waters_of_the_md_there(water_ligand_system):
+    """Review of 7d9b4eb: windows started from the decoupled end (``lambda_schedule.decoupled_end_start``) in a leg
+    with grand canonical moves of water whose windows run on workers. The MD at the end ran on a worker, which made
+    the moves (insertions), and the walk back from its end ran in the Context of the leg, which had nothing that
+    switches waters: the walk ran with the ghosts of the start, and the workers gave the windows it started the
+    ghosts of the start (reproduced on 7d9b4eb: 245 -> 247 waters after the MD at the end, the window at
+    lambda_sterics 0.33 given no list of waters). Now the walk, the MD at the end and the walk back run in the
+    process of the leg before workers are taken (:func:`cufep.engine.leg.from_both_ends`), with the moves the leg
+    makes, by the one mover of its Context, which the workers' batch is given too: every decoupled-side window starts
+    with the waters the MD at the end left. A configuration that says which waters interact is refused by a Context
+    that cannot be given them. Review of bbad9a1: that mover had the random stream of worker 0 of a pool (seed 5,
+    start 0, worker 0, the stream of the moves), whose first window drew the numbers of the MD at the end again; it
+    has a stream of its own."""
+    import dataclasses
+    import types
+
+    import cufep.sampling.worker as worker_module
+    from cufep.alchemy.schedule import (
+        AlsSettings,
+        precalculation_starts,
+        run_window,
+        schedule_from_windows,
+        walk_starts,
+    )
+    from cufep.engine.leg import from_both_ends, pool_workers
+    from cufep.sampling.worker import GCMC_STREAM, LEG_PROCESS_WORKER, LegSpec
+
+    system, pos, box, ligand = water_ligand_system
+    moves, alch, tail = leg_with_moves(system, pos, box, ligand)
+    states = list(schedule_from_windows(["vanish"], {"vanish": 4}, {"vanish": 4}).states)
+    spec = LegSpec(name="gcmc", system_xml=mm.XmlSerializer.serialize(alch.system),
+                   states=[s.to_dict() for s in states], n_atoms=system.getNumParticles(), backend="openmm",
+                   platform="CPU", precision="mixed",
+                   temperature_K=300.0, pressure_bar=None, barostat="none", timestep_fs=2.0, steps_per_iteration=10,
+                   seed=5, gcmc=moves, lrc=tail.to_dict())
+
+    def context(seed: int):
+        integrator = mm.LangevinMiddleIntegrator(300.0, 1.0, 0.002)
+        integrator.setRandomNumberSeed(seed)
+        ctx = mm.Context(alch.system, integrator, mm.Platform.getPlatformByName("CPU"),
+                         {"Threads": "1", "DeterministicForces": "true"})
+        ctx.setPeriodicBoxVectors(*[mm.Vec3(*row) for row in box])
+        ctx.setPositions(pos)
+        ctx.setVelocitiesToTemperature(300.0, seed)
+        return ctx, integrator
+
+    worker = context(61)
+    worker_mover = GcmcMover(moves, worker[0], seed=7)
+    handed: list[dict] = []
+
+    class Pool:                                     # a worker of a pool: its own Context, with the moves
+        def run(self, tasks, window_timeout=3600.0):
+            handed.extend(tasks)
+            return [run_window(*worker, task, worker_mover, 10) for task in tasks]
+
+    # 0.04 ps of equilibration and 0.1 ps recorded at 2 fs: the MD at the end is the 2 x 20 steps the two
+    # decoupled-side windows give up, a move every 20 steps (sampling.gcmc.interval_ps of the spec, 0.04 ps)
+    settings = AlsSettings(window_ps=0.1, equilibration_ps=0.04, sample_interval_ps=0.02, walk_ps=0.02)
+    leg = context(62)
+    streams = []
+    original = worker_module.stream_seed
+    worker_module.stream_seed = lambda *key: streams.append(key) or original(*key)
+    try:
+        made, (leg_mover, _steps) = from_both_ends(types.SimpleNamespace(log=lambda line: None), spec, *leg, states,
+                                                   settings, {"windows": 2, "end_md_ps": None})
+    finally:
+        worker_module.stream_seed = original
+    assert streams == [(5, 0, LEG_PROCESS_WORKER, GCMC_STREAM)]          # no worker of a pool has it
+    waters = made["starts"][-1][3]                  # what the MD at the end left (the last window starts there)
+    assert int(waters.sum()) > int(moves.initial_on().sum())                     # (insertions were made)
+    workers = pool_workers(Pool(), spec, leg[0], leg_mover)
+    assert workers["mover"] is leg_mover                                         # one mover of the Context
+    precalculation_starts(*leg, states, 300.0, 2.0, settings, decoupled_end=made, **workers)
+    branch = handed[2:]
+    assert [task["state"] for task in branch] == [s.to_dict() for s in states[2:]]
+    for task in branch:
+        assert len(task["config"]) == 4 and np.array_equal(task["config"][3], waters)
+    # a configuration with a list of its waters in a Context that cannot be given them
+    with pytest.raises(ValueError, match="says which waters interact in it"):
+        walk_starts(*context(63), states[:1], 1, made["starts"][-1], None)
+    # a leg without the moves: nothing keeps waters in its Context, and its configurations say nothing of them
+    assert pool_workers(Pool(), dataclasses.replace(spec, gcmc=None), leg[0])["mover"] is None
+
+
 BASE = {"system": {"protein": "p.pdb", "ligand": "l.sdf"}}
 MOVES = {"enabled": True, "excess_chemical_potential_kcal_per_mol": -6.0, "standard_volume_nm3": 0.03}
 

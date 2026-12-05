@@ -405,6 +405,16 @@ def measure_anchors(host_atoms, guest_atoms, ligand_atoms, frames, frame_atoms, 
                              np.atleast_2d(anchor_angles(probe, held))[:, 1:3])
 
 
+def energy_as_the_force_measures(restraint: BoreschRestraint, positions, box) -> float:
+    """The energy of ``restraint`` (kJ/mol, at its full strength) in one configuration of the whole System
+    (``positions`` and its cell ``box``, nm): of the six coordinates as the periodic force measures them
+    (:func:`as_the_force_measures`), in whatever images the atoms are written."""
+    chain = [*reversed([int(i) for i in restraint.host_atoms]), *[int(i) for i in restraint.guest_atoms]]
+    laid_out = as_the_force_measures(np.asarray(positions, dtype=float)[chain][None],
+                                     np.asarray(box, dtype=float)[None])[0]
+    return float(dataclasses.replace(restraint, host_atoms=(2, 1, 0), guest_atoms=(3, 4, 5)).energy(laid_out))
+
+
 def as_the_force_measures(chain_nm: np.ndarray, boxes_nm) -> np.ndarray:
     """The six anchors H2, H1, H0, G0, G1, G2 (``chain_nm``: frames x 6 x 3) laid out as the force
     of the restraint sees them: each from the one before it by the periodic displacement OpenMM

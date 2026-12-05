@@ -85,7 +85,9 @@ ROW_DATASETS = ("u", "states", "volume")
 #: moves of water (``gcmc``): states x :data:`cufep.sampling.gcmc.COUNTS`, the last -1 in an iteration
 #: without a move in that state
 #: of a leg with terminal flip moves (``flips``): states x [attempted, accepted]
-OPTIONAL_ROW_DATASETS = ("swaps", "relocations", "gcmc", "flips")
+#: of a leg that records the numbers of its binding site (``site``, ``sampling.record_every_window``): states x
+#: the columns of :func:`cufep.sampling.site.site_spec`, of the configuration sampled in each state
+OPTIONAL_ROW_DATASETS = ("swaps", "relocations", "gcmc", "flips", "site")
 TAIL_DATASETS = ("lrc_iter", "lrc_du")
 FRAME_DATASETS = ("frame_iter", "frames", "frame_box")
 #: the dataset in which samples of the previous version say how much of every dataset is stored
@@ -420,8 +422,65 @@ def stored_tail_iterations(directory: str | Path) -> np.ndarray:
 def read_samples(directory: str | Path) -> dict:
     """Load everything analysis needs from a leg directory: the stored parts, each to its count
     (:func:`stored_layout`), also while the leg is being sampled (then up to its last checkpoint)
-    and after a write that failed or a writer that was killed at any point."""
-    return _read(directory, ROW_DATASETS + OPTIONAL_ROW_DATASETS + TAIL_DATASETS + FRAME_DATASETS)
+    and after a write that failed or a writer that was killed at any point. Samples with boosted
+    replicas at the end states (``boosted_states`` in their attributes, ``sampling.boosted_end_replicas``)
+    are given as the samples of the alchemical path alone (:func:`path_samples`)."""
+    return path_samples(_read(directory, ROW_DATASETS + OPTIONAL_ROW_DATASETS + TAIL_DATASETS + FRAME_DATASETS))
+
+
+#: the rows whose second axis is the state (one entry per lambda window), and the one whose second axis is the pair
+#: of neighbouring states
+STATE_ROWS = ("relocations", "gcmc", "flips", "site")
+
+
+def path_samples(samples: dict) -> dict:
+    """The samples of the alchemical path of a leg whose last ``boosted_states`` states (its attributes) are those of
+    boosted replicas at its end states (reduced FEP/(lambda,H)-REMD of Jiang, Thirman, Jo and Roux, J. Phys. Chem. B
+    2018, 122, 9435: "only lambda-windows with zero bias are taken into account"). Every iteration has one replica in
+    every state, so the path has one in each of its states: the reduced potentials at the states of the path of the
+    replicas that were in them, in the order of the states, and the rows kept per state or per pair of neighbouring
+    states for the path alone. What the replicas did is kept in ``replica_states``: the state of each replica in
+    every iteration, a boosted state counted as the end it is attached to, for the round trips and the moves between
+    neighbouring windows. The window a boosted state is attached to is the one with its lambda values. Samples
+    without boosted states are returned as they are."""
+    attrs = samples.get("attrs", {})
+    boosted = int(attrs.get("boosted_states", 0) or 0)
+    if not boosted or "u" not in samples:
+        return samples
+    import copy
+
+    u, states = np.asarray(samples["u"]), np.asarray(samples["states"])
+    k = u.shape[2]
+    path = k - boosted
+    if path < 2 or boosted % 2:
+        raise StorageError(f"{boosted} boosted states of {k}: the samples are damaged")
+    every = list(attrs.get("states") or [])
+    keys = ("lambda_restraints", "lambda_electrostatics", "lambda_sterics")
+    attached = []
+    for state in every[path:]:
+        same = [i for i, window in enumerate(every[:path])
+                if all(abs(float(window.get(key, 1.0)) - float(state.get(key, 1.0))) < 1e-9 for key in keys)]
+        if not same:
+            raise StorageError(f"a boosted state of the samples has the lambda values of no window: {state}")
+        attached.append(same[0])
+    order = np.argsort(states, axis=1)[:, :path]                    # the replica in each state of the path
+    rows = np.arange(u.shape[0])[:, None]
+    out = dict(samples)
+    out["u"] = np.ascontiguousarray(u[rows, order][:, :, :path])
+    out["states"] = np.broadcast_to(np.arange(path, dtype=states.dtype), (u.shape[0], path)).copy()
+    out["volume"] = np.asarray(samples["volume"])[rows, order]
+    for name in STATE_ROWS:
+        if name in samples:
+            out[name] = np.asarray(samples[name])[:, :path]
+    if "swaps" in samples:
+        out["swaps"] = np.asarray(samples["swaps"])[:, :path - 1]
+    # a replica in a boosted state is counted at the window that state is attached to
+    out["replica_states"] = np.where(states < path, states, np.asarray([0] * path + attached)[states])
+    attrs = copy.deepcopy(attrs)
+    attrs["boosted_states_dicts"] = list(attrs.get("states") or [])[path:]
+    attrs["states"] = list(attrs.get("states") or [])[:path]
+    out["attrs"] = attrs
+    return out
 
 
 class _Memory(NamedTuple):
@@ -653,13 +712,14 @@ class LegStorage:
     # -- appending ------------------------------------------------------------------
     def append(self, u: np.ndarray, states: np.ndarray, volume: np.ndarray, swaps: np.ndarray | None = None,
                relocations: np.ndarray | None = None, gcmc: np.ndarray | None = None,
-               flips: np.ndarray | None = None) -> int:
+               flips: np.ndarray | None = None, site: np.ndarray | None = None) -> int:
         n = self.n_iterations
         self._mem.rows.append((np.array(u, dtype="f8"), np.array(states, dtype="i4"), np.array(volume, dtype="f8"),
                                None if swaps is None else np.array(swaps, dtype="i8"),
                                None if relocations is None else np.array(relocations, dtype="i8"),
                                None if gcmc is None else np.array(gcmc, dtype="i8"),
-                               None if flips is None else np.array(flips, dtype="i8")))
+                               None if flips is None else np.array(flips, dtype="i8"),
+                               None if site is None else np.array(site, dtype="f4")))
         return n
 
     def append_record(self, iteration: int, record: dict) -> None:
@@ -713,6 +773,8 @@ class LegStorage:
                 h5.create_dataset("gcmc", data=np.stack([row[5] for row in self._rows]))
             if m and all(len(row) > 6 and row[6] is not None for row in self._rows):
                 h5.create_dataset("flips", data=np.stack([row[6] for row in self._rows]))
+            if m and all(len(row) > 7 and row[7] is not None for row in self._rows):
+                h5.create_dataset("site", data=np.stack([row[7] for row in self._rows]))
             h5.create_dataset("lrc_iter", data=np.array([it for it, _ in tail], dtype="i8"))
             h5.create_dataset("lrc_du", data=np.array([du for _, du in tail], dtype="f8"))
             h5.create_dataset("frame_iter", data=np.array([it for it, _ in frames], dtype="i8"))

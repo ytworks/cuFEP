@@ -680,10 +680,19 @@ ANALYSIS_SETTINGS_ADDED = {"detect_equilibration": False}
 #: of a preparation (:func:`prep_made_from`)
 MEMBRANE_SETTINGS_ADDED = {"complex_leg": "bilayer", "water": None}
 
+#: settings of ``lambda_schedule`` that were added after start configurations were first recorded, with the
+#: value that gives what a leg did before it: given windows were started by the walk through them
+#: (``fixed_walk_ps``), and every walk began at the end of the pre-equilibration. At another value the record of
+#: the start configurations says how they were made (:func:`given_windows_record`, :func:`start_at_restraint_md`)
+LAMBDA_SCHEDULE_SETTINGS_ADDED = {"start_configurations": "walk", "start_from": "pre_equilibration",
+                                  # (every window started from the walk of its leg)
+                                  "decoupled_end_start": {"enabled": False, "sterics_at_most": 0.25,
+                                                          "end_md_ps": "pooled"}}
+
 #: the settings added later, by section of the configuration: a record of a configuration that an
 #: earlier version wrote is read with these values where it lacks them (``write_run_record``)
 SETTINGS_ADDED = {"alchemy": ALCHEMY_SETTINGS_ADDED, "analysis": ANALYSIS_SETTINGS_ADDED,
-                  "membrane": MEMBRANE_SETTINGS_ADDED,
+                  "membrane": MEMBRANE_SETTINGS_ADDED, "lambda_schedule": LAMBDA_SCHEDULE_SETTINGS_ADDED,
                   # no water relocation moves and no grand canonical moves of water: the sections as
                   # they are by default
                   "sampling": {"relocation_mc": {"enabled": False, "interval_ps": 4.0, "trial_poses": 16384,
@@ -691,7 +700,17 @@ SETTINGS_ADDED = {"alchemy": ALCHEMY_SETTINGS_ADDED, "analysis": ANALYSIS_SETTIN
                                "gcmc": {"enabled": False, "interval_ps": 4.0, "attempts": 2500, "batch_size": 1000,
                                         "radius_margin_nm": 0.3, "ghost_waters": "auto",
                                         "excess_chemical_potential_kcal_per_mol": "auto",
-                                        "standard_volume_nm3": "auto"}}}
+                                        "standard_volume_nm3": "auto"},
+                               # (no record of the binding site in every lambda window)
+                               "record_every_window": False,
+                               # (no boosted replicas at the end states)
+                               "boosted_end_replicas": 0,
+                               # (MD 0 for the restraint stored the frames of the solute alone)
+                               "record_whole_system_frames": False}}
+
+#: the file beside the samples of a complex leg that says what the columns of the record of its binding site are
+#: (``sampling.record_every_window``, :mod:`cufep.sampling.site`)
+SITE_RECORD = "site_record.json"
 
 
 def gcmc_in(cfg: Config, leg: str | None) -> bool:
@@ -853,7 +872,63 @@ def samples_settings(cfg: Config, leg: str | None = None) -> dict:
         settings["relocation_mc"] = cfg.sampling.relocation_mc.model_dump(mode="json")
     if gcmc_in(cfg, leg):
         settings["gcmc"] = gcmc_record(cfg)
+    if boosted_end_replicas(cfg, leg):
+        settings["boosted_end_replicas"] = boosted_end_replicas(cfg, leg)
     return settings
+
+
+def boosted_end_replicas(cfg: Config, leg: str | None) -> int:
+    """How many boosted replicas each end state of ``leg`` has (``sampling.boosted_end_replicas``, the complex leg
+    alone); 0 for every other leg."""
+    return int(cfg.sampling.boosted_end_replicas) if leg == "complex" else 0
+
+
+def boosted_scales(start: float, peak: float, n: int) -> list[float]:
+    """The REST2 scales of ``n`` boosted replicas attached to a window whose scale is ``start``, from it outwards:
+    the inverse temperature of the hot region falls linearly from that of the window to that of ``peak`` (Jiang,
+    Thirman, Jo and Roux, J. Phys. Chem. B 2018, 122, 9435: "linearly increasing biasing strengths", the rescaling
+    0.8125 to 0.25 in four steps from an unbiased end; the largest scale here is ``sampling.rest2.scale``, cuFEP's
+    own: a stronger one isomerises amide bonds, docs/configuration.md)."""
+    first, last = 1.0 / float(start), 1.0 / float(peak)
+    return [1.0 / (first - (i + 1) * (first - last) / int(n)) for i in range(int(n))]
+
+
+def boosted_windows(states: list) -> tuple[int, int]:
+    """The windows of the complex leg to which boosted replicas are attached: its decoupled end (the last window) and
+    its restrained coupled state, the first window with the restraint on (the end of the restrain stage). These are
+    the two ends of the replica exchange of the paper, whose holo end is restrained ("U(lambda_LJ=1, lambda_elec=1,
+    lambda_rstr=1)"; the restraint is released in a stage of its own): a boosted replica of the unrestrained first
+    window would let a heated ligand leave the site (review of 110b246)."""
+    holo = next(i for i, s in enumerate(states) if s.lambda_restraints >= 1.0 - 1e-9)
+    return len(states) - 1, holo
+
+
+def replica_states(cfg: Config, leg: str, schedule) -> list[dict]:
+    """The states of the replica exchange of a leg: its lambda windows, then with ``sampling.boosted_end_replicas``
+    the boosted replicas of its decoupled end and those of its restrained coupled state (:func:`boosted_windows`),
+    each a copy of its window with the REST2 scales of :func:`boosted_scales` from the scale of that window outwards.
+    The one list for the run of a leg, the conditions it is held to before a run, and its analysis (the samples
+    record how many are boosted, :func:`cufep.sampling.storage.path_samples`)."""
+    from dataclasses import replace
+
+    states = list(schedule.states)
+    n = boosted_end_replicas(cfg, leg)
+    if n:
+        peak = cfg.sampling.rest2.scale
+        for index in boosted_windows(list(schedule.states)):
+            window = schedule.states[index]
+            states += [replace(window, rest2_scale=s) for s in boosted_scales(window.rest2_scale, peak, n)]
+    return [state.to_dict() for state in states]
+
+
+def with_boosted_starts(cfg: Config, leg: str, schedule, configs: tuple) -> tuple:
+    """The start configurations of the replicas of :func:`replica_states`: those of the windows, then for the
+    boosted replicas of each window they are attached to the one of that window."""
+    n = boosted_end_replicas(cfg, leg)
+    if not n:
+        return configs
+    rows = [index for index in boosted_windows(list(schedule.states)) for _ in range(n)]
+    return tuple(np.concatenate([np.asarray(a), np.asarray(a)[rows]]) for a in configs)
 
 
 def windows_settings(cfg: Config) -> dict:
@@ -1013,6 +1088,8 @@ def leg_spec(cfg: Config, built, states: list[dict], barostat: str, timestep_fs:
         name=more.pop("name", "leg"),
         system_xml=built.xml,
         states=states,
+        # the boosted replicas at the end states are the last states (replica_states)
+        boosted_states=2 * boosted_end_replicas(cfg, getattr(built, "leg", None)),
         n_atoms=built.alch.system.getNumParticles(),
         backend=backend_name,
         precision=_precision(cfg, backend_name),
@@ -1073,7 +1150,7 @@ def conditions_of_this_run(cfg: Config, lig_dir: Path, leg: str, repeat: int, pr
     built = alchemical_leg(
         cfg, system, prep, alchemical_box(eq, gcmc, leg_dir), restraint, is_complex, gcmc
     )
-    states = [state.to_dict() for state in Schedule.load(leg_dir / "schedule.yaml").states]
+    states = replica_states(cfg, leg, Schedule.load(leg_dir / "schedule.yaml"))
     barostat = prep_info["complex_barostat"] if is_complex else "isotropic"
     return leg_spec(cfg, built, states, barostat, float(eq["timestep_fs"]), backend_name, 0).conditions()
 
@@ -1179,6 +1256,9 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
             "--reschedule again to complete that (--ligand and --leg restrict a run to it).")
     # the schedule the leg is to be given, if it will take one (lambda_schedule.file)
     check_given_schedule(cfg, lig_dir, leg, repeat, reschedule)
+    check_solvent_start_of_the_representative_frame(cfg, lig_dir, leg, repeat, reschedule, prep_info)
+    # and, of the windows this run would start from the decoupled end, enough on that side
+    check_decoupled_side(cfg, lig_dir, leg, repeat, reschedule)
     equil_file = leg_dir / "equil.npz"
     if equil_file.exists():
         eq = np.load(equil_file)
@@ -1209,6 +1289,19 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
             made_with = restraint_md_made_with(cfg, leg_seed(cfg, repeat, leg), md_in_membrane, np.load(md_equil))
             for k in stored:
                 check_restraint_md_file(trajectory_file(leg_dir, k), k, made_with, quiet)
+    if starts_from_restraint_md(cfg, leg):
+        # the trajectory whose end the lambda windows start from: once the leg has its restraint, or that
+        # trajectory, it is the one this run would read (a leg without either makes it, with its end)
+        from cufep.sampling.restraint_md import trajectory_file
+
+        if rfile.exists() or trajectory_file(leg_dir, START_TRAJECTORY).exists():
+            if not md_equil.exists():
+                raise WorkflowError(f"{leg_dir} holds the restraint of this leg or MD for it but {md_equil}, which "
+                                    "that MD started from, is not there. Nothing was changed; run the calculation "
+                                    "in a new output.dir")
+            check_start_trajectory(leg_dir, restraint_md_made_with(cfg, leg_seed(cfg, repeat, leg), md_in_membrane,
+                                                                   np.load(md_equil)), quiet,
+                                   cfg.lambda_schedule.start_from, float(cfg.restraints.interactions.discard_ns) * 1000)
     if reschedule:
         return                           # the windows and samples the leg has are set aside; it starts anew
     rest2_scale = cfg.sampling.rest2.scale if cfg.sampling.rest2.scale > 1.0 else 1.0
@@ -1223,8 +1316,9 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
     windows = sched_file if sched_file.exists() else (src if src is not None and src.exists() else None)
 
     def samples_have_their_windows() -> None:
+        # (the states of the replica exchange: with boosted replicas more than the windows, review of 110b246)
         check_samples_have_their_windows(leg_dir, None if windows is None
-                                         else [state.to_dict() for state in Schedule.load(windows).states])
+                                         else replica_states(cfg, leg, Schedule.load(windows)))
 
     has_starts = False                               # the start configurations of the windows of the leg
     if sched_file.exists():
@@ -1268,7 +1362,7 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
             float(np.load(equil_file)["timestep_fs"]) if equil_file.exists() else float(cfg.dynamics.timestep_fs)
         )
         # the windows the leg will use: its own, or those it is given (sixth review of PR #18)
-        states = None if windows is None else [state.to_dict() for state in Schedule.load(windows).states]
+        states = None if windows is None else replica_states(cfg, leg, Schedule.load(windows))
         problems = unrecorded_samples_problems(stored_attributes(leg_dir / "hrex")[1], n_stored, leg_dir, cfg, leg,
                                                production_ns, states, used_timestep)
         if problems:
@@ -1649,6 +1743,332 @@ def check_restraint_md_file(path: Path, index: int, made_with: dict, log=print) 
                             "Nothing was changed; run the calculation in a new output.dir")
 
 
+#: the trajectory whose last configuration the lambda windows of a complex leg start from with
+#: ``lambda_schedule.start_from: restraint_md``: the first one, in every leg. None is chosen by what it holds
+START_TRAJECTORY = 0
+
+
+def starts_from_restraint_md(cfg: Config, leg: str) -> bool:
+    """Whether the lambda windows of a leg are started from a configuration of an MD for its restraint
+    (``lambda_schedule.start_from: restraint_md`` or ``representative_frame``): the complex leg, the one that has
+    such MD."""
+    return leg == "complex" and cfg.lambda_schedule.start_from in ("restraint_md", "representative_frame")
+
+
+def check_solvent_start_of_the_representative_frame(cfg: Config, lig_dir: Path, leg: str, repeat: int,
+                                                    reschedule: bool = False, prep_info: dict | None = None) -> None:
+    """Before a run writes anything: a solvent leg that would make the start configurations of its windows with
+    ``lambda_schedule.start_from: representative_frame`` takes the ligand of a frame of MD ``START_TRAJECTORY`` of
+    the complex leg of its repeat, which must be there with the whole system (the complex leg runs it first; a run
+    of both legs at once that has no such MD yet is refused). A solvent leg that keeps its start configurations
+    starts nothing."""
+    from cufep.alchemy.schedule import Schedule
+    from cufep.sampling.restraint_md import trajectory_file
+
+    if leg != "solvent" or cfg.lambda_schedule.start_from != "representative_frame":
+        return
+    leg_dir = Path(lig_dir) / f"repeat_{repeat}" / leg
+    complex_dir = Path(lig_dir) / f"repeat_{repeat}" / "complex"
+    own = leg_dir / "schedule.yaml"
+    if own.exists() and not reschedule and has_starts_of(leg_dir, Schedule.load(own)):
+        # starts the solvent leg keeps: of the frame its complex leg started from, where both say (review of
+        # 1c2ce58: a complex leg run again with a new MD 0 left the solvent leg with the ligand of another frame)
+        mine = windows_start_of(leg_dir) or {}
+        theirs = windows_start_of(complex_dir) or {}
+        if mine.get("digest") and theirs.get("digest") and mine["digest"] != theirs["digest"]:
+            raise WorkflowError(
+                f"the solvent leg of repeat {repeat} was started with the ligand of another frame than the one its "
+                "complex leg was started from (the two records name different configurations). Nothing was changed. "
+                "Start the solvent leg anew (--reschedule --leg solvent)")
+        return
+    md0 = trajectory_file(complex_dir, START_TRAJECTORY)
+    if not md0.exists() or not (complex_dir / "equil.npz").exists():
+        raise WorkflowError(
+            f"lambda_schedule.start_from: representative_frame starts the solvent leg of repeat {repeat} with the "
+            f"ligand of a frame of MD {START_TRAJECTORY} for the restraint of its complex leg, and {md0} is not there. "
+            "Nothing was changed. Run the complex leg first (--leg complex), then the solvent leg")
+    # MD 0 of this run (review of 1c2ce58: one of other settings was read), with the frames of the whole system that
+    # the analysis of this run reads
+    in_membrane = (prep_info or {}).get("complex_barostat") == "membrane"       # as check_leg_reuse has it
+    check_start_trajectory(complex_dir, restraint_md_made_with(cfg, leg_seed(cfg, repeat, "complex"), in_membrane,
+                                                               np.load(complex_dir / "equil.npz")),
+                           lambda line: None, "representative_frame",
+                           float(cfg.restraints.interactions.discard_ns) * 1000.0)
+
+
+def representative_of_md0(complex_dir: Path, rdmol, ligand: list[int]) -> tuple[dict, dict]:
+    """The representative frame of MD ``START_TRAJECTORY`` for the restraint of a complex leg (``complex_dir``)
+    by the rule of Chen et al. (:mod:`cufep.alchemy.representative`), among the frames of the whole system it
+    stores (``sampling.record_whole_system_frames``), with ``ligand`` the indices of the ligand in that system in
+    the order of the atoms of ``rdmol``: the whole system there (positions, velocities, cell) and what the record
+    of a start says of it. The one choice for the complex and the solvent leg."""
+    from cufep.alchemy.representative import representative_frame, rotatable_torsions, torsion_symmetries
+    from cufep.sampling.restraint_md import start_digest, trajectory_file, whole_frames
+
+    frames = whole_frames(complex_dir, START_TRAJECTORY)
+    if frames is None:
+        raise WorkflowError(f"lambda_schedule.start_from: representative_frame starts the legs from a frame of MD "
+                            f"{START_TRAJECTORY} for the restraint, and "
+                            f"{trajectory_file(complex_dir, START_TRAJECTORY)} "
+                            "holds no frames of the whole system (sampling.record_whole_system_frames was off when it "
+                            "was made, or it is not there); the leg is not run further")
+    torsions = rotatable_torsions(rdmol)
+    chosen = representative_frame(frames["positions"][:, ligand], torsions, torsion_symmetries(rdmol, torsions))
+    i = chosen["index"]
+    state = {"positions": np.asarray(frames["positions"][i], dtype=float),
+             "velocities": np.asarray(frames["velocities"][i], dtype=float),
+             "box": np.asarray(frames["boxes"][i], dtype=float)}
+    record = {"configuration": f"the frame of MD {START_TRAJECTORY} for the restraint whose ligand torsions are "
+                               "nearest their means", "trajectory": START_TRAJECTORY,
+              "frame_time_ps": float(frames["time_ps"][i]), "frames_compared": int(len(frames["time_ps"])),
+              "rotatable_torsions": int(chosen["torsions"]), "torsion_symmetries": chosen.get("symmetries", []),
+              "rms_from_the_means_deg": round(chosen["distance_deg"], 3),
+              "digest": start_digest(state["positions"], state["velocities"], state["box"])}
+    return state, record
+
+
+def start_at_representative_frame(leg_dir: Path, made_with: dict, restraint, rdmol, ligand: list[int],
+                                  log=print, discard_ps: float | None = None) -> tuple[dict, dict]:
+    """The configuration the lambda windows of a complex leg start from with ``lambda_schedule.start_from:
+    representative_frame`` (:func:`representative_of_md0`) and the record of it, with the energy of the restraint
+    of the leg there as a number. MD ``START_TRAJECTORY`` is held to :func:`check_start_trajectory` first."""
+    from cufep.alchemy.restraints import energy_as_the_force_measures
+
+    check_start_trajectory(leg_dir, made_with, log, "representative_frame", discard_ps)
+    state, record = representative_of_md0(leg_dir, rdmol, ligand)
+    energy = energy_as_the_force_measures(restraint, state["positions"], state["box"])
+    record["restraint_energy_kJ_per_mol"] = float(energy)
+    log(f"lambda windows: started from {record['configuration']} ({record['frame_time_ps']:g} ps of "
+        f"{record['frames_compared']} frames, {record['rotatable_torsions']} torsions, "
+        f"{record['rms_from_the_means_deg']:g} degrees from their means; energy of the restraint there "
+        f"{energy / KCAL:.2f} kcal/mol)")
+    return state, record
+
+
+def superposed(moving: np.ndarray, onto: np.ndarray) -> tuple[np.ndarray, float]:
+    """``moving`` (atoms x 3) turned and moved onto ``onto`` by the least squares over all atoms (Kabsch, no
+    reflection), and the RMSD that is left."""
+    a, b = moving - moving.mean(axis=0), onto - onto.mean(axis=0)
+    u_, _s, vt = np.linalg.svd(a.T @ b)
+    d = np.sign(np.linalg.det(u_ @ vt))
+    placed = a @ (u_ @ np.diag([1.0, 1.0, d]) @ vt) + onto.mean(axis=0)
+    return placed, float(np.sqrt(((placed - onto) ** 2).sum(axis=1).mean()))
+
+
+def place_ligand(ctx, system, stages: list[str], conformation: np.ndarray, ligand: list[int]) -> float:
+    """Put the ligand ``conformation`` (atoms x 3, nm, in the order of ``ligand``) in place of the ligand of
+    ``ctx``, superposed on it over all its atoms (:func:`superposed`), and minimise in a Context of stock OpenMM on
+    the processor (``system``: the alchemical System of the leg) with the ligand's interactions switched on in
+    stages (the last stage of ``stages`` from its end to its start, then the first stage to its start: decoupled,
+    its Lennard-Jones at half and whole through the soft-core, then its charges); the minimised configuration is
+    given to ``ctx`` (its velocities are kept). Returns the RMSD of the superposition (nm)."""
+    import openmm as mm
+    import openmm.unit as unit
+
+    from cufep.engine.protocol import stage_state
+    from cufep.sampling.states import set_state
+
+    now = np.asarray(ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(unit.nanometer))
+    placed, rmsd = superposed(np.asarray(conformation, dtype=float), now[ligand])
+    now[ligand] = placed
+    plain = mm.Context(system, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("CPU"))
+    plain.setPeriodicBoxVectors(*ctx.getState().getPeriodicBoxVectors())
+    plain.setPositions(now)
+    last = stages[-1]
+    for state in (stage_state(last, 1.0, stages), stage_state(last, 0.5, stages), stage_state(last, 0.0, stages),
+                  stage_state(stages[0], 0.0, stages)):
+        set_state(plain, state)
+        mm.LocalEnergyMinimizer.minimize(plain, 10.0, 2000)
+    ctx.setPositions(plain.getState(getPositions=True).getPositions())
+    return rmsd
+
+
+def ligand_of_the_representative_frame(ctx, system, stages: list[str], lig_dir: Path, repeat: int, rdmol,
+                                       solvent_ligand: list[int], log=print) -> dict:
+    """``lambda_schedule.start_from: representative_frame`` in the solvent leg: the ligand of the representative
+    frame of MD ``START_TRAJECTORY`` of the complex leg of the same repeat (:func:`representative_of_md0`) put in
+    place of the ligand of ``ctx`` (superposed on it, all its atoms). The paper takes the ligand of that frame and
+    solvates it anew; cuFEP puts it into the pre-equilibrated box of the solvent leg (cuFEP's own), where waters
+    may overlap its moved atoms: the box is minimised in a Context of stock OpenMM on the processor (the solvent
+    leg is small) with the ligand's interactions switched on in stages (decoupled, its Lennard-Jones at half and
+    whole through the soft-core, then its charges), as the windows of the leg switch them, and the minimised
+    configuration is given to ``ctx`` (on the plugin a kernel failed with the overlaps, 2026-12-02). ``system`` is
+    the alchemical System of the leg, ``stages`` its stages. The complex leg must have that MD: its files are
+    read, so a solvent leg started so needs the complex leg of its repeat to have run its MD for the restraint
+    first. Returns the record of the start."""
+
+
+    complex_dir = Path(lig_dir) / f"repeat_{int(repeat)}" / "complex"
+    complex_ligand = load_prepared(Path(lig_dir) / "prep", "complex")["ligand"]
+    state, record = representative_of_md0(complex_dir, rdmol, complex_ligand)
+    rmsd = place_ligand(ctx, system, stages, state["positions"][complex_ligand], solvent_ligand)
+    out = {"configuration": f"the ligand of {record['configuration']} of the complex leg",
+           "trajectory": START_TRAJECTORY,
+           "frame_time_ps": record["frame_time_ps"], "rotatable_torsions": record["rotatable_torsions"],
+           "rmsd_from_the_pre_equilibration_nm": round(rmsd, 4), "digest": record["digest"]}
+    log(f"lambda windows: the ligand of the frame at {out['frame_time_ps']:g} ps of MD {START_TRAJECTORY} of the "
+        f"complex leg put in place of the ligand of the pre-equilibration (RMSD {10 * rmsd:.2f} A after "
+        "superposition), "
+        "then the system minimised")
+    return out
+
+
+def check_start_trajectory(leg_dir: Path, made_with: dict, log=print, start_from: str = "restraint_md",
+                           discard_ps: float | None = None) -> None:
+    """Refuse a complex leg whose lambda windows are to start from the end of MD ``START_TRAJECTORY`` for its
+    restraint (``lambda_schedule.start_from: restraint_md``) when that trajectory cannot give it: the file is not
+    there, is not one of this leg and run (:func:`check_restraint_md_file`, ``made_with`` from
+    :func:`restraint_md_made_with`), or was written by a version that stored the frames of the solute alone.
+    The end of the pre-equilibration is never taken in its place. The one check, before a run and where the
+    configuration is read."""
+    from cufep.sampling.restraint_md import end_state, trajectory_file
+
+    path = trajectory_file(leg_dir, START_TRAJECTORY)
+    what = (f"lambda_schedule.start_from: restraint_md starts the lambda windows of this leg from the last "
+            f"configuration of MD {START_TRAJECTORY} for its restraint")
+    advice = ("Nothing was changed. Run the calculation in a new output.dir, or with lambda_schedule.start_from: "
+              "pre_equilibration")
+    if start_from == "representative_frame":
+        what = (f"lambda_schedule.start_from: representative_frame starts the lambda windows of this leg from a frame "
+                f"of MD {START_TRAJECTORY} for its restraint")
+    if not path.exists():
+        raise WorkflowError(f"{what}, and {path} is not there. {advice}")
+    check_restraint_md_file(path, START_TRAJECTORY, made_with, log)
+    if start_from == "representative_frame":
+        from cufep.sampling.restraint_md import has_whole_frames
+
+        after = has_whole_frames(leg_dir, START_TRAJECTORY)
+        if after is None:
+            raise WorkflowError(f"{what}, and {path} holds no frames of the whole system (it was made with "
+                                f"sampling.record_whole_system_frames off). {advice}")
+        if discard_ps is not None and abs(after - float(discard_ps)) > 1e-6:
+            # the frames compared are the frames the analysis reads (review of 1c2ce58: discard_ns is not part of
+            # what the trajectory is made with)
+            raise WorkflowError(f"{what}, and {path} holds the whole system after {after:g} ps where "
+                                f"restraints.interactions.discard_ns leaves out {float(discard_ps):g} ps. {advice}")
+        return
+    if end_state(leg_dir, START_TRAJECTORY) is None:
+        raise WorkflowError(f"{what}, and {path} was written by a version that stored the frames of protein and "
+                            f"ligand alone: it does not hold that configuration. {advice}")
+
+
+def start_at_restraint_md(leg_dir: Path, made_with: dict, restraint, log=print) -> tuple[dict, dict]:
+    """The configuration the lambda windows of a complex leg start from with ``lambda_schedule.start_from:
+    restraint_md``, and what the record of their start configurations says of it (``start_from``): the last
+    configuration of MD ``START_TRAJECTORY`` for the restraint (the whole system: positions, velocities, cell;
+    :func:`cufep.sampling.restraint_md.end_state`), its digest, the time step and the backend that trajectory
+    ended with, and the energy of the restraint of the leg in it, as a number (kJ/mol, at full strength; no
+    verdict). The trajectory is held to :func:`check_start_trajectory` first."""
+    from cufep.alchemy.restraints import energy_as_the_force_measures
+    from cufep.sampling.restraint_md import end_state, start_digest
+
+    check_start_trajectory(leg_dir, made_with, log)
+    end = end_state(leg_dir, START_TRAJECTORY)
+    energy = energy_as_the_force_measures(restraint, end["positions"], end["box"])
+    record = {"configuration": f"the last configuration of MD {START_TRAJECTORY} for the restraint",
+              "trajectory": START_TRAJECTORY,
+              "digest": start_digest(end["positions"], end["velocities"], end["box"]),
+              "timestep_fs": float(end["timestep_fs"]), "backend": str(end["backend"]),
+              "restraint_energy_kJ_per_mol": float(energy)}
+    log(f"lambda windows: started from {record['configuration']} (the whole system with its velocities and its "
+        f"cell; energy of the restraint there {energy / KCAL:.2f} kcal/mol)")
+    return end, record
+
+
+def windows_start_of(leg_dir: Path, key: str = "start_from") -> dict | None:
+    """What the record written with the start configurations of a leg says of the configuration its lambda
+    windows were started from (``start_from``, :func:`start_at_restraint_md`); None for windows started from the
+    end of the pre-equilibration, which is what a record without it means. With ``key`` ``decoupled_end_start``:
+    of the windows that were started from MD at the decoupled end (:func:`decoupled_end_of`), None where every
+    window was started from the walk of the leg."""
+    file = Path(leg_dir) / "start_configs.npz"
+    if not file.exists():
+        return None
+    try:
+        begun = start_record_of(file).get(key)
+    except (OSError, ValueError, KeyError):
+        return None
+    return begun if isinstance(begun, dict) else None
+
+
+def decoupled_end_of(cfg: Config, leg: str, schedule=None) -> dict | None:
+    """What the windows of a leg are started with for ``lambda_schedule.decoupled_end_start``: the line of its
+    decoupled side (``sterics_at_most``) and the MD at its decoupled end (``end_md_ps``; None: ``pooled``), which
+    is what a precalculation is told (:func:`cufep.alchemy.schedule.adaptive_schedule`); with given windows
+    (``schedule``) also how many of its last windows are on that side (``windows``,
+    :func:`cufep.alchemy.schedule.decoupled_side`), which is what
+    :func:`cufep.alchemy.schedule.precalculation_starts` is told. None for the solvent leg and where the setting is
+    off. Windows of which fewer than two are on the decoupled side cannot be started so (one is the end itself):
+    refused, since the setting would be on and do nothing (the windows a precalculation starts with are held to
+    that by the configuration)."""
+    from cufep.alchemy.schedule import decoupled_side
+
+    end = cfg.lambda_schedule.decoupled_end_start
+    if leg != "complex" or not end.enabled:
+        return None
+    setting = {"sterics_at_most": float(end.sterics_at_most),
+               "end_md_ps": None if end.end_md_ps == "pooled" else float(end.end_md_ps)}
+    if schedule is None:
+        return setting
+    n = decoupled_side(schedule.states, end.sterics_at_most)
+    if n < 2:
+        raise WorkflowError(
+            f"lambda_schedule.decoupled_end_start: {n} of the {len(schedule.states)} lambda windows of this leg "
+            f"have the electrostatics off and lambda_sterics at most {end.sterics_at_most:g}; at least two are "
+            "needed (the last window and one that starts from the walk back). Nothing of the windows of the leg "
+            "was written. Give a larger sterics_at_most, or windows with more of them there")
+    return {**setting, "windows": n}
+
+
+def refuse_a_walk_for_the_decoupled_end(cfg: Config, leg: str) -> None:
+    """Windows of a leg that are there already (the leg keeps them and has no start configurations of them) get
+    their start configurations by ``lambda_schedule.start_configurations``. With ``walk`` no window would start
+    from the decoupled end, and ``lambda_schedule.decoupled_end_start`` would be on and do nothing: refused. (A
+    configuration whose windows are given, ``file`` or mode fixed, cannot have the two together; this is a leg
+    whose windows a precalculation chose.) The one refusal of the check before a run and of the run of a leg."""
+    if decoupled_end_of(cfg, leg) is not None and cfg.lambda_schedule.start_configurations != "precalculation":
+        raise WorkflowError(
+            f"lambda_schedule.decoupled_end_start: the {leg} leg keeps its lambda windows and has no start "
+            "configurations of them; they would be made by a walk through the windows "
+            "(lambda_schedule.start_configurations: walk), which starts no window from the decoupled end. Nothing "
+            "of the windows of the leg was written. Set lambda_schedule.start_configurations: precalculation, or "
+            "start the leg anew with --reschedule")
+
+
+def check_decoupled_side(cfg: Config, lig_dir: Path, leg: str, repeat: int, reschedule: bool = False) -> None:
+    """Before a run writes anything: the lambda windows whose start configurations this run would make from the
+    decoupled end (``lambda_schedule.decoupled_end_start``) have at least two windows on that side
+    (:func:`decoupled_end_of`). Those windows are the ones the leg has (unless it is started anew), else the ones
+    it is given (``lambda_schedule.file``), else those of mode fixed; a leg that keeps its windows with their
+    start configurations starts nothing, and the setting is not applied to it. Windows a leg keeps without start
+    configurations are started so only as a precalculation starts given windows
+    (:func:`refuse_a_walk_for_the_decoupled_end`). The windows a precalculation of this run starts with are held
+    to the rule by the configuration."""
+    from cufep.alchemy.schedule import Schedule, schedule_from_windows
+    from cufep.config.schema import WindowsConfig
+    from cufep.sampling.states import STAGES_COMPLEX
+
+    ls = cfg.lambda_schedule
+    if decoupled_end_of(cfg, leg) is None:
+        return
+    leg_dir = Path(lig_dir) / f"repeat_{repeat}" / leg
+    own, given = leg_dir / "schedule.yaml", given_schedule_file(cfg, Path(lig_dir).name, leg, repeat)
+    if own.exists() and not reschedule:
+        schedule = Schedule.load(own)
+        if has_starts_of(leg_dir, schedule):
+            return
+        refuse_a_walk_for_the_decoupled_end(cfg, leg)
+    elif given is not None and given.exists():
+        schedule = Schedule.load(given)
+    elif ls.mode_of(leg) == "fixed":
+        rest2_scale = cfg.sampling.rest2.scale if cfg.sampling.rest2.scale > 1.0 else 1.0
+        schedule = schedule_from_windows(list(STAGES_COMPLEX), ls.windows.for_leg(leg),
+                                         WindowsConfig().for_leg(leg), rest2_scale)
+    else:
+        return
+    decoupled_end_of(cfg, leg, schedule)
+
+
 def restraint_trajectories(cfg: Config, job: "LegJob", leg_dir: Path, prep: dict, eq, in_membrane: bool, seed: int,
                            log=print):
     """The trajectories from which the restraint of a complex leg is chosen
@@ -1675,6 +2095,16 @@ def restraint_trajectories(cfg: Config, job: "LegJob", leg_dir: Path, prep: dict
                                      production_ns=float(ri.length_ns), frame_interval_ps=float(ri.frame_interval_ps),
                                      bilayer_report=False)
         devices = list(job.devices)
+
+        def whole_frames_of(made, k: int):
+            # sampling.record_whole_system_frames: MD 0 also stores the whole system at the frames it is analysed
+            # by (after discard_ns), what lambda_schedule.start_from: representative_frame starts from
+            if k != START_TRAJECTORY or not cfg.sampling.record_whole_system_frames:
+                return made
+            from dataclasses import replace
+
+            return replace(made, whole_frames_after_ps=float(ri.discard_ns) * 1000.0)
+
         granted = None
         if job.control is not None and not job.inline and len(missing) > 1:
             work = md_work(ri.length_ns * 1000.0, len(prep["positions"]), cfg.sampling.time_per_iteration_ps)
@@ -1685,7 +2115,7 @@ def restraint_trajectories(cfg: Config, job: "LegJob", leg_dir: Path, prep: dict
         tasks = [TrajectoryTask(index=k, path=str(trajectory_file(leg_dir, k)), system_xml=prep["system_xml"],
                                 positions=np.asarray(eq["positions"]), velocities=np.asarray(eq["velocities"]),
                                 box=np.asarray(eq["box"]), frame_atoms=[int(i) for i in prep["solute"]],
-                                settings=settings, timestep_fs=float(eq["timestep_fs"]),
+                                settings=whole_frames_of(settings, k), timestep_fs=float(eq["timestep_fs"]),
                                 made_with=dict(made_with, trajectory=k),
                                 cpu_threads=int(cfg.resources.cpu_threads_per_worker),
                                 mps_thread_percentage=thread_percentage(job.oversubscription))
@@ -2824,7 +3254,9 @@ def run_leg(job: LegJob) -> dict:
         leg_context,
         open_leg,
         pre_equilibrated,
+        precalculation_start_record,
         refuse_samples_without_windows,
+        starts_as_a_precalculation,
         with_fallback,
     )
     from cufep.mps import thread_percentage
@@ -3007,6 +3439,21 @@ def run_leg(job: LegJob) -> dict:
     frame_ligand = [where[i] for i in prep["ligand"] if top_atoms[i].element is not None
                     and top_atoms[i].element.symbol != "H"]
     frame_ca = [where[i] for i in prep["protein"] if top_atoms[i].name == "CA" and i in where] if is_complex else []
+    # sampling.record_every_window: every replica of the complex leg records the numbers of the binding site in the
+    # state it is simulated in; what the columns of that record are is written beside the samples
+    site = None
+    if is_complex and cfg.sampling.record_every_window:
+        from cufep.sampling.site import site_spec
+
+        site = site_spec(prep["topology"], prep["positions"], prep["ligand"], prep["protein"])
+        publish_text(leg_dir / SITE_RECORD, json.dumps({
+            "columns": site["columns"], "pocket": site["pocket"], "water_nm": site["water_nm"],
+            "protein_nm": site["protein_nm"], "pocket_nm": site["pocket_nm"],
+            "ligand_heavy_atoms": len(site["ligand"]), "pocket_heavy_atoms": len(site["protein"]),
+            "water_molecules": len(site["waters"])}, indent=1))
+        log(f"record of every lambda window: {len(site['columns'])} numbers of the binding site per configuration "
+            f"(waters and atoms of the pocket at the ligand, {len(site['ca_pairs'])} C-alpha distances and "
+            f"{len(site['chi1'])} chi1 angles of {len(site['pocket'])} residues)")
 
     def run_with(backend_name: str) -> tuple[dict, Schedule]:
         hrex_dir = leg_dir / "hrex"
@@ -3072,17 +3519,42 @@ def run_leg(job: LegJob) -> dict:
             # (a leg that has run in another cell than the last one of its pre-equilibration, the mean cell of the
             # earlier rule, has its start configurations made in that cell, the configuration moved into it)
             start_box = alchemical_box(eq, gcmc, leg_dir)
-            ctx, integ = leg_context(
-                pool_spec, alch.system, start_box,
-                eq["positions"] if np.array_equal(start_box, np.asarray(eq["box"], dtype=float)) else
-                (lambda c: positions_in_cell(eq["positions"], eq["box"], start_box, c.getMolecules())),
-                eq["velocities"], device0, seed)
+            started_from = None                         # what the record says of another start than this one
+            if starts_from_restraint_md(cfg, job.leg):
+                # lambda_schedule.start_from: restraint_md. The windows start from the end of an MD for the
+                # restraint, in the cell of that configuration; the System keeps the cell of the
+                # pre-equilibration as its default (alchemical_leg), so it is the System of a leg started
+                # from there, and so are the conditions of its samples
+                md_made_with = restraint_md_made_with(cfg, seed, in_membrane, eq)
+                if cfg.lambda_schedule.start_from == "representative_frame":
+                    # the frame of MD 0 whose ligand torsions are nearest their means (Chen et al. 2023)
+                    begin, started_from = start_at_representative_frame(
+                        leg_dir, md_made_with, restraint, rdmol, prep["ligand"], log,
+                        float(cfg.restraints.interactions.discard_ns) * 1000.0)
+                else:
+                    begin, started_from = start_at_restraint_md(leg_dir, md_made_with, restraint, log)
+                ctx, integ = leg_context(pool_spec, alch.system, begin["box"], begin["positions"],
+                                         begin["velocities"], device0, seed)
+            else:
+                ctx, integ = leg_context(
+                    pool_spec, alch.system, start_box,
+                    eq["positions"] if np.array_equal(start_box, np.asarray(eq["box"], dtype=float)) else
+                    (lambda c: positions_in_cell(eq["positions"], eq["box"], start_box, c.getMolecules())),
+                    eq["velocities"], device0, seed)
+                if job.leg == "solvent" and cfg.lambda_schedule.start_from == "representative_frame":
+                    # the solvent leg starts with the ligand of the representative frame of the complex leg
+                    from openff.toolkit import Molecule
+
+                    started_from = ligand_of_the_representative_frame(
+                        ctx, alch.system, stages, lig_dir, job.repeat,
+                        Molecule.from_json((lig_dir / "prep" / "ligand.json").read_text()).to_rdkit(), prep["ligand"],
+                        log)
             t0 = time.perf_counter()
             # a replica exchange that goes on from samples (or the checkpoint of their start) keeps their windows:
             # checked before anything is written, as the replica exchange would refuse them only afterwards
             # (reviews of PR #18, the class of the relative leg's)
             def production_conditions(windows) -> dict:
-                return leg_spec(cfg, built, [s.to_dict() for s in windows.states], barostat, timestep_fs,
+                return leg_spec(cfg, built, replica_states(cfg, job.leg, windows), barostat, timestep_fs,
                                 backend_name, seed + 17, name=job.tag, frame_atoms=frame_atoms,
                                 frame_ligand=frame_ligand, frame_ca=frame_ca).conditions()
 
@@ -3099,6 +3571,11 @@ def run_leg(job: LegJob) -> dict:
                     kept = _schedule_of_this_leg(sched_file, job.leg, stages)
                     check_scale(kept)
                     check_kept_windows(leg_dir, kept, production_conditions(kept), refuse_unrecorded=False)
+                    # lambda_schedule.decoupled_end_start: refused before own_schedule writes the file again
+                    # (review of 7d9b4eb: the refusal said nothing was written)
+                    refuse_a_walk_for_the_decoupled_end(cfg, job.leg)
+                    if ls.start_configurations == "precalculation":
+                        decoupled_end_of(cfg, job.leg, kept)
                     schedule = own_schedule(leg_dir, job.leg, stages, ligand=job.ligand, repeat=job.repeat,
                                             seed=seed, backend=backend_name)
                     keeps = True
@@ -3106,21 +3583,67 @@ def run_leg(job: LegJob) -> dict:
                     schedule = schedule_from_windows(stages, ls.windows.for_leg(job.leg),
                                                      WindowsConfig().for_leg(job.leg), rest2.scale)
                 check_scale(schedule)                      # before anything is written for these windows
-                cfgs = _walk_schedule(ctx, integ, schedule, ls.fixed_walk_ps, timestep_fs)
-                made_with = given_windows_record(ls.fixed_walk_ps, schedule, found_in_leg)
+                if ls.start_configurations == "precalculation":
+                    # as a precalculation starts the windows of its first iteration (the walk, then the MD of
+                    # a window of the precalculation), on the backend of the leg and the GPUs it is granted:
+                    # given windows and windows a precalculation chose then differ in their lambda values alone
+                    als = als_settings(cfg, job.leg, rest2.scale)
+                    # lambda_schedule.decoupled_end_start: the decoupled-side windows of the complex leg from MD
+                    # at its decoupled end (held to the windows before anything is made for them)
+                    from_the_end = decoupled_end_of(cfg, job.leg, schedule)
+                    cfgs = starts_as_a_precalculation(run, pool_spec, ctx, integ, schedule, als,
+                                                      alch.system.getNumParticles(), decoupled_end=from_the_end)
+                    made_with = given_windows_record(ls.fixed_walk_ps, schedule, found_in_leg,
+                                                     precalculation_start_record(als, timestep_fs))
+                    if from_the_end is not None:
+                        from cufep.alchemy.schedule import decoupled_end_md_ps
+
+                        made_with["decoupled_end_start"] = {
+                            "sterics_at_most": from_the_end["sterics_at_most"],
+                            **decoupled_end_md_ps(als, timestep_fs, from_the_end["windows"],
+                                                  from_the_end["end_md_ps"])}
+                        log("lambda windows: the last {windows} (electrostatics off, lambda_sterics at most "
+                            "{sterics_at_most:g}) started from {end_md_ps:g} ps of MD at the decoupled end and a "
+                            "walk back from it".format(**made_with["decoupled_end_start"]))
+                else:
+                    cfgs = _walk_schedule(ctx, integ, schedule, ls.fixed_walk_ps, timestep_fs)
+                    made_with = given_windows_record(ls.fixed_walk_ps, schedule, found_in_leg)
+                if started_from is not None:
+                    made_with["start_from"] = started_from
                 if keeps:
                     # samples taken up as they were made keep their start (unknown without a record of these
                     # windows); how the file was made now is said apart (reviews of PR #18)
                     made_with = kept_start_record(leg_dir, schedule, windows_settings(cfg), made_with, log)
+            elif ls.mode_of(job.leg) == "thermodynamic_length":
+                # the windows of the configuration, as many per stage, placed at equal steps of the thermodynamic
+                # length that a first placement at their given values measures (cufep.alchemy.thermodynamic_length)
+                from cufep.alchemy.schedule import stage_values
+                from cufep.engine.leg import length_windows
+
+                als = als_settings(cfg, job.leg, rest2.scale)
+                recommended = WindowsConfig().for_leg(job.leg)
+                first = {name: stage_values(spec, recommended[name])
+                         for name, spec in ls.windows.for_leg(job.leg).items()}
+                schedule, cfgs = length_windows(run, pool_spec, ctx, integ, stages, als, first,
+                                                alch.system.getNumParticles())
+                made_with = {"start_configurations": "walk", "walk_ps": float(als.walk_ps),
+                             **({} if started_from is None else {"start_from": started_from}),
+                             "windows": "placed by thermodynamic length in this precalculation"}
             else:
                 als = als_settings(cfg, job.leg, rest2.scale)
 
                 # the windows of an iteration run at the same time on the GPUs the scheduler grants (in this
-                # process, with the water moves of the leg made on its Context, where it has no workers for them)
+                # process, with the water moves of the leg made on its Context, where it has no workers for them).
+                # lambda_schedule.decoupled_end_start: the decoupled-side windows of its first iteration start
+                # from MD at the decoupled end of the complex leg, and the record of the schedule says which
+                from_the_end = decoupled_end_of(cfg, job.leg)
                 schedule, cfgs = adaptive_windows(run, pool_spec, ctx, integ, stages, als,
-                                                  alch.system.getNumParticles())
+                                                  alch.system.getNumParticles(), decoupled_end=from_the_end)
                 made_with = {"start_configurations": als.start_configurations,
                              **({"walk_ps": float(als.walk_ps)} if als.start_configurations == "walk" else {}),
+                             **({} if started_from is None else {"start_from": started_from}),
+                             **({} if from_the_end is None else
+                                {"decoupled_end_start": dict(schedule.provenance["decoupled_end_start"])}),
                              "windows": "chosen by this precalculation"}
             del ctx, integ
             configs = publish_windows(leg_dir, schedule, cfgs, start_record(cfg, schedule, made_with), leg=job.leg,
@@ -3144,16 +3667,16 @@ def run_leg(job: LegJob) -> dict:
         check_scale(schedule)
 
         # ---- 5. replica exchange -----------------------------------------------------------------
-        spec = leg_spec(cfg, built, [s.to_dict() for s in schedule.states], barostat, timestep_fs, backend_name,
+        spec = leg_spec(cfg, built, replica_states(cfg, job.leg, schedule), barostat, timestep_fs, backend_name,
                         seed + 17, name=job.tag, frame_atoms=frame_atoms, frame_ligand=frame_ligand, frame_ca=frame_ca,
-                        mps_thread_percentage=thread_percentage(job.oversubscription))
+                        mps_thread_percentage=thread_percentage(job.oversubscription), site=site)
 
         def unrecorded(sampler) -> None:
             # samples of an earlier version, whose conditions are not recorded: a leg that has
             # all its iterations is analysed as it is; nothing is added to such samples
             problems = unrecorded_samples_problems(
                 sampler.storage.attributes(), sampler.storage.n_iterations, leg_dir, cfg, job.leg,
-                job.production_ns, [s.to_dict() for s in schedule.states], timestep_fs)
+                job.production_ns, replica_states(cfg, job.leg, schedule), timestep_fs)
             if problems:
                 refuse_unrecorded_samples(leg_dir, sampler.storage.n_iterations, problems)
             log(f"the {sampler.storage.n_iterations} iterations of samples of this leg were written by a "
@@ -3161,8 +3684,8 @@ def run_leg(job: LegJob) -> dict:
             if "the samples" not in origin_not_recorded:
                 origin_not_recorded.append("the samples")
 
-        samples = sample_leg(spec, hrex_dir, job, configs, n_equil, n_equil + n_prod, cfg, log, timing, timed,
-                             ckpt_stride, unrecorded)
+        samples = sample_leg(spec, hrex_dir, job, with_boosted_starts(cfg, job.leg, schedule, configs), n_equil,
+                             n_equil + n_prod, cfg, log, timing, timed, ckpt_stride, unrecorded)
         # what the record of the start configurations says now (the replica exchange may have started from start
         # configurations made again, whose start is known: seventh review of PR #18)
         origin_not_recorded[:] = [item for item in origin_not_recorded if item not in WINDOWS_ORIGINS]
@@ -3180,7 +3703,13 @@ def run_leg(job: LegJob) -> dict:
         "prepared_systems_sha256": record_digest(prep_info.get("made_from")),
         "rest2": {"scale": float(rest2.scale) if rest2_on else 1.0, "hot_protein_atoms": len(hot_atoms),
                   "hot_residues": hot_residues, "torsion_terms_scaled": alch.rest2_torsions,
-                  "scale_of_window": [float(st.rest2_scale) for st in schedule.states]}}
+                  "scale_of_window": [float(st.rest2_scale) for st in schedule.states],
+                  # sampling.boosted_end_replicas: the replicas at each end state and their scales, outwards
+                  **({"boosted_end_replicas": {
+                      "per_end": boosted_end_replicas(cfg, job.leg),
+                      "attached_to_windows": list(boosted_windows(list(schedule.states))),
+                      "scales": [s["rest2_scale"] for s in replica_states(cfg, job.leg, schedule)
+                                 [len(schedule.states):]]}} if boosted_end_replicas(cfg, job.leg) else {})}}
     result = leg_result_from_samples(leg_dir, cfg, run_record, samples=samples, schedule=schedule)
     analysis_dict, correction, total = result["analysis"], result["lrc"], result["delta_g_decouple"]
     timed("analysis", t_analysis)
@@ -3393,18 +3922,22 @@ def own_schedule(leg_dir: Path, leg: str, stages: list[str], **origin):
     return schedule
 
 
-def given_windows_record(walk_ps: float, schedule, found_in_leg: bool) -> dict:
-    """How start configurations were made by the walk through windows that the precalculation of
-    this run did not choose (:func:`start_record`): the windows of the configuration (mode
-    fixed), a schedule this run took from ``lambda_schedule.file``, or a schedule the leg had
-    before the run without start configurations (``found_in_leg``).
+def given_windows_record(walk_ps: float, schedule, found_in_leg: bool, start: dict | None = None) -> dict:
+    """How start configurations were made for windows that the precalculation of this run did not
+    choose (:func:`start_record`): the windows of the configuration (mode fixed), a schedule this
+    run took from ``lambda_schedule.file``, or a schedule the leg had before the run without start
+    configurations (``found_in_leg``). By the walk through them with ``walk_ps`` in each, or as
+    ``start`` says (``lambda_schedule.start_configurations: precalculation``,
+    :func:`cufep.engine.leg.precalculation_start_record`).
 
     Windows of the last kind that adaptive lambda scheduling chose come from an earlier run of
     the leg which left no start configurations with them, a version that wrote the schedule
     first: the settings they were chosen with are not recorded, and the record says so, whatever
     ``lambda_schedule.file`` names now (review of 8dc042e: with a file named, which a leg that has
     windows does not take, the note was left out)."""
-    record = {"start_configurations": "walk of the given windows", "walk_ps": float(walk_ps), "windows": "given"}
+    how = start if start is not None else {"start_configurations": "walk of the given windows",
+                                           "walk_ps": float(walk_ps)}
+    record = {**how, "windows": "given"}
     if found_in_leg and schedule.mode == "adaptive":
         record["origin_not_recorded"] = WINDOWS_ORIGINS[1]
     return record
@@ -3967,7 +4500,19 @@ def start_configurations_of(leg_dir: Path) -> str | None:
                 walk = f", {made['walk_ps']:g} ps in each window" if "walk_ps" in made else ""
                 # windows started as a precalculation starts them: the MD each window then had
                 more = f", then {made['window_md_ps']:g} ps in each window" if "window_md_ps" in made else ""
-                return f"{made['start_configurations']}{walk}{more}"
+                # another configuration than the end of the pre-equilibration (lambda_schedule.start_from)
+                begun = made.get("start_from")
+                where = f", from {begun['configuration']}" if isinstance(begun, dict) and "configuration" in begun \
+                    else ""
+                # windows started from MD at the decoupled end (lambda_schedule.decoupled_end_start)
+                end = made.get("decoupled_end_start")
+                # (of a precalculation: those of the windows it started with)
+                last = (f"; the last {end['windows']} windows"
+                        + (f" of {end['windows_of']}" if "windows_of" in end else "")
+                        + f" from {end['end_md_ps']:g} ps of MD at the decoupled end and a walk back, then "
+                        f"{end['window_md_ps']:g} ps in each"
+                        if isinstance(end, dict) and "windows" in end else "")
+                return f"{made['start_configurations']}{walk}{more}{where}{last}"
         except (OSError, ValueError, KeyError):
             pass
     return None

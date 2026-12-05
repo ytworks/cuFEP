@@ -1085,6 +1085,13 @@ def test_a_run_that_is_refused_leaves_the_record_of_the_directory_as_it_was(tmp_
     assert previous()[-1] == "resolved_config.previous_4.yaml"
     assert "start_configurations" not in read_settings(out / "resolved_config.previous_4.yaml")["lambda_schedule"][
         "adaptive"]
+    # a setting added since whose default is what every earlier run did (given windows were started by the
+    # walk through them, lambda_schedule.start_configurations): the record of an earlier version, which lacks
+    # it, is the same calculation
+    without(["lambda_schedule"], "start_configurations")
+    driver._run(config(sampling=longer), out, False, log.append)
+    assert previous()[-1] == "resolved_config.previous_4.yaml"
+    assert read_settings(out / "resolved_config.yaml")["lambda_schedule"]["start_configurations"] == "walk"
 
     # the checks of a leg, from its files alone
     prep_info = json.loads((lig_dir / "prep" / "prep.json").read_text())
@@ -2219,12 +2226,20 @@ def test_a_result_says_how_the_windows_of_its_leg_were_started(tmp_path):
     "walk" with ``windows_run_concurrently`` true and "sequential" with false)."""
     from cufep.alchemy.schedule import fixed_schedule
     from cufep.config.schema import AnalysisConfig
-    from cufep.workflow import leg_result_from_samples, start_configurations_of
+    from cufep.workflow import leg_result_from_samples, start_configurations_of, windows_start_of
 
     assert start_configurations_of(tmp_path) is None                      # no start configurations
     np.savez(tmp_path / "start_configs.npz", positions=np.zeros((1, 1, 3)),
              made_with=json.dumps({"start_configurations": "walk", "walk_ps": 5.0}))
     assert start_configurations_of(tmp_path) == "walk, 5 ps in each window"
+    assert windows_start_of(tmp_path) is None                             # from the end of the pre-equilibration
+    # windows started from another configuration name it (lambda_schedule.start_from, plan of 2026-11-30)
+    begun = {"configuration": "the last configuration of MD 0 for the restraint", "trajectory": 0, "digest": "d"}
+    np.savez(tmp_path / "start_configs.npz", positions=np.zeros((1, 1, 3)),
+             made_with=json.dumps({"start_configurations": "walk", "walk_ps": 5.0, "start_from": begun}))
+    assert start_configurations_of(tmp_path) == (
+        "walk, 5 ps in each window, from the last configuration of MD 0 for the restraint")
+    assert windows_start_of(tmp_path) == begun
     np.savez(tmp_path / "start_configs.npz", positions=np.zeros((1, 1, 3)),
              made_with=json.dumps({"start_configurations": "sequential"}))
     assert start_configurations_of(tmp_path) == "sequential"
@@ -2245,7 +2260,12 @@ def test_a_result_says_how_the_windows_of_its_leg_were_started(tmp_path):
              made_with=json.dumps({"start_configurations": "walk of the given windows", "walk_ps": 50.0}))
     result = leg_result_from_samples(leg, AnalysisConfig(), {"leg": "solvent"})
     assert result["start_configurations"] == "walk of the given windows, 50 ps in each window"
-    assert result["origin_not_recorded"] == []
+    assert result["origin_not_recorded"] == [] and "start_from" not in result
+    # and the configuration the windows were started from, where the record names one
+    np.savez(leg / "start_configs.npz", positions=np.zeros((3, 1, 3)), made_with=json.dumps({
+        "start_configurations": "walk of the given windows", "walk_ps": 50.0, "start_from": begun}))
+    result = leg_result_from_samples(leg, AnalysisConfig(), {"leg": "solvent"})
+    assert result["start_from"] == begun and result["start_configurations"].endswith(begun["configuration"])
     # what that record says of the origin of the windows is in the result whoever makes it, also
     # `cufep analyze` of a leg whose run had not written a result yet (review of 8dc042e)
     np.savez(leg / "start_configs.npz", positions=np.zeros((3, 1, 3)), made_with=json.dumps({
@@ -2253,6 +2273,101 @@ def test_a_result_says_how_the_windows_of_its_leg_were_started(tmp_path):
     result = leg_result_from_samples(leg, AnalysisConfig(), {"leg": "solvent"})
     assert result["origin_not_recorded"] == ["the lambda windows and their start configurations"]
     assert any("without a record of what it was made from" in note for note in result["notes"])
+
+
+def test_the_windows_started_from_the_decoupled_end_are_those_of_the_decoupled_side(tmp_path):
+    """Item 2 of the plan of 2026-11-30 (issue #26), ``lambda_schedule.decoupled_end_start``: the windows of a
+    complex leg that start from MD at its decoupled end are the last ones with the electrostatics off and
+    ``lambda_sterics`` at most ``sterics_at_most``. Windows with fewer than two of them cannot be started so (the
+    setting would be on and do nothing): refused before a run writes anything, for the windows whose start
+    configurations the run would make (not for a leg that keeps its windows with theirs). Windows a precalculation
+    chose that a leg keeps without their start configurations would get them by a walk, which starts none from the
+    decoupled end: refused as well, unless given windows start as a precalculation starts them. The record of the
+    start configurations says which windows were started so, and the result of a leg has it."""
+    from cufep.alchemy.schedule import decoupled_side, schedule_from_windows
+    from cufep.config.schema import Config, WindowsConfig
+    from cufep.sampling.states import STAGES_COMPLEX, STAGES_SOLVENT
+    from cufep.workflow import (
+        WorkflowError,
+        check_decoupled_side,
+        decoupled_end_of,
+        start_configurations_of,
+        windows_start_of,
+    )
+
+    recommended = WindowsConfig()
+    complex_leg = schedule_from_windows(list(STAGES_COMPLEX), recommended.for_leg("complex"),
+                                        recommended.for_leg("complex"), 1.5)
+    solvent_leg = schedule_from_windows(list(STAGES_SOLVENT), recommended.for_leg("solvent"),
+                                        recommended.for_leg("solvent"), 1.5)
+    # the recommended vanish stage: lambda 0.75, 0.8, 0.85, 0.9, 0.95 and 1.0 have lambda_sterics 0.25 or less
+    assert len(complex_leg.states) == 30
+    assert [decoupled_side(complex_leg.states, level) for level in (0.25, 0.2, 0.0, 0.95)] == [6, 5, 1, 14]
+
+    base = {"system": {"protein": "p.pdb", "ligand": "l.sdf"}}
+    given = {"mode": {"complex": "fixed", "solvent": "adaptive"}, "start_configurations": "precalculation"}
+
+    def config(**end) -> Config:
+        return Config.model_validate({**base, "lambda_schedule": {
+            **given, "decoupled_end_start": {"enabled": True, **end}}})
+
+    assert decoupled_end_of(config(), "complex", complex_leg) == {
+        "sterics_at_most": 0.25, "end_md_ps": None, "windows": 6}
+    assert decoupled_end_of(config(sterics_at_most=0.2, end_md_ps=2000.0), "complex", complex_leg) == {
+        "sterics_at_most": 0.2, "end_md_ps": 2000.0, "windows": 5}
+    # what a precalculation is told: the line and the MD (it counts the windows it starts with itself)
+    assert decoupled_end_of(config(end_md_ps=2000.0), "complex") == {"sterics_at_most": 0.25, "end_md_ps": 2000.0}
+    assert decoupled_end_of(config(), "solvent", solvent_leg) is None
+    assert decoupled_end_of(Config.model_validate(base), "complex", complex_leg) is None
+    too_few = config(sterics_at_most=0.0)
+    with pytest.raises(WorkflowError, match="1 of the 30 lambda windows .* at least two are needed"):
+        decoupled_end_of(too_few, "complex", complex_leg)
+
+    # before a run: the windows of mode fixed; a leg that keeps its windows with their start configurations
+    # starts nothing; started anew (--reschedule) it is given the windows of the configuration again
+    lig_dir = tmp_path / "lig"
+    leg_dir = lig_dir / "repeat_0" / "complex"
+    leg_dir.mkdir(parents=True)
+    check_decoupled_side(config(), lig_dir, "complex", 0)
+    check_decoupled_side(too_few, lig_dir, "solvent", 0)
+    with pytest.raises(WorkflowError, match="at least two are needed"):
+        check_decoupled_side(too_few, lig_dir, "complex", 0)
+    complex_leg.save(leg_dir / "schedule.yaml", leg="complex")
+    np.savez(leg_dir / "start_configs.npz", positions=np.zeros((30, 1, 3)),
+             made_with=json.dumps({"states": [state.to_dict() for state in complex_leg.states]}))
+    check_decoupled_side(too_few, lig_dir, "complex", 0)
+    with pytest.raises(WorkflowError, match="at least two are needed"):
+        check_decoupled_side(too_few, lig_dir, "complex", 0, reschedule=True)
+    (leg_dir / "start_configs.npz").unlink()                 # its start configurations are to be made again
+    with pytest.raises(WorkflowError, match="at least two are needed"):
+        check_decoupled_side(too_few, lig_dir, "complex", 0)
+
+    # windows a precalculation chooses (the default mode): nothing to check before it runs; windows it chose that
+    # the leg keeps without start configurations would be started by a walk
+    chosen = Config.model_validate({**base, "lambda_schedule": {"decoupled_end_start": {"enabled": True}}})
+    with pytest.raises(WorkflowError, match="keeps its lambda windows and has no start configurations of them"):
+        check_decoupled_side(chosen, lig_dir, "complex", 0)
+    check_decoupled_side(chosen, lig_dir, "complex", 0, reschedule=True)        # the precalculation runs again
+    check_decoupled_side(chosen, lig_dir, "complex", 1)                         # a leg without windows
+    check_decoupled_side(Config.model_validate({**base, "lambda_schedule": {
+        "start_configurations": "precalculation", "decoupled_end_start": {"enabled": True}}}), lig_dir, "complex", 0)
+
+    # the record and what is said of it
+    end = {"sterics_at_most": 0.25, "windows": 6, "end_md_ps": 3000.0, "walk_back_ps": 5.0, "window_md_ps": 500.0}
+    np.savez(tmp_path / "start_configs.npz", positions=np.zeros((1, 1, 3)), made_with=json.dumps({
+        "start_configurations": "walk, then the MD of a window of a precalculation", "walk_ps": 5.0,
+        "window_md_ps": 1000.0, "decoupled_end_start": end}))
+    assert start_configurations_of(tmp_path) == (
+        "walk, then the MD of a window of a precalculation, 5 ps in each window, then 1000 ps in each window; the "
+        "last 6 windows from 3000 ps of MD at the decoupled end and a walk back, then 500 ps in each")
+    assert windows_start_of(tmp_path, "decoupled_end_start") == end and windows_start_of(tmp_path) is None
+    # of a precalculation: the windows it started with
+    first = {**end, "windows_of": "the first iteration of the precalculation"}
+    np.savez(tmp_path / "start_configs.npz", positions=np.zeros((1, 1, 3)), made_with=json.dumps({
+        "start_configurations": "walk", "walk_ps": 5.0, "decoupled_end_start": first}))
+    assert start_configurations_of(tmp_path) == (
+        "walk, 5 ps in each window; the last 6 windows of the first iteration of the precalculation from 3000 ps "
+        "of MD at the decoupled end and a walk back, then 500 ps in each")
 
 
 def test_legs_with_and_without_annihilated_electrostatics_are_not_combined(tmp_path):

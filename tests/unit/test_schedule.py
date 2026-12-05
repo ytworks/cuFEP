@@ -658,6 +658,336 @@ def test_given_windows_started_as_a_precalculation_start_as_its_first_iteration_
     assert precalculation_md_ps(settings, 2.0) == pytest.approx({"walk_ps": 0.02, "window_md_ps": 0.14})
 
 
+def test_decoupled_side_windows_start_from_md_at_the_decoupled_end_and_a_walk_back(water_ligand_system):
+    """Item 2 of the plan of 2026-11-30 (issue #26), ``lambda_schedule.decoupled_end_start``: of four given windows
+    started as a precalculation starts them, the last two start from the other end. The first two are handed what
+    they are without the setting (the configuration of the walk, the whole MD of a window). Before any window runs,
+    the last window runs the MD at the decoupled end from where the walk left it, in the Context of the leg: the
+    equilibration the two windows give up (``pooled``), or the length that is given. The last window then starts at
+    the end of that MD and the one before it from a walk back from there, and all four windows run at the same time,
+    each with the MD left to it. The configurations come back in the order of the windows, the same with and without
+    a pool; a pool runs one batch of windows of the length of a window of the precalculation, and is not given the
+    windows unless their starts were made before it (with a pool the MD at the end would run while its workers
+    wait: the measured 4k arm of 2026-12-01)."""
+    import cufep.alchemy.schedule as module
+    from cufep.alchemy.schedule import (
+        decoupled_end_md_ps,
+        precalculation_starts,
+        schedule_from_windows,
+        starts_from_both_ends,
+    )
+
+    system, pos, box, ligand = water_ligand_system
+    alch = make_alchemical_system(system, ligand)
+
+    def make():
+        integ = mm.LangevinMiddleIntegrator(300.0, 1.0, 0.002)
+        integ.setRandomNumberSeed(51)
+        ctx = mm.Context(alch.system, integ, mm.Platform.getPlatformByName("CPU"),
+                         {"Threads": "1", "DeterministicForces": "true"})
+        ctx.setPeriodicBoxVectors(*[mm.Vec3(*r) for r in box])
+        ctx.setPositions(pos)
+        ctx.setVelocitiesToTemperature(300.0, 52)
+        return ctx, integ
+
+    # 0.04 ps of equilibration and 0.1 ps recorded at 2 fs: 20 and 50 steps; the walk 10 steps in each window
+    settings = AlsSettings(candidates=21, window_ps=0.1, equilibration_ps=0.04, sample_interval_ps=0.02, walk_ps=0.02)
+    states = list(schedule_from_windows(["vanish"], {"vanish": 4}, {"vanish": 4}).states)
+    original = module.run_window
+    handed: list[dict] = []
+    ended: list[tuple] = []
+
+    def recording(context, integrator, task, **moves):
+        handed.append(task)
+        ended.append(original(context, integrator, task, **moves)["config"])
+        return {"energies": {}, "config": ended[-1]}
+
+    def same(a, b) -> bool:
+        return all(np.array_equal(x, y) for x, y in zip(a, b))
+
+    module.run_window = recording
+    try:
+        plain = precalculation_starts(*make(), states, 300.0, 2.0, settings)
+        of_the_plain, handed[:], ended[:] = list(handed), [], []
+        pooled = precalculation_starts(*make(), states, 300.0, 2.0, settings,
+                                       decoupled_end={"windows": 2, "end_md_ps": None})
+        of_the_pooled, ends_of_the_pooled, handed[:] = list(handed), list(ended), []
+        given = precalculation_starts(*make(), states, 300.0, 2.0, settings,
+                                      decoupled_end={"windows": 2, "end_md_ps": 0.06})
+        of_the_given = list(handed)
+    finally:
+        module.run_window = original
+    assert [t["equilibration_steps"] for t in of_the_plain] == [70, 70, 70, 70]
+    for tasks, end_steps, window_steps in ((of_the_pooled, 40, 50), (of_the_given, 30, 70)):
+        end, head, branch = tasks[0], tasks[1:3], tasks[3:]
+        # the windows before the decoupled side: as without the setting
+        for a, b in zip(of_the_plain[:2], head):
+            assert a["state"] == b["state"] and same(a["config"], b["config"]) and b["equilibration_steps"] == 70
+        # the MD at the end: in the last window, from where the walk left it
+        assert end["state"] == states[-1].to_dict() and same(end["config"], of_the_plain[-1]["config"])
+        assert end["equilibration_steps"] == end_steps and end["n_samples"] == 0
+        # the two decoupled-side windows, in their order, each with the MD left to it
+        assert [t["state"] for t in branch] == [s.to_dict() for s in states[2:]]
+        assert [t["equilibration_steps"] for t in branch] == [window_steps, window_steps]
+        # neither starts from the walk that came from the coupled end
+        assert not same(branch[0]["config"], of_the_plain[2]["config"])
+        assert not same(branch[1]["config"], of_the_plain[3]["config"])
+        assert not same(branch[0]["config"], branch[1]["config"])
+    # what comes back: the configuration each window ended with, in the order of the windows (not the MD at the
+    # end, which ran before them), and the last window is not where the walk from the coupled end took it
+    assert len(plain) == len(pooled) == len(given) == 4
+    assert all(same(a, b) for a, b in zip(pooled, ends_of_the_pooled[1:])) and not same(plain[3], pooled[3])
+    # what the record says, as integrated
+    assert decoupled_end_md_ps(settings, 2.0, 2, None) == pytest.approx(
+        {"windows": 2, "end_md_ps": 0.08, "walk_back_ps": 0.02, "window_md_ps": 0.1})
+    assert decoupled_end_md_ps(settings, 2.0, 2, 0.06) == pytest.approx(
+        {"windows": 2, "end_md_ps": 0.06, "walk_back_ps": 0.02, "window_md_ps": 0.14})
+
+    leg = make()
+
+    class Pool:
+        longest = []
+
+        def run(self, tasks, window_timeout=3600.0):
+            self.longest.append(window_timeout)
+            return [run_window(*leg, t) for t in tasks]
+
+    pooled_end = {"windows": 2, "end_md_ps": None}
+    with pytest.raises(ValueError, match="before workers are taken"):
+        precalculation_starts(*leg, states, 300.0, 2.0, settings, pool=Pool(), decoupled_end=pooled_end)
+    leg = make()
+    made = starts_from_both_ends(*leg, states, 300.0, 2.0, settings, pooled_end)
+    assert made["windows"] == 2 and made["states"] == [s.to_dict() for s in states] and len(made["starts"]) == 4
+    in_a_pool = precalculation_starts(*leg, states, 300.0, 2.0, settings, pool=Pool(), decoupled_end=made)
+    for a, b in zip(pooled, in_a_pool):
+        assert same(a, b)
+    # one batch, whose longest window is one of the precalculation, also with a long MD at the end (made before it)
+    assert Pool.longest == [3600.0]
+    Pool.longest.clear()
+    long_end = starts_from_both_ends(*leg, states, 300.0, 2.0, settings, {"windows": 2, "end_md_ps": 0.28})
+    precalculation_starts(*leg, states, 300.0, 2.0, settings, pool=Pool(), decoupled_end=long_end)
+    assert Pool.longest == [3600.0]
+    with pytest.raises(ValueError, match="other windows"):
+        precalculation_starts(*leg, states[1:], 300.0, 2.0, settings, pool=Pool(), decoupled_end=long_end)
+    for n in (1, 5):
+        with pytest.raises(ValueError, match="decoupled-side windows"):
+            precalculation_starts(*make(), states, 300.0, 2.0, settings, decoupled_end={"windows": n,
+                                                                                        "end_md_ps": None})
+
+
+def test_the_windows_a_precalculation_starts_with_start_from_the_decoupled_end_as_given_windows_do(
+        water_ligand_system):
+    """``lambda_schedule.decoupled_end_start`` where adaptive lambda scheduling chooses the windows (the default
+    mode; plan of 2026-11-30, item 2): of the four windows of the first iteration, the two on the decoupled side
+    (electrostatics off, lambda_sterics at most 0.4 here: 0.35 and 0) start from MD at the decoupled end and a walk
+    back, by the routine of given windows. The two before them are handed what they are without the setting. The
+    MD at the end is in the last window from where the walk left it, records nothing and runs before the windows,
+    in the Context of the leg. The two decoupled-side windows record their energies as every window of a
+    precalculation does, after the
+    equilibration left to them (none with ``pooled``, their own with a length that is given), and do not start
+    from the walk that came from the coupled end. The record of the schedule says how many windows of the first
+    iteration started so and with how much MD; without the setting it has no such key."""
+    import cufep.alchemy.schedule as module
+
+    system, pos, box, ligand = water_ligand_system
+    alch = make_alchemical_system(system, ligand)
+
+    def make():
+        integ = mm.LangevinMiddleIntegrator(300.0, 1.0, 0.002)
+        integ.setRandomNumberSeed(51)
+        ctx = mm.Context(alch.system, integ, mm.Platform.getPlatformByName("CPU"),
+                         {"Threads": "1", "DeterministicForces": "true"})
+        ctx.setPeriodicBoxVectors(*[mm.Vec3(*r) for r in box])
+        ctx.setPositions(pos)
+        ctx.setVelocitiesToTemperature(300.0, 52)
+        return ctx, integ
+
+    # a precalculation that adds no window; 0.04 ps of equilibration and 0.1 ps recorded at 2 fs: 20 and 50 steps
+    settings = AlsSettings(overlap_threshold=0.001, candidates=21, initial_windows={"vanish": 4}, window_ps=0.1,
+                           equilibration_ps=0.04, sample_interval_ps=0.02, walk_ps=0.02, max_windows=4)
+    original = module.run_window
+    handed: list[dict] = []
+
+    def recording(context, integrator, task, **moves):
+        handed.append(task)
+        return original(context, integrator, task, **moves)
+
+    def same(a, b) -> bool:
+        return all(np.array_equal(x, y) for x, y in zip(a, b))
+
+    def run(**end):
+        handed.clear()
+        schedule, configs = adaptive_schedule(*make(), ["vanish"], 300.0, 2.0, settings, lambda m: None, **end)
+        return schedule, configs, list(handed)
+
+    module.run_window = recording
+    try:
+        plain, _configs, of_the_plain = run()
+        pooled, configs, of_the_pooled = run(decoupled_end={"sterics_at_most": 0.4, "end_md_ps": None})
+        given, _configs, of_the_given = run(decoupled_end={"sterics_at_most": 0.4, "end_md_ps": 0.06})
+        with pytest.raises(ValueError, match="decoupled-side windows"):         # one window there: the end alone
+            run(decoupled_end={"sterics_at_most": 0.1, "end_md_ps": None})
+    finally:
+        module.run_window = original
+    with pytest.raises(ValueError, match="start_configurations: walk"):
+        adaptive_schedule(None, None, ["vanish"], 300.0, 2.0, AlsSettings(start_configurations="sequential"),
+                          decoupled_end={"sterics_at_most": 0.4, "end_md_ps": None})
+    assert [s.lambda_sterics for s in plain.states] == pytest.approx([1.0, 0.65, 0.35, 0.0])
+    assert plain.windows() == pooled.windows() == given.windows() and len(configs) == 4
+    assert len(of_the_plain) == 4 and "decoupled_end_start" not in plain.provenance
+    for tasks, end_steps, equilibration in ((of_the_pooled, 40, 0), (of_the_given, 30, 20)):
+        end, head, branch = tasks[0], tasks[1:3], tasks[3:]
+        assert len(tasks) == 5
+        for a, b in zip(of_the_plain[:2], head):                                # as without the setting
+            assert {k: v for k, v in a.items() if k != "config"} == {k: v for k, v in b.items() if k != "config"}
+            assert same(a["config"], b["config"])
+        assert end["state"] == of_the_plain[3]["state"] and same(end["config"], of_the_plain[3]["config"])
+        assert (end["equilibration_steps"], end["n_samples"], end["stages"]) == (end_steps, 0, [])
+        for a, b in zip(of_the_plain[2:], branch):
+            # the window of the precalculation, its energies recorded, but for its start and its equilibration
+            assert {k: v for k, v in a.items() if k not in ("config", "equilibration_steps")} == {
+                k: v for k, v in b.items() if k not in ("config", "equilibration_steps")}
+            assert (a["equilibration_steps"], b["equilibration_steps"]) == (20, equilibration)
+            assert b["stages"] == ["vanish"] and b["n_samples"] == 5
+            assert not same(a["config"], b["config"])
+        assert not same(branch[0]["config"], branch[1]["config"])
+    assert pooled.provenance["decoupled_end_start"] == pytest.approx({
+        "sterics_at_most": 0.4, "windows": 2, "end_md_ps": 0.08, "walk_back_ps": 0.02, "window_md_ps": 0.1,
+        "windows_of": "the first iteration of the precalculation"})
+    assert given.provenance["decoupled_end_start"]["end_md_ps"] == pytest.approx(0.06)
+    assert given.provenance["decoupled_end_start"]["window_md_ps"] == pytest.approx(0.14)
+
+
+def test_the_starts_from_the_decoupled_end_are_made_for_the_windows_the_precalculation_starts_with():
+    """Review of bbad9a1: the starts from the decoupled end of the windows of the first iteration of a precalculation
+    are made before the precalculation runs, for the states :func:`first_iteration_states` gives
+    (:func:`cufep.engine.leg.adaptive_windows`); the precalculation refuses starts made for other states. Those states
+    are the ones it runs in its first iteration: the three stages of the complex leg, the default start (30 windows)
+    and a start given as values, without REST2 and with it (the scale of each window from its place along the
+    leg)."""
+    import cufep.alchemy.schedule as module
+    from cufep.alchemy.schedule import first_iteration_states
+    from cufep.config.schema import InitialWindows
+    from cufep.engine.protocol import stage_parameter
+
+    stages = ["restrain", "discharge", "vanish"]
+    system = mm.System()
+    system.addParticle(1.0)
+    force = mm.CustomExternalForce("0")                 # a System with the parameters of the three stages
+    for name in stages:
+        force.addGlobalParameter(stage_parameter(name), 1.0)
+    force.addParticle(0, [])
+    system.addForce(force)
+    context = mm.Context(system, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
+    context.setPositions([[0.0, 0.0, 0.0]])
+
+    class Seen(Exception):
+        pass
+
+    def seen(context, integrator, states, *rest):
+        raise Seen([state.to_dict() for state in states])
+
+    original, module.made_from_both_ends = module.made_from_both_ends, seen
+    try:
+        for initial in (InitialWindows().for_leg("complex"),
+                        {"restrain": 3, "discharge": [0.0, 0.3, 1.0], "vanish": [0.0, 0.5, 0.8, 0.9, 1.0]}):
+            for scale in (1.0, 2.0):
+                settings = AlsSettings(initial_windows=initial, rest2_scale=scale)
+                with pytest.raises(Seen) as ran:
+                    adaptive_schedule(context, None, stages, 300.0, 2.0, settings, lambda m: None,
+                                      decoupled_end={"sterics_at_most": 0.25, "end_md_ps": None})
+                made = [state.to_dict() for state in first_iteration_states(stages, initial, 101, scale)]
+                assert ran.value.args[0] == made
+                assert len(made) == (30 if initial == InitialWindows().for_leg("complex") else 9)
+    finally:
+        module.made_from_both_ends = original
+
+
+def test_windows_are_placed_by_thermodynamic_length_with_their_number_and_their_md_kept(water_ligand_system):
+    """Item 3 of the plan of 2026-11-30 (issue #26), ``lambda_schedule.mode: thermodynamic_length``: five given
+    windows of a stage. The first placement walks through them as a precalculation does and each runs half the MD
+    of a window of the precalculation, recording the energies at the candidates. The schedule has five windows
+    again, the two ends where they were and the three between at equal steps of the length those energies give
+    (recomputed here from what the windows returned). In the second placement every window runs the other half at
+    its new value, from the last configuration of the nearest window of the first one. A window gets the MD a
+    given window started as a precalculation gets; with and without a pool the windows are the same."""
+    import cufep.alchemy.schedule as module
+    from cufep.alchemy.schedule import length_schedule, placement_steps, precalculation_md_ps
+    from cufep.alchemy.thermodynamic_length import equal_length_values, gradient_sd
+
+    system, pos, box, ligand = water_ligand_system
+    alch = make_alchemical_system(system, ligand)
+
+    def make():
+        integ = mm.LangevinMiddleIntegrator(300.0, 1.0, 0.002)
+        integ.setRandomNumberSeed(51)
+        ctx = mm.Context(alch.system, integ, mm.Platform.getPlatformByName("CPU"),
+                         {"Threads": "1", "DeterministicForces": "true"})
+        ctx.setPeriodicBoxVectors(*[mm.Vec3(*r) for r in box])
+        ctx.setPositions(pos)
+        ctx.setVelocitiesToTemperature(300.0, 52)
+        return ctx, integ
+
+    # halves of 0.04 ps of equilibration and 0.2 ps recorded at 2 fs: 10 steps, then 5 samples 10 steps apart
+    settings = AlsSettings(candidates=21, window_ps=0.2, equilibration_ps=0.04, sample_interval_ps=0.02, walk_ps=0.02)
+    assert placement_steps(settings, 2.0) == (10, 5, 10)
+    first = {"vanish": [0.0, 0.25, 0.5, 0.75, 1.0]}
+    original = module.run_window
+    handed, returned = [], []
+
+    def recording(context, integrator, task, **moves):
+        handed.append(task)
+        returned.append(original(context, integrator, task, **moves))
+        return returned[-1]
+
+    module.run_window = recording
+    try:
+        schedule, configs = length_schedule(*make(), ["vanish"], 300.0, 2.0, settings, first, lambda m: None)
+    finally:
+        module.run_window = original
+    one, two = handed[:5], handed[5:]
+    assert len(handed) == 10 and len(configs) == len(schedule.states) == 5
+    # the first placement: the given windows, with the energies of the stage at the 21 candidates
+    assert [t["state"]["lambda_sterics"] for t in one] == pytest.approx([1.0, 0.75, 0.5, 0.25, 0.0])
+    assert all(t["stages"] == ["vanish"] and (t["equilibration_steps"], t["n_samples"], t["steps_per_sample"])
+               == (10, 5, 10) for t in one)
+    assert all(r["energies"]["vanish"].shape == (5, 21) for r in returned[:5])
+    # the windows: as many, the ends where they were, the others where the rule puts them
+    sds = [gradient_sd(r["energies"]["vanish"], index, 0.05) for r, index in zip(returned[:5], (0, 5, 10, 15, 20))]
+    placed = equal_length_values(first["vanish"], sds, 5)
+    assert schedule.windows() == {"vanish": placed} and (placed[0], placed[-1]) == (0.0, 1.0)
+    assert schedule.mode == "thermodynamic_length"
+    made = schedule.provenance
+    assert made["first_lambda"] == {"vanish": first["vanish"]} and made["samples_of_the_first_placement"] == 5
+    assert made["gradient_sd_kT"]["vanish"] == pytest.approx(sds, abs=1e-4)
+    assert made["placement_md_ps_integrated"] == pytest.approx(0.12)
+    # the second placement: each window at its new value, the other half of the MD, nothing recorded, from the
+    # window of the first placement that is nearest to it
+    assert [1.0 - t["state"]["lambda_sterics"] for t in two] == pytest.approx(placed)
+    assert all((t["equilibration_steps"], t["n_samples"], t["stages"]) == (60, 0, []) for t in two)
+    for t, value in zip(two, placed):
+        nearest = min(range(5), key=lambda k, value=value: (abs(first["vanish"][k] - value), k))
+        assert all(np.array_equal(x, y) for x, y in zip(t["config"], returned[nearest]["config"]))
+    # a window gets the MD of a given window that starts as a precalculation starts it
+    whole = precalculation_md_ps(settings, 2.0)["window_md_ps"]
+    assert 2 * made["placement_md_ps_integrated"] == pytest.approx(whole) == pytest.approx(0.24)
+
+    leg = make()
+
+    class Pool:
+        def run(self, tasks):
+            return [run_window(*leg, t) for t in tasks]
+
+    pooled, pooled_configs = length_schedule(*leg, ["vanish"], 300.0, 2.0, settings, first, lambda m: None,
+                                             pool=Pool())
+    assert pooled.windows() == schedule.windows()
+    for a, b in zip(configs, pooled_configs):
+        assert all(np.array_equal(x, y) for x, y in zip(a, b))
+    assert pooled.provenance["windows_run_concurrently"] and not made["windows_run_concurrently"]
+    with pytest.raises(ValueError, match="not one of the 21 candidate lambda values"):
+        length_schedule(*make(), ["vanish"], 300.0, 2.0, settings, {"vanish": [0.0, 0.33, 1.0]}, lambda m: None)
+
+
 def test_a_schedule_is_accepted_only_for_its_own_leg(tmp_path):
     """Review of PR 1: a complex leg took the frozen schedule of a solvent leg and lost its restrain stage."""
     from dataclasses import replace

@@ -371,6 +371,29 @@ class WaterSwitch:
         return len(changed)
 
 
+class WatersThatInteract:
+    """Which waters interact in a Context that runs configurations of a leg with grand canonical moves of water and
+    makes no move itself (the Context of a leg that walks through its lambda windows while workers run them): the
+    ``on``/``set_on`` of :class:`GcmcMover`, without its moves and without anything on the GPU. A configuration
+    loaded there is run with its own waters, and what the walk leaves says which they are."""
+
+    def __init__(self, spec: GcmcSpec, context) -> None:
+        self.spec = spec
+        self.switch = WaterSwitch(context, spec)
+        self._on = spec.initial_on()
+
+    @property
+    def on(self) -> np.ndarray:
+        return self._on.copy()
+
+    def set_on(self, on: np.ndarray) -> None:
+        on = np.asarray(on, dtype=bool)
+        if on.shape != self._on.shape:
+            raise GcmcError("the list of the waters that interact does not fit this system")
+        self.switch.apply(on)
+        self._on = on.copy()
+
+
 class GcmcMover:
     """Makes the moves in one OpenMM Context (the module's docstring). The Context is one whose
     System has the ghosts of the start switched off (:func:`ghosts_off`); which waters interact in

@@ -285,17 +285,49 @@ and the correction for releasing it are the ABFE's.
      they were ranked by, and the six coordinates of the chosen anchors frame by frame. What
      the restraint rests on is a number of the result of the leg and of the ligand
      (`restraint_choice`), without a verdict.
+   - Every trajectory file also holds the last configuration of the whole system (positions,
+     velocities, cell). By default nothing reads it: the lambda windows start where the
+     pre-equilibration ends, the configuration the four trajectories started from
+     (`lambda_schedule.start_from: pre_equilibration`). With `lambda_schedule.start_from:
+     restraint_md` the windows of the complex leg start from the last configuration of the
+     first trajectory (MD 0, in every leg; none is chosen by what it holds), in its cell: the
+     system has then had `length_ns` of MD without restraints, in which the side chains of
+     the pocket, the water and the ligand relax together. The restraint is chosen as before,
+     and the System of the leg is the same one (it keeps the cell of the pre-equilibration as
+     its default cell). The record of the start configurations and the result of the leg name
+     the configuration (`start_from`), with its digest and the energy of the restraint in it,
+     as a number without a verdict. A trajectory file of a version that stored the frames
+     alone does not hold that configuration: such a leg is refused before anything is
+     written, and the end of the pre-equilibration is never taken in its place. The setting
+     is refused with `restraints.selection: auto` or `manual` (no such MD), with
+     `membrane.complex_leg: water` (the MD is of another system) and with `sampling.gcmc`
+     (the leg keeps the cell of its pre-equilibration).
+   - With `lambda_schedule.start_from: representative_frame` (and
+     `sampling.record_whole_system_frames`, which makes MD 0 store the whole system at the
+     frames it is analysed by) the windows of the complex leg start from the frame of MD 0
+     whose ligand torsions are nearest their means, the representative structure of Chen et
+     al. (J. Chem. Inf. Model. 2023, 63, 3171), and the solvent leg starts with the ligand of
+     that frame, superposed on the ligand of its pre-equilibrated box, the box then
+     minimised. The open points of the rule are cuFEP's own (`docs/configuration.md`). The
+     solvent leg reads the MD of the complex leg of its repeat: it is refused before a run
+     until that MD is there.
 3. Lambda windows: adaptive lambda scheduling, or the windows given in the configuration.
 4. Hamiltonian replica exchange, one replica per lambda window, 2.5 ps per iteration: 1 ns
-   equilibration and 10 ns production per window.
+   equilibration and 10 ns production per window. The samples hold the solute of the coupled
+   window every 10 ps. With `sampling.record_every_window` (off by default) every replica of
+   the complex leg also records numbers of the binding site, by the lambda window it is
+   simulated in: the waters and the atoms of the pocket at the ligand, and the C-alpha
+   distances and chi1 angles of the pocket (`docs/configuration.md`). They are numbers without a
+   verdict and no part of the free energy.
 5. MBAR on samples that are decorrelated lambda window by lambda window ("Checks of the
    analysis").
 
-One calculation is run by default (`sampling.repeats: 1`), and the
-reported uncertainty is then the standard error of that calculation, from blocks of its
-production ("Checks of the analysis"). With more repeats, every repeat is a
-completely independent run of steps 1-5 with a different seed, and the reported uncertainty
-is the standard deviation over the repeats, as in OpenFE.
+Three calculations are run by default (`sampling.repeats: 3`, the owner's decision of
+2026-12-05, as OpenFE's default and the Felis paper): every repeat is a completely independent
+run of steps 1-5 with a different seed, the binding free energy is their mean and the reported
+uncertainty the standard deviation over the repeats, as in OpenFE. With one repeat the reported
+uncertainty is the standard error of that calculation, from blocks of its production ("Checks of
+the analysis").
 
 The lengths are fixed: nothing extends a run automatically. The analysis checks every leg,
 the overlap of its lambda windows first, and the result says what it found ("Checks of the
@@ -308,6 +340,47 @@ analysis").
 `lambda_schedule.mode: fixed` uses the windows of the configuration: per leg and stage a
 number of windows or the lambda values. The recommended values, which are the defaults, are
 those of OpenFE's ABFE protocol: 30 windows for the complex leg and 14 for the solvent leg.
+
+Windows that the precalculation of a run does not choose (these, the windows of
+`lambda_schedule.file`, and windows a leg keeps whose start configurations are made again) get
+the configurations of their replicas from a walk through them, `fixed_walk_ps` (50 ps) of MD in
+each (`lambda_schedule.start_configurations: walk`, the default). With `precalculation` they
+start as the windows of the first iteration of adaptive lambda scheduling do: a walk with
+`adaptive.walk_ps` in each window, then in each window the MD of a window of the precalculation
+(`adaptive.equilibration_ps` and `adaptive.window_ps`), so that given windows and windows a
+precalculation chose differ in their lambda values alone. The record of the start
+configurations and the result of the leg say which it was.
+
+Every window then starts from a walk that begins at the coupled end. With
+`lambda_schedule.decoupled_end_start` (off by default; given windows of the complex leg with
+`start_configurations: precalculation`, and the windows with which a precalculation of adaptive
+lambda scheduling starts) the decoupled-side windows, those with the
+electrostatics off and `lambda_sterics` at most `sterics_at_most` (0.25), start from the other
+end: the last window runs MD first (`end_md_ps`; `pooled`: the `adaptive.equilibration_ps` those
+windows give up), a second walk goes back from the end of that MD through those windows, and
+each then runs its MD. The walks and the MD at the end run in the process of the leg on one GPU
+before workers are taken for the windows. The windows before them start as always, and one replica exchange
+samples them all. In a precalculation those are windows of its first iteration: they record
+their energies after that start, and a window the rule adds starts from the nearest window that
+had been run, as always. The record of the start configurations and the result of the leg name
+the windows that were started so and the MD (`decoupled_end_start`). It is cuFEP's own
+(`docs/configuration.md`).
+
+### Windows placed by thermodynamic length
+
+`lambda_schedule.mode: thermodynamic_length` keeps the number of windows of every stage of
+`lambda_schedule.windows` and moves the windows between the two ends of the stage to equal
+steps of its thermodynamic length (Clark, Robb, Cole and Michel, J. Chem. Theory Comput. 2024,
+20, 7806; the rule as the source of A3FE has it, `docs/configuration.md`). A first placement
+at the given values measures the length: after a walk through the windows each runs half the
+MD of a window of a precalculation and records the reduced energies at the candidate lambda
+values; the standard deviation of the gradient in every window is integrated over lambda, and
+as many values as the stage has windows are taken at equal steps of the integral. Every window
+then runs the other half of that MD at its new value, from the last configuration of the
+nearest window of the first placement. The schedule records the given values, the standard
+deviations and the length of every stage (`first_lambda`, `gradient_sd_kT`, `length_kT`). No
+window is added: where the overlap of two of these windows is below the level, the analysis
+says so, as for fixed windows.
 
 ### Adaptive lambda scheduling
 
@@ -625,6 +698,15 @@ equilibrium with each other. The replicas of the complex leg make no round trip 
 ends, with or without REST2: with the few windows that adaptive lambda scheduling chooses,
 neighbours exchange too rarely for what is sampled in the hot windows to reach the ends. REST2 has not been shown to improve cuFEP's
 results on TYK2.
+
+Boosted replicas at the end states. By the rule above the windows next to the ends are hardly
+heated: at lambda_sterics 0.25 or less of the vanish stage the scale is 1.08 to 1.0. With
+`sampling.boosted_end_replicas` (off by default) the complex leg also has that many replicas at
+the lambda of its decoupled end and as many at that of its restrained coupled state (the end of
+the restrain stage), whose hot region is scaled more the farther they are from their window, up
+to `scale` (the reduced FEP/(λ,H)-REMD of Jiang, Thirman, Jo and Roux, J. Phys. Chem. B 2018,
+122, 9435, whose replica exchange ends at the restrained bound state). They exchange with the windows; the free energy is that of the
+windows alone, as in the paper (configuration.md).
 
 With the pocket in the hot region (the residues within 0.4 nm of the ligand), an ALS threshold
 of 0.18 and 5 ns of production per window, one calculation of each example gave -8.94 ± 0.77
@@ -1397,8 +1479,8 @@ The absolute binding protocol of OpenFE, from its documentation and source code 
 | lambda windows are given as | lambda values | a number or lambda values, per leg and stage |
 | default windows | complex 30, solvent 14 | adaptive; fixed mode: complex 30, solvent 14 |
 | time per lambda window | 1 ns equilibration + 10 ns | 1 ns equilibration + 10 ns |
-| runs per calculation | 3 repeats | 1; `sampling.repeats` for more |
-| reported uncertainty | standard deviation over repeats | standard error from blocks of time common to all lambda windows (delete-one-block jackknife of MBAR minus the tail correction, on samples decorrelated window by window), not below the analytical one; standard deviation over repeats if more than one |
+| runs per calculation | 3 repeats | 3 repeats (`sampling.repeats`) |
+| reported uncertainty | standard deviation over repeats | standard deviation over repeats; with one repeat, the standard error from blocks of time common to all lambda windows (delete-one-block jackknife of MBAR minus the tail correction, on samples decorrelated window by window), not below the analytical one |
 | checks after the run | plots of the MBAR overlap matrix, the replica exchange matrix, the forward and reverse convergence and the replica states; no verdict | overlap below 0.03 and fewer than 50 independent samples per window, the levels of the literature; the series, halves and BAR shown without a verdict; messages in the result |
 | a calculation that is not good enough | left to the user | the user runs the leg concerned again, longer or with more lambda windows |
 | replica exchange | Hamiltonian, 2.5 ps per iteration | Hamiltonian, 2.5 ps per iteration; REST2 on the ligand and the residues within 0.4 nm of it (`sampling.rest2`) |

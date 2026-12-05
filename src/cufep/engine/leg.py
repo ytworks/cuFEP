@@ -133,30 +133,77 @@ def granted_devices(job, n_windows: int, work_per_window: float, what: str) -> l
     return devices
 
 
-def adaptive_windows(run: LegRun, pool_spec, ctx, integ, stages, als, n_atoms: int):
+def adaptive_windows(run: LegRun, pool_spec, ctx, integ, stages, als, n_atoms: int,
+                     decoupled_end: dict | None = None):
     """The lambda windows of a precalculation of adaptive lambda scheduling and the start configurations of their
     replicas, from the configuration of ``ctx``. The windows of an iteration run at the same time on the GPUs the
     scheduler grants; without workers one after another on ``ctx`` (the same windows from the same start
     configurations either way, :func:`cufep.alchemy.schedule.adaptive_schedule`), with the water moves of the leg
-    made on ``ctx`` as a worker makes them (:func:`cufep.sampling.worker.window_mover_on`)."""
+    made on ``ctx`` as a worker makes them (:func:`cufep.sampling.worker.window_mover_on`). With ``decoupled_end``
+    the decoupled-side windows of its first iteration start from MD at the decoupled end
+    (``lambda_schedule.decoupled_end_start`` of an absolute complex leg)."""
     from cufep.alchemy.candidates import initial_window_indices
-    from cufep.alchemy.schedule import adaptive_schedule
+    from cufep.alchemy.schedule import adaptive_schedule, first_iteration_states
 
     T, timestep_fs = pool_spec.temperature_K, pool_spec.timestep_fs
     n_first = sum(len(initial_window_indices(als.initial_windows[st], als.candidates)) for st in stages) \
         - (len(stages) - 1)
+    first = None if decoupled_end is None else \
+        first_iteration_states(stages, als.initial_windows, als.candidates, als.rest2_scale)
+    made, moves = from_both_ends(run, pool_spec, ctx, integ, first, als, decoupled_end)
     with window_workers(run, pool_spec, ctx, n_first, als.window_ps + als.equilibration_ps, n_atoms,
-                        f"the precalculation of the lambda schedule ({n_first} lambda windows)") as workers:
-        return adaptive_schedule(ctx, integ, stages, T, timestep_fs, als, run.log, **workers)
+                        f"the precalculation of the lambda schedule ({n_first} lambda windows)", moves) as workers:
+        return adaptive_schedule(ctx, integ, stages, T, timestep_fs, als, run.log, decoupled_end=made, **workers)
+
+
+def length_windows(run: LegRun, pool_spec, ctx, integ, stages, als, first: dict, n_atoms: int):
+    """The lambda windows of a leg placed by thermodynamic length with their number fixed, and the start
+    configurations of their replicas, from the configuration of ``ctx``
+    (:func:`cufep.alchemy.schedule.length_schedule`; ``first``: the lambda values each stage starts with). The
+    windows of a placement run at the same time on the GPUs the scheduler grants, as those of a precalculation of
+    adaptive lambda scheduling do; without workers one after another on ``ctx``."""
+    from cufep.alchemy.schedule import length_schedule
+
+    n_first = sum(len(values) for values in first.values()) - (len(stages) - 1)
+    with window_workers(run, pool_spec, ctx, n_first, (als.window_ps + als.equilibration_ps) / 2.0, n_atoms,
+                        f"the placement of {n_first} lambda windows by thermodynamic length") as workers:
+        return length_schedule(ctx, integ, stages, pool_spec.temperature_K, pool_spec.timestep_fs, als, first,
+                               run.log, **workers)
+
+
+def from_both_ends(run: LegRun, pool_spec, ctx, integ, states, als, decoupled_end: dict | None) -> tuple:
+    """``lambda_schedule.decoupled_end_start``: the start configurations of the windows ``states`` with those of the
+    decoupled side from MD at the decoupled end (:func:`cufep.alchemy.schedule.starts_from_both_ends`), made in this
+    process on ``ctx``, which holds one GPU, before workers are taken for the windows: the GPUs the windows will run
+    on are free for other jobs while the MD at the end runs. (Until 2026-12-01 it ran on a worker beside the other
+    windows, and the workers the leg had been granted waited for it.) The water moves of the leg are made in it as a
+    worker makes them (:func:`cufep.sampling.worker.window_mover_on`), and the same mover is the one of ``ctx``
+    afterwards (:func:`window_workers`). Returns ``(the starts, (mover, MD steps between its moves))``, or
+    ``(None, None)`` without the setting."""
+    if decoupled_end is None:
+        return None, None
+    from cufep.alchemy.schedule import starts_from_both_ends
+    from cufep.sampling.worker import LEG_PROCESS_WORKER, window_mover_on
+
+    # (a random stream of its own: workers of a pool may run the windows of this start afterwards)
+    moves = window_mover_on(pool_spec, ctx, worker_id=LEG_PROCESS_WORKER)
+    run.log(f"lambda windows: the walk, the MD at the decoupled end and the walk back in this process, before workers "
+            f"are taken for the {len(states)} windows")
+    made = starts_from_both_ends(ctx, integ, list(states), pool_spec.temperature_K, pool_spec.timestep_fs, als,
+                                 decoupled_end, *moves)
+    return made, moves
 
 
 @contextmanager
-def window_workers(run: LegRun, pool_spec, ctx, n_windows: int, window_ps: float, n_atoms: int, what: str):
+def window_workers(run: LegRun, pool_spec, ctx, n_windows: int, window_ps: float, n_atoms: int, what: str,
+                   moves: tuple | None = None):
     """What runs the windows of a precalculation, as the keyword arguments of
     :func:`cufep.alchemy.schedule.adaptive_schedule` and :func:`cufep.alchemy.schedule.precalculation_starts`: a pool
     of workers on the GPUs the scheduler grants for ``n_windows`` windows of ``window_ps`` at the same time; without
     workers the windows run one after another on ``ctx``, with the water moves of the leg made on it as a worker
-    makes them (:func:`cufep.sampling.worker.window_mover_on`)."""
+    makes them (:func:`cufep.sampling.worker.window_mover_on`). ``moves``: the mover of ``ctx`` and its MD steps
+    where this process has one already (:func:`from_both_ends`): a Context has one mover, which knows which waters
+    interact in it."""
     from cufep.sampling.hrex import WindowPool
     from cufep.sampling.worker import window_mover_on
     from cufep.workflow import md_work
@@ -165,25 +212,54 @@ def window_workers(run: LegRun, pool_spec, ctx, n_windows: int, window_ps: float
     devices = granted_devices(job, n_windows, md_work(window_ps, n_atoms, run.cfg.sampling.time_per_iteration_ps),
                               what)
     if job.inline or len(devices) < 2:
-        mover, interval_steps = window_mover_on(pool_spec, ctx)
+        mover, interval_steps = moves if moves is not None else window_mover_on(pool_spec, ctx)
         yield {"mover": mover, "interval_steps": interval_steps}
     else:
         with WindowPool(pool_spec, devices[:n_windows], run.log) as pool:
-            yield {"pool": pool}
+            yield pool_workers(pool, pool_spec, ctx, None if moves is None else moves[0])
 
 
-def starts_as_a_precalculation(run: LegRun, pool_spec, ctx, integ, schedule, als, n_atoms: int) -> list:
+def pool_workers(pool, pool_spec, ctx, mover=None) -> dict:
+    """The keyword arguments for windows that run on the workers of ``pool`` while ``ctx``, the Context of the leg,
+    walks through them: the pool, and what keeps which waters interact in ``ctx`` where the leg makes grand canonical
+    moves of water (``mover``, the one ``ctx`` has, else :func:`cufep.sampling.worker.walk_waters_on`), so that a
+    walk from a configuration of another Context has the waters of that configuration (review of 7d9b4eb: the walk
+    back from the decoupled end had the ghosts of the start, and the windows it started were given those)."""
+    from cufep.sampling.worker import walk_waters_on
+
+    return {"pool": pool, "mover": mover if mover is not None else walk_waters_on(pool_spec, ctx)}
+
+
+#: how windows that a leg does not choose itself get the configurations of their replicas with
+#: ``lambda_schedule.start_configurations: precalculation``: as a precalculation of adaptive lambda scheduling
+#: starts the windows of its first iteration (:func:`starts_as_a_precalculation`)
+PRECALCULATION_START = "walk, then the MD of a window of a precalculation"
+
+
+def precalculation_start_record(als, timestep_fs: float) -> dict:
+    """What the record of start configurations says of windows started by :func:`starts_as_a_precalculation`: the
+    start, and the MD each window got as integrated (its part of the walk, and the MD of a window of the
+    precalculation). One record for the legs of an absolute and of a relative calculation."""
+    from cufep.alchemy.schedule import precalculation_md_ps
+
+    return {"start_configurations": PRECALCULATION_START, **precalculation_md_ps(als, timestep_fs)}
+
+
+def starts_as_a_precalculation(run: LegRun, pool_spec, ctx, integ, schedule, als, n_atoms: int,
+                               decoupled_end: dict | None = None) -> list:
     """The start configurations of windows a leg does not choose itself, made as a precalculation of adaptive
     lambda scheduling makes those of the windows of its first iteration, from the configuration of ``ctx``
     (:func:`cufep.alchemy.schedule.precalculation_starts`): on the backend of the leg, with its water moves, the
-    windows at the same time on the GPUs the scheduler grants."""
+    windows at the same time on the GPUs the scheduler grants. With ``decoupled_end`` the last windows start from
+    MD at the decoupled end (``lambda_schedule.decoupled_end_start`` of an absolute complex leg)."""
     from cufep.alchemy.schedule import precalculation_starts
 
     n = len(schedule.states)
+    made, moves = from_both_ends(run, pool_spec, ctx, integ, schedule.states, als, decoupled_end)
     with window_workers(run, pool_spec, ctx, n, als.window_ps + als.equilibration_ps, n_atoms,
-                        f"the start of {n} lambda windows as a precalculation starts them") as workers:
+                        f"the start of {n} lambda windows as a precalculation starts them", moves) as workers:
         return precalculation_starts(ctx, integ, list(schedule.states), pool_spec.temperature_K, pool_spec.timestep_fs,
-                                     als, **workers)
+                                     als, decoupled_end=made, **workers)
 
 
 def starts_from(run: LegRun, start_spec, schedule, start: tuple, system, n_atoms: int, minimize_steps: int,
@@ -273,8 +349,11 @@ def start_conditions(leg_dir: Path) -> dict | None:
     return conditions if n_stored == 0 and isinstance(conditions, dict) else None
 
 
-#: the keys of the record of start configurations that say how they were made
-START_KEYS = ("start_configurations", "walk_ps", "window_md_ps", "start_md_ps", "minimize_steps", "start_backend")
+#: the keys of the record of start configurations that say how they were made (``start_from``: the configuration
+#: the windows were started from where it is not the end of the pre-equilibration; ``decoupled_end_start``: the
+#: windows that were started from MD at the decoupled end, and that MD)
+START_KEYS = ("start_configurations", "walk_ps", "window_md_ps", "start_md_ps", "minimize_steps", "start_backend",
+              "start_from", "decoupled_end_start")
 
 
 def kept_start_record(leg_dir: Path, schedule, settings: dict, made_now: dict, log=print) -> dict:
@@ -371,7 +450,9 @@ def check_kept_windows(leg_dir: Path, schedule, conditions: dict, refuse_unrecor
         if refuse_unrecorded:
             raise WorkflowError(f"the samples in {hrex} do not record their conditions; nothing was changed")
         return
-    if not _same(stored.get("states"), [state.to_dict() for state in schedule.states]):
+    # (the states of the replica exchange of this run: with boosted replicas more than the windows, review of
+    # 110b246)
+    if not _same(stored.get("states"), conditions.get("states", [state.to_dict() for state in schedule.states])):
         raise WorkflowError(f"the lambda windows of {Path(leg_dir) / 'schedule.yaml'} are not those of its samples in "
                             f"{hrex}; nothing was changed (--reschedule starts the leg anew and keeps what it had)")
     differing = conditions_differences(stored, conditions)
@@ -467,6 +548,7 @@ def path_result(leg_dir: Path, analysis, run: dict, identity: dict, samples: dic
         quality_warnings,
         start_configurations_of,
         windows_origin_of,
+        windows_start_of,
     )
 
     settings = analysis_settings(analysis)
@@ -553,6 +635,13 @@ def path_result(leg_dir: Path, analysis, run: dict, identity: dict, samples: dic
         if start else None)
     # how the windows got the configurations their replicas started from (None: the files do not say)
     result["start_configurations"] = start_configurations_of(leg_dir)
+    # where the windows were started from another configuration than the end of the pre-equilibration: which one
+    # (lambda_schedule.start_from), with its numbers; and the windows that were started from MD at the decoupled
+    # end, with that MD (lambda_schedule.decoupled_end_start). A result of windows started as always has neither key
+    for key in ("start_from", "decoupled_end_start"):
+        begun = windows_start_of(leg_dir, key)
+        if begun is not None:
+            result[key] = begun
     result["rest2"] = run.get("rest2")
     return result, {"attrs": attrs, "temperature": temperature, "first": first, "samples": samples,
                     "conditions": conditions}

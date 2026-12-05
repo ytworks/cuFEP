@@ -59,6 +59,10 @@ class EquilibrationSettings:
     #: trajectories start from that pose). With ``production_ns`` 0 there is no such MD and the pre-equilibration
     #: ends with the NPT
     hold_solute: bool = False
+    #: the whole system (positions, velocities, cell, float32) at every frame later than this (ps) of the run, as
+    #: well as the frames of the solute; None: the frames of the solute alone (sampling.record_whole_system_frames,
+    #: MD 0 for the restraint). A record: the MD is the same either way
+    whole_frames_after_ps: float | None = None
     #: heavy atoms held by harmonic position restraints during NVT/NPT (released for production)
     restrained_atoms: list[int] = field(default_factory=list)
     restraint_k: float = 1000.0            # kJ/mol/nm^2
@@ -94,6 +98,9 @@ class EquilibrationResult:
     drift: dict | None = None
     #: the backend that ran the unrestrained MD: the one of the leg, or stock OpenMM after a recovery
     backend: str = "openmm"
+    #: the whole system at the frames after ``EquilibrationSettings.whole_frames_after_ps``: positions,
+    #: velocities, boxes (float32) and time_ps; None where it was not asked for
+    whole: dict | None = None
 
 
 def _context(system: mm.System, backend, settings: EquilibrationSettings, dt_fs: float, device, barostat: bool,
@@ -286,6 +293,8 @@ def _production(system, backend, start, frame_atoms, settings: EquilibrationSett
     lig = np.asarray(settings.ligand_atoms, dtype=int)
     wat = np.asarray(settings.water_oxygens, dtype=int)
     frames, boxes, volumes, areas, waters = [], [], [], [], []
+    whole = {"positions": [], "velocities": [], "boxes": [], "time_ps": []}
+    after_ps = getattr(settings, "whole_frames_after_ps", None)
     steps_done = 0                     # MD steps integrated in this Context (counted: a plugin's
                                        # integrator need not advance the time of the Context)
 
@@ -300,13 +309,21 @@ def _production(system, backend, start, frame_atoms, settings: EquilibrationSett
             integ.step(piece)
             steps_done += piece
             remaining -= piece
-            st = ctx.getState(getPositions=True, getEnergy=True)
+            now_ps = steps_done * float(dt_fs) / 1000.0
+            keep_whole = after_ps is not None and now_ps > float(after_ps) + 1e-9
+            st = ctx.getState(getPositions=True, getEnergy=True, getVelocities=keep_whole)
             p = np.asarray(st.getPositions(asNumpy=True).value_in_unit(u.nanometer))
             if not np.isfinite(st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)):
                 raise EquilibrationError("energy became non-finite during the pre-equilibration MD")
             bx_f = np.asarray(st.getPeriodicBoxVectors(asNumpy=True).value_in_unit(u.nanometer))
             frames.append(p[frame_atoms].astype(np.float32))
             boxes.append(bx_f.astype(np.float32))
+            if keep_whole:
+                whole["positions"].append(p.astype(np.float32))
+                whole["velocities"].append(np.asarray(st.getVelocities(asNumpy=True).value_in_unit(
+                    u.nanometer / u.picosecond)).astype(np.float32))
+                whole["boxes"].append(bx_f.astype(np.float32))
+                whole["time_ps"].append(now_ps)
             volumes.append(st.getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3))
             areas.append(float(bx_f[0, 0] * bx_f[1, 1]))
             if len(lig) and len(wat):
@@ -336,7 +353,9 @@ def _production(system, backend, start, frame_atoms, settings: EquilibrationSett
                                mean_volume_nm3=float(np.mean(volumes[half:])),
                                mean_box=boxes_arr[half:].mean(axis=0).astype(float), simulated_ns=simulated_ns,
                                area_nm2=np.asarray(areas), pocket_waters=np.asarray(waters), drift=drift,
-                               backend=str(getattr(backend, "name", "openmm")))
+                               backend=str(getattr(backend, "name", "openmm")),
+                               whole=None if after_ps is None else {key: np.asarray(value)
+                                                                    for key, value in whole.items()})
 
 
 def pre_equilibrate(system: mm.System, positions, box, frame_atoms: list[int],

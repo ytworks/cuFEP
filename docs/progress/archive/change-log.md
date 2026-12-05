@@ -5,6 +5,241 @@ Frozen history: entries are inserted at the marker and never edited or deleted.
 
 <!-- ARCHIVE-INSERT-POINT -->
 
+### 2026-12-02 — [progress] ABFE accuracy: the representative frame of MD 0 (hypothesis A)
+- What: `lambda_schedule.start_from: representative_frame` (off): the complex leg starts from the frame of MD 0 for
+  the restraint whose ligand torsions are nearest their means, and the solvent leg with the ligand of that frame
+  (Chen et al., J. Chem. Inf. Model. 2023, 63, 3171); `sampling.record_whole_system_frames` stores the whole system
+  at the analysed frames of MD 0 (the MD is the same). The rule's open points are cuFEP's own.
+- Why: hypothesis A of the owner's order of 2026-12-01; the paper as the owner gave it (ChemRxiv v3).
+- Refs: the plan's record of 2026-12-02; `docs/configuration.md` (start_from), `src/cufep/alchemy/representative.py`.
+
+### 2026-12-01 — [progress] ABFE accuracy: boosted end replicas (B) on ejm_49 and 4k: not a candidate
+- What: image 4aae3d8, three repeats, 4 boosted replicas per end, the production shortened: ejm_49 -9.20 (SD 1.46) ->
+  -9.75 (0.64), 4k -15.18 (0.19) -> -14.27 (0.58) (experiment -7.75, -11.54); complex leg per repeat +1.23, -1.76,
+  +2.21 and -0.78, -0.36, -1.59; no round trip in any leg. Opposite directions on the two ligands.
+- Why: hypothesis B of the owner's order of 2026-12-01; not a default candidate; A follows.
+- Refs: the plan's record of 2026-12-01; `runs/abfe_acc_b_{ejm_49,4k}_4aae3d8_*`.
+
+### 2026-12-01 — [progress] ABFE accuracy: boosted replicas at the end states (hypothesis B)
+- What: `sampling.boosted_end_replicas` (0, off): replicas at the lambda of each end of the complex leg with the REST2
+  hot region scaled more outwards, up to `sampling.rest2.scale`, exchanging with the windows; the free energy of the
+  windows alone (reduced FEP/(lambda,H)-REMD, Jiang et al. 2018). Diagnosis first: on the TYK2 set the start
+  dependence sat at lambda_sterics <= 0.25 (up to 2.8 kcal/mol), where REST2 is 1.08 to 1.0.
+- Why: the owner's order of 2026-12-01 to test the remaining hypotheses in the recommended order (B, A, C, D).
+- Refs: the plan's record of 2026-12-01; `docs/configuration.md`, `docs/protocol.md` (REST2); `spikes/m55`.
+
+### 2026-12-01 — [progress] ABFE accuracy: the decoupled-end start on the whole TYK2 set is worse; A2A not run
+- What: TYK2, 16 compounds, image bbad9a1, control and the arm (20 ns at the decoupled end, 4.33 ns of production),
+  one calculation each: mean signed error -0.72 / +0.34, RMSE after the offset 1.45 / 2.25, R^2 0.10 / 0.00, Kendall
+  tau 0.17 / 0.07 (OpenFE 0.59, 0.80, 0.68; FEP+ 0.47, 0.86, 0.81). The arm moved compounds by up to +4.03 (jmc_23).
+- Why: the owner's verdict "clearly worse"; item 2 is not a default candidate and the A2A runs were stopped.
+- Refs: the plan's record of 2026-12-01; `runs/acc26_tyk2_full_{control,decoupled_end}_bbad9a1`.
+
+### 2026-12-01 — [progress] ABFE accuracy: 3 ns does not move 4k; the MD at the decoupled end before the workers
+- What: 4k with 3 ns at the decoupled end: dG -14.48 (SD 0.29) for -14.44 (0.04), complex leg per repeat +0.33,
+  +0.03, -0.23 (20 ns: -2.30, -1.04, -1.24). The walks and the MD at the decoupled end now run in the process of the
+  leg before workers are taken for the windows (they waited for it on a worker); where the windows start is the
+  same. The full sets were stopped and are run again: 20 ns at the end, 4.33 ns of production in the complex leg.
+- Why: the owner's order to take item 2 further with the wall-clock at or below the present one.
+- Refs: the plan's record of 2026-12-01; `docs/configuration.md`, `docs/protocol.md`; PR #30.
+
+### 2026-12-01 — [progress] ABFE accuracy: 3 ns at the decoupled end (ejm_49), and the review of 7d9b4eb
+- What: decoupled-side windows from 3 ns at the decoupled end (image 32f4217, three repeats, the shared control):
+  dG -8.95 (SD 1.10) for -10.81 (0.80), complex leg per repeat -2.28, -3.43, +0.12. Review: with grand canonical
+  moves and workers, the walk back ran with the ghosts of the start (reproduced: 245 -> 247 waters at the end, a
+  window given none of them); the Context of the leg now keeps its waters, and a Context that cannot is refused.
+- Why: the owner's order to take item 2 further. Refs: the plan's record of 2026-12-01; PR #30.
+
+### 2026-12-01 — [progress] ABFE accuracy: the decoupled-end start where a precalculation chooses the windows
+- What: `lambda_schedule.decoupled_end_start` also in the default mode (adaptive lambda scheduling): the windows of
+  the first iteration of the complex leg that are on the decoupled side (six of the default start) start from MD at
+  the decoupled end and a walk back, by the one routine of given windows, and record their energies after that; a
+  window the rule adds starts from the nearest window run before, as always. The schedule, the record of the start
+  configurations and the result say which windows started so. Refused: a first iteration without a walk or with
+  fewer than two windows there, windows placed by thermodynamic length, kept windows that a walk would start.
+- Why: the owner's order of 2026-12-01 to take item 2 further; before, the setting worked for given windows only.
+- Refs: `docs/configuration.md`, `docs/protocol.md` (Fixed windows); the plan's record of 2026-12-01; PR #30.
+  Verified: unit tests of the schedule, the configuration, the workflow and one complex leg end to end (CPU).
+
+### 2026-12-01 — [progress] ABFE accuracy: the three items on 4k, and the two ligands together (issue #26)
+- What: 4k (image 32f4217, GPUs 0 to 5, three calculations each, one control for the three arms; kcal/mol,
+  experiment -11.54). Control -14.44 (standard deviation 0.04; complex leg 38.83). From the end of MD 0: -15.54
+  (1.28), complex leg per repeat +1.65, +1.97, -0.33. Decoupled-side windows from 20 ns at the decoupled end, 4.39 ns
+  of production: -12.91 (0.69), -2.30, -1.04, -1.24. Placed by thermodynamic length: -14.84 (0.54), +0.75, +0.65,
+  -0.18, overlap unchanged. With ejm_49: the start from MD 0 lowers neither spread nor drift; the decoupled-end start
+  lowers the vanish stage in all six repeats (0.8 to 2.6); the placement by length has no common direction.
+- Why: the plan. The owner's decision of 2026-12-01: the difference between the two controls of ejm_49 is not
+  investigated. No default is changed; the decoupled-end start works for given windows only.
+- Refs: the plan's record of 2026-12-01 (tables of 4k, the two ligands together); `runs/abfe_acc_4k_32f4217_*`
+
+### 2026-12-01 — [progress] ABFE accuracy: the decoupled-end start and the placement by length, ejm_49 (items 2, 3)
+- What: three calculations each (image 32f4217, GPUs 0 to 5; kcal/mol, experiment -7.75). A new control (record of
+  every window, the 35 and 20 windows as values): -11.31, -11.23, -9.88, mean -10.81, standard deviation 0.80
+  (complex leg 42.07, 0.93). Decoupled-side windows from 20 ns at the decoupled end, 4.4 ns of production: -7.87,
+  -8.42, -8.00, mean -8.10, 0.29 (39.36, 0.18); complex leg per repeat -3.45, -2.81, -1.89. Windows placed by
+  thermodynamic length: -9.87, -10.83, -10.69, mean -10.46, 0.52 (41.73, 0.27); per repeat -1.44, -0.40, +0.80.
+- Why: the plan and the owner's decision of 2026-12-01. The control of item 1 (image 62f18a0, the same conditions
+  by the records of the samples) has a complex leg of 39.55 where this one has 42.07: not explained, and the shift
+  of the decoupled-end start is of that size. One ligand; 4k is running.
+- Refs: the plan's record of 2026-12-01 (tables, the record of the binding site); `runs/abfe_acc_ejm_49_32f4217_*`
+
+### 2026-12-01 — [progress] ABFE accuracy: the complex leg started from the end of MD 0, ejm_49 (item 1)
+- What: three calculations of each arm (image 62f18a0, GPUs 0 to 5; the 35 and 20 windows of a recorded run given to
+  both arms and started as a precalculation starts them; per repeat the same restraint in both; 5 ns per window;
+  kcal/mol, experiment -7.75). From the end of the pre-equilibration: -8.65, -8.87, -7.27, mean -8.26, standard
+  deviation 0.87 (complex leg 39.55, 1.09). From the end of MD 0 for the restraint: -8.49, -8.05, -6.84, mean -7.79,
+  0.85 (39.08, 1.01). The complex leg of each repeat differs by -0.16, -0.83, -0.43. Restrain stage, standard
+  deviation 0.28 and 0.96; second half minus first half of the complex leg +0.63, -0.86, +0.93 and +1.95, -0.77,
+  +1.83; fewest independent samples of a window 103, 48, 83 and 30, 38, 34. No leg NOT RELIABLE.
+- Why: the plan (the hypothesis: the spread between repeats and the drift fall). One ligand; 4k is not run.
+- Refs: the plan's record of 2026-12-01 (tables); `runs/abfe_acc_item1_ejm_49_62f18a0_{control,restraint_md}`
+
+### 2026-12-01 — [progress] ABFE accuracy: windows placed by thermodynamic length, their number fixed (item 3)
+- What: `lambda_schedule.mode: thermodynamic_length` (the default stays `adaptive`): the windows of
+  `lambda_schedule.windows`, as many per stage, at equal steps of the thermodynamic length of the stage, by the rule
+  of A3FE as its source has it (root variance of the gradient, trapezoidal integral, equally spaced values of it
+  mapped back by linear interpolation, three decimals). A first placement at the given values measures it with half
+  the MD of a window of a precalculation; every window runs the other half at its new value. No window is added.
+- Why: the plan (the control of issue #26 with the number of windows fixed). It is not the method of PR #16, which
+  added windows. cuFEP's own parts (finite difference at the candidates, all samples, the two placements) are named
+  in `docs/configuration.md`.
+- Refs: the commit of this entry; `src/cufep/alchemy/thermodynamic_length.py`; `docs/protocol.md` ("Windows placed
+  by thermodynamic length"). Unit tests of the files touched passed. Not run on a GPU
+
+### 2026-12-01 — [progress] ABFE accuracy: a record of the binding site in every lambda window (item 2' of the plan)
+- What: `sampling.record_every_window` (off): every replica of the complex leg records, by the lambda window it is
+  simulated in and in every iteration, the waters within 0.35 nm of the ligand, the heavy atoms of the pocket
+  within 0.20 nm of it, and the C-alpha distances and chi1 angles of the pocket (residues within 0.8 nm in the
+  prepared structure); the samples hold them (`site`), `site_record.json` names the columns. Not solute frames of
+  every window, as the plan said: the numbers are made in the worker, which keeps the samples small.
+- Why: the plan (the measurement of item 2: the production stores the coupled window alone). Numbers without a
+  verdict; the three distances are cuFEP's own; not a condition of the samples; not in a relative calculation.
+- Refs: the commit of this entry; `src/cufep/sampling/site.py`; `docs/configuration.md`. Unit tests of the files
+  touched passed (a complex leg end to end on the CPU platform among them). Not run on a GPU
+
+### 2026-12-01 — [progress] ABFE accuracy: windows started from the decoupled end (item 2 of the plan, issue #26)
+- What: `lambda_schedule.decoupled_end_start` (off): of given windows of the complex leg that start as a
+  precalculation starts them, those with the electrostatics off and `lambda_sterics` at most `sterics_at_most`
+  (0.25) start from MD in the last window and a walk back from its end; `end_md_ps: pooled` is the
+  `adaptive.equilibration_ps` those windows give up (the MD of the leg changes by the walk back alone), a number is
+  that much. Refused where it would be on and do nothing. The record of every window (2') is not implemented.
+- Why: the plan. All of it is cuFEP's own (`docs/configuration.md`). In the stored 50 ns at the decoupled end of
+  ejm_49 nothing moves systematically in the first 3.5 ns: the budget is the owner's to confirm before a run.
+- Refs: the commit of this entry; `docs/configuration.md`, `docs/protocol.md` ("Fixed windows"). Unit tests of the
+  files touched: 88 passed. Not run on a GPU
+
+### 2026-11-30 — [progress] ABFE accuracy: the two settings of the start (items 0 and 1 of the plan, issue #26)
+- What: `lambda_schedule.start_configurations: walk | precalculation`: given windows of an absolute leg can start as
+  the first iteration of adaptive lambda scheduling starts its windows (the start and its record are those of the
+  engine, shared with the relative leg). `lambda_schedule.start_from: pre_equilibration | restraint_md`: the windows
+  of the complex leg can start from the last configuration of MD 0 for the restraint, which every trajectory file
+  holds from now on (the whole system, velocities, cell); the choice of the restraint and the System are unchanged;
+  refused with another selection, `membrane.complex_leg: water`, `sampling.gcmc` and a trajectory file without it.
+- Why: the plan. Both defaults are what a leg did before; the verification of item 1 compares the two starts.
+- Refs: e70dcc5 and the commit of this entry; `docs/configuration.md`, `docs/protocol.md` ("Fixed windows", "Steps
+  of one leg"). Unit tests of the files touched passed; whole suite, GPU tests, runs: not run yet
+
+### 2026-11-30 — [design] ABFE accuracy (issue #26): the plan
+- What: plan `docs/plans/2026-11-30-abfe-accuracy.md`, approved by the owner. Every item of the issue becomes a
+  setting whose default is the present behaviour: given windows of an absolute leg started as a precalculation starts
+  them; the windows of the complex leg started from the last configuration of trajectory 0 of the MD for the
+  restraint (the whole system, stored from now on); the decoupled-side windows started from MD at the decoupled end
+  within the MD of the precalculation, with a record of every window; a fixed number of windows placed by
+  thermodynamic length. Atom groups vanished in turn: only under a condition, as a plan of its own. No new run for
+  annihilated electrostatics and the water moves (measured) or for stronger restraints (no source).
+- Why: issue #26. The complex leg does not use the system the MD for the restraint relaxed, and the decoupled-side
+  windows depend on where they start (ejm_49: 5.65 kcal/mol, plan of 2026-11-22). Nothing implemented or run yet.
+- Refs: issue #26; the plan (the owner's answers on ligands, repeats, GPUs and the held-out target)
+
+### 2026-11-30 — [amendment] RBFE: the owner's fourth review (6241d2b), two findings fixed; the branch is in main
+- What: P2: a leg interrupted after `--reschedule` had set its windows aside could not be run again (nothing was
+  handed to a new start, and the check read the leg directory alone while the records were in `previous_<n>/`). P2:
+  the run read the windows of every leg when it made its jobs, after it had replaced the configuration of the
+  directory, so damaged windows stopped it. One read-only rule now (`check_equil_terms`), before a run and before a
+  leg sets anything aside: the records are those of the leg directory and of every archive that holds an identical
+  copy of the pre-equilibration; none, or records that disagree: refused. Nothing is handed to the leg, which
+  corrects the entry below ("the run hands each leg what its records tell"). A fifth review found nothing further.
+- Why: the review. This record was left out when the branch went into main (8465a80; PR #28 shows closed).
+- Refs: a4b5f4d (CI `unit` and `harness` passed, GPU 87 passed); `docs/rbfe.md`; the plan's record of 2026-11-30
+
+### 2026-11-30 — [amendment] RBFE: the owner's third review (a24f0ad), three findings fixed (issue #27)
+- What: P2: how a pre-equilibration that does not name it treated the dummies is told by the records of its own
+  leg alone (the entry below also took the configuration kept in the directory: edge A stopped with separated
+  terms, `--edge B` with `all`, A again with `all` was taken by B's configuration; that evidence is removed). P2:
+  the run hands each leg what its records tell when it begins, so a leg started anew with `--reschedule` is not
+  refused after it has set its windows aside. P2: the rule recorded with the samples of a leg that makes flips
+  names the move (in the coordinates of the Context), and samples of the move as it was are not continued.
+- Why: the review; only its three findings were changed (the owner's instruction). Nothing for the impropers.
+- Refs: 5ca2e8f, 1dc9aef; the plan's record of 2026-11-30 (table)
+
+### 2026-11-30 — [amendment] RBFE: the owner's second review (72015ff), four findings fixed (issue #27)
+- What: P2: a pre-equilibration names the treatment of the dummies, every term kept too; a file of a version that
+  did not is told from the lambda windows or samples of its leg, else from the configuration the directory held
+  before the run, or it is not used (one made with separated terms by f3559f6 was taken by a run with `all`). P2:
+  the turns of a flip are made in the coordinates of the Context as they are (by nearest images a constrained C-H
+  was split across the cell, 0.10 -> 2.90 nm, and accepted); the check of the first review is gone with its cause.
+  P2: the MD of a window is held to the barostat only in a leg that has one. P3: an edge without dummies differs
+  from no other in the terms of dummies.
+- Why: the review. Also corrects the entry below: the hot region holds atoms named only by impropers in two senses
+  on 13 of the 21 A2A edges, not 15 (15 differ from what the runs heated). No change for the impropers.
+- Refs: 7c215ea, dbee01d, 275fc8a, b5f8471; the plan's record of 2026-11-30 (table)
+
+### 2026-11-30 — [amendment] RBFE: the change of 465c681 taken back (corrects the entry below)
+- What: the entry below says that the rule of the perturbed region now takes a torsion for one term in every order
+  of its atoms that leaves its energy (`same_torsion`). That change is reverted: code, tests and `docs/rbfe.md` are
+  those of 3a996e5 (the ten findings of the review fixed). What `spikes/m51` found stands and is open: on 15 of the
+  21 A2A edges the hot region holds atoms named only by impropers listed in two senses (4a~4o: 24 hot atoms of 33,
+  10 without them). The script is kept, with the comparison of the rule as it is.
+- Why: the owner asked for the investigation, not for a change ("修正までは要求していない"): the change waits for
+  the owner's review.
+- Refs: the plan's record of 2026-11-30 (table of the three counts per edge); `spikes/m51_why_core_atoms_are_hot.py`
+
+### 2026-11-30 — [amendment] RBFE: the perturbed region and impropers listed in two senses (issue #27)
+- What: after the review (the entry below), `spikes/m51` gave every hot core atom the part of the rule that names it:
+  on A2A 4a~4o 14 of 21 were named only by impropers of the rings that the two ligands list in the two senses, six
+  different quadruples of one energy (2e-11 kJ/mol apart on 201 configurations). The rule now takes a torsion for
+  one term in every order of its atoms in which it is the same function (`same_torsion`). 15 of the 21 A2A edges
+  have 1 to 16 hot atoms fewer than the runs of 2026-11-29/30 heated; no TYK2 edge differs. Replies written on
+  the ten review threads.
+- Why: the owner's order to look into the large hot regions of A2A; the same class as finding 3 of the review. The
+  A2A numbers with `perturbed` estimate what they did; their round trips are of the larger regions, and A2A with the
+  region as it is now is not run. The benchmark records are not made again (the owner).
+- Refs: 465c681; `spikes/m51_why_core_atoms_are_hot.py`; the plan's record of 2026-11-30 (table); `docs/rbfe.md`
+
+### 2026-11-30 — [amendment] RBFE: the owner's review of f3559f6, ten findings fixed (issue #27)
+- What: P1: the two legs of an edge are subtracted only if their samples treated the bonded terms of the dummies
+  alike (the result of a leg records it; mixed legs gave a ddG, 2.5 kcal/mol in the reproduction); repeats and edges
+  that differ give no ddG / no network. P2: the record of a pre-equilibration names separated terms; for the
+  perturbed region a torsion is the same term either way round (11 A2A edges: 1 to 3 hot atoms fewer); a flip that
+  the same move does not bring back is not made; given windows started as a precalculation are held to the barostat.
+  P3: the start MD of given windows is counted as integrated. Three scripts of the comparisons corrected (`m47`
+  rerun: no number without a standard error differs; the comparison of the entry of the rework stands).
+- Why: the review. The runs of 2026-11-29/30 were made before it: what they estimate is unchanged (REST2 does not
+  scale the ends), and this head cannot continue them. The Systems of the records of 957a9cf are built as before.
+- Refs: 7766f85, e1ce861, 6bef288, 0db5eb2, 63a5a3f, 7f946b0, 17ba3a0; the plan's record of 2026-11-30 (table)
+
+### 2026-11-30 — [design] RBFE default: separated bonded terms of dummies (issue #27)
+- What: of a relative run, `alchemy.dummy_bonded_terms` `all` -> `separated` (the terms of Fleck, Wieder and Boresch
+  2021; the dihedral that anchors a dummy of a dual or triple junction counted from an atom on its bridge, cuFEP's
+  own). `all` (every term kept, as OpenFE's hybrid topology) can be asked for and is what the samples made before
+  record; a directory made with it is refused with a YAML that does not name it.
+- Why: the owner's decision of 2026-11-30 on the report of both sets (the entry below): with `separated` the ends are
+  the physical ligands (distributions of ejm_55~ejm_54), the six TYK2 edges with a triple junction read 0.59 kcal/mol
+  for 0.91 against experiment, the other edges and the sampling are as with `all`.
+- Refs: `docs/rbfe.md` ("Hybrid topology", "Basis of the recommended values"); `src/cufep/rbfe/config.py`; the plan
+
+### 2026-11-30 — [progress] RBFE: both sets with the reworked `separated` (issue #27)
+- What: TYK2 22 edges and A2A 21 edges, image 4eaee31, one calculation per edge, the configuration of the controls
+  (the sets run again on 2026-11-29 with `all`: REST2 region perturbed, flip moves, A2A complex 4.825 ns) plus
+  `alchemy.dummy_bonded_terms: separated`. RMSE against experiment (kcal/mol): TYK2 0.78 (control) and 0.74, A2A 1.52
+  and 1.47. Edges with a triple junction (TYK2, 6): 0.91 and 0.59; with dual junctions: 0.73 and 0.79 (TYK2, 12), 1.68
+  and 1.61 (A2A, 16), the two differing by 0.35 and 0.22 RMS. Round trips (medians 58 and 53, 123 and 130), overlap
+  and windows as the controls; no edge NOT RELIABLE. One TYK2 leg failed to start a worker on a GPU
+  (`cudaErrorDevicesUnavailable`) and was run again by the same command; the cause is not established.
+- Why: the owner's word of 2026-11-30. An effect is seen where the source reports errors (triple junctions); elsewhere
+  the difference is of the size of the spread of one calculation. The default stays `all`; the owner decides.
+- Refs: the plan's record of 2026-11-30 (tables of every edge); `runs/rbfe_acc_full_{tyk2,a2a}_separated_4eaee31`
+
 ### 2026-11-30 — [progress] RBFE: the reworked `separated` on the six TYK2 edges with a triple junction (issue #27)
 - What: ejm_31~ejm_42, ejm_42~ejm_54, ejm_43~ejm_42, jmc_27~ejm_46, jmc_30~ejm_46 (image 4eaee31, REST2 region
   perturbed, adaptive, two calculations each) and ejm_55~ejm_54 of the entry below; controls: `all` in the set run

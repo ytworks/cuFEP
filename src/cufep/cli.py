@@ -93,7 +93,7 @@ def lambda_window_table(cfg) -> str:
     adaptive = ls.precalculated_legs()
     if adaptive:
         a = ls.adaptive
-        fixed = [leg for leg in ("complex", "solvent") if leg not in adaptive]
+        fixed = [leg for leg in ("complex", "solvent") if ls.mode_of(leg) == "fixed"]
 
         def per_leg(text) -> str:
             """What ``text`` says of a leg: once if the legs agree, else leg by leg."""
@@ -130,8 +130,13 @@ def lambda_window_table(cfg) -> str:
             (f"mode fixed in the {fixed[0]} leg: its windows below are used (those of the {adaptive[0]} leg are "
              "for reference)." if fixed else "The windows of mode fixed, for reference:"),
         ]
-    else:
+    elif len(ls.placed_legs()) < 2:
         lines.append("mode fixed: the windows below are used.")
+    placed = ls.placed_legs()
+    if placed:
+        lines.append(f"mode thermodynamic_length in the {' and the '.join(placed)} leg: the windows below are its "
+                     "first placement; as many per stage are then placed at equal steps of the thermodynamic "
+                     "length that placement measures.")
     recommended = WindowsConfig()
     for leg in ("complex", "solvent"):
         total = 0

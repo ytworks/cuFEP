@@ -335,8 +335,8 @@ class LegCandidates(_Section):
 class LegModes(_Section):
     """How the lambda windows are chosen, for each leg."""
 
-    complex: Literal["adaptive", "fixed"]
-    solvent: Literal["adaptive", "fixed"]
+    complex: Literal["adaptive", "fixed", "thermodynamic_length"]
+    solvent: Literal["adaptive", "fixed", "thermodynamic_length"]
 
 
 def _of_leg(value, leg: str):
@@ -466,14 +466,64 @@ class AdaptiveConfig(_Section):
         return float(getattr(v, leg)) if isinstance(v, PrecalculationLengths) else float(v)
 
 
+class DecoupledEndStart(_Section):
+    """The decoupled-side windows of the complex leg started from MD at its decoupled end
+    (``lambda_schedule.decoupled_end_start``): those of the windows a precalculation of adaptive lambda scheduling
+    starts with, or of given windows that start as a precalculation starts them
+    (``lambda_schedule.start_configurations: precalculation``). By default every window of a leg starts from a walk
+    that begins at the coupled end, so the environment of the windows in which the ligand has vanished is the one
+    of the bound ligand. With this the last window runs MD first, and the decoupled-side windows start from a
+    walk back from its end; the windows before them start as always."""
+
+    enabled: bool = False
+    #: the decoupled-side windows: those whose electrostatics are off and whose ``lambda_sterics`` is at most this
+    sterics_at_most: float = Field(default=0.25, ge=0.0, lt=1.0)
+    #: the MD in the last window before the walk back. pooled: the decoupled-side windows give up
+    #: ``adaptive.equilibration_ps`` and their sum is that MD, so the leg integrates what it does without the setting
+    #: but for the walk back; a number (ps): that much, and those windows keep their equilibration
+    end_md_ps: Literal["pooled"] | float = "pooled"
+
+    @field_validator("end_md_ps")
+    @classmethod
+    def _positive(cls, value):
+        if value != "pooled" and float(value) <= 0.0:
+            raise ValueError("end_md_ps is 'pooled' or a positive number of ps")
+        return value
+
+
 class LambdaScheduleConfig(_Section):
     #: adaptive: the precalculation decides the number and the values of the lambda windows;
-    #: fixed: the windows below are used as they are. One value for both legs, or one per leg
+    #: fixed: the windows below are used as they are; thermodynamic_length: as many windows per stage as below,
+    #: placed at equal steps of the thermodynamic length that a first placement at the values below measures
+    #: (:mod:`cufep.alchemy.thermodynamic_length`). One value for both legs, or one per leg
     #: (``{complex: adaptive, solvent: fixed}``)
-    mode: Literal["adaptive", "fixed"] | LegModes = "adaptive"
+    mode: Literal["adaptive", "fixed", "thermodynamic_length"] | LegModes = "adaptive"
     windows: WindowsConfig = Field(default_factory=WindowsConfig)
     adaptive: AdaptiveConfig = Field(default_factory=AdaptiveConfig)
-    #: fixed mode: MD in each window, one window after the other, that gives the replicas their
+    #: what the replicas of windows start from that the precalculation of a run does not choose: the windows of
+    #: fixed mode, those of ``file``, and windows a leg keeps whose start configurations are made again. walk: a
+    #: walk through the windows with ``fixed_walk_ps`` of MD in each. precalculation: what the windows of the
+    #: first iteration of adaptive lambda scheduling start from (a walk through the windows with
+    #: ``adaptive.walk_ps`` in each, then in each window the MD of a window of the precalculation,
+    #: ``adaptive.equilibration_ps`` and ``adaptive.window_ps``), so that given windows and windows that a
+    #: precalculation chose differ in their lambda values alone (with ``adaptive.start_configurations: walk``, the
+    #: start this is made as)
+    start_configurations: Literal["walk", "precalculation"] = "walk"
+    #: the configuration the lambda windows of the complex leg are started from (the walk through them, of a
+    #: precalculation or of given windows, begins there). pre_equilibration: the end of the pre-equilibration,
+    #: which with ``restraints.selection: interactions`` holds protein and ligand where they were given.
+    #: restraint_md: the last configuration of the first of the trajectories from which the restraint is chosen
+    #: (trajectory 0; the whole system with its velocities and its cell), which has had
+    #: ``restraints.interactions.length_ns`` of MD without restraints from there. The solvent leg has no such
+    #: MD and starts from its pre-equilibration
+    #: representative_frame: the frame of MD 0 for the restraint whose ligand torsions are nearest their means over
+    #: the frames that are analysed (Chen et al., J. Chem. Inf. Model. 2023, 63, 3171), the whole system with its
+    #: velocities and its cell; the solvent leg then starts with the ligand of that frame
+    #: (:mod:`cufep.alchemy.representative`; it needs ``sampling.record_whole_system_frames``)
+    start_from: Literal["pre_equilibration", "restraint_md", "representative_frame"] = "pre_equilibration"
+    #: the decoupled-side windows of the complex leg started from MD at its decoupled end (off by default)
+    decoupled_end_start: DecoupledEndStart = Field(default_factory=DecoupledEndStart)
+    #: start_configurations walk: MD in each window, one window after the other, that gives the replicas their
     #: start configurations
     fixed_walk_ps: float = Field(default=50.0, gt=0.0)
     #: a schedule.yaml written by an earlier run (or a directory of them, as written by
@@ -481,8 +531,15 @@ class LambdaScheduleConfig(_Section):
     file: Path | None = None
 
     def mode_of(self, leg: str) -> str:
-        """How the windows of this leg are chosen: ``adaptive`` or ``fixed``."""
+        """How the windows of this leg are chosen: ``adaptive``, ``fixed`` or ``thermodynamic_length``."""
         return str(_of_leg(self.mode, leg))
+
+    def placed_legs(self) -> list[str]:
+        """The legs whose windows are placed by thermodynamic length with their number fixed
+        (``mode: thermodynamic_length``); none where a schedule is given (``file``)."""
+        if self.file is not None:
+            return []
+        return [leg for leg in ("complex", "solvent") if self.mode_of(leg) == "thermodynamic_length"]
 
     def precalculated_legs(self) -> list[str]:
         """The legs whose windows a precalculation of adaptive lambda scheduling decides."""
@@ -492,7 +549,10 @@ class LambdaScheduleConfig(_Section):
 
     def window_md_legs(self) -> list[str]:
         """The legs whose windows get the MD of a window of the precalculation (``adaptive.equilibration_ps`` and
-        ``adaptive.window_ps``): those that run one."""
+        ``adaptive.window_ps``): those that run one, and with ``start_configurations: precalculation`` every leg,
+        whose given windows (fixed mode, a schedule of ``file``, windows a leg keeps) start with that MD."""
+        if self.start_configurations == "precalculation":
+            return ["complex", "solvent"]
         return self.precalculated_legs()
 
 
@@ -605,10 +665,28 @@ class SamplingConfig(_Section):
     #: window with the fewest independent samples of a TYK2 complex leg held about 29, where
     #: 50 are recommended for MBAR (docs/protocol.md, "Checks of the analysis")
     production_ns: float | LegLengths = 10.0
-    #: number of completely independent repeats of the whole calculation (as OpenFE's protocol_repeats)
-    repeats: int = Field(default=1, ge=1)
+    #: number of completely independent repeats of the whole calculation (as OpenFE's protocol_repeats, whose default
+    #: is 3); three by the owner's decision of 2026-12-05 (docs/configuration.md): the result is their mean
+    repeats: int = Field(default=3, ge=1)
     seed: int = 20261118
     checkpoint_interval_ps: float = 250.0
+    #: a record of the binding site in every lambda window of the complex leg, as numbers without a verdict
+    #: (:mod:`cufep.sampling.site`): in every iteration and for the configuration of every window, the waters and
+    #: the heavy atoms of the pocket at the ligand's place, and the C-alpha distances and chi1 angles of the
+    #: pocket. By default the production stores the solute of the coupled window alone. It changes nothing of the
+    #: sampling and is not a condition of the samples
+    record_every_window: bool = False
+    #: boosted replicas at the end states of the complex leg (reduced FEP/(lambda,H)-REMD of Jiang, Thirman, Jo and
+    #: Roux, J. Phys. Chem. B 2018, 122, 9435; the paper: 4): this many replicas at the lambda of the coupled end and
+    #: as many at that of the decoupled end, with the REST2 hot region scaled more the farther they are from the end,
+    #: up to ``rest2.scale``. They exchange with the lambda windows; the free energy is that of the windows alone.
+    #: 0 = none
+    boosted_end_replicas: int = Field(default=0, ge=0)
+    #: MD 0 for the restraint of the complex leg also stores the whole system (positions, velocities, cell, float32)
+    #: at its frames after ``restraints.interactions.discard_ns``: what ``lambda_schedule.start_from:
+    #: representative_frame`` starts from. A record: the MD is the same, and it is not part of what the trajectory is
+    #: made with
+    record_whole_system_frames: bool = False
 
     @field_validator("equilibration_ns", "production_ns")
     @classmethod
@@ -773,6 +851,27 @@ def md_segments(cfg: "CommonConfig") -> list[tuple[str, int]]:
                 eq_steps + n_samples * per_sample,
             )
         )
+    for leg in getattr(ls, "placed_legs", list)():
+        if makes_water_moves(cfg, leg):
+            continue
+        # windows placed by thermodynamic length: each of the two placements is half the MD of a window of a
+        # precalculation, from a configuration of its own
+        eq_steps, n_samples, per_sample = precalculation_steps(a.window(leg) / 2.0, a.equilibration(leg) / 2.0,
+                                                               a.sample_interval_ps, dt)
+        out.append((f"half of lambda_schedule.adaptive.window_ps + equilibration_ps of the {leg} leg (one of the "
+                    "two placements of lambda_schedule.mode: thermodynamic_length)",
+                    eq_steps + n_samples * per_sample))
+    end = getattr(ls, "decoupled_end_start", None)
+    if end is not None and end.enabled and not makes_water_moves(cfg, "complex"):
+        # the decoupled-side windows of the complex leg and the MD at its decoupled end, each a stretch that starts
+        # from a configuration of its own; with two such windows, the fewest there can be
+        eq_steps, n_samples, per_sample = precalculation_steps(a.window("complex"), a.equilibration("complex"),
+                                                               a.sample_interval_ps, dt)
+        pooled = end.end_md_ps == "pooled"
+        out.append(("lambda_schedule.adaptive.window_ps of the complex leg (a decoupled-side window of "
+                    "lambda_schedule.decoupled_end_start)", n_samples * per_sample + (0 if pooled else eq_steps)))
+        out.append(("lambda_schedule.decoupled_end_start.end_md_ps (the MD at the decoupled end)",
+                    2 * eq_steps if pooled else md_steps(float(end.end_md_ps), dt)))
     return out
 
 
@@ -888,6 +987,63 @@ def configuration_problems(cfg: "Config") -> list[str]:
             "restraints.selection: interactions, or membrane.complex_leg: bilayer")
     problems += gcmc_problems(cfg)
     problems += initial_window_problems(cfg)
+    if cfg.sampling.boosted_end_replicas and cfg.sampling.exchange == "none":
+        # independent windows: the boosted replicas would run and give nothing to any window (review of 110b246)
+        problems.append(f"sampling.boosted_end_replicas: {cfg.sampling.boosted_end_replicas} replicas at each end "
+                        "state reach the windows by replica exchange, which sampling.exchange: none switches off. "
+                        "Use sampling.exchange: hrex, or boosted_end_replicas 0")
+    if cfg.sampling.boosted_end_replicas and cfg.sampling.rest2.scale <= 1.0:
+        # the replicas are boosted by the REST2 scaling of the hot region: without it they are the end states again
+        problems.append(f"sampling.boosted_end_replicas: {cfg.sampling.boosted_end_replicas} replicas at each end "
+                        "state boosted by REST2, which sampling.rest2.scale 1 switches off: they would be copies of "
+                        "the end states. Give sampling.rest2.scale above 1, or boosted_end_replicas 0")
+    schedule = cfg.lambda_schedule
+    if schedule.start_configurations == "precalculation" and schedule.adaptive.start_configurations != "walk":
+        # the rule of a relative calculation (cufep.rbfe.config): such windows are started by the walk of a
+        # precalculation, whatever the precalculation is set to
+        problems.append("lambda_schedule.start_configurations: precalculation starts the windows as a "
+                        "precalculation with lambda_schedule.adaptive.start_configurations: walk starts "
+                        f"its first windows; with {schedule.adaptive.start_configurations} there is no such "
+                        "start for given windows")
+    if schedule.start_from == "representative_frame" and not cfg.sampling.record_whole_system_frames:
+        problems.append("lambda_schedule.start_from: representative_frame starts the legs from a frame of MD 0 for "
+                        "the restraint, of which only sampling.record_whole_system_frames: true stores the whole "
+                        "system")
+    if schedule.start_from in ("restraint_md", "representative_frame"):
+        # the configuration is one of the system of the complex leg, with its cell, in an MD that only this
+        # selection of the restraint makes
+        where = f"lambda_schedule.start_from: {schedule.start_from} starts the complex leg from a configuration of " \
+                "an MD for the restraint"
+        if cfg.restraints.selection != "interactions":
+            problems.append(f"{where}, which only restraints.selection: interactions makes (it is "
+                            f"'{cfg.restraints.selection}')")
+        if cfg.membrane.for_restraint_only:
+            problems.append(f"{where}; with membrane.complex_leg: water that MD is of the complex in the bilayer, "
+                            "another system than the one of the leg")
+        if cfg.sampling.gcmc.enabled:
+            problems.append(f"{where}; with sampling.gcmc the leg keeps the cell of its pre-equilibration, which "
+                            "is not the cell of that configuration")
+    problems += placement_problems(cfg)
+    end = schedule.decoupled_end_start
+    if end.enabled:
+        # the start is one beside the walk of a precalculation: of the windows a precalculation of this run starts
+        # with, or of given windows that start as a precalculation starts them. Anywhere else the setting would be
+        # on and do nothing
+        what = "lambda_schedule.decoupled_end_start starts the decoupled-side windows of the complex leg from its " \
+               "decoupled end"
+        if "complex" in schedule.placed_legs():
+            problems.append(f"{what}, which windows placed by thermodynamic length are not started from: use "
+                            "lambda_schedule.mode adaptive or fixed for the complex leg")
+        elif "complex" in schedule.precalculated_legs():
+            problems += decoupled_side_of_a_precalculation_problems(cfg, what)
+        elif schedule.start_configurations != "precalculation":
+            problems.append(f"{what} where given windows (lambda_schedule.file, mode fixed) start as a "
+                            "precalculation starts them: it needs lambda_schedule.start_configurations: "
+                            "precalculation")
+        if end.end_md_ps == "pooled" and schedule.adaptive.equilibration("complex") <= 0.0:
+            problems.append(f"{what} after MD there that those windows give up of their own "
+                            "(end_md_ps: pooled), and lambda_schedule.adaptive.equilibration_ps of the complex leg "
+                            "is 0: give end_md_ps as a number of ps")
     if cfg.restraints.selection == "interactions":
         # the thresholds of the rule are numbers of frames, rounded down: none of them may be no frame
         n = analysed_frames(cfg)
@@ -900,6 +1056,60 @@ def configuration_problems(cfg: "Config") -> list[str]:
                     f"{ri.length_ns:g} ns, the first {ri.discard_ns:g} ns left out, a frame every "
                     f"{ri.frame_interval_ps:g} ps) and {name} = {fraction:g} of them is less than one frame: an "
                     "interaction in no frame would be kept. Run longer trajectories or keep frames more often")
+    return problems
+
+
+def decoupled_side_of_a_precalculation_problems(cfg: "Config", what: str) -> list[str]:
+    """Why the windows with which the precalculation of the complex leg starts could not be started from its
+    decoupled end (``lambda_schedule.decoupled_end_start`` with adaptive lambda scheduling): the precalculation
+    gives its first windows a walk (``adaptive.start_configurations: walk``), beside which that start is made, and
+    at least two of those windows are on the decoupled side (the last one and one that starts from the walk back),
+    by the count the precalculation makes (:func:`cufep.alchemy.schedule.decoupled_side`)."""
+    from cufep.alchemy.schedule import decoupled_side, first_iteration_states
+
+    a, end = cfg.lambda_schedule.adaptive, cfg.lambda_schedule.decoupled_end_start
+    if a.start_configurations != "walk":
+        return [f"{what} beside the walk that gives the first windows of the precalculation their start "
+                f"(lambda_schedule.adaptive.start_configurations: walk); with {a.start_configurations} there is no "
+                "such walk"]
+    try:
+        states = first_iteration_states(["restrain", "discharge", "vanish"], a.initial_windows.for_leg("complex"),
+                                        a.candidates_of("complex"))
+    except ValueError:
+        return []                                # a start that initial_window_problems refuses
+    n = decoupled_side(states, end.sterics_at_most)
+    if n >= 2:
+        return []
+    return [f"{what}: {n} of the windows the precalculation starts with "
+            "(lambda_schedule.adaptive.initial_windows.complex) have the electrostatics off and lambda_sterics at "
+            f"most {end.sterics_at_most:g}; at least two are needed (the last window and one that starts from the "
+            "walk back). Give a larger sterics_at_most, or a start with more windows there"]
+
+
+def placement_problems(cfg: "Config") -> list[str]:
+    """Why the windows of a leg could not be placed by thermodynamic length (``lambda_schedule.mode:
+    thermodynamic_length``): a schedule that is given (``file``) is used as it is, so the mode would be on and do
+    nothing; and the lambda values a stage starts with must be candidates, where the energies of the first
+    placement are computed."""
+    from cufep.alchemy.candidates import candidate_indices
+    from cufep.alchemy.schedule import stage_values
+
+    ls = cfg.lambda_schedule
+    legs = [leg for leg in ("complex", "solvent") if ls.mode_of(leg) == "thermodynamic_length"]
+    problems = []
+    if legs and ls.file is not None:
+        problems.append("lambda_schedule.mode: thermodynamic_length places the windows of lambda_schedule.windows; "
+                        "with lambda_schedule.file the windows of the file are used as they are. Give the windows "
+                        "in lambda_schedule.windows, or use mode fixed")
+    a, recommended = ls.adaptive, WindowsConfig()
+    for leg in legs:
+        for stage, spec in ls.windows.for_leg(leg).items():
+            try:
+                candidate_indices(stage_values(spec, recommended.for_leg(leg)[stage]), a.candidates_of(leg))
+            except ValueError as exc:
+                problems.append(f"lambda_schedule.windows.{leg}.{stage}, the windows mode thermodynamic_length "
+                                f"starts with: {exc} (lambda_schedule.adaptive.candidates = "
+                                f"{a.candidates_of(leg)})")
     return problems
 
 

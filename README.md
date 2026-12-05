@@ -157,11 +157,11 @@ RESULT ejm_31: dG_bind = ... ± ... kcal/mol (standard error from time blocks, 1
 | `<ligand>/repeat_<n>/<leg>/` | restraint, lambda windows (`schedule.yaml`), samples, result (`result.json`) and log of the leg; in the complex leg also the trajectories the restraint was chosen from (`restraint_md/`) and their interactions (`interactions.json`, `interactions.csv`, `interactions.png`) |
 | `<ligand>/repeat_<n>/analysis.png` | forward and reverse series, halves and blocks of the production, and the overlap matrix of both legs |
 
-One calculation per ligand is run by default. Its uncertainty is the
-standard error of the free energy as it is reported (MBAR minus the tail correction), from blocks
-of the production that are the same for all lambda windows, and never below the analytical one;
-the standard error MBAR gives is kept next to it (`mbar_error`). `sampling.repeats` runs the
-calculation several times independently and reports the spread.
+Three independent calculations per ligand are run by default (`sampling.repeats: 3`); the binding
+free energy is their mean and its uncertainty the standard deviation over them. The uncertainty of
+each calculation is the standard error of the free energy as it is reported (MBAR minus the tail
+correction), from blocks of the production that are the same for all lambda windows, and never
+below the analytical one; the standard error MBAR gives is kept next to it (`mbar_error`).
 
 ## Reading the results
 
@@ -235,7 +235,7 @@ membrane: {enabled: false}           # true builds a POPC bilayer around the pro
 backend: {name: cupotential}         # or openmm (stock); falls back to openmm if needed
 sampling:
   production_ns: 10                  # per lambda window; or {complex: 20, solvent: 10}
-  repeats: 1                         # independent repeats of the whole calculation
+  repeats: 3                         # independent repeats of the whole calculation (their mean)
 lambda_schedule:
   mode: adaptive                     # adaptive lambda scheduling; or fixed:
   windows:                           # a number of windows or the lambda values, per stage
@@ -319,7 +319,7 @@ cufep benchmark report tyk2 runs/benchmark_tyk2_subset
 A set runs with the settings of its example (`examples/kinase_tyk2/config.yaml`,
 `examples/membrane_a2a/config.yaml`: 5 ns of production per lambda window, every other setting
 the default); only the input files, the choice of ligands and the output directory differ (the
-smoke tier also shortens the sampling), and the example's ligand is one of the set's. One calculation per ligand is run; `--repeats` runs more. The inputs come from the
+smoke tier also shortens the sampling), and the example's ligand is one of the set's. Three calculations per ligand are run (the default); `--repeats` sets another number. The inputs come from the
 [Schrödinger public binding free energy benchmark](https://github.com/schrodinger/public_binding_free_energy_benchmark)
 (Ross et al. 2023, MIT licence; [benchmarks/README.md](benchmarks/README.md)). The report
 compares cuFEP with experiment and with the FEP+ predictions published with the set. The FEP+
