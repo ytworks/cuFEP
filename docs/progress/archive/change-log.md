@@ -5,6 +5,44 @@ Frozen history: entries are inserted at the marker and never edited or deleted.
 
 <!-- ARCHIVE-INSERT-POINT -->
 
+### 2026-12-02 — [progress] ABFE accuracy: the representative frame of MD 0 (hypothesis A)
+- What: `lambda_schedule.start_from: representative_frame` (off): the complex leg starts from the frame of MD 0 for
+  the restraint whose ligand torsions are nearest their means, and the solvent leg with the ligand of that frame
+  (Chen et al., J. Chem. Inf. Model. 2023, 63, 3171); `sampling.record_whole_system_frames` stores the whole system
+  at the analysed frames of MD 0 (the MD is the same). The rule's open points are cuFEP's own.
+- Why: hypothesis A of the owner's order of 2026-12-01; the paper as the owner gave it (ChemRxiv v3).
+- Refs: the plan's record of 2026-12-02; `docs/configuration.md` (start_from), `src/cufep/alchemy/representative.py`.
+
+### 2026-12-01 — [progress] ABFE accuracy: boosted end replicas (B) on ejm_49 and 4k: not a candidate
+- What: image 4aae3d8, three repeats, 4 boosted replicas per end, the production shortened: ejm_49 -9.20 (SD 1.46) ->
+  -9.75 (0.64), 4k -15.18 (0.19) -> -14.27 (0.58) (experiment -7.75, -11.54); complex leg per repeat +1.23, -1.76,
+  +2.21 and -0.78, -0.36, -1.59; no round trip in any leg. Opposite directions on the two ligands.
+- Why: hypothesis B of the owner's order of 2026-12-01; not a default candidate; A follows.
+- Refs: the plan's record of 2026-12-01; `runs/abfe_acc_b_{ejm_49,4k}_4aae3d8_*`.
+
+### 2026-12-01 — [progress] ABFE accuracy: boosted replicas at the end states (hypothesis B)
+- What: `sampling.boosted_end_replicas` (0, off): replicas at the lambda of each end of the complex leg with the REST2
+  hot region scaled more outwards, up to `sampling.rest2.scale`, exchanging with the windows; the free energy of the
+  windows alone (reduced FEP/(lambda,H)-REMD, Jiang et al. 2018). Diagnosis first: on the TYK2 set the start
+  dependence sat at lambda_sterics <= 0.25 (up to 2.8 kcal/mol), where REST2 is 1.08 to 1.0.
+- Why: the owner's order of 2026-12-01 to test the remaining hypotheses in the recommended order (B, A, C, D).
+- Refs: the plan's record of 2026-12-01; `docs/configuration.md`, `docs/protocol.md` (REST2); `spikes/m55`.
+
+### 2026-12-01 — [progress] ABFE accuracy: the decoupled-end start on the whole TYK2 set is worse; A2A not run
+- What: TYK2, 16 compounds, image bbad9a1, control and the arm (20 ns at the decoupled end, 4.33 ns of production),
+  one calculation each: mean signed error -0.72 / +0.34, RMSE after the offset 1.45 / 2.25, R^2 0.10 / 0.00, Kendall
+  tau 0.17 / 0.07 (OpenFE 0.59, 0.80, 0.68; FEP+ 0.47, 0.86, 0.81). The arm moved compounds by up to +4.03 (jmc_23).
+- Why: the owner's verdict "clearly worse"; item 2 is not a default candidate and the A2A runs were stopped.
+- Refs: the plan's record of 2026-12-01; `runs/acc26_tyk2_full_{control,decoupled_end}_bbad9a1`.
+
+### 2026-12-01 — [progress] ABFE accuracy: 3 ns does not move 4k; the MD at the decoupled end before the workers
+- What: 4k with 3 ns at the decoupled end: dG -14.48 (SD 0.29) for -14.44 (0.04), complex leg per repeat +0.33,
+  +0.03, -0.23 (20 ns: -2.30, -1.04, -1.24). The walks and the MD at the decoupled end now run in the process of the
+  leg before workers are taken for the windows (they waited for it on a worker); where the windows start is the
+  same. The full sets were stopped and are run again: 20 ns at the end, 4.33 ns of production in the complex leg.
+- Why: the owner's order to take item 2 further with the wall-clock at or below the present one.
+- Refs: the plan's record of 2026-12-01; `docs/configuration.md`, `docs/protocol.md`; PR #30.
+
 ### 2026-12-01 — [progress] ABFE accuracy: 3 ns at the decoupled end (ejm_49), and the review of 7d9b4eb
 - What: decoupled-side windows from 3 ns at the decoupled end (image 32f4217, three repeats, the shared control):
   dG -8.95 (SD 1.10) for -10.81 (0.80), complex leg per repeat -2.28, -3.43, +0.12. Review: with grand canonical
