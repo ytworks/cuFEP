@@ -61,3 +61,9 @@ Refs: this pull request; `docs/configuration.md` (`forcefield.ligand`); `docs/pr
 - イメージ `cufep:1c288b3`: conda パッケージの一覧(320 行)は `cufep:8465a80` と同じ。
 - このイメージは OpenFF 2.2.1 で、ABFE の対照の記録と同じ System と条件を作る(`spikes/m52`): TYK2 96 脚、
   A2A 102 脚、違い 0。
+- 短い試行(イメージ 1c288b3、GAFF 2.11、1 回、平衡化 0.05 ns と本計算 0.1 ns、予備計算の窓 50 ps、事前平衡化と
+  拘束の MD を短く、膜の平衡化 0.1 ns、ほかは既定): ABFE TYK2 ejm_31 と A2A 4e(膜)、RBFE TYK2 ejm_31~ejm_46 と
+  A2A 4e~4b(膜)。4 つとも exit 0、8 脚すべて cuPotential(stock OpenMM に回った脚なし)。数値は長さが短いので
+  結果としては扱わない(`runs/gaff_smoke_{abfe,rbfe}_{tyk2,a2a}_1c288b3`)。
+- ABFE の GAFF 側: 対照の `resolved_config.yaml` と違うのは `forcefield.ligand` と出力先だけ
+  (`runs/configs/gaff_arm_config.py`)。TYK2、A2A の順に GPU 0〜3 で実行中(`runs/gaff_abfe_{tyk2,a2a}_1c288b3`)。
