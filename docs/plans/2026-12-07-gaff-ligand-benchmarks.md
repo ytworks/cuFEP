@@ -68,3 +68,13 @@ Refs: this pull request; `docs/configuration.md` (`forcefield.ligand`); `docs/pr
 - ABFE の GAFF 側: 対照の `resolved_config.yaml` と違うのは `forcefield.ligand` と出力先だけ
   (`runs/configs/gaff_arm_config.py`)。TYK2、A2A の順に実行中(`runs/gaff_abfe_{tyk2,a2a}_1c288b3`): GPU 0〜3 で
   始め、準備の途中で止めて、同じイメージと出力先で GPU 0〜7 で流し直した(続きから再開)。
+
+### 2026-12-07 ABFE TYK2、GAFF 2.11(イメージ 1c288b3、16 化合物 × 3 回 × 5 ns)
+- 96 脚すべて cuPotential、失敗なし、NOT RELIABLE なし(`runs/gaff_abfe_tyk2_1c288b3`、`spikes/m57`)。
+- 3 回平均、Felis 論文の定義(対照 OpenFF 2.2.1、イメージ 8465a80 → GAFF 2.11): R^2 0.55 → 0.75、Kendall τ 0.43 → 0.78
+  (95 % bootstrap 区間 [0.07, 0.76] → [0.53, 0.95])、offset b +1.04 → -0.68、offset 後 RMSE 0.88 → 0.64
+  ([0.55, 1.12] → [0.46, 0.76])、offset 後 MAE 0.73 → 0.57、順序正解率 0.94 → 1.00(FEP+ 0.86, 0.81, 0.00, 0.47, 0.37,
+  1.00; OpenFE 0.80, 0.68, 0.00, 0.59, 0.48, 1.00; Felis 5 ns × 3 0.69, 0.68, 0.04, 0.82, 0.56, 0.97)。平均符号誤差
+  -1.04 [-1.46, -0.60] → +0.68 [0.36, 0.99] kcal/mol。1 回だけの計算の Kendall τ: 0.70, 0.00, 0.65(OpenFF 0.38, 0.23,
+  0.47)。3 回の標準偏差の中央値 0.77(OpenFF 0.83)、最大 1.96(jmc_23)。
+- 化合物ごとの GAFF − OpenFF(3 回平均の差): 16 のうち 15 が正(+0.68〜+3.08)、ejm_42 だけ -0.47; 平均 +1.72 kcal/mol。
