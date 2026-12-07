@@ -78,3 +78,10 @@ Refs: this pull request; `docs/configuration.md` (`forcefield.ligand`); `docs/pr
   -1.04 [-1.46, -0.60] → +0.68 [0.36, 0.99] kcal/mol。1 回だけの計算の Kendall τ: 0.70, 0.00, 0.65(OpenFF 0.38, 0.23,
   0.47)。3 回の標準偏差の中央値 0.77(OpenFF 0.83)、最大 1.96(jmc_23)。
 - 化合物ごとの GAFF − OpenFF(3 回平均の差): 16 のうち 15 が正(+0.68〜+3.08)、ejm_42 だけ -0.47; 平均 +1.72 kcal/mol。
+
+### 2026-12-07 RBFE の順序(オーナーの指示: 対照は後回し、先に GAFF の結果)
+- ABFE A2A のあと、RBFE は GAFF 側(TYK2、A2A)を先に、OpenFF の対照(TYK2、A2A)をその後に流す(GPU 0〜7)。
+- GAFF 側の設定は `cufep benchmark run SET --tier full --protocol rbfe` が作るもの(セットの例の設定、全化合物、LOMAP の
+  ネットワーク)と `forcefield.ligand` だけが違う(`runs/configs/gaff_rbfe_config.py`; 入力はイメージ内の同じファイル)。
+  REST2 の加熱領域 perturbed、terminal flip、complex 脚の水の grand canonical moves、ダミーの結合項 separated、1 辺 1 回、
+  5 ns。対照は `cufep benchmark run` そのもの。
