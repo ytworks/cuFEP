@@ -44,7 +44,7 @@ Refs: this pull request; `docs/configuration.md` (`forcefield.ligand`); `docs/pr
 - 報告(数値のみ): ABFE は化合物ごとの 3 回平均(標準偏差)と Felis 論文の定義の統計(`spikes/m57`)、RBFE は辺ごとの
   ddG、辺 RMSE、中心化 dG RMSE、Kendall τ(`cufep benchmark report --protocol rbfe`)と REST2 で加熱される原子の数。
   どちらも cuPotential と stock OpenMM で走った脚の数。`benchmarks/results/` の記録は上書きしない。
-- GPU: オーナーの指示(2026-12-07)で 4 枚(GPU 0〜3)。
+- GPU: オーナーの指示(2026-12-07)で 4 枚(GPU 0〜3)、同じ日のうちに 8 枚(GPU 0〜7)。
 
 ## 記録
 
@@ -66,4 +66,5 @@ Refs: this pull request; `docs/configuration.md` (`forcefield.ligand`); `docs/pr
   A2A 4e~4b(膜)。4 つとも exit 0、8 脚すべて cuPotential(stock OpenMM に回った脚なし)。数値は長さが短いので
   結果としては扱わない(`runs/gaff_smoke_{abfe,rbfe}_{tyk2,a2a}_1c288b3`)。
 - ABFE の GAFF 側: 対照の `resolved_config.yaml` と違うのは `forcefield.ligand` と出力先だけ
-  (`runs/configs/gaff_arm_config.py`)。TYK2、A2A の順に GPU 0〜3 で実行中(`runs/gaff_abfe_{tyk2,a2a}_1c288b3`)。
+  (`runs/configs/gaff_arm_config.py`)。TYK2、A2A の順に実行中(`runs/gaff_abfe_{tyk2,a2a}_1c288b3`): GPU 0〜3 で
+  始め、準備の途中で止めて、同じイメージと出力先で GPU 0〜7 で流し直した(続きから再開)。
