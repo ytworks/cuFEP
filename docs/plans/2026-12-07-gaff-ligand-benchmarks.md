@@ -1,0 +1,48 @@
+# リガンド力場を GAFF 2.11 にした ABFE・RBFE ベンチマークの測り直し
+Status: In progress
+Refs: this pull request; `docs/configuration.md` (`forcefield.ligand`); `docs/protocol.md` ("Systems");
+`docs/plans/2026-11-30-abfe-accuracy.md`(ABFE の対照: 2026-12-03/04 の記録); `docs/plans/2026-11-28-rbfe-accuracy.md`
+
+## Context
+
+- オーナーの依頼(2026-12-07): リガンドに GAFF 2.11 を適用し、この力場の変更以外は既定値のままで、ABFE と RBFE の
+  ベンチマーク(TYK2、A2A)を測り直す。
+- いまのリガンドの力場は OpenFF 2.2.1(SMIRNOFF)、電荷は AM1-BCC。`forcefield.ligand` は SMIRNOFF のテンプレート生成器
+  にしか渡らず、GAFF の名前を書くと準備の途中で止まる。
+- オーナーの決定(2026-12-07): ABFE の対照は 2026-12-03/04 の記録(イメージ 8465a80、両セット 3 回 × 5 ns、
+  `runs/bench3_{tyk2,a2a}_full_8465a80`)。RBFE はいまの既定で両セットを流した記録がないので、同じイメージで
+  OpenFF の対照も流す。順序は ABFE(TYK2、A2A)、次に RBFE。GAFF の系が cuPotential で動くことも、この計画の範囲。
+- 用語: **対照** = 力場だけ OpenFF 2.2.1 のまま、ほかは同じ設定の計算。**GAFF 側** = `forcefield.ligand: gaff-2.11`
+  だけを変えた計算。
+
+## Approach
+
+- `forcefield.ligand` が `gaff-` で始まれば openmmforcefields の `GAFFTemplateGenerator` で(原子タイプは AmberTools の
+  antechamber、足りないパラメータは parmchk2)、それ以外はいまの SMIRNOFF で、リガンドのテンプレートを作る
+  (`make_forcefield`、`src/cufep/prep/forcefield.py`)。ABFE と RBFE のリガンドのパラメータはすべてこの関数を通る。
+  電荷はいまと同じ、cuFEP が計算した AM1-BCC をそのまま使う。
+- 既定値は変えない(`openff-2.2.1`)。知らない名前は、何も書く前に断る。
+- 準備済みの系は力場ごとに別(`prep_made_from` と `edge_made_from` は `forcefield` 節を全部記録する)。
+
+## Invariants
+
+- 判定の基準は変えない。GAFF 2.11 は選べる値で、その出典(AmberTools、openmmforcefields)を `docs/configuration.md` に書く。
+- 解析の数値は変わらない(`ANALYSIS_VERSION` はそのまま)。
+- cuPotential と stock OpenMM の各状態のエネルギーが、GAFF のリガンドでも一致すること(`tests/gpu/test_gpu.py`)。
+
+## Verification
+
+- CPU: GAFF 2.11 のリガンドの System が、openmmforcefields だけで作ったものと同じエネルギーと同じ電荷になる。
+  知らない名前は何も書く前に断られる。
+- GPU: 両バックエンドの比較に GAFF 2.11 のリガンドを足す(ABFE の λ 状態と REST2 状態、RBFE のハイブリッドの状態)。
+- 計算の前に、このコミットのイメージが OpenFF で ABFE の対照の記録と同じ系と条件を作ることを GPU なしで確かめる
+  (`spikes/m52`)。
+- 計算(このコミットのイメージ、順に): 0. 両セットで 1 化合物と 1 辺の短い試行(全脚が cuPotential で終わること)。
+  1–2. ABFE TYK2、A2A の GAFF 側(対照の設定ファイルの `forcefield.ligand` だけを変える、3 回 × 5 ns)。
+  3–6. RBFE TYK2 の対照と GAFF 側、A2A の対照と GAFF 側(1 辺 1 回)。GAFF の脚が cuPotential で失敗して stock OpenMM
+  に回ったら、原因を報告し、cuPotential で動くように直して流し直す。
+- 報告(数値のみ): ABFE は化合物ごとの 3 回平均(標準偏差)と Felis 論文の定義の統計(`spikes/m57`)、RBFE は辺ごとの
+  ddG、辺 RMSE、中心化 dG RMSE、Kendall τ(`cufep benchmark report --protocol rbfe`)と REST2 で加熱される原子の数。
+  どちらも cuPotential と stock OpenMM で走った脚の数。`benchmarks/results/` の記録は上書きしない。
+
+## 記録
