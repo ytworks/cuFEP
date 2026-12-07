@@ -44,5 +44,20 @@ Refs: this pull request; `docs/configuration.md` (`forcefield.ligand`); `docs/pr
 - 報告(数値のみ): ABFE は化合物ごとの 3 回平均(標準偏差)と Felis 論文の定義の統計(`spikes/m57`)、RBFE は辺ごとの
   ddG、辺 RMSE、中心化 dG RMSE、Kendall τ(`cufep benchmark report --protocol rbfe`)と REST2 で加熱される原子の数。
   どちらも cuPotential と stock OpenMM で走った脚の数。`benchmarks/results/` の記録は上書きしない。
+- GPU: オーナーの指示(2026-12-07)で 4 枚(GPU 0〜3)。
 
 ## 記録
+
+### 2026-12-07 実装と、計算の前の確認(コミット 1c288b3)
+- CPU: `tests/unit/test_forcefield.py` の 5 件(GAFF 2.11 のリガンドの System が openmmforcefields の
+  `SystemGenerator` と項ごとに同じエネルギー(1e-6 kJ/mol 以内)で、電荷は cuFEP が与えたもの; 作業ディレクトリが
+  残る; 知らない名前は両方の設定で断られる)は、変更前のコードで 5 件とも落ちることを確かめた。
+- GPU: 一式 103 passed(GPU 2 枚)。REST2 と RBFE のハイブリッドの fixture に GAFF 2.11 のリガンドを足した 16 件を含む
+  (両バックエンドが各状態で密な Ewald 和と同じエネルギーの差を与える; replica exchange が両バックエンドで走る)。
+  足した REST2 の fixture(水の中のトルエン)は、組んだままの箱では 1 つの水に 52,000 kJ/mol/nm の力があり、
+  cuPotential での replica exchange が CUDA launch failure で終わった。OpenFF 2.2.1 でも GAFF 2.11 でも 2 回とも同じで、
+  stock OpenMM で最小化した構造からは両方とも 2 回とも走った(`spikes/m58_gaff_rest2_on_the_plugin.py`)。
+  計算の各脚は事前平衡化の初めに最小化するので、fixture を最小化した構造から始めるようにした。
+- イメージ `cufep:1c288b3`: conda パッケージの一覧(320 行)は `cufep:8465a80` と同じ。
+- このイメージは OpenFF 2.2.1 で、ABFE の対照の記録と同じ System と条件を作る(`spikes/m52`): TYK2 96 脚、
+  A2A 102 脚、違い 0。
