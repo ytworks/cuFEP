@@ -891,10 +891,14 @@ def check_configuration(cfg: "Config") -> None:
 def common_problems(cfg: "CommonConfig") -> list[str]:
     """The problems of :func:`configuration_problems` in the sections that the two configurations share
     (:class:`CommonConfig`), and of the stretches of MD of their lambda schedules (:func:`md_segments`)."""
+    from cufep.prep.forcefield import ligand_forcefield_problem
     from cufep.prep.water import water_problem
     from cufep.steps import barostat_segment_problem
 
     problems = []
+    ligand = ligand_forcefield_problem(cfg.forcefield.ligand)
+    if ligand:
+        problems.append(ligand)
     # every configuration that shares a Context must get moves of the barostat
     for what, steps in md_segments(cfg):
         problem = barostat_segment_problem(steps, cfg.dynamics.barostat_frequency, what)
