@@ -85,3 +85,27 @@ Refs: this pull request; `docs/configuration.md` (`forcefield.ligand`); `docs/pr
   ネットワーク)と `forcefield.ligand` だけが違う(`runs/configs/gaff_rbfe_config.py`; 入力はイメージ内の同じファイル)。
   REST2 の加熱領域 perturbed、terminal flip、complex 脚の水の grand canonical moves、ダミーの結合項 separated、1 辺 1 回、
   5 ns。対照は `cufep benchmark run` そのもの。
+
+### 2026-12-08 ABFE A2A、GAFF 2.11(イメージ 1c288b3、17 化合物 × 3 回 × 5 ns)
+- 102 脚すべて cuPotential、失敗なし、NOT RELIABLE なし(対照で NOT RELIABLE だった 4m も基準を満たす)
+  (`runs/gaff_abfe_a2a_1c288b3`)。
+- 3 回平均、Felis 論文の定義(対照 OpenFF → GAFF): R^2 0.27 → 0.19、Kendall τ 0.37 → 0.32、offset b 3.94 → 2.87、
+  offset 後 RMSE 1.73 → 1.68、offset 後 MAE 1.21 → 1.21、順序正解率 0.94 → 0.94(FEP+ 0.50, 0.59, 0.16, 1.08, 0.79, 1.00;
+  Felis 5 ns × 3 0.55, 0.65, 2.74, 1.16, 0.88, 1.00)。平均符号誤差 -2.87 [-3.59, -2.07](対照 -3.94)。3 回の標準偏差の
+  中央値 0.79、最大 1.75(4k)。
+- 化合物ごとの GAFF − OpenFF: 平均 +1.07 kcal/mol、17 のうち 14 が正。
+
+### 2026-12-08 RBFE の 1 回目(イメージ 1c288b3)で起きた失敗と、その修正(ae49535)
+- RBFE TYK2(GAFF、GPU 0〜7)の 1 回目: 10 辺の複合体の脚が、ワーカーの起動時に `cudaErrorDevicesUnavailable`
+  (水の grand canonical moves の GPU 処理、CuPy の初期化)で失敗した。11/30 の OpenFF の run(4eaee31、GPU 6 枚)でも 1 脚。
+- 原因(run の MPS サーバーのログ): GPU 0 が MPS の上限(デバイスあたり 60 の client context)に達していた。そのとき
+  GPU 1〜7 は 11〜16。GPU 0 の 58 の内訳は、GPU 0 のワーカー 8 本の 15 と、GPU 1〜7 のワーカーが 1 つずつ置いた 43。
+  CuPy の `with cp.cuda.Device(n)` は終わりに前の device(スレッドに無ければ 0)を戻し、設定された device には context が
+  できるため、複合体の脚のワーカーはどれも自分の GPU のほかに GPU 0 にも context を持った(`spikes/m59`、`spikes/m60`)。
+  GPU が多いほど GPU 0 に集まる数が増える。
+- 修正(オーナーの承認、2026-12-08): stand-in は自分の device を current にしてそのままにする(`on_device`)。GPU テスト:
+  GPU 1 の stand-in は GPU 0 に context を作らない(修正前のコードでは失敗: 1 == 0)。ABFE は既定で CuPy を使わないので、
+  1c288b3 の ABFE の結果はこの修正と関係がない。1c288b3 の RBFE の途中結果は使わず、RBFE(GAFF と OpenFF の対照)は
+  ae49535 で初めから流す。イメージの conda パッケージは 1c288b3 と同じ。
+- 標準 OpenMM に回った辺(CCMA、プラグインの積分器が解けない拘束): GAFF で 7 辺、OpenFF の 3 つの記録で同じ 5 辺(GAFF で
+  増えたのは jmc_23~jmc_28 と jmc_27~ejm_46)。オーナーの指示(2026-12-08): いまは扱わない。
