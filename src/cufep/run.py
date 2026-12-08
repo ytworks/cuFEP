@@ -320,7 +320,13 @@ def write_run_record(out_dir: Path, resolved: Config, report, protein, log=print
     earlier = read_settings(path) if path.exists() else None
 
     def calculation(data: dict) -> dict:
-        return {key: value for key, value in data.items() if key not in ("resources", "output")}
+        # which ligands of the SDF a run runs (system.ligand_names) is no more a part of the calculation than
+        # --ligand is: the files of a benchmark run its ligands one at a time into one directory
+        # (cufep.benchmarks.configs)
+        out = {key: value for key, value in data.items() if key not in ("resources", "output")}
+        if isinstance(out.get("system"), dict):
+            out["system"] = {key: value for key, value in out["system"].items() if key != "ligand_names"}
+        return out
 
     if earlier is not None:
         earlier = dict(earlier, **{section: {**added, **earlier[section]} for section, added in SETTINGS_ADDED.items()

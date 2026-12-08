@@ -64,32 +64,53 @@ def test_the_smoke_tier_runs_the_first_edge_of_the_example_and_never_lengthens_a
         benchmark_rbfe_config("tyk2", "subset")
 
 
-def test_benchmark_run_with_the_relative_protocol_runs_the_relative_calculation_with_the_values_of_the_set(
+def test_benchmark_run_with_the_relative_protocol_runs_one_edge_after_another_with_the_values_of_the_set(
         tmp_path, monkeypatch):
+    """Owner, 2026-12-08: an edge of a set runs as it runs alone, from its preparation to its results, and then the
+    next: a configuration file for each edge of the network (the edges given here, so that LOMAP is not run), its two
+    ligands and that edge, in the directory of the set. Before, the set was one run of every edge."""
     from cufep import cli
+    from cufep.benchmarks import configs, relative
     from cufep.rbfe import run as rbfe_run
 
-    seen = {}
+    seen = []
 
     def fake(rcfg, experiment=None, only_edges=None, **_kw):
-        seen.update(rcfg=rcfg, experiment=experiment, only_edges=only_edges)
-        return {"edges": [], "failed_in_this_run": ["ejm_31~ejm_46/r0/complex: no free energy"]}
+        seen.append(dict(edges=[tuple(e) for e in rcfg.network.edges], names=list(rcfg.system.ligand_names),
+                         gpus=rcfg.resources.gpus, out=str(rcfg.output.dir), experiment=experiment,
+                         only_edges=only_edges))
+        return {"edges": [], "failed_in_this_run": ["ejm_31~ejm_46/r0/complex: no free energy"]
+                if rcfg.network.edges[0] == ("ejm_31", "ejm_46") else []}
+
+    import yaml
+
+    from cufep.prep.ligand import load_ligands
 
     monkeypatch.setattr(rbfe_run, "run_rbfe", fake)
+    monkeypatch.setattr(configs, "combine_set", lambda out_dir, index, failed: {"edges": []})
+    monkeypatch.setattr(relative, "report", lambda name, out: "report")
+    names = [lig.name for lig in load_ligands(data_root() / "benchmarks" / "tyk2" / "ligands.sdf")]
+    names.remove("ejm_31")
+    edges = [("ejm_31", name) for name in names]          # every ligand connected, ejm_31~ejm_46 among them
+    (tmp_path / "settings.yaml").write_text(yaml.safe_dump({"network": {"edges": [list(e) for e in edges]}}))
     result = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "--protocol", "rbfe", "--tier", "full",
-                                           "--gpus", "0,1", "-o", str(tmp_path / "out")])
-    assert result.exit_code == 1, result.output
-    assert seen["rcfg"].network.edges is None and seen["rcfg"].resources.gpus == [0, 1]
-    assert str(seen["rcfg"].output.dir) == str(tmp_path / "out") and seen["experiment"] == experiment("tyk2")
+                                           "--gpus", "0,1", "-o", str(tmp_path / "out"),
+                                           "--settings", str(tmp_path / "settings.yaml")])
+    assert result.exit_code == 1 and "ejm_31~ejm_46/r0/complex: no free energy" in result.output, result.output
+    assert [s["edges"] for s in seen] == [[e] for e in edges]
+    assert [s["names"] for s in seen] == [list(e) for e in edges]
+    assert all(s["gpus"] == [0, 1] and s["out"] == str(tmp_path / "out") and s["experiment"] == experiment("tyk2")
+               and s["only_edges"] is None for s in seen)
     seen.clear()
     result = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "--protocol", "rbfe", "--tier", "full",
-                                           "-o", str(tmp_path / "out"), "--edge", "ejm_42~ejm_54",
-                                           "--edge", "ejm_55~ejm_54"])
-    assert seen["only_edges"] == ["ejm_42~ejm_54", "ejm_55~ejm_54"]
+                                           "-o", str(tmp_path / "out"), "--edge", f"ejm_31~{names[-1]}",
+                                           "--edge", f"ejm_31~{names[0]}"])
+    assert [s["edges"] for s in seen] == [[edges[0]], [edges[-1]]]          # in the order of the set
     refused = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "--edge", "ejm_42~ejm_54"])
     assert refused.exit_code != 0 and "--edge is an option of a relative benchmark" in refused.output
     for args in (["--tier", "subset"], ["--repeats", "3"]):
-        refused = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "--protocol", "rbfe", *args])
+        refused = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "--protocol", "rbfe", "-o",
+                                                str(tmp_path / "other"), *args])
         assert refused.exit_code != 0 and "Error" in refused.output
 
 

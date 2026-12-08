@@ -110,6 +110,15 @@ Open items:
 
 ## Change Log
 
+### 2026-12-08 — [design] A benchmark is a configuration file per compound, run one after another
+- What: `cufep benchmark configs` writes a configuration file for every compound of a set (a ligand; RBFE: an edge,
+  its two ligands) into `<dir>/configs`, the set's example settings with `--settings FILE` on top; `cufep benchmark
+  run` runs them in order, each as a run of that compound alone, then puts the set's results together. Before, a set
+  was one run that prepared every compound before any leg ran (GPUs idle 10 to 37 min per run).
+- Why: the owner's order of 2026-12-08 (a compound runs in a set as it runs alone; a benchmark is configuration files).
+- Refs: `src/cufep/benchmarks/configs.py`, README "Benchmarks", `docs/rbfe.md`; `spikes/m61` (the set put together
+  from the compounds gives the summary of a whole-set run: TYK2 ABFE 16 ligands, TYK2 RBFE 22 edges, the same).
+
 ### 2026-12-08 — [progress] Water moves on the GPU leave no CUDA context on GPU 0
 - What: the CuPy stand-in of the water moves makes its device current and leaves it so; before, every worker of an RBFE
   complex leg (grand canonical moves) left a context on GPU 0, which reached the NVIDIA MPS limit of 60 contexts per

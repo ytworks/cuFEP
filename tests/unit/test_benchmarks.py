@@ -45,9 +45,12 @@ def test_a_benchmark_run_says_of_the_file_of_its_example_what_cufep_run_says(tmp
     assert notices[0].startswith("lambda_schedule.adaptive.overlap_threshold is given without overlap_matrix: in "
                                  "the complex leg the threshold (0.18) is compared with the overlap of the two windows")
 
-    def not_run(cfg):
+    from cufep.benchmarks import configs
+
+    def not_run(*args, **kwargs):
         raise RuntimeError("not run in this test")
 
+    monkeypatch.setattr(configs, "write_files", not_run)
     monkeypatch.setattr(driver, "run", not_run)
     result = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "--tier", "smoke", "-o", str(tmp_path / "out")])
     printed = result.output + (result.stderr if getattr(result, "stderr_bytes", None) is not None else "")
@@ -570,3 +573,84 @@ def test_frozen_schedules_go_to_the_run_directory_by_default(tmp_path, monkeypat
     assert sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*.yaml")) == ["ejm_31/complex_r0.yaml",
                                                                                      "ejm_31/solvent_r0.yaml"]
     assert not list((data / "benchmarks").iterdir())
+
+
+def _subset_files(tmp_path, settings: str | None = None):
+    """`cufep benchmark configs tyk2 --tier subset` into tmp_path/out, with a settings file if given."""
+    from click.testing import CliRunner
+
+    from cufep import cli
+
+    args = ["benchmark", "configs", "tyk2", "--tier", "subset", "-o", str(tmp_path / "out")]
+    if settings is not None:
+        (tmp_path / "settings.yaml").write_text(settings)
+        args += ["--settings", str(tmp_path / "settings.yaml")]
+    return CliRunner().invoke(cli.main, args)
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit")
+def test_a_benchmark_is_a_configuration_file_for_each_compound_with_the_settings_given_on_top(tmp_path):
+    """Owner, 2026-12-08: a benchmark is configuration files, one for each compound, each an ordinary configuration of
+    `cufep run`; a benchmark run with another setting (here the ligand force field) is that setting in a settings
+    file, put on top of the settings of the set's example, and nothing else differs."""
+    result = _subset_files(tmp_path, "forcefield: {ligand: gaff-2.11}\n")
+    assert result.exit_code == 0, result.output
+    folder = tmp_path / "out" / "configs"
+    subset = load_registry()["tyk2"]["subset"]
+    names = [lig.name for lig in load_ligands(data_root() / "benchmarks" / "tyk2" / "ligands.sdf")]
+    expected = [n for n in names if n in subset]                      # the order of the set
+    files = [folder / f"{n}.yaml" for n in expected]
+    assert all(f.exists() for f in files)
+    whole = benchmark_config("tyk2", "subset", tmp_path / "out").model_dump(mode="json")
+    for name, path in zip(expected, files):
+        cfg = load_config(path)
+        assert cfg.system.ligand_names == [name] and cfg.forcefield.ligand == "gaff-2.11"
+        data = cfg.model_dump(mode="json")
+        data["system"]["ligand_names"], data["forcefield"]["ligand"] = whole["system"]["ligand_names"], "openff-2.2.1"
+        assert data == whole
+    # written once: files that are there are run as they are
+    again = _subset_files(tmp_path)
+    assert again.exit_code != 0 and "holds the configuration files of a benchmark already" in again.output
+
+
+@pytest.mark.parametrize("settings", ["system: {ligand_names: [jmc_23]}\n", "output: {dir: elsewhere}\n"])
+def test_a_settings_file_that_names_the_inputs_or_the_output_is_refused_before_anything_is_written(tmp_path,
+                                                                                                   settings):
+    result = _subset_files(tmp_path, settings)
+    assert result.exit_code != 0 and "is given by the benchmark" in result.output
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit")
+def test_a_benchmark_runs_its_compounds_one_after_another_each_as_a_run_of_that_compound_alone(tmp_path,
+                                                                                                monkeypatch):
+    """Owner, 2026-12-08: a compound of a set runs as it runs alone, from its preparation to its results, and then the
+    next; before, `cufep benchmark run` was one run of all ligands, which prepared every ligand before any leg ran.
+    A compound that fails does not stop the next, and the command ends with an error that names it."""
+    from click.testing import CliRunner
+
+    from cufep import cli
+    from cufep import run as driver
+    from cufep.benchmarks import configs, runner
+
+    assert _subset_files(tmp_path).exit_code == 0
+    calls = []
+
+    def one_run(cfg):
+        calls.append(list(cfg.system.ligand_names))
+        assert str(cfg.output.dir) == str(tmp_path / "out")
+        if len(calls) == 2:
+            raise RuntimeError("the preparation failed")
+        return []
+
+    monkeypatch.setattr(driver, "run", one_run)
+    monkeypatch.setattr(configs, "combine_set", lambda out_dir, index, failed: [])
+    monkeypatch.setattr(runner, "report", lambda name, out: "report")
+    result = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "--tier", "subset", "-o", str(tmp_path / "out")])
+    subset = load_registry()["tyk2"]["subset"]
+    names = [lig.name for lig in load_ligands(data_root() / "benchmarks" / "tyk2" / "ligands.sdf")]
+    assert calls == [[n] for n in names if n in subset]
+    assert result.exit_code == 1 and f"{calls[1][0]}: RuntimeError: the preparation failed" in result.output
+    refused = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "--tier", "subset", "-o", str(tmp_path / "out"),
+                                            "--repeats", "1"])
+    assert refused.exit_code != 0 and "they are run as they are" in refused.output
