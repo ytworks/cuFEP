@@ -57,6 +57,7 @@ Where the paper is silent or this module differs (cuFEP's own)
 """
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 
 import numpy as np
@@ -459,7 +460,7 @@ class GpuStandIn:
         # per site of a water: charge, sigma and the square root of epsilon
         site_par = np.stack([spec.charge[first], spec.sigma[first], np.sqrt(spec.epsilon[first])],
                             axis=1).astype(np.float64)
-        with self.device:
+        with self.on_device():
             module = cp.RawModule(code=_CUDA_SOURCE)
             self.site_kernel = module.get_function("site_energies")
             self.water_kernel = module.get_function("poses_with_waters")
@@ -469,6 +470,17 @@ class GpuStandIn:
             self.score_par = cp.asarray(np.tile(site_par, (self.n_w, 1)))
             self.score_own = cp.asarray(np.repeat(np.arange(self.n_w, dtype=np.int32), self.n_s))
         self.parameters = {}                     # by (lambda_electrostatics, lambda_sterics): on the device
+
+    @contextlib.contextmanager
+    def on_device(self):
+        """The device of this stand-in made the current device of the calling thread, and left so: not `with
+        cp.cuda.Device(n)`, which sets the device of before back at its end, device 0 in a thread that had none, and
+        a device that is set gets a CUDA context. That way every worker of a complex leg had a context on GPU 0 besides
+        its own GPU, and NVIDIA MPS, at 60 client contexts per device, refused the workers that came after once those
+        of eight GPUs had theirs on GPU 0 (plan of 2026-12-07; `spikes/m59_gpu_unavailable.py`,
+        `spikes/m60_cupy_device_zero.py`)."""
+        self.device.use()
+        yield
 
     def load(self, positions: np.ndarray, box: np.ndarray, lambda_electrostatics: float,
              lambda_sterics: float, active: np.ndarray | None = None, ligand: tuple | None = None,
@@ -496,10 +508,10 @@ class GpuStandIn:
                 par[spec.ligand, 3], par[spec.ligand, 4] = soft, scale
             if len(self.parameters) >= 128:      # a worker has the states of one leg: far fewer
                 self.parameters.clear()
-            with self.device:
+            with self.on_device():
                 self.parameters[key] = cp.asarray(par)
         self.heights = cell_heights(box)
-        with self.device:
+        with self.on_device():
             self.box, self.inverse = cp.asarray(box.ravel()), cp.asarray(inverse.ravel())
             self.box32 = cp.asarray(box.ravel().astype(np.float32))
             self.positions = cp.asarray(np.ascontiguousarray(positions, dtype=np.float64))
@@ -551,14 +563,14 @@ class GpuStandIn:
         return out
 
     def scores(self) -> np.ndarray:
-        with self.device:
+        with self.on_device():
             per_site = self._sites(self.positions[self.water_index], self.score_par, self.score_own, SCORE_RADIUS_NM)
             return self.cp.asnumpy(per_site.reshape(self.n_w, self.n_s).sum(axis=1))
 
     def pose_energies(self, poses: np.ndarray, moved: int, radius_nm: float) -> np.ndarray:
         cp = self.cp
         k = len(poses)
-        with self.device:
+        with self.on_device():
             sites = cp.asarray(np.ascontiguousarray(poses, dtype=np.float64).reshape(-1, 3))
             own = cp.full(k * self.n_s, int(moved), dtype=cp.int32)
             per_site = self._sites(sites, cp.tile(self.site_par, (k, 1)), own, radius_nm)
@@ -570,7 +582,7 @@ class GpuStandIn:
         m = len(which)
         if not m:
             return np.zeros(0)
-        with self.device:
+        with self.on_device():
             index = self.water_index.reshape(self.n_w, self.n_s)[cp.asarray(which)].reshape(-1)
             own = cp.asarray(np.repeat(which, self.n_s).astype(np.int32))
             per_site = self._sites(self.positions[index], cp.tile(self.site_par, (m, 1)), own, radius_nm)
@@ -582,7 +594,7 @@ class GpuStandIn:
         radius = float(SCORE_RADIUS_NM)
         k_rf = (DIELECTRIC - 1.0) / ((2.0 * DIELECTRIC + 1.0) * radius ** 3)
         c_rf = 3.0 * DIELECTRIC / ((2.0 * DIELECTRIC + 1.0) * radius)
-        with self.device:
+        with self.on_device():
             out = cp.empty(k * self.n_w, dtype=cp.float64)
             self.water_kernel(((k * self.n_w + 127) // 128,), (128,),
                               (cp.ascontiguousarray(self.positions[self.water_index]), self.site_par,
