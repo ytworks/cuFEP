@@ -162,3 +162,10 @@ Refs: this pull request; `docs/configuration.md` (`forcefield.ligand`); `docs/pr
   `scripts/install_gaff2_dat.py` はなくした。電荷(AM1-BCC、sqm)、OpenMM 8.4、cuPotential は変えない。
 - 確認: リガンドの系が、項ごとに、AmberTools 26.0 自身(antechamber、parmchk2、tleap)が作る系と同じで、`c -ca-ca-ca` は
   1.1 kcal/mol(e7fc6e3 の経路では 10.5 だった)。
+- 確認(イメージ 172ef9f): unit 992 件、GPU 135 件(2 件は GPU 2 枚が要るので飛ばした)、CI 成功。独立レビュー: TYK2 と
+  A2A の 45 リガンドすべてで、`gaff-2.2.30` の系の項が AmberTools 26.0 単独(antechamber、parmchk2、tleap)のものと同じ;
+  電荷は openff-2.2.1、gaff-2.2.20、gaff-2.2.30 で同じ。以前からの性質: 外側の 2 原子が同じタイプの improper は、
+  openmmforcefields と tleap で並べ方が逆(1 リガンドあたり 3〜5 本、パラメータは同じ; 入力の形で 0.02 kJ/mol、0.01 nm
+  乱した形で最大 17 kJ/mol; GAFF のどの版でも同じ、#29 と同じ種類; この検証では変えない)。対照は記録と同じ系を作る
+  (`spikes/m39` RBFE 6 脚、`spikes/m52` ABFE 12 脚)。設定ファイル: `runs/benchmark_rbfe_tyk2_full_{openff221,gaff230,
+  openff230}_172ef9f/configs`(違いは `forcefield.ligand` と出力先だけ)。
