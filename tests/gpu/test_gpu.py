@@ -288,22 +288,23 @@ def test_precalculation_windows_run_in_a_pool_of_workers(big_water_leg, backend)
 
 
 # ------------------------------------------------------------------------------------- REST2
-@pytest.fixture(scope="module", params=["amber14/tip3p.xml", "amber14/opc.xml", "gaff-2.11"],
-                ids=["tip3p", "opc", "gaff-ligand"])
+@pytest.fixture(scope="module", params=["amber14/tip3p.xml", "amber14/opc.xml", "gaff-2.11", "gaff-2.2.30",
+                                        "openff-2.3.0"],
+                ids=["tip3p", "opc", "gaff-ligand", "gaff-2.30-ligand", "openff-2.3.0-ligand"])
 def rest2_leg(request):
     """Two dipeptides in a 3.2 nm water box; one is the ligand, part of the other is hot too.
 
     In 3-site water and in OPC, whose fourth site is a virtual site: the states, the two backends and
-    the replica exchange below are held to the same numbers with both. And a small molecule with GAFF 2.11
-    (``forcefield.ligand: gaff-2.11``), toluene in TIP3P, a dozen water atoms hot too, from a configuration
-    minimised on stock OpenMM: as the box is built a water has a force of 52,000 kJ/mol/nm, and the replica
-    exchange on the plugin ended from there with a CUDA launch failure with OpenFF 2.2.1 as with GAFF 2.11, and
-    ran from the minimised one with both (``spikes/m58_gaff_rest2_on_the_plugin.py``).
+    the replica exchange below are held to the same numbers with both. And a small molecule with another ligand
+    force field (GAFF 2.11, GAFF2 2.30, OpenFF 2.3.0: ``forcefield.ligand``), toluene in TIP3P, a dozen water atoms
+    hot too, from a configuration minimised on stock OpenMM: as the box is built a water has a force of
+    52,000 kJ/mol/nm, and the replica exchange on the plugin ended from there with a CUDA launch failure with OpenFF
+    2.2.1 as with GAFF 2.11, and ran from the minimised one with both (``spikes/m58_gaff_rest2_on_the_plugin.py``).
     """
     from conftest import build_dipeptides_in_water, build_hybrid_edge
 
-    if request.param == "gaff-2.11":
-        system, pos, ligand, *_b, box = build_hybrid_edge(box_nm=3.2, ligand_forcefield="gaff-2.11")
+    if not request.param.startswith("amber14/"):
+        system, pos, ligand, *_b, box = build_hybrid_edge(box_nm=3.2, ligand_forcefield=request.param)
         alch = make_alchemical_system(system, ligand, rest2=True, rest2_atoms=list(range(len(ligand),
                                                                                         len(ligand) + 12)))
         schedule = fixed_schedule(["discharge", "vanish"], {"discharge": 3, "vanish": 4}, rest2_scale=3.0)
@@ -926,13 +927,15 @@ def test_a_leg_whose_ghosts_run_out_stops_and_no_worker_is_restarted(tmp_path, g
 
 
 # ---- relative transformations (cufep.rbfe) ------------------------------------------------------------------
-@pytest.fixture(scope="module", params=[False, True, "perturbed", ("perturbed", "gaff-2.11")],
-                ids=["plain", "rest2", "rest2-perturbed", "rest2-perturbed-gaff"])
+@pytest.fixture(scope="module", params=[False, True, "perturbed", ("perturbed", "gaff-2.11"),
+                                        ("perturbed", "gaff-2.2.30"), ("perturbed", "openff-2.3.0")],
+                ids=["plain", "rest2", "rest2-perturbed", "rest2-perturbed-gaff", "rest2-perturbed-gaff-2.30",
+                     "rest2-perturbed-openff-2.3.0"])
 def hybrid_leg(request):
     """Toluene into phenol in a 3.2 nm box of water (large enough for the plugin), the hybrid System of the two;
     with REST2 a dozen water atoms are hot too, or, with the perturbed region, a part of the ligand alone is hot
-    (the charges of its cold atoms under a lambda of their own). The ligands with OpenFF 2.2.1, and once with
-    GAFF 2.11 (``forcefield.ligand: gaff-2.11``)."""
+    (the charges of its cold atoms under a lambda of their own). The ligands with OpenFF 2.2.1, and once with each
+    other ligand force field (``forcefield.ligand``: GAFF 2.11, GAFF2 2.30, OpenFF 2.3.0)."""
     from conftest import build_hybrid_edge
 
     from cufep.rbfe.hybrid import make_hybrid_system

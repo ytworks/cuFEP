@@ -56,7 +56,7 @@ covalent contact or a metal ion within 3 A of the ligand, and warned of a metal 
 | | default |
 |---|---|
 | protein / water / lipids | AMBER ff14SB / TIP3P / Lipid21 |
-| ligand | OpenFF Sage 2.2.1, AM1-BCC charges (AmberTools sqm) on the input conformer; `forcefield.ligand: gaff-2.11` gives GAFF2 2.11 terms (antechamber, parmchk2) with the same charges |
+| ligand | OpenFF Sage 2.2.1, AM1-BCC charges (AmberTools sqm) on the input conformer; `forcefield.ligand` names another force field with the same charges: a GAFF version (`gaff-2.11`, ..., `gaff-2.2.30`: GAFF2 terms from antechamber and parmchk2; `gaff-2.2.30` is GAFF2 2.30, the gaff2.dat of AmberTools 26.0) or another SMIRNOFF force field (`openff-2.3.0`, ...) |
 | nonbonded | PME, 0.9 nm cutoff, Ewald tolerance 5e-4 |
 | dynamics | Langevin middle integrator, 4 fs, hydrogen mass 3 amu, bonds to hydrogen constrained |
 | ensemble | 298.15 K, 1 bar (isotropic; semi-isotropic with zero surface tension for bilayers) |

@@ -64,6 +64,13 @@ COPY docker/environment-rbfe.yml /tmp/environment-rbfe.yml
 RUN micromamba install -y -n cufep -f /tmp/environment-rbfe.yml --freeze-installed \
  && micromamba clean -a -y
 
+# --- GAFF2 2.30 (forcefield.ligand: gaff-2.2.30) ----------------------------------
+# The gaff2.dat of AmberTools 26.0 (sha256 of the package pinned in the script), beside the environment; nothing
+# installed above changes.
+COPY scripts/install_gaff2_dat.py /tmp/install_gaff2_dat.py
+RUN micromamba run -n cufep python /tmp/install_gaff2_dat.py \
+ && rm /tmp/install_gaff2_dat.py
+
 # --- cuFEP itself -------------------------------------------------------------
 COPY pyproject.toml README.md LICENSE /opt/cufep/
 COPY src /opt/cufep/src

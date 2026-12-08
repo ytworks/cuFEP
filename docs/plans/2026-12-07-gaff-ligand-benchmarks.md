@@ -129,3 +129,25 @@ Refs: this pull request; `docs/configuration.md` (`forcefield.ligand`); `docs/pr
 - レビュー用の設定ファイル(イメージ b11bf48): ABFE TYK2・A2A の GAFF、RBFE TYK2・A2A の GAFF と OpenFF の対照
   (`runs/benchmark_*_full_{gaff,openff}_b11bf48/configs`)。RBFE の GAFF と OpenFF のファイルは `forcefield.ligand` と出力先
   だけが違う。オーナーのレビューの後に流す。
+
+### 2026-12-08 GAFF 2.11 の RBFE を止め、問いを「力場を変えると精度が上がるか」に改める
+- RBFE TYK2 の GAFF 2.11(イメージ ede248d)は、22 辺のうち 4 辺まで終えて止めた(オーナーの指示: 今の計算は全て止める)。
+  終わった 4 辺(kcal/mol、実験との差): 31→42 +0.26、31→44 +2.47、31→45 −0.66、31→46 +0.96(1 辺 1 回の値、
+  `runs/benchmark_rbfe_tyk2_full_gaff_ede248d`)。この計画の GAFF 2.11 の計算はここまで。
+- オーナーの決定(2026-12-08): 今の設定から、リガンドの力場を変えると精度が上がるかを確かめる。3 本、違いは
+  `forcefield.ligand` だけ: 対照 `openff-2.2.1`(今の既定)、`gaff-2.2.30`(GAFF2 の最新 2.30、2025 年 10 月)、
+  `openff-2.3.0`(OpenFF の最新リリース、2026 年 1 月; 3.0.0 は rc1 のみ)。電荷は 3 本とも AM1-BCC(sqm)、ほかも
+  すべて今の設定。順番は RBFE TYK2 → ABFE TYK2 → RBFE A2A → ABFE A2A、各セットで対照 → GAFF2 2.30 → OpenFF 2.3.0。
+  設定ファイルは流す前にオーナーが確認する。
+- GAFF2 2.30 は AmberTools 26.0 の gaff2.dat にしかない。26.0 を入れられる openmmforcefields 0.16.0 は OpenMM 8.5.1 以上を
+  要り、cuPotential の配布パッケージ 0.3.5 は OpenMM 8.4 向け(`openmm >=8.4,<8.5`。プラグインのソースは Apache-2.0 で
+  公開されているが、新しい OpenMM でのビルドは試していない)。この検証では OpenMM を変えない: openmmforcefields の GAFF の
+  生成器は、渡した gaff.dat から parmchk2 が書く frcmod の値だけでパラメータを付ける(0.14.1 以降)ので、26.0 の gaff2.dat
+  を今の AmberTools 24.8 の parmchk2 に渡す。antechamber のデータ(原子タイプ、parmchk2 の表、BCC のパラメータ、32 ファイル)
+  は 24.8 と 26.0 で同じファイル。
+- 実装: `scripts/install_gaff2_dat.py` がイメージを作るときと CI で 26.0 のパッケージ(sha256 固定)から gaff2.dat を
+  取り出す(1 行目が 2.2.30 であることを確かめる); `cufep.prep.forcefield.gaff_generator` が `gaff-2.2.30` にその dat を
+  渡す。2.30 で 45 リガンドすべての frcmod が変わる(主に芳香環の improper、例えば `c -ca-ca-ca` 1.1 → 10.5 kcal/mol)。
+- 確認: リガンドの系が、項ごとに、tleap が同じ 2.30 の dat と frcmod から作る系と同じで、2.30 で変わった improper 3 本が
+  2.30 の値を持つ(`tests/unit/test_forcefield.py`)。GPU のバックエンド一致と、対照が今の設定どおりの系を作ることは、
+  計算の前に確かめる。
