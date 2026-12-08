@@ -110,19 +110,21 @@ def _terms(system, topology) -> dict:
 
 
 @pytest.mark.needs("openff.toolkit", "openmmforcefields", "rdkit")
-def test_gaff2_2_30_gives_a_ligand_the_terms_tleap_makes_from_the_gaff2_dat_of_ambertools_26(tmp_path):
-    """``forcefield.ligand: gaff-2.2.30`` (GAFF2 2.30, the gaff2.dat of AmberTools 26.0): the System of a ligand has,
-    term by term, the parameters that AmberTools' own tleap gives it from that file and the frcmod parmchk2 writes
-    from it, with the same atom types and charges, and the same energies of bonds, angles and nonbonded
-    interactions. The molecule (N-(pyridin-2-yl)benzamide, the amide between two aromatic rings of the TYK2 ligands)
-    has three impropers that 2.30 changed (parmchk2: ``c -ca-ca-ca``, ``ca-nb-ca-ns``, ``ca-h4-ca-nb``, 1.1 kcal/mol
-    with 2.2.20, 10.5 with 2.30), and the System has the values of 2.30."""
+def test_gaff2_2_30_gives_a_ligand_the_terms_ambertools_26_gives_it(tmp_path):
+    """``forcefield.ligand: gaff-2.2.30`` (GAFF2 2.30, AmberTools 26.0): the System of a ligand has, term by term, the
+    parameters that AmberTools 26.0 itself gives it (its antechamber, its parmchk2 with its gaff2.dat, its tleap), with
+    the same charges, and the same energies of bonds, angles and nonbonded interactions. The molecule
+    (N-(pyridin-2-yl)benzamide, the amide between two aromatic rings of the TYK2 ligands) has two impropers that 2.30
+    changed (``ca-nb-ca-ns``, ``ca-h4-ca-nb``: 1.1 kcal/mol with 2.2.20, 10.5 with 2.30), and one (``c -ca-ca-ca``, the
+    ring carbon that holds the amide carbon) that the parmchk2 of AmberTools 24.8 matches, given the same gaff2.dat,
+    to the general term ``X -X -cc-X`` of 2.30 (10.5) while that of 26.0 gives it 1.1 (the review of e7fc6e3): the
+    System has the value of 26.0, so the programs of 26.0 made it."""
     import subprocess
 
     import openmm.app as app
     import openmm.unit as u
 
-    from cufep.prep.forcefield import ForceFieldSpec, gaff_parameter_file, make_forcefield
+    from cufep.prep.forcefield import ForceFieldSpec, ambertools_environment, gaff_parameter_file, make_forcefield
 
     ligand, charges = _toluene_with_charges("O=C(Nc1ccccn1)c1ccccc1")
     mol = ligand.offmol
@@ -132,10 +134,12 @@ def test_gaff2_2_30_gives_a_ligand_the_terms_tleap_makes_from_the_gaff2_dat_of_a
     ours = make_forcefield(ForceFieldSpec(ligand="gaff-2.2.30"), [ligand]).createSystem(top, **kwargs)
     older = make_forcefield(ForceFieldSpec(ligand="gaff-2.2.20"), [ligand]).createSystem(top, **kwargs)
 
-    # AmberTools' own route: antechamber's GAFF2 types, the charges cuFEP gave, parmchk2 and tleap with the 2.30 file
+    # AmberTools 26.0's own route: its antechamber's GAFF2 types, the charges cuFEP gave, its parmchk2 with its
+    # gaff2.dat, its tleap
     dat = gaff_parameter_file("gaff-2.2.30")
     mol.to_file(str(tmp_path / "l.sdf"), file_format="sdf")
-    run = dict(cwd=tmp_path, check=True, capture_output=True)
+    path = f"{ambertools_environment('gaff-2.2.30') / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}"
+    run = dict(cwd=tmp_path, check=True, capture_output=True, env=dict(os.environ, PATH=path))
     subprocess.run(["antechamber", "-i", "l.sdf", "-fi", "sdf", "-o", "t.mol2", "-fo", "mol2", "-at", "gaff2",
                     "-dr", "no"], **run)
     lines, k, atoms = (tmp_path / "t.mol2").read_text().splitlines(), 0, False
@@ -167,9 +171,11 @@ def test_gaff2_2_30_gives_a_ligand_the_terms_tleap_makes_from_the_gaff2_dat_of_a
         assert a[name] == pytest.approx(b[name], abs=1e-4), name
     before = _terms(older, top)["impropers"]
     changed = [key for key, terms in mine["impropers"].items() if terms != before.get(key)]
-    assert len(changed) == 3
+    assert len(changed) == 2
     for key in changed:                         # kJ/mol of 10.5 and 1.1 kcal/mol, periodicity 2, phase 180 degrees
         assert mine["impropers"][key] == {(2, 3.1416, 43.932)} and before[key] == {(2, 3.1416, 4.6024)}, key
+    # atoms 0-14 are the heavy atoms in the order of the SMILES: 1 the amide carbon, 9 the ring carbon that holds it
+    assert mine["impropers"][(9, frozenset({1, 10, 14}))] == {(2, 3.1416, 4.6024)}
 
 
 @pytest.mark.needs("openff.toolkit", "openmmforcefields", "rdkit")
@@ -195,15 +201,15 @@ def test_the_working_directory_stays_when_a_gaff_template_fails(tmp_path, monkey
     assert os.getcwd() == here
 
 
-def test_an_added_gaff_version_without_its_parameter_file_is_refused_when_the_configuration_is_read(tmp_path,
+def test_an_added_gaff_version_without_its_ambertools_is_refused_when_the_configuration_is_read(tmp_path,
                                                                                                      monkeypatch):
-    """``gaff-2.2.30`` in an environment that lacks the gaff2.dat of AmberTools 26.0 (not installed by
-    scripts/install_gaff2_dat.py): refused before anything is written, with the file it needs."""
+    """``gaff-2.2.30`` where the AmberTools 26.0 environment is missing: refused before anything is written, with the
+    environment it needs."""
     from cufep.config.schema import Config
     from cufep.prep import forcefield
 
-    monkeypatch.setattr(forcefield, "gaff_parameter_dir", lambda: tmp_path)
-    with pytest.raises(ValueError, match=r"'gaff-2.2.30' needs its parameter file .*gaff-2.2.30.dat"):
+    monkeypatch.setattr(forcefield, "ambertools_environment", lambda version: tmp_path / "ambertools26")
+    with pytest.raises(ValueError, match=r"'gaff-2.2.30' needs the AmberTools environment .*ambertools26"):
         Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
                                "forcefield": {"ligand": "gaff-2.2.30"}})
 

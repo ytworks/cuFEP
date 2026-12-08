@@ -151,3 +151,14 @@ Refs: this pull request; `docs/configuration.md` (`forcefield.ligand`); `docs/pr
 - 確認: リガンドの系が、項ごとに、tleap が同じ 2.30 の dat と frcmod から作る系と同じで、2.30 で変わった improper 3 本が
   2.30 の値を持つ(`tests/unit/test_forcefield.py`)。GPU のバックエンド一致と、対照が今の設定どおりの系を作ることは、
   計算の前に確かめる。
+
+### 2026-12-08 GAFF2 2.30 は AmberTools 26.0 のプログラムで(e7fc6e3 の独立レビュー)
+- 指摘(再現つき): 同じ 2.30 の gaff2.dat を渡しても、AmberTools 24.8 の parmchk2 は一部の improper を 2.30 で加わった一般項
+  `X -X -cc-X`(10.5 kcal/mol)に当て、26.0 の parmchk2 は 1.1 を当てる(例 `c -ca-ca-ca`)。原子タイプは 34 化合物すべてで
+  同じ、frcmod は A2A の 17 化合物すべてとテストの分子で違い、TYK2 では同じ。e7fc6e3 の単体テストは基準も 24.8 の parmchk2
+  で作っていたので捕まえられなかった。上の記録の「45 リガンドすべての frcmod が変わる」にはこの差が入っている。
+- 直し方(オーナーの指示「まず進めて」): AmberTools 26.0 をイメージの別の conda 環境(`/opt/conda/envs/ambertools26`、CI も
+  同じ)に入れ、`gaff-2.2.30` の antechamber と parmchk2 をその環境のものにする(gaff2.dat もその環境のもの)。
+  `scripts/install_gaff2_dat.py` はなくした。電荷(AM1-BCC、sqm)、OpenMM 8.4、cuPotential は変えない。
+- 確認: リガンドの系が、項ごとに、AmberTools 26.0 自身(antechamber、parmchk2、tleap)が作る系と同じで、`c -ca-ca-ca` は
+  1.1 kcal/mol(e7fc6e3 の経路では 10.5 だった)。

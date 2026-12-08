@@ -16,12 +16,16 @@ import openmm.unit as unit
 #: field (``SMIRNOFFTemplateGenerator``)
 GAFF_PREFIX = "gaff-"
 
-#: GAFF versions cuFEP adds to those openmmforcefields carries, with the name of the parameter file of each. The
-#: generator takes every GAFF parameter of a ligand from the frcmod that parmchk2 writes from that file (``-a Y``),
-#: with the atom types of AmberTools' antechamber: GAFF2 2.30 (October 2025) is the gaff2.dat of AmberTools 26.0,
-#: whose antechamber data (atom types, parmchk2's tables) are those of the AmberTools 24.8 of the image;
-#: ``scripts/install_gaff2_dat.py`` puts the file in :func:`gaff_parameter_dir` when the image is built
-ADDED_GAFF = {"gaff-2.2.30": "gaff-2.2.30.dat"}
+#: GAFF versions cuFEP adds to those openmmforcefields carries: for each, the conda environment of the AmberTools
+#: release that gives it and the first line of that release's gaff2.dat. openmmforcefields' generator takes every GAFF
+#: parameter of a ligand from the frcmod that parmchk2 writes from the gaff.dat it is given (``-a Y``), with the atom
+#: types of antechamber; for an added version both programs and the file are those of its release. GAFF2 2.30
+#: (October 2025) is the gaff2.dat of AmberTools 26.0, which cannot share the environment of cuFEP (its
+#: openmmforcefields needs OpenMM 8.5.1 or later, the cuPotential plugin 0.3.5 is built for 8.4); its parmchk2 is
+#: needed too: given the same file, that of AmberTools 24.8 matches some impropers to the general term X-X-cc-X of 2.30
+#: (10.5 kcal/mol where 26.0 gives 1.1, e.g. c-ca-ca-ca). The image installs the environment beside that of cuFEP.
+ADDED_GAFF = {"gaff-2.2.30": ("ambertools26",
+                              "AMBER General Force Field for organic molecules (Version 2.2.30, Oct 2025)")}
 
 
 def is_gaff(name: str) -> bool:
@@ -29,9 +33,10 @@ def is_gaff(name: str) -> bool:
     return str(name).startswith(GAFF_PREFIX)
 
 
-def gaff_parameter_dir() -> Path:
-    """Where the parameter files of :data:`ADDED_GAFF` are (in the environment, as the image installs them)."""
-    return Path(sys.prefix) / "share" / "cufep" / "gaff"
+def ambertools_environment(version: str) -> Path:
+    """The conda environment of the AmberTools release of an added GAFF version, beside the environment of cuFEP
+    (``/opt/conda/envs/ambertools26`` in the image)."""
+    return Path(sys.prefix).parent / ADDED_GAFF[version][0]
 
 
 def gaff_versions() -> list[str]:
@@ -41,13 +46,15 @@ def gaff_versions() -> list[str]:
 
 
 def gaff_parameter_file(version: str) -> Path | None:
-    """The parameter file of an added GAFF version; None for a version of openmmforcefields."""
-    return gaff_parameter_dir() / ADDED_GAFF[version] if version in ADDED_GAFF else None
+    """The gaff2.dat of the release of an added GAFF version; None for a version of openmmforcefields."""
+    if version not in ADDED_GAFF:
+        return None
+    return ambertools_environment(version) / "dat" / "leap" / "parm" / "gaff2.dat"
 
 
 def gaff_generator(molecules, version: str):
     """openmmforcefields' ``GAFFTemplateGenerator`` for ``version``, which may also be one of :data:`ADDED_GAFF`:
-    parmchk2 is then given that version's parameter file instead of one of openmmforcefields."""
+    antechamber and parmchk2 are then those of the version's AmberTools environment, given its gaff2.dat."""
     from openmmforcefields.generators import GAFFTemplateGenerator
 
     class Generator(GAFFTemplateGenerator):
@@ -57,6 +64,17 @@ def gaff_generator(molecules, version: str):
         def gaff_dat_filename(self):
             added = gaff_parameter_file(self._forcefield)
             return str(added) if added is not None else super().gaff_dat_filename
+
+        def _run_antechamber(self, *args, **kwargs):
+            if self._forcefield not in ADDED_GAFF:
+                return super()._run_antechamber(*args, **kwargs)
+            # the programs are called by name (subprocess); AmberTools' wrappers set AMBERHOME from where they are
+            path = os.environ.get("PATH", "")
+            os.environ["PATH"] = f"{ambertools_environment(self._forcefield) / 'bin'}{os.pathsep}{path}"
+            try:
+                return super()._run_antechamber(*args, **kwargs)
+            finally:
+                os.environ["PATH"] = path
 
     return Generator(molecules=molecules, forcefield=version)
 
@@ -75,10 +93,16 @@ def ligand_forcefield_problem(name: str, setting: str = "forcefield.ligand") -> 
         known = gaff_versions()
         if name not in known:
             return f"{setting} = {name!r} is not a GAFF version cuFEP has; use one of {', '.join(known)}"
-        added = gaff_parameter_file(name)
-        if added is not None and not added.is_file():
-            return (f"{setting} = {name!r} needs its parameter file {added}, which this environment does not have "
-                    "(scripts/install_gaff2_dat.py installs it; the image has it)")
+        if name in ADDED_GAFF:
+            env, first_line = ambertools_environment(name), ADDED_GAFF[name][1]
+            dat = gaff_parameter_file(name)
+            programs = [env / "bin" / p for p in ("antechamber", "parmchk2")]
+            if not dat.is_file() or not all(p.is_file() for p in programs):
+                return (f"{setting} = {name!r} needs the AmberTools environment {env} (antechamber, parmchk2, "
+                        "gaff2.dat), which is not there (the image has it)")
+            with open(dat) as fh:
+                if fh.readline().strip() != first_line:
+                    return f"{setting} = {name!r}: {dat} is not the file of that version ({first_line!r})"
         return None
     known = _smirnoff_force_fields()
     if name in known or f"{name}.offxml" in known or Path(name).is_file():
