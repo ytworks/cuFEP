@@ -253,6 +253,10 @@ def load_files(out_dir, index: dict) -> tuple[object, list[tuple[str, object]], 
                  else [edge_name(*e) for e in (cfg.network.edges or [])])
         if named != [entry["name"]]:
             problems.append(f"{entry['file']}: it runs {named}, not {entry['name']}")
+        elif protocol == "rbfe" and sorted(cfg.system.ligand_names or []) != sorted(cfg.network.edges[0]):
+            # review of 36d0dcc: [A, C] for the edge A~B passed and failed later, after the set's records
+            problems.append(f"{entry['file']}: system.ligand_names is {list(cfg.system.ligand_names or [])}, not the "
+                            f"two ends of its edge {list(cfg.network.edges[0])}")
     if problems:
         raise BenchmarkFilesError(f"the configuration files in {folder} are not those of one set; nothing was run: "
                                   + "; ".join(problems))
@@ -542,6 +546,7 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
     ahead_needed = {n: n in config and not prepared_already(protocol, config[n], ligands, out_dir) for n in chosen}
     ahead = _Ahead(protocol, out_dir / "cufep.log")
     failed: list[str] = []
+    not_run: dict[str, str] = {}                     # compounds of this run that did not run, and why
     timings: list[dict] = []
     try:
         for k, name in enumerate(chosen):
@@ -560,8 +565,9 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
             log(f"benchmark {index['benchmark']}: {name} ({k + 1} of {len(chosen)}): "
                 + (f"FAILED: {row['error']}; the next goes on" if row["error"] else f"{row['prepared_ahead']}"))
             if row["error"]:
-                failed.append(f"{name}: " + (row["error"] if name not in config
-                                            else f"the preparation failed: {row['error']}"))
+                reason = row["error"] if name not in config else f"the preparation failed: {row['error']}"
+                failed.append(f"{name}: {reason}")
+                not_run[name] = reason
                 continue
             stale = out_dir / "timing" / f"{name}.json"
             stale.unlink(missing_ok=True)               # the timing of an earlier run is not this run's
@@ -577,7 +583,7 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
             row["run"] = json.loads(stale.read_text()) if stale.exists() else None
     finally:
         ahead.stop()
-    summary = combine_set(out_dir, index, failed)
+    summary = combine_set(out_dir, index, failed, not_run)
     write_set_timing(out_dir, t0, timings)
     return summary, failed
 
@@ -594,9 +600,13 @@ def write_set_timing(out_dir: Path, t0: float, timings: list[dict]) -> None:
          "runs_seconds": sum(t["run_seconds"] or 0.0 for t in timings), "compounds": timings}, indent=1))
 
 
-def combine_set(out_dir, index: dict, failed: list[str]):
-    """The results of the set from the results its compounds have, written as a run of the whole set writes them;
-    a compound without a directory (its preparation failed before it made one) is a row with the reason."""
+def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str] | None = None):
+    """The results of the set from the results its compounds have, written as a run of the whole set writes them.
+    A ligand of this run that did not run (its file could not be read, its preparation failed: ``not_run``) or has no
+    directory is a row with the reason and without a binding free energy: a result its directory holds from an earlier
+    run is of conditions this run did not check, and the statistics of the set are of this run's conditions (review of
+    36d0dcc)."""
+    not_run = not_run or {}
     out_dir = Path(out_dir)
     if index["protocol"] == "abfe":
         from cufep.config.schema import load_config
@@ -612,7 +622,11 @@ def combine_set(out_dir, index: dict, failed: list[str]):
         summary = []
         for n in names:
             reasons = [f for f in failed if f.startswith(f"{n}:")]
-            if dirs[n].exists():
+            if n in not_run:
+                earlier = "; its directory holds an earlier result, not used here" if dirs[n].exists() else ""
+                s = {"ligand": n, "n_repeats": 0, "warnings": [],
+                     "failed_legs": [f"not run in this run: {not_run[n]}{earlier}"]}
+            elif dirs[n].exists():
                 s = combine_ligand(dirs[n], n, repeats, cfg)
             else:
                 s = {"ligand": n, "n_repeats": 0, "warnings": [],

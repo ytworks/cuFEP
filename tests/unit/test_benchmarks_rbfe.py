@@ -97,7 +97,7 @@ def test_benchmark_run_with_the_relative_protocol_runs_one_edge_after_another_wi
 
     monkeypatch.setattr(configs, "RUN_COMPOUND", run_compound)
     monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)
-    monkeypatch.setattr(configs, "combine_set", lambda out_dir, index, failed: {"edges": []})
+    monkeypatch.setattr(configs, "combine_set", lambda out_dir, index, failed, not_run=None: {"edges": []})
     monkeypatch.setattr(rbfe_run, "check_before_writing", check)
     monkeypatch.setattr(relative, "report", lambda name, out: "report")
     names = [lig.name for lig in load_ligands(data_root() / "benchmarks" / "tyk2" / "ligands.sdf")]
@@ -545,3 +545,31 @@ def test_the_summary_of_an_earlier_run_alone_gives_the_legs_its_analysis_noted_f
     assert "few independent samples: 4b~4e, 4g~4d." in text
     (line,) = [line for line in text.splitlines() if line.startswith("Few independent samples: not recorded for ")]
     assert "4g~4d (solvent leg)" in line and "4b~4m (" not in line and "4b~4m" in line
+
+
+@pytest.mark.needs("pdbfixer")
+def test_the_ligands_of_an_edges_file_are_the_two_ends_of_its_edge(tmp_path, monkeypatch):
+    """Review of 36d0dcc (P2): a file of the edge A~B with system.ligand_names [A, C] passed and failed later, after
+    the records of the set were written. It is refused before anything runs."""
+    import yaml
+
+    from cufep import cli
+    from cufep.benchmarks import configs
+    from cufep.prep.ligand import load_ligands
+
+    names = [lig.name for lig in load_ligands(data_root() / "benchmarks" / "tyk2" / "ligands.sdf")]
+    names.remove("ejm_31")
+    (tmp_path / "settings.yaml").write_text(yaml.safe_dump({"network": {"edges": [["ejm_31", n] for n in names]}}))
+    out = (tmp_path / "out").resolve()
+    written = CliRunner().invoke(cli.main, ["benchmark", "configs", "tyk2", "--protocol", "rbfe", "--tier", "full",
+                                            "-o", str(out), "--settings", str(tmp_path / "settings.yaml")])
+    assert written.exit_code == 0, written.output
+    path = out / "configs" / f"ejm_31~{names[0]}.yaml"
+    data = yaml.safe_load(path.read_text())
+    data["system"]["ligand_names"] = ["ejm_31", names[1]]
+    path.write_text(yaml.safe_dump(data))
+    ran = []
+    monkeypatch.setattr(configs, "RUN_COMPOUND", lambda *args, **kwargs: ran.append(args) or [])
+    refused = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "-o", str(out)])
+    assert refused.exit_code != 0 and "not the two ends of its edge" in refused.output and ran == []
+    assert not (out / "resolved_config.yaml").exists()

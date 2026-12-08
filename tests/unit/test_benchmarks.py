@@ -907,3 +907,53 @@ def test_the_check_of_a_set_put_together_tells_a_known_difference(repo):
     before = {"edges": [edge], "dg": {}}
     assert m61.differences("rbfe", before, before) == []
     assert m61.differences("rbfe", before, {"edges": [{**edge, "se": 0.7}], "dg": {}}) == ["a~b se: 0.1 / 0.7"]
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_a_ligand_that_did_not_run_in_this_run_gives_no_earlier_result_to_the_statistics(set_of_two, monkeypatch):
+    """Review of 36d0dcc (P1): a ligand whose file could not be read in this run had its directory from an earlier run
+    (another production) and its earlier dG entered this run's statistics. It is a row with the reason, without a dG,
+    and its directory is not combined."""
+    from cufep import workflow
+    from cufep.benchmarks import configs
+
+    out, (a, b), _calls = set_of_two
+    (out / a).mkdir()                                       # the directory of an earlier run
+    (out / "configs" / f"{a}.yaml").unlink()
+    (out / f"release_{b}").write_text("")
+    combined = []
+    real = workflow.combine_ligand
+    monkeypatch.setattr(workflow, "combine_ligand", lambda lig_dir, name, *args, **kwargs:
+                        combined.append(name) or real(lig_dir, name, *args, **kwargs))
+    configs.run_files(out, only=[a, b], log=lambda line: None)
+    rows = {s["ligand"]: s for s in json.loads((out / "summary.json").read_text())}
+    assert a not in combined and rows[a].get("dg_bind") is None
+    assert rows[a]["failed_legs"] == [f"not run in this run: {a}.yaml cannot be read: FileNotFoundError: "
+                                      + rows[a]["failed_legs"][0].split("FileNotFoundError: ", 1)[1]]
+    assert rows[a]["failed_legs"][0].endswith("its directory holds an earlier result, not used here")
+
+
+def test_the_timing_readers_read_a_run_and_both_forms_of_a_set(repo, monkeypatch):
+    """Review of 36d0dcc (P2): the timing.json of a set as be20e03 wrote it (rows, no "kind", no sums) broke m9 and
+    showed nothing prepared and nothing run in m44."""
+    import importlib.util
+    import sys as _sys
+
+    def load(name):
+        spec = importlib.util.spec_from_file_location(name, repo / "spikes" / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    monkeypatch.setattr(_sys, "argv", ["m9"])
+    m9, m44 = load("m9_validation_report"), load("m44_runs_side_by_side")
+    rows = [{"compound": "a", "prepared_ahead_seconds": 12.0, "run_seconds": 20.0, "run": None}]
+    earlier = {"wall_seconds": 40.0, "compounds": rows}
+    now = {"kind": "benchmark set", "wall_seconds": 40.0, "prepared_ahead_seconds": 12.0, "runs_seconds": 20.0,
+           "compounds": rows}
+    for t in (earlier, now):
+        assert "prepared ahead 12 s" in m44.timing_text(t) and "runs 20 s" in m44.timing_text(t)
+        assert "prepared ahead 0.2 min" in m9.timing_line(t) and "runs 0.3 min" in m9.timing_line(t)
+    run = {"wall_seconds": 60.0, "preparation_seconds": 6.0, "jobs_seconds": 54.0, "gpus": [0], "mps": True,
+           "gpu_utilization_percent": {"while_sampling": {"0": 90.0}}}
+    assert m44.timing_text(run).startswith("run: wall 60 s") and m9.timing_line(run).startswith("timing: wall 1.0 min")
