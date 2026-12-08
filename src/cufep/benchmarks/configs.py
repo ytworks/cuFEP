@@ -269,10 +269,12 @@ def _prefetch_entry(function, protocol: str, data: dict, log_path: str, conn, pa
     # it uses no GPU; were it to make a context, it would not be one of the MPS daemon of a compound's run
     os.environ["CUDA_MPS_PIPE_DIRECTORY"] = "/tmp/cufep-no-mps"
     log = _Log(Path(log_path), prefix="[preparing ahead] ")
+    t0 = time.time()
     try:
-        conn.send({"done": function(protocol, data, log)})
+        done = function(protocol, data, log)
+        conn.send({"done": done, "seconds": time.time() - t0})
     except BaseException as exc:  # noqa: BLE001  the reason goes to the process of the set
-        conn.send({"error": f"{type(exc).__name__}: {exc}"})
+        conn.send({"error": f"{type(exc).__name__}: {exc}", "seconds": time.time() - t0})
     finally:
         conn.close()
 
@@ -295,14 +297,15 @@ class _Ahead:
         child.close()
 
     def wait(self) -> tuple[dict, float]:
-        """What the worker sent, and how long it took (seconds)."""
+        """What the worker sent, and how long its preparation took (seconds, as the worker measured it; the time
+        this process waited for it is another: it waits while a compound runs)."""
         try:
             message = self.conn.recv()
         except EOFError:
             message = {"error": f"the preparing process ended without an answer (exit code {self.proc.exitcode})"}
         self.proc.join()
         self.conn.close()
-        out = (message, time.time() - self.t0)
+        out = (message, float(message.get("seconds", time.time() - self.t0)))
         self.proc = self.conn = None
         return out
 
