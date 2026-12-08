@@ -110,6 +110,16 @@ Open items:
 
 ## Change Log
 
+### 2026-12-08 — [design] A benchmark set prepares the next compound while one runs (review of 4b40bcb)
+- What: `cufep benchmark run` holds the lock of the set's directory from the checks to the report, checks every
+  compound (RBFE: the whole network) before anything is written, writes the set's records itself, and runs the
+  compounds in order on the GPUs, each as its run alone (`_run(..., part_of_set=...)`); one CPU worker prepares the
+  next meanwhile (in water completely; in a bilayer its charges, the bilayer at its turn: the relaxation in
+  `addMembrane` stays on the GPU, the owner's choice). Files absolute, published whole, of one set (repeats,
+  directory, compound, tier). The set's `timing.json` covers the whole set.
+- Why: the owner's order (2026-12-08) to follow the review of 4b40bcb.
+- Refs: `src/cufep/benchmarks/configs.py`; tests in `tests/unit/test_benchmarks.py` (the order by events).
+
 ### 2026-12-08 — [design] A benchmark is a configuration file per compound, run one after another
 - What: `cufep benchmark configs` writes a configuration file for every compound of a set (a ligand; RBFE: an edge,
   its two ligands) into `<dir>/configs`, the set's example settings with `--settings FILE` on top; `cufep benchmark

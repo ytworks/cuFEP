@@ -408,10 +408,35 @@ def run_rbfe(rcfg: RbfeConfig, reschedule: bool = False, log=None, only_edges=No
         lock.close()
 
 
+def check_before_writing(rcfg: RbfeConfig, out_dir: Path, ligands, edges, selected, only_legs, reschedule: bool,
+                         log) -> None:
+    """Before a run writes anything, for every edge of the network (``edges``) and those it runs (``selected``): every
+    prepared edge, those it runs and those whose results it combines (second review of PR #17: an edge of another
+    protein was combined), the pre-equilibrations, the windows and samples its legs would go on from, and the results
+    it combines without sampling them. A refused run keeps the record of the run whose results the directory holds
+    (review of PR #17). A benchmark set makes them for its whole network before its first edge runs
+    (:mod:`cufep.benchmarks.configs`)."""
+    from cufep.rbfe.prep import prepared_edge
+
+    by_name = {lig.name: lig for lig in ligands}
+    prepared = {edge_name(a, b): prepared_edge(rcfg, by_name[a], by_name[b], out_dir / "edges" / edge_name(a, b),
+                                               rcfg.solvation.box_shape) for a, b in edges}
+    check_pre_equilibrations(rcfg, out_dir, selected, prepared, only_legs)
+    if not reschedule:
+        # (with --reschedule the windows and samples of the legs are set aside: they start anew)
+        check_legs_have_their_windows(out_dir, selected, rcfg.sampling.repeats, only_legs)
+        check_legs_reuse(rcfg, out_dir, selected, prepared, only_legs, log)
+    check_results_combined(out_dir, edges, selected, only_legs, rcfg.sampling.repeats)
+
+
 def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None, only_legs=None,
-         experiment: dict[str, float] | None = None) -> dict:
+         experiment: dict[str, float] | None = None, part_of_set: str | None = None) -> dict:
+    """The run inside the lock of its output directory. ``part_of_set``: the name of the edge when the run is one
+    compound of a benchmark set (:mod:`cufep.benchmarks.configs`), whose process holds the lock and writes the records
+    of the set (``resolved_config.yaml``, ``network.json``, ``summary.json``, ``timing.json``): this run writes its
+    timing to ``timing/<edge>.json`` and nothing of the set."""
     from cufep.rbfe.leg import EdgeLegJob
-    from cufep.rbfe.prep import prepare_edge, prepared_edge
+    from cufep.rbfe.prep import prepare_edge
     from cufep.run import execute_jobs, prepare_protein_and_settings, write_timing
 
     t_run = time.time()
@@ -435,22 +460,13 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
     check_windows_of_the_solvent_leg(rcfg, out_dir, selected, only_legs)
     by_name = {lig.name: lig for lig in ligands}
     box_shape = rcfg.solvation.box_shape
-    # every prepared edge of the network, before the run writes anything: those it runs, and those whose results it
-    # combines (second review of PR #17: an edge of another protein was combined); a refused run keeps the record
-    # of the run whose results the directory holds (review of PR #17)
-    prepared = {edge_name(a, b): prepared_edge(rcfg, by_name[a], by_name[b], out_dir / "edges" / edge_name(a, b),
-                                               box_shape) for a, b in edges}
-    check_pre_equilibrations(rcfg, out_dir, selected, prepared, only_legs)
-    if not reschedule:
-        # (with --reschedule the windows and samples of the legs are set aside: they start anew)
-        check_legs_have_their_windows(out_dir, selected, rcfg.sampling.repeats, only_legs)
-        check_legs_reuse(rcfg, out_dir, selected, prepared, only_legs, log)
-    check_results_combined(out_dir, edges, selected, only_legs, rcfg.sampling.repeats)
+    check_before_writing(rcfg, out_dir, ligands, edges, selected, only_legs, reschedule, log)
     experiment = (experiment_of(rcfg, ligands) if experiment is None
                   else {lig.name: float(experiment[lig.name]) for lig in ligands if lig.name in experiment})
-    write_run_files(out_dir, rcfg, [lig.name for lig in ligands], edges, how, experiment)
-    publish_text(out_dir / "auto_report.md", report.to_markdown())
-    protein.write_pdb(out_dir / "protein_prepared.pdb")
+    if part_of_set is None:
+        write_run_files(out_dir, rcfg, [lig.name for lig in ligands], edges, how, experiment)
+        publish_text(out_dir / "auto_report.md", report.to_markdown())
+        protein.write_pdb(out_dir / "protein_prepared.pdb")
     infos = {}
     for a, b in selected:
         infos[edge_name(a, b)] = prepare_edge(rcfg, by_name[a], by_name[b], protein,
@@ -471,11 +487,15 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
     failed_now = failed_jobs(results)
     for line in failed_now:
         log(f"FAILED {line}")
-    write_timing(out_dir, jobs, t_run, t_prepared, monitor, mps_used, log)
+    if part_of_set is not None:
+        (out_dir / "timing").mkdir(exist_ok=True)
+    write_timing(out_dir, jobs, t_run, t_prepared, monitor, mps_used, log,
+                 file_name="timing.json" if part_of_set is None else f"timing/{part_of_set}.json")
     summary = combine_network(out_dir, [lig.name for lig in ligands], edges, repeats, experiment)
     # what the exit code of `cufep rbfe run` says: whether a job of this run failed (review of PR #17)
     summary["failed_in_this_run"] = failed_now
-    write_results(out_dir, summary)
+    if part_of_set is None:
+        write_results(out_dir, summary)
     for line in result_lines(summary):
         log(line)
     return summary

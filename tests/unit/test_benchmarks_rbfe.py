@@ -1,7 +1,10 @@
 """The built-in benchmarks by relative binding free energies (`cufep benchmark ... --protocol rbfe`)."""
+from pathlib import Path
+
 import pytest
 from click.testing import CliRunner
 
+from cufep.benchmarks import relative
 from cufep.benchmarks.relative import benchmark_rbfe_config, example_path, experiment, published_edges
 from cufep.benchmarks.runner import data_root, load_registry, read_reference
 
@@ -64,49 +67,60 @@ def test_the_smoke_tier_runs_the_first_edge_of_the_example_and_never_lengthens_a
         benchmark_rbfe_config("tyk2", "subset")
 
 
+@pytest.mark.needs("pdbfixer")
 def test_benchmark_run_with_the_relative_protocol_runs_one_edge_after_another_with_the_values_of_the_set(
         tmp_path, monkeypatch):
     """Owner, 2026-12-08: an edge of a set runs as it runs alone, from its preparation to its results, and then the
     next: a configuration file for each edge of the network (the edges given here, so that LOMAP is not run), its two
-    ligands and that edge, in the directory of the set. Before, the set was one run of every edge."""
-    from cufep import cli
-    from cufep.benchmarks import configs, relative
-    from cufep.rbfe import run as rbfe_run
-
-    seen = []
-
-    def fake(rcfg, experiment=None, only_edges=None, **_kw):
-        seen.append(dict(edges=[tuple(e) for e in rcfg.network.edges], names=list(rcfg.system.ligand_names),
-                         gpus=rcfg.resources.gpus, out=str(rcfg.output.dir), experiment=experiment,
-                         only_edges=only_edges))
-        return {"edges": [], "failed_in_this_run": ["ejm_31~ejm_46/r0/complex: no free energy"]
-                if rcfg.network.edges[0] == ("ejm_31", "ejm_46") else []}
-
+    ligands and that edge, in the directory of the set. Before, the set was one run of every edge. Review of 4b40bcb
+    (P1): `--edge` checks the results of the whole network before anything runs, as a run of the network does."""
+    import job_doubles
     import yaml
 
+    from cufep import cli
+    from cufep.benchmarks import configs
     from cufep.prep.ligand import load_ligands
+    from cufep.rbfe import run as rbfe_run
 
-    monkeypatch.setattr(rbfe_run, "run_rbfe", fake)
+    seen, checked = [], []
+
+    def run_compound(protocol, name, cfg, out_dir, experiment_values, log):
+        seen.append(dict(edges=[tuple(e) for e in cfg.network.edges], names=list(cfg.system.ligand_names),
+                         gpus=cfg.resources.gpus, out=Path(cfg.output.dir), experiment=experiment_values))
+        return ["ejm_31~ejm_46/r0/complex: no free energy"] if name == "ejm_31~ejm_46" else []
+
+    real_check = rbfe_run.check_before_writing
+
+    def check(rcfg, out_dir, ligands, edges, selected, only_legs, reschedule, log):
+        checked.append(([tuple(e) for e in edges], [tuple(e) for e in selected]))
+        return real_check(rcfg, out_dir, ligands, edges, selected, only_legs, reschedule, log)
+
+    monkeypatch.setattr(configs, "RUN_COMPOUND", run_compound)
+    monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)
     monkeypatch.setattr(configs, "combine_set", lambda out_dir, index, failed: {"edges": []})
+    monkeypatch.setattr(rbfe_run, "check_before_writing", check)
     monkeypatch.setattr(relative, "report", lambda name, out: "report")
     names = [lig.name for lig in load_ligands(data_root() / "benchmarks" / "tyk2" / "ligands.sdf")]
     names.remove("ejm_31")
     edges = [("ejm_31", name) for name in names]          # every ligand connected, ejm_31~ejm_46 among them
     (tmp_path / "settings.yaml").write_text(yaml.safe_dump({"network": {"edges": [list(e) for e in edges]}}))
+    out = (tmp_path / "out").resolve()
     result = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "--protocol", "rbfe", "--tier", "full",
-                                           "--gpus", "0,1", "-o", str(tmp_path / "out"),
+                                           "--gpus", "0,1", "-o", str(out),
                                            "--settings", str(tmp_path / "settings.yaml")])
     assert result.exit_code == 1 and "ejm_31~ejm_46/r0/complex: no free energy" in result.output, result.output
     assert [s["edges"] for s in seen] == [[e] for e in edges]
     assert [s["names"] for s in seen] == [list(e) for e in edges]
-    assert all(s["gpus"] == [0, 1] and s["out"] == str(tmp_path / "out") and s["experiment"] == experiment("tyk2")
-               and s["only_edges"] is None for s in seen)
+    assert all(s["gpus"] == [0, 1] and s["out"] == out and s["experiment"] == experiment("tyk2") for s in seen)
+    assert checked == [(edges, edges)]
     seen.clear()
-    result = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "--protocol", "rbfe", "--tier", "full",
-                                           "-o", str(tmp_path / "out"), "--edge", f"ejm_31~{names[-1]}",
+    checked.clear()
+    result = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "-o", str(out), "--edge", f"ejm_31~{names[-1]}",
                                            "--edge", f"ejm_31~{names[0]}"])
     assert [s["edges"] for s in seen] == [[edges[0]], [edges[-1]]]          # in the order of the set
-    refused = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "--edge", "ejm_42~ejm_54"])
+    assert checked == [(edges, [edges[0], edges[-1]])]                     # the whole network checked
+    refused = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "--edge", "ejm_42~ejm_54",
+                                            "-o", str(tmp_path / "abfe")])
     assert refused.exit_code != 0 and "--edge is an option of a relative benchmark" in refused.output
     for args in (["--tier", "subset"], ["--repeats", "3"]):
         refused = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "--protocol", "rbfe", "-o",

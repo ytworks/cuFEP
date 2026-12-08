@@ -80,3 +80,17 @@ def window_worker(conn, seconds: float) -> None:
             return
         time.sleep(seconds)
         conn.send(("done", {"window": message[1].get("window")}))
+
+
+def prefetch_double(protocol, data, log):
+    """Stands in for `cufep.benchmarks.configs.prefetch` in the worker process of a set: waits while the file
+    hold_prefetch_<compound> is there, then writes prefetched_<compound> (the files are in the directory of the set)."""
+    names = data["system"]["ligand_names"]
+    name = names[0] if protocol == "abfe" else "~".join(data["network"]["edges"][0])
+    out = Path(data["output"]["dir"])
+    while (out / f"hold_prefetch_{name}").exists():
+        time.sleep(0.02)
+    if (out / f"fail_prefetch_{name}").exists():
+        raise RuntimeError("the preparation failed")
+    (out / f"prefetched_{name}").write_text(repr(time.time()))
+    return "prepared"

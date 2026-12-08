@@ -489,9 +489,13 @@ def benchmark_plan(name: str, tier: str, protocol: str) -> None:
         click.echo(line)
 
 
-_TIER = click.option("--tier", type=click.Choice(["smoke", "subset", "full"]), default="smoke", show_default=True,
+_TIER = click.option("--tier", type=click.Choice(["smoke", "subset", "full"]), default=None,
                      help="smoke: one ligand (rbfe: one edge), very short; subset: five ligands (abfe only); full: "
-                          "every ligand.")
+                          "every ligand. Default: smoke, or that of the files in the directory.")
+_SET_PROTOCOL = click.option("--protocol", type=click.Choice(["abfe", "rbfe"]), default=None,
+                             help="abfe: absolute binding free energies of every ligand (`cufep run`); rbfe: relative "
+                                  "binding free energies on the LOMAP network of the set (`cufep rbfe`). Default: "
+                                  "abfe, or that of the files in the directory.")
 _OUTPUT = click.option("-o", "--output", help="Directory of the set (default: runs/benchmark_<name>_<tier>, "
                                               "runs/benchmark_rbfe_<name>_<tier> with --protocol rbfe); its "
                                               "configuration files are in <directory>/configs.")
@@ -502,10 +506,27 @@ _GPUS = click.option("--gpus", help="'auto' or a comma separated list of CUDA de
 _REPEATS = click.option("--repeats", type=int, help="The number of repeats (abfe).")
 
 
-def _benchmark_dir(name: str, tier: str, output, protocol: str) -> Path:
-    if output:
-        return Path(output)
-    return Path("runs") / (f"benchmark_rbfe_{name}_{tier}" if protocol == "rbfe" else f"benchmark_{name}_{tier}")
+def _benchmark_set(name: str, tier, protocol, output) -> tuple[str, str, Path, dict | None]:
+    """(tier, protocol, directory, the index of the files there or None). Where the directory holds the files of a
+    set, the tier and the protocol are theirs, and a name, tier or protocol given otherwise is refused (review of
+    4b40bcb: `run --tier full` ran the files of a smoke tier)."""
+    import yaml
+
+    from cufep.benchmarks.configs import INDEX, config_dir
+
+    out = Path(output) if output else Path("runs") / (
+        f"benchmark_rbfe_{name}_{tier or 'smoke'}" if protocol == "rbfe" else f"benchmark_{name}_{tier or 'smoke'}")
+    path = config_dir(out) / INDEX
+    if not path.exists():
+        return tier or "smoke", protocol or "abfe", out, None
+    index = yaml.safe_load(path.read_text())
+    given = {"benchmark": name, "tier": tier, "protocol": protocol}
+    wrong = [f"{key} {value} (the files: {index[key]})" for key, value in given.items()
+             if value is not None and value != index[key]]
+    if wrong:
+        raise click.ClickException(f"{config_dir(out)} holds the configuration files of another set: "
+                                   + ", ".join(wrong))
+    return index["tier"], index["protocol"], out, index
 
 
 def _write_benchmark_files(name: str, tier: str, out: Path, settings_file, repeats, gpus, protocol: str) -> Path:
@@ -540,12 +561,15 @@ def _write_benchmark_files(name: str, tier: str, out: Path, settings_file, repea
 @_SETTINGS
 @_GPUS
 @_REPEATS
-@_PROTOCOL
-def benchmark_configs(name: str, tier: str, output, settings_file, gpus, repeats, protocol: str) -> None:
+@_SET_PROTOCOL
+def benchmark_configs(name: str, tier, output, settings_file, gpus, repeats, protocol) -> None:
     """Write the configuration files of benchmark NAME, one for each compound of the set (a ligand; with --protocol
     rbfe an edge of its network), without running anything. `cufep benchmark run` runs them as they are."""
-    out = _benchmark_dir(name, tier, output, protocol)
     try:
+        tier, protocol, out, index = _benchmark_set(name, tier, protocol, output)
+        if index is not None:
+            raise click.ClickException(f"{out}/configs holds the configuration files of this set already; they are "
+                                       "run as they are. To write them again, move that directory away")
         folder = _write_benchmark_files(name, tier, out, settings_file, repeats, gpus, protocol)
     except click.ClickException:
         raise
@@ -564,27 +588,28 @@ def benchmark_configs(name: str, tier: str, output, settings_file, gpus, repeats
 @click.option("--edge", "edges", multiple=True,
               help="rbfe: run only the configuration file of this edge (A~B); repeat for several. The results of the "
                    "other edges in the directory are combined with it.")
-@_PROTOCOL
-def benchmark_run(name: str, tier: str, output, settings_file, gpus, repeats, edges, protocol: str) -> None:
+@_SET_PROTOCOL
+def benchmark_run(name: str, tier, output, settings_file, gpus, repeats, edges, protocol) -> None:
     """Run benchmark NAME (resumable): the configuration files of its compounds one after another, each as a run of
-    that compound alone, then the results and the report of the set. The files are written first if the directory
-    has none (as `cufep benchmark configs` writes them); files that are there are run as they are."""
-    from cufep.benchmarks.configs import INDEX, config_dir, run_files
+    that compound alone, the next one prepared while one runs, then the results and the report of the set. The files
+    are written first if the directory has none (as `cufep benchmark configs` writes them); files that are there are
+    run as they are."""
+    from cufep.benchmarks.configs import run_files
     from cufep.benchmarks.relative import report as relative_report
     from cufep.benchmarks.runner import report
 
-    if edges and protocol != "rbfe":
-        raise click.ClickException("--edge is an option of a relative benchmark (--protocol rbfe)")
-    out = _benchmark_dir(name, tier, output, protocol)
     try:
-        if (config_dir(out) / INDEX).exists():
+        tier, protocol, out, index = _benchmark_set(name, tier, protocol, output)
+        if edges and protocol != "rbfe":
+            raise click.ClickException("--edge is an option of a relative benchmark (--protocol rbfe)")
+        if index is not None:
             if settings_file or repeats is not None or gpus:
                 raise click.ClickException(
-                    f"{config_dir(out)} holds the configuration files of this benchmark: they are run as they are, "
+                    f"{out}/configs holds the configuration files of this benchmark: they are run as they are, "
                     "and --settings, --repeats and --gpus are settings of the files")
         else:
             _write_benchmark_files(name, tier, out, settings_file, repeats, gpus, protocol)
-        summary, failed = run_files(out, only=list(edges) or None, log=lambda line: click.echo(line, err=True))
+        summary, failed = run_files(out, only=list(edges) or None)
         click.echo(relative_report(name, out) if protocol == "rbfe" else report(name, out))
     except click.ClickException:
         raise
