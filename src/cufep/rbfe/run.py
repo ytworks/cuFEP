@@ -430,11 +430,13 @@ def check_before_writing(rcfg: RbfeConfig, out_dir: Path, ligands, edges, select
 
 
 def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None, only_legs=None,
-         experiment: dict[str, float] | None = None, part_of_set: str | None = None) -> dict:
+         experiment: dict[str, float] | None = None, part_of_set: str | None = None, planned=None) -> dict:
     """The run inside the lock of its output directory. ``part_of_set``: the name of the edge when the run is one
     compound of a benchmark set (:mod:`cufep.benchmarks.configs`), whose process holds the lock and writes the records
     of the set (``resolved_config.yaml``, ``network.json``, ``summary.json``, ``timing.json``): this run writes its
-    timing to ``timing/<edge>.json`` and nothing of the set."""
+    timing to ``timing/<edge>.json`` and nothing of the set. ``planned``: (``rcfg`` with its ``auto`` settings
+    resolved, the report of them, the prepared protein) as the process of the set made them once for all its edges,
+    so that an edge does not prepare the protein again between its preparation and its jobs."""
     from cufep.rbfe.leg import EdgeLegJob
     from cufep.rbfe.prep import prepare_edge
     from cufep.run import execute_jobs, prepare_protein_and_settings, write_timing
@@ -443,7 +445,8 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
     ligands = ligands_of(rcfg)
     if len(ligands) < 2:
         raise WorkflowError("a relative calculation needs at least two ligands")
-    resolved, report, protein = prepare_protein_and_settings(rcfg, rcfg.system.protein, log)
+    resolved, report, protein = (planned if planned is not None
+                                 else prepare_protein_and_settings(rcfg, rcfg.system.protein, log))
     names = [lig.name for lig in ligands]
     log(f"{len(ligands)} ligand(s): {', '.join(names[:8])}{' ...' if len(names) > 8 else ''}")
     rcfg = RbfeConfig.model_validate({**resolved.model_dump(mode="json"), "output": {"dir": str(out_dir)}})

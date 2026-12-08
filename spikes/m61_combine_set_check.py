@@ -22,13 +22,10 @@ def same(a, b) -> bool:
     return a == b
 
 
-def main() -> int:
-    protocol, name, run, copy = sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4])
-    settings = sys.argv[5] if len(sys.argv) > 5 else None
-    before = json.loads((run / "summary.json").read_text())
-    write_files(name, protocol, "full", copy, settings)
-    combine_set(copy, read_index(copy), [])
-    after = json.loads((copy / "summary.json").read_text())
+def differences(protocol: str, before, after) -> list[str]:
+    """What differs between the summary a run of the whole set wrote (``before``) and the one put together from its
+    compounds (``after``): of an absolute set every ligand's result; of a relative set every edge's ddG and its
+    standard error (``se``, as `edge_result` writes it), its legs and flags, and every ligand's dG."""
     differ = []
     if protocol == "abfe":
         keys = ("dg_bind", "dg_bind_std", "dg_bind_error", "n_repeats", "min_overlap", "min_overlap_used",
@@ -41,25 +38,36 @@ def main() -> int:
             for k in keys:
                 if not same(a[lig].get(k), b[lig].get(k)):
                     differ.append(f"{lig} {k}: {a[lig].get(k)} / {b[lig].get(k)}")
-        print(f"{len(b)} ligands compared")
-    else:
-        ea = {e["edge"]: e for e in before["edges"]}
-        eb = {e["edge"]: e for e in after["edges"]}
-        if sorted(ea) != sorted(eb):
-            differ.append(f"edges {sorted(ea)} / {sorted(eb)}")
-        for edge in sorted(set(ea) & set(eb)):
-            for k in ("ddg", "ddg_error", "complex_dg", "solvent_dg", "not_reliable"):
-                if not same(ea[edge].get(k), eb[edge].get(k)):
-                    differ.append(f"{edge} {k}: {ea[edge].get(k)} / {eb[edge].get(k)}")
-        da, db = (before.get("dg") or {}).get("values") or {}, (after.get("dg") or {}).get("values") or {}
-        for lig in sorted(set(da) | set(db)):
-            for k in ("dg", "se"):
-                x, y = (da.get(lig) or {}).get(k), (db.get(lig) or {}).get(k)
-                if not same(x, y):
-                    differ.append(f"dG {lig} {k}: {x} / {y}")
-        if (before.get("dg") or {}).get("reference") != (after.get("dg") or {}).get("reference"):
-            differ.append("the reference of the dG differs")
-        print(f"{len(eb)} edges and {len(db)} ligands compared")
+        return differ
+    ea = {e["edge"]: e for e in before["edges"]}
+    eb = {e["edge"]: e for e in after["edges"]}
+    if sorted(ea) != sorted(eb):
+        differ.append(f"edges {sorted(ea)} / {sorted(eb)}")
+    for edge in sorted(set(ea) & set(eb)):
+        for k in ("ddg", "se", "complex_dg", "solvent_dg", "not_reliable"):
+            if not same(ea[edge].get(k), eb[edge].get(k)):
+                differ.append(f"{edge} {k}: {ea[edge].get(k)} / {eb[edge].get(k)}")
+    da, db = (before.get("dg") or {}).get("values") or {}, (after.get("dg") or {}).get("values") or {}
+    for lig in sorted(set(da) | set(db)):
+        for k in ("dg", "se"):
+            x, y = (da.get(lig) or {}).get(k), (db.get(lig) or {}).get(k)
+            if not same(x, y):
+                differ.append(f"dG {lig} {k}: {x} / {y}")
+    if (before.get("dg") or {}).get("reference") != (after.get("dg") or {}).get("reference"):
+        differ.append("the reference of the dG differs")
+    return differ
+
+
+def main() -> int:
+    protocol, name, run, copy = sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4])
+    settings = sys.argv[5] if len(sys.argv) > 5 else None
+    before = json.loads((run / "summary.json").read_text())
+    write_files(name, protocol, "full", copy, settings)
+    index = read_index(copy)
+    combine_set(copy, index, [])
+    after = json.loads((copy / "summary.json").read_text())
+    differ = differences(protocol, before, after)
+    print(f"{len(after) if protocol == 'abfe' else len(after['edges'])} compounds compared")
     print("\n".join(differ) if differ else "the same")
     return 1 if differ else 0
 

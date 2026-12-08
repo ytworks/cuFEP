@@ -506,10 +506,10 @@ _GPUS = click.option("--gpus", help="'auto' or a comma separated list of CUDA de
 _REPEATS = click.option("--repeats", type=int, help="The number of repeats (abfe).")
 
 
-def _benchmark_set(name: str, tier, protocol, output) -> tuple[str, str, Path, dict | None]:
-    """(tier, protocol, directory, the index of the files there or None). Where the directory holds the files of a
-    set, the tier and the protocol are theirs, and a name, tier or protocol given otherwise is refused (review of
-    4b40bcb: `run --tier full` ran the files of a smoke tier)."""
+def _benchmark_set(name: str, tier, protocol, output) -> tuple[str, str, Path]:
+    """(tier, protocol, directory). Where the directory holds the files of a set, the tier and the protocol are theirs
+    (the process of the set checks them again inside its lock; review of 4b40bcb: `run --tier full` ran the files of a
+    smoke tier)."""
     import yaml
 
     from cufep.benchmarks.configs import INDEX, config_dir
@@ -518,22 +518,13 @@ def _benchmark_set(name: str, tier, protocol, output) -> tuple[str, str, Path, d
         f"benchmark_rbfe_{name}_{tier or 'smoke'}" if protocol == "rbfe" else f"benchmark_{name}_{tier or 'smoke'}")
     path = config_dir(out) / INDEX
     if not path.exists():
-        return tier or "smoke", protocol or "abfe", out, None
+        return tier or "smoke", protocol or "abfe", out
     index = yaml.safe_load(path.read_text())
-    given = {"benchmark": name, "tier": tier, "protocol": protocol}
-    wrong = [f"{key} {value} (the files: {index[key]})" for key, value in given.items()
-             if value is not None and value != index[key]]
-    if wrong:
-        raise click.ClickException(f"{config_dir(out)} holds the configuration files of another set: "
-                                   + ", ".join(wrong))
-    return index["tier"], index["protocol"], out, index
+    return tier or index["tier"], protocol or index["protocol"], out
 
 
-def _write_benchmark_files(name: str, tier: str, out: Path, settings_file, repeats, gpus, protocol: str) -> Path:
-    """The configuration files of the set in ``out/configs`` (cufep.benchmarks.configs); ``--repeats`` and
-    ``--gpus`` are settings of the files."""
-    from cufep.benchmarks.configs import write_files
-
+def _benchmark_settings(name: str, tier: str, repeats, gpus, protocol: str) -> dict:
+    """The settings of ``--repeats`` and ``--gpus``, for the files of the set; the notices of the set's example."""
     if protocol == "rbfe":
         if repeats is not None:
             raise click.ClickException("--repeats is a setting of the absolute benchmark; a relative benchmark runs "
@@ -551,7 +542,7 @@ def _write_benchmark_files(name: str, tier: str, out: Path, settings_file, repea
         settings["sampling"] = {"repeats": int(repeats)}
     if gpus:
         settings["resources"] = {"gpus": "auto" if gpus == "auto" else [int(x) for x in gpus.split(",")]}
-    return write_files(name, protocol, tier, out, settings_file, settings, log=lambda line: click.echo(line, err=True))
+    return settings
 
 
 @benchmark.command("configs")
@@ -565,12 +556,13 @@ def _write_benchmark_files(name: str, tier: str, out: Path, settings_file, repea
 def benchmark_configs(name: str, tier, output, settings_file, gpus, repeats, protocol) -> None:
     """Write the configuration files of benchmark NAME, one for each compound of the set (a ligand; with --protocol
     rbfe an edge of its network), without running anything. `cufep benchmark run` runs them as they are."""
+    from cufep.benchmarks.configs import write_files
+
     try:
-        tier, protocol, out, index = _benchmark_set(name, tier, protocol, output)
-        if index is not None:
-            raise click.ClickException(f"{out}/configs holds the configuration files of this set already; they are "
-                                       "run as they are. To write them again, move that directory away")
-        folder = _write_benchmark_files(name, tier, out, settings_file, repeats, gpus, protocol)
+        tier, protocol, out = _benchmark_set(name, tier, protocol, output)
+        settings = _benchmark_settings(name, tier, repeats, gpus, protocol)
+        folder = write_files(name, protocol, tier, out, settings_file, settings,
+                             log=lambda line: click.echo(line, err=True))
     except click.ClickException:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -591,26 +583,19 @@ def benchmark_configs(name: str, tier, output, settings_file, gpus, repeats, pro
 @_SET_PROTOCOL
 def benchmark_run(name: str, tier, output, settings_file, gpus, repeats, edges, protocol) -> None:
     """Run benchmark NAME (resumable): the configuration files of its compounds one after another, each as a run of
-    that compound alone, the next one prepared while one runs, then the results and the report of the set. The files
-    are written first if the directory has none (as `cufep benchmark configs` writes them); files that are there are
-    run as they are."""
-    from cufep.benchmarks.configs import run_files
-    from cufep.benchmarks.relative import report as relative_report
-    from cufep.benchmarks.runner import report
+    that compound alone, the next one prepared while one runs, then the results and the report of the set, all inside
+    the lock of its directory. The files are written first if the directory has none (as `cufep benchmark configs`
+    writes them); files that are there are run as they are."""
+    from cufep.benchmarks.configs import run_benchmark
 
     try:
-        tier, protocol, out, index = _benchmark_set(name, tier, protocol, output)
+        tier, protocol, out = _benchmark_set(name, tier, protocol, output)
         if edges and protocol != "rbfe":
             raise click.ClickException("--edge is an option of a relative benchmark (--protocol rbfe)")
-        if index is not None:
-            if settings_file or repeats is not None or gpus:
-                raise click.ClickException(
-                    f"{out}/configs holds the configuration files of this benchmark: they are run as they are, "
-                    "and --settings, --repeats and --gpus are settings of the files")
-        else:
-            _write_benchmark_files(name, tier, out, settings_file, repeats, gpus, protocol)
-        summary, failed = run_files(out, only=list(edges) or None)
-        click.echo(relative_report(name, out) if protocol == "rbfe" else report(name, out))
+        settings = _benchmark_settings(name, tier, repeats, gpus, protocol)
+        summary, failed, text = run_benchmark(name, protocol, tier, out, settings_file, settings,
+                                              only=list(edges) or None)
+        click.echo(text)
     except click.ClickException:
         raise
     except Exception as exc:  # noqa: BLE001

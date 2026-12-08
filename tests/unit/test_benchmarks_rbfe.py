@@ -84,7 +84,7 @@ def test_benchmark_run_with_the_relative_protocol_runs_one_edge_after_another_wi
 
     seen, checked = [], []
 
-    def run_compound(protocol, name, cfg, out_dir, experiment_values, log):
+    def run_compound(protocol, name, cfg, out_dir, experiment_values, log, planned=None):
         seen.append(dict(edges=[tuple(e) for e in cfg.network.edges], names=list(cfg.system.ligand_names),
                          gpus=cfg.resources.gpus, out=Path(cfg.output.dir), experiment=experiment_values))
         return ["ejm_31~ejm_46/r0/complex: no free energy"] if name == "ejm_31~ejm_46" else []

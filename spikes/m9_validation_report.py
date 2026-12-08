@@ -82,9 +82,15 @@ for run in map(Path, args):
             print(f"{lig_dir.name}: mean dG_bind {np.mean(binds):.2f} kcal/mol over {len(binds)} repeat(s){sd}")
     if timing and (run / "timing.json").exists():
         t = json.loads((run / "timing.json").read_text())
-        util = t["gpu_utilization_percent"]["while_sampling"]
-        print(
-            f"timing: wall {t['wall_seconds'] / 60:.1f} min, preparation {t['preparation_seconds'] / 60:.1f} min, MPS "
-            f"{t['mps']}; "
-            "GPU utilization while sampling: " + ", ".join(f"{g}: {v:.0f}%" for g, v in util.items() if v is not None)
-        )
+        if t.get("kind") == "benchmark set":                # a benchmark set: its wall time and its compounds
+            print(f"timing: set wall {t['wall_seconds'] / 60:.1f} min; prepared ahead "
+                  f"{t.get('prepared_ahead_seconds', 0) / 60:.1f} min (overlapping the runs); runs "
+                  f"{t.get('runs_seconds', 0) / 60:.1f} min over {len(t.get('compounds', []))} compound(s)")
+        else:
+            util = t["gpu_utilization_percent"]["while_sampling"]
+            print(
+                f"timing: wall {t['wall_seconds'] / 60:.1f} min, preparation {t['preparation_seconds'] / 60:.1f} min, "
+                f"MPS {t['mps']}; "
+                "GPU utilization while sampling: " + ", ".join(f"{g}: {v:.0f}%" for g, v in util.items()
+                                                               if v is not None)
+            )

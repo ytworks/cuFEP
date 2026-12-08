@@ -175,14 +175,16 @@ def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, res
 
 
 def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, only_legs=None,
-         ligands=None, part_of_set: str | None = None) -> list[dict]:
+         ligands=None, part_of_set: str | None = None, planned=None) -> list[dict]:
     """The run inside the lock of its output directory. ``part_of_set``: the name of the compound when the run is
     one compound of a benchmark set (:mod:`cufep.benchmarks.configs`), whose process holds the lock and writes the
     records of the set (``resolved_config.yaml``, ``summary.json``, ``timing.json``): this run writes its timing to
-    ``timing/<compound>.json`` and nothing of the set."""
+    ``timing/<compound>.json`` and nothing of the set. ``planned``: (``cfg`` with its ``auto`` settings resolved, the
+    report of them, the prepared protein, the ligands) as the process of the set made them once for all its compounds
+    (:func:`plan`), so that a compound does not prepare the protein again between its preparation and its jobs."""
     log = log or _Log(out_dir / "cufep.log")
     t_run = time.time()
-    resolved, report, protein, ligands = plan(cfg, log, ligands)
+    resolved, report, protein, ligands = planned if planned is not None else plan(cfg, log, ligands)
     selected = select_jobs([lig.name for lig in ligands], resolved.sampling.repeats, only_ligands, only_legs)
     partial = bool(only_ligands or only_legs)
     if partial:
