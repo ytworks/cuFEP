@@ -187,3 +187,11 @@ Refs: this pull request; `docs/configuration.md` (`forcefield.ligand`); `docs/pr
   拒否、AmberTools 26.0 の環境、そのテスト、`spikes/m58`)は外した。計算はイメージ 172ef9f のまま続ける(OpenFF の経路は
   main と同じ: 系は記録と同じ、cuFEP の環境は 8465a80 と同じ 315 パッケージ)。続き: ABFE TYK2、RBFE A2A、ABFE A2A、
   それぞれ対照 → openff-2.3.0。
+
+### 2026-12-09 OpenFF 2.3.0 を 11 辺で止める(オーナーの指示)
+- RBFE TYK2 の `openff-2.3.0`(イメージ 172ef9f)は 22 辺のうち 11 辺で止めた(オーナー: 対照が良さそうなので一旦止める)。
+  ABFE TYK2、RBFE A2A、ABFE A2A は流していない。
+- 11 辺での実験との差(kcal/mol): RMSE は対照 0.56、`openff-2.3.0` 0.77、FEP+ 0.60、OpenFE 0.52(MUE 0.51、0.75、0.45、
+  0.46)。11 辺のうち 8 辺で `openff-2.3.0` は対照より実験から離れた(大きいのは 47→31: 対照 +0.22、2.3.0 −0.88; 47→50:
+  −0.44、−0.91)。`runs/benchmark_rbfe_tyk2_full_openff230_172ef9f`(止めた実行; 結果のまとめは書かれていない)。
+- この計画の計算はここで止める。既定値は変えない(リガンドは `openff-2.2.1` のまま)。
