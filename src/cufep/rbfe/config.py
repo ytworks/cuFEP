@@ -345,12 +345,15 @@ class RbfeConfig(CommonConfig):
         return leg == "complex"
 
 
+#: the settings of a relative configuration that name input files: a relative one is relative to the file it is
+#: written in (:func:`cufep.config.schema.absolute_input_paths`)
+INPUT_PATHS = (("system", "protein"), ("system", "ligands"), ("system", "experiment"))
+
+
 def load_rbfe_config(path: str | Path) -> RbfeConfig:
     """Read a YAML; relative paths of the system are relative to the file."""
+    from cufep.config.schema import absolute_input_paths
+
     path = Path(path)
     data = yaml.safe_load(path.read_text()) or {}
-    system = data.get("system", {})
-    for key in ("protein", "ligands", "experiment"):
-        if system.get(key) is not None and not Path(system[key]).is_absolute():
-            system[key] = str((path.parent / system[key]).resolve())
-    return RbfeConfig.model_validate(data)
+    return RbfeConfig.model_validate(absolute_input_paths(data, INPUT_PATHS, path.resolve().parent))

@@ -110,6 +110,15 @@ Open items:
 
 ## Change Log
 
+### 2026-12-09 — [design] Benchmark files: absolute inputs, the same command continues, the report names the settings
+- What: every input path in the files of a set is absolute (a relative `CUFEP_DATA`, a relative path of a settings
+  file read against that file; one rule, `cufep.config.schema.absolute_input_paths`, also in both loaders); the same
+  `cufep benchmark run` again continues a set, other settings are refused with what differs; the RBFE report gives
+  the settings put on top of the example and the ligand force field (the recorded reports differ in that line only).
+- Why: the review of cd337cf (four P2, one P3 in `spikes/m59`: logs across midnight).
+- Verified: each new test fails on cd337cf; the affected test files 241 passed.
+- Refs: PR #31; README (benchmarks), `docs/rbfe.md`.
+
 ### 2026-12-09 — [amendment] PR #31 without GAFF: the benchmark run method and the GPU fix only
 - What: the GAFF code is removed from the pull request (`forcefield.ligand: gaff-...`, the refusal of an unknown ligand
   force field, the AmberTools 26.0 environment, their tests and `spikes/m58`); the entries "The ligand can have GAFF"

@@ -374,7 +374,16 @@ def _cufep_settings(run_dir: Path) -> str:
     production = sampling.get("production_ns")
     if isinstance(production, dict):                       # one length for each leg
         production = f"{production.get('complex')} (complex leg) and {production.get('solvent')} (solvent leg)"
-    return (f"cuFEP: `cufep rbfe` with the settings of the set's relative example{membrane}, "
+    # the settings a set of configuration files was written with on top of the example, and the ligand force field
+    # the run had (review of cd337cf: a run with another force field was described as one with the example's)
+    from cufep.benchmarks.configs import settings_on_top
+
+    on_top = settings_on_top(run_dir)
+    how = "with the settings of the set's relative example" + (
+        "" if not on_top else " and these on top: " + ", ".join(f"`{key}: {value}`" for key, value in on_top))
+    forcefield = cfg.get("forcefield") or {}
+    return (f"cuFEP: `cufep rbfe` {how}{membrane}, "
+            f"ligand force field {forcefield.get('ligand')} with {forcefield.get('ligand_charges')} charges, "
             f"{production} ns of production per lambda window, "
             f"calculations per edge: {sampling.get('repeats', 1)}, lambda windows {schedule.get('mode')}, "
             f"backend {(cfg.get('backend') or {}).get('name')} (`resolved_config.yaml`)")

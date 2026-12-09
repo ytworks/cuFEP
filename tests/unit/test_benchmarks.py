@@ -624,6 +624,67 @@ def test_a_settings_file_that_names_the_inputs_or_the_output_is_refused_before_a
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.needs("openff.toolkit", "rdkit")
+@pytest.mark.parametrize("protocol", ["abfe", "rbfe"])
+def test_the_inputs_of_the_files_are_found_when_the_data_root_was_given_relative(protocol, tmp_path, monkeypatch):
+    """Review of cd337cf (P2): with ``CUFEP_DATA=.`` the files named the inputs of the set relative to the working
+    directory (benchmarks/tyk2/...), and a file is read against its own directory, <out>/configs: the inputs were not
+    found and the set stopped before it ran. Every input path in the files is absolute."""
+    from cufep.benchmarks import configs
+    from cufep.rbfe.config import load_rbfe_config
+
+    monkeypatch.chdir(data_root())
+    monkeypatch.setenv("CUFEP_DATA", ".")
+    folder = configs.write_files("tyk2", protocol, "smoke", tmp_path / "out")
+    for path in [folder / configs.SET_FILE] + sorted(folder.glob("*.yaml")):
+        if path.name == configs.INDEX:
+            continue
+        system = (load_config(path) if protocol == "abfe" else load_rbfe_config(path)).system
+        inputs = [system.protein, system.ligand] if protocol == "abfe" else [system.protein, system.ligands]
+        assert all(p.is_absolute() and p.exists() for p in inputs), (path.name, inputs)
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit")
+def test_a_relative_path_of_a_settings_file_is_read_against_the_directory_of_that_file(tmp_path, monkeypatch):
+    """Review of cd337cf (P2): ``lambda_schedule: {mode: fixed, file: frozen_schedules}`` in a settings file, the
+    frozen schedules beside it: the files of the set named ``frozen_schedules`` relative, read against <out>/configs,
+    not the schedules that were meant. Read against the settings file, as a configuration file's own paths are."""
+    from cufep.benchmarks import configs
+
+    study = tmp_path / "study"
+    (study / "frozen_schedules").mkdir(parents=True)
+    (study / "settings.yaml").write_text("lambda_schedule: {mode: fixed, file: frozen_schedules}\n")
+    monkeypatch.chdir(tmp_path)
+    folder = configs.write_files("tyk2", "abfe", "smoke", tmp_path / "out", settings_file=study / "settings.yaml")
+    for path in [folder / configs.SET_FILE] + [p for p in folder.glob("*.yaml") if p.name != configs.INDEX]:
+        assert load_config(path).lambda_schedule.file == (study / "frozen_schedules").resolve(), path.name
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit")
+def test_the_same_command_again_continues_a_set_and_other_settings_are_refused_with_what_differs(tmp_path,
+                                                                                                 monkeypatch):
+    """Review of cd337cf (P2): `cufep benchmark run tyk2 --repeats 3 -o DIR` sent again after a stop was refused
+    because it had settings, although they were those the files were written with; it continues the set. Other
+    settings are refused before anything runs, with the setting that differs."""
+    from click.testing import CliRunner
+
+    from cufep import cli
+    from cufep.benchmarks import configs, runner
+
+    out = (tmp_path / "out").resolve()
+    runs = []
+    monkeypatch.setattr(configs, "_run_files", lambda out_dir, index, only, log: runs.append(index) or ([], []))
+    monkeypatch.setattr(runner, "report", lambda name, out_dir: "the report")
+    command = ["benchmark", "run", "tyk2", "--tier", "subset", "--repeats", "3", "-o", str(out)]
+    first = CliRunner().invoke(cli.main, command)
+    again = CliRunner().invoke(cli.main, command)
+    assert first.exit_code == 0 and again.exit_code == 0, (first.output, again.output)
+    assert len(runs) == 2 and runs[1]["settings"] == {"sampling": {"repeats": 3}}
+    other = CliRunner().invoke(cli.main, command[:-4] + ["--repeats", "2", "-o", str(out)])
+    assert other.exit_code != 0 and len(runs) == 2
+    assert "sampling.repeats: 3 (the files) -> 2 (this command)" in other.output
+
+
 @pytest.fixture
 def set_of_two(tmp_path, monkeypatch):
     """The files of the TYK2 subset; its first two ligands run with stand-ins for the preparation ahead (in the

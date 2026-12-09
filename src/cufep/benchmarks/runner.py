@@ -21,7 +21,9 @@ SMOKE_SAMPLING = {"pre_equilibration": {"complex": {"nvt_ns": 0.02, "npt_ns": 0.
 def data_root() -> Path:
     env = os.environ.get("CUFEP_DATA")
     if env and (Path(env) / "benchmarks").exists():
-        return Path(env)
+        # absolute: the inputs of a benchmark are written into its configuration files, which are read from their own
+        # directory (review of cd337cf: CUFEP_DATA=. left benchmarks/tyk2/ligands.sdf relative in them)
+        return Path(env).resolve()
     here = Path(__file__).resolve()
     for parent in here.parents:
         if (parent / "benchmarks" / "THIRD_PARTY").exists():

@@ -316,7 +316,7 @@ A benchmark is a configuration file for each compound of the set (a ligand; with
 network) in `<directory>/configs`, an ordinary configuration of `cufep run` or `cufep rbfe run`. `run` runs them one
 after another, each as a run of that compound alone, then writes the results and the report of the set. `--settings`
 puts the settings of a YAML (e.g. `forcefield: {ligand: openff-2.3.0}`) on top of those of the set's example; `configs`
-writes the files without running anything, and `run` runs files that are there as they are.
+writes the files without running anything, and `run` runs files that are there as they are: the same command again continues a set that stopped, and other settings are refused with what differs.
 
 | set | target | ligands |
 |---|---|---|

@@ -63,6 +63,34 @@ def read_settings_file(path) -> dict:
     return data
 
 
+def _flat(values: dict, prefix: str = "") -> dict:
+    out = {}
+    for key, value in values.items():
+        name = f"{prefix}.{key}" if prefix else str(key)
+        if isinstance(value, dict) and value:
+            out.update(_flat(value, name))
+        else:
+            out[name] = value
+    return out
+
+
+def settings_on_top(out_dir) -> list[tuple[str, object]]:
+    """The settings the configuration files of the set in ``out_dir`` were written with on top of the set's example,
+    setting by setting; none for a directory without them (a run of the example's settings, as before the files)."""
+    path = config_dir(out_dir) / INDEX
+    if not path.exists():
+        return []
+    return sorted(_flat((yaml.safe_load(path.read_text()) or {}).get("settings") or {}).items())
+
+
+def settings_differences(written: dict, given: dict) -> list[str]:
+    """What differs between the settings the files of a set were written with and those of a command, setting by
+    setting (``name: written -> given``); empty when they are the same."""
+    a, b = _flat(written), _flat(given)
+    return [f"{key}: {a.get(key, 'not set')} (the files) -> {b.get(key, 'not set')} (this command)"
+            for key in sorted(set(a) | set(b)) if a.get(key) != b.get(key)]
+
+
 def merged(base: dict, top: dict) -> dict:
     """``base`` with the settings of ``top`` in place of its own (sections merged, other values replaced)."""
     out = copy.deepcopy(base)
@@ -74,20 +102,35 @@ def merged(base: dict, top: dict) -> dict:
     return out
 
 
+def input_paths(protocol: str):
+    """The settings of a configuration of ``protocol`` that name input files or directories."""
+    if protocol == "abfe":
+        from cufep.config.schema import INPUT_PATHS
+        return INPUT_PATHS
+    from cufep.rbfe.config import INPUT_PATHS
+    return INPUT_PATHS
+
+
 def set_configuration(name: str, protocol: str, tier: str, out_dir, settings: dict) -> dict:
     """The configuration of the whole set: the benchmark's (the set's example, its inputs, its tier, ``out_dir``)
-    with ``settings`` on top, checked as ``cufep run`` or ``cufep rbfe run`` checks it."""
+    with ``settings`` on top, checked as ``cufep run`` or ``cufep rbfe run`` checks it. Every input path is absolute
+    (one still relative is read against the working directory, as on the command line), so that the files written
+    from it name the same inputs wherever they are read from (review of cd337cf)."""
+    from cufep.config.schema import absolute_input_paths
+
     if protocol == "abfe":
         from cufep.benchmarks.runner import benchmark_config
         from cufep.config.schema import Config
 
         data = merged(benchmark_config(name, tier, out_dir).model_dump(mode="json"), settings)
+        data = absolute_input_paths(data, input_paths(protocol), Path.cwd())
         Config.model_validate(data)
         return data
     from cufep.benchmarks.relative import benchmark_rbfe_config
     from cufep.rbfe.config import RbfeConfig
 
     data = merged(benchmark_rbfe_config(name, tier, out_dir).model_dump(mode="json"), settings)
+    data = absolute_input_paths(data, input_paths(protocol), Path.cwd())
     RbfeConfig.model_validate(data)
     return data
 
@@ -140,7 +183,7 @@ def write_files(name: str, protocol: str, tier: str, out_dir, settings_file=None
     from cufep.run import lock_output_directory
 
     out_dir = Path(out_dir).resolve()
-    given = _given(settings_file, settings)          # a settings file is refused before anything is made
+    given = _given(protocol, settings_file, settings)  # a settings file is refused before anything is made
     out_dir.mkdir(parents=True, exist_ok=True)
     lock = lock_output_directory(out_dir)
     try:
@@ -149,8 +192,17 @@ def write_files(name: str, protocol: str, tier: str, out_dir, settings_file=None
         lock.close()
 
 
-def _given(settings_file, settings) -> dict:
-    return merged(read_settings_file(settings_file) if settings_file else {}, settings or {})
+def _given(protocol: str, settings_file, settings) -> dict:
+    """The settings put on top of the set's example: those of the settings file, a relative input path in it read
+    against the directory of that file (as a configuration file's own; review of cd337cf: a schedule directory beside
+    the settings file was looked for beside the files written from it), with ``settings`` (of the command) on top."""
+    from cufep.config.schema import absolute_input_paths
+
+    from_file = {}
+    if settings_file:
+        from_file = absolute_input_paths(read_settings_file(settings_file), input_paths(protocol),
+                                         Path(settings_file).resolve().parent)
+    return merged(from_file, settings or {})
 
 
 def _write_files(name: str, protocol: str, tier: str, out_dir: Path, settings_file, given: dict, log) -> Path:
@@ -483,15 +535,20 @@ def run_benchmark(name: str, protocol: str, tier: str, out_dir, settings_file=No
     from cufep.run import _Log, lock_output_directory
 
     out_dir = Path(out_dir).resolve()
-    given = _given(settings_file, settings)          # a settings file is refused before anything is made
+    given = _given(protocol, settings_file, settings)  # a settings file is refused before anything is made
     out_dir.mkdir(parents=True, exist_ok=True)
     lock = lock_output_directory(out_dir)
     try:
         if not (config_dir(out_dir) / INDEX).exists():
             _write_files(name, protocol, tier, out_dir, settings_file, given, log)
-        elif settings_file or settings:
-            raise BenchmarkFilesError(f"{config_dir(out_dir)} holds the configuration files of this benchmark: they "
-                                      "are run as they are, and settings are settings of the files")
+        elif given:
+            # the same command again continues the set (review of cd337cf); other settings are refused with what
+            # differs: the files are run as they were written
+            differ = settings_differences(read_index(out_dir).get("settings") or {}, given)
+            if differ:
+                raise BenchmarkFilesError(
+                    f"{config_dir(out_dir)} holds the configuration files of this benchmark, written with other "
+                    f"settings; they are run as they are: {'; '.join(differ)}")
         index = read_index(out_dir)
         given = {"benchmark": name, "protocol": protocol, "tier": tier}
         wrong = [f"{key} {value} (the files: {index[key]})" for key, value in given.items() if value != index[key]]

@@ -6,7 +6,7 @@ Edges with a ddG: 21 of 21 (planned by LOMAP); compounds with a dG: 17 of 17.
 
 Compared with:
 
-- cuFEP: `cufep rbfe` with the settings of the set's relative example in a POPC bilayer, 5.0 ns of production per lambda window, calculations per edge: 1, lambda windows adaptive, backend cupotential (`resolved_config.yaml`)
+- cuFEP: `cufep rbfe` with the settings of the set's relative example in a POPC bilayer, ligand force field openff-2.2.1 with am1bcc charges, 5.0 ns of production per lambda window, calculations per edge: 1, lambda windows adaptive, backend cupotential (`resolved_config.yaml`)
 - FEP+: the published FEP+ predictions of the public benchmark (Ross et al., Commun. Chem. 2023; `ligands.csv` and `edge_predictions_*_out.csv` of the set)
 - OpenFE: the OpenFE benchmark published no result for this set; its columns are empty
 

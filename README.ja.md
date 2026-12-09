@@ -308,7 +308,7 @@ cufep benchmark configs tyk2 --tier full --settings settings.yaml -o runs/tyk2_o
 `<ディレクトリ>/configs` に持ち、それぞれ `cufep run` / `cufep rbfe run` の普通の設定ファイルです。`run` はそれらを 1 つずつ
 順に、その化合物だけの実行として流し、最後にセットの結果と報告を書きます。`--settings` は YAML の設定(例:
 `forcefield: {ligand: openff-2.3.0}`)をセットの例の設定の上に重ねます。`configs` は何も流さずにファイルだけを書き、`run` は
-あるファイルをそのまま流します。
+あるファイルをそのまま流します。止まったセットは同じコマンドで続きを流し、違う設定は違いを示して断ります。
 
 | セット | 標的 | リガンド |
 |---|---|---|

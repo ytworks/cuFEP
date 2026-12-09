@@ -419,6 +419,30 @@ def test_the_recorded_reports_are_those_the_code_makes_of_the_recorded_files(nam
     assert len(scores) == {"tyk2": 22, "a2a": 21}[name] and all(float(score) > 0.2 for score in scores)
 
 
+def test_the_report_names_the_ligand_force_field_and_the_settings_put_on_top_of_the_example(tmp_path):
+    """Review of cd337cf (P2): a set run with `--settings` giving ``forcefield: {ligand: openff-2.3.0}`` was described
+    in its report as one with the settings of the set's relative example, without the force field, as its control
+    with OpenFF 2.2.1 is. The report gives the settings put on top and the ligand force field of the run."""
+    import shutil
+
+    import yaml
+
+    from cufep.benchmarks.relative import report
+
+    run = tmp_path / "tyk2"
+    shutil.copytree(data_root() / "benchmarks" / "results" / "tyk2_rbfe", run)
+    resolved = yaml.safe_load((run / "resolved_config.yaml").read_text())
+    resolved["forcefield"]["ligand"] = "openff-2.3.0"
+    (run / "resolved_config.yaml").write_text(yaml.safe_dump(resolved))
+    (run / "configs").mkdir()
+    index = {"benchmark": "tyk2", "protocol": "rbfe", "tier": "full",
+             "settings": {"forcefield": {"ligand": "openff-2.3.0"}}}
+    (run / "configs" / "benchmark.yaml").write_text(yaml.safe_dump(index))
+    text = report("tyk2", run)
+    assert ("`cufep rbfe` with the settings of the set's relative example and these on top: "
+            "`forcefield.ligand: openff-2.3.0`, ligand force field openff-2.3.0 with am1bcc charges") in text
+
+
 def test_a_report_of_the_run_of_another_set_writes_nothing(tmp_path):
     """Review of PR #21 (P2): `cufep benchmark report tyk2 <results of A2A> --protocol rbfe` left out all 17
     compounds (none is one of TYK2), wrote an empty report under the name of TYK2 over the one of A2A and removed

@@ -42,12 +42,30 @@ def gpus_of(text: str) -> list[int]:
     return out
 
 
+def stamped(lines: list[str]) -> list[tuple[int, str]]:
+    """(seconds from midnight of the first day, line) of the timed lines of one log, in the order of the log: a time
+    earlier than the one before it is of the next day (review of cd337cf: sorted by the time of day alone, a worker
+    that failed at 00:00:01 came before its assignment at 23:59:59 of the day before)."""
+    out, day, last = [], 0, None
+    for ln in lines:
+        if not re.match(r"^\d\d:\d\d:\d\d ", ln):
+            continue
+        h, m, s = (int(x) for x in ln[:8].split(":"))
+        t = 3600 * h + 60 * m + s
+        if last is not None and t < last:
+            day += 1
+        last = t
+        out.append((86400 * day + t, ln))
+    return out
+
+
 def events(run: Path):
-    lines = (run / "cufep.log").read_text().splitlines()
+    """The timed lines of the run's log and of the log of its command, merged in time (both begin the same day)."""
+    stamps = stamped((run / "cufep.log").read_text().splitlines())
     outer = Path(f"{run}.log")
-    lines += outer.read_text().splitlines() if outer.exists() else []
-    lines = sorted((ln for ln in lines if re.match(r"^\d\d:\d\d:\d\d ", ln)), key=lambda ln: ln[:8])
-    return lines
+    if outer.exists():
+        stamps += stamped(outer.read_text().splitlines())
+    return [ln for _t, ln in sorted(stamps, key=lambda item: item[0])]
 
 
 def main(run: Path) -> None:
