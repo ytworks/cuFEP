@@ -137,32 +137,16 @@ def run(cfg: Config, reschedule: bool = False, log=None, only_ligands=None, only
         lock.close()
 
 
-def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, only_legs=None,
-         ligands=None) -> list[dict]:
-    log = log or _Log(out_dir / "cufep.log")
-    t_run = time.time()
-    resolved, report, protein, ligands = plan(cfg, log, ligands)
-    selected = select_jobs([lig.name for lig in ligands], resolved.sampling.repeats, only_ligands, only_legs)
-    partial = bool(only_ligands or only_legs)
-    if partial:
-        log("only " + ", ".join(sorted({f"{name}/{leg}" for name, _, leg in selected}))
-            + " is run; the other legs keep the results they have")
-    resolved.output.dir = out_dir
-    for key, value, reason in report.decisions:
-        log(f"auto: {key} = {value} ({reason})")
-    for w in report.warnings:
-        log(f"WARNING: {w}")
+def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, reschedule: bool, log) -> None:
+    """Before anything is written or sampled, for all legs of a run (``selected``: (ligand, repeat, leg)): what the
+    output directory holds must be usable under this configuration, and the finished legs that are not part of the
+    run must be legs of the same calculation. A run that is refused here leaves the directory, and its record of the
+    configuration that made its results, as they were. A benchmark set makes them for all its compounds before its
+    first compound runs (:mod:`cufep.benchmarks.configs`)."""
     membrane = bool(resolved.membrane.enabled)
-    gpus = list(resolved.resources.gpus) if resolved.resources.gpus else [None]
-    cfg_dict = resolved.model_dump(mode="json")
-
     lig_dirs = ligand_directories(out_dir, [lig.name for lig in ligands])
     to_run = {name for name, _, _ in selected}
     repeats = resolved.sampling.repeats
-    # Before anything is written or sampled, for all legs of this run: what the output directory
-    # holds must be usable under this configuration, and the finished legs that are not part of
-    # the run must be legs of the same calculation. A run that is refused here leaves the
-    # directory, and its record of the configuration that made its results, as they were.
     try:
         for lig in ligands:
             if lig.name not in to_run:
@@ -188,7 +172,39 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         log("the configuration of this attempt is in resolved_config.refused.yaml; resolved_config.yaml and the "
             "results are unchanged")
         raise
-    write_run_record(out_dir, resolved, report, protein, log)
+
+
+def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, only_legs=None,
+         ligands=None, part_of_set: str | None = None, planned=None) -> list[dict]:
+    """The run inside the lock of its output directory. ``part_of_set``: the name of the compound when the run is
+    one compound of a benchmark set (:mod:`cufep.benchmarks.configs`), whose process holds the lock and writes the
+    records of the set (``resolved_config.yaml``, ``summary.json``, ``timing.json``): this run writes its timing to
+    ``timing/<compound>.json`` and nothing of the set. ``planned``: (``cfg`` with its ``auto`` settings resolved, the
+    report of them, the prepared protein, the ligands) as the process of the set made them once for all its compounds
+    (:func:`plan`), so that a compound does not prepare the protein again between its preparation and its jobs."""
+    log = log or _Log(out_dir / "cufep.log")
+    t_run = time.time()
+    resolved, report, protein, ligands = planned if planned is not None else plan(cfg, log, ligands)
+    selected = select_jobs([lig.name for lig in ligands], resolved.sampling.repeats, only_ligands, only_legs)
+    partial = bool(only_ligands or only_legs)
+    if partial:
+        log("only " + ", ".join(sorted({f"{name}/{leg}" for name, _, leg in selected}))
+            + " is run; the other legs keep the results they have")
+    resolved.output.dir = out_dir
+    for key, value, reason in report.decisions:
+        log(f"auto: {key} = {value} ({reason})")
+    for w in report.warnings:
+        log(f"WARNING: {w}")
+    membrane = bool(resolved.membrane.enabled)
+    gpus = list(resolved.resources.gpus) if resolved.resources.gpus else [None]
+    cfg_dict = resolved.model_dump(mode="json")
+
+    lig_dirs = ligand_directories(out_dir, [lig.name for lig in ligands])
+    to_run = {name for name, _, _ in selected}
+    repeats = resolved.sampling.repeats
+    check_before_writing(resolved, ligands, selected, out_dir, reschedule, log)
+    if part_of_set is None:
+        write_run_record(out_dir, resolved, report, protein, log)
     for lig in ligands:
         if lig.name in to_run:
             prepare_ligand(resolved, lig, protein, lig_dirs[lig.name], membrane, resolved.solvation.box_shape, log)
@@ -211,9 +227,12 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
             log(f"FAILED {r['ligand']}/r{r['repeat']}/{r['leg']}: {r['error']}")
             failed_now.setdefault(r["ligand"], []).append(f"{r['leg']} leg" + (f" of repeat {r['repeat']}"
                                                                               if repeats > 1 else ""))
-    # a run of some legs only leaves the timing of the whole run in place
+    # a run of some legs only leaves the timing of the whole run in place; a compound of a set leaves that of the set
+    if part_of_set is not None:
+        (out_dir / "timing").mkdir(exist_ok=True)
     write_timing(out_dir, jobs, t_run, t_prepared, monitor, mps_used, log,
-                 file_name="timing_rerun.json" if partial else "timing.json")
+                 file_name=(f"timing/{part_of_set}.json" if part_of_set is not None
+                            else "timing_rerun.json" if partial else "timing.json"))
 
     # legs of the ligands of this run that this run did not sample keep the result of an earlier run:
     # where that is of another analysis (version of the method, settings), it is made again from the
@@ -235,7 +254,8 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         s["selected_legs"] = sorted([r, leg] for name, r, leg in selected if name == s["ligand"])
         # a ligand that is not part of this run keeps the repeats of the run that combined it
         s["n_repeats_planned"] = repeats if s["ligand"] in to_run else int(s.get("repeats_planned") or 0)
-    write_summary(out_dir, summary, ligands)
+    if part_of_set is None:
+        write_summary(out_dir, summary, ligands)
     for lig in ligands:
         if lig.name not in to_run:
             continue
@@ -320,7 +340,13 @@ def write_run_record(out_dir: Path, resolved: Config, report, protein, log=print
     earlier = read_settings(path) if path.exists() else None
 
     def calculation(data: dict) -> dict:
-        return {key: value for key, value in data.items() if key not in ("resources", "output")}
+        # which ligands of the SDF a run runs (system.ligand_names) is no more a part of the calculation than
+        # --ligand is: the files of a benchmark run its ligands one at a time into one directory
+        # (cufep.benchmarks.configs)
+        out = {key: value for key, value in data.items() if key not in ("resources", "output")}
+        if isinstance(out.get("system"), dict):
+            out["system"] = {key: value for key, value in out["system"].items() if key != "ligand_names"}
+        return out
 
     if earlier is not None:
         earlier = dict(earlier, **{section: {**added, **earlier[section]} for section, added in SETTINGS_ADDED.items()

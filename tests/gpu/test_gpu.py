@@ -634,6 +634,51 @@ def test_the_trial_energies_on_the_gpu_are_those_of_the_processor(moves_leg):
         assert a["log_q_ratio"] == pytest.approx(b["log_q_ratio"], rel=1e-9, abs=1e-9)
 
 
+def _primary_contexts_after_a_stand_in(relocation, pos, box, device, queue) -> None:
+    """In a process of its own, without MPS: whether GPU 0 and ``device`` have an active primary context after a
+    stand-in on ``device`` has computed."""
+    import ctypes
+    import os
+
+    os.environ["CUDA_MPS_PIPE_DIRECTORY"] = "/tmp/cufep-no-mps"
+    from cufep.sampling.relocation_mc import GpuStandIn
+
+    cuda = ctypes.CDLL("libcuda.so.1")
+    cuda.cuInit(0)
+
+    def active(d: int) -> int:
+        flags, on = ctypes.c_uint(), ctypes.c_int()
+        cuda.cuDevicePrimaryCtxGetState(d, ctypes.byref(flags), ctypes.byref(on))
+        return on.value
+
+    before = active(0)
+    gpu = GpuStandIn(relocation, device)
+    gpu.load(pos, box, 1.0, 1.0).scores()
+    gpu.load(pos, box, 0.4, 1.0).water_energies(np.arange(3), 0.9)
+    queue.put((before, active(0), active(device)))
+
+
+@pytest.mark.skipif(_gpu_count() < 2, reason="needs two GPUs")
+def test_the_gpu_processing_of_the_water_moves_makes_no_context_on_another_gpu(moves_leg):
+    """Review of the RBFE run of GAFF 2.11 on eight GPUs (plan of 2026-12-07): the stand-in made its device current with
+    `with cp.cuda.Device(n)`, which sets device 0 back at its end, and a device that is set gets a CUDA context. Every
+    worker of a complex leg had one on GPU 0 besides its own GPU, and NVIDIA MPS, at 60 client contexts per device,
+    refused workers on GPU 0 (cudaErrorDevicesUnavailable: GPU 0 at the limit, the other GPUs at 11 to 16 contexts).
+    A stand-in on GPU 1 leaves GPU 0 without a context."""
+    import multiprocessing as mp
+
+    _alch, _schedule, pos, box, _ligand, relocation = moves_leg
+    ctx = mp.get_context("spawn")
+    queue = ctx.Queue()
+    p = ctx.Process(target=_primary_contexts_after_a_stand_in,
+                    args=(relocation, np.asarray(pos, dtype=float), np.asarray(box, dtype=float), 1, queue))
+    p.start()
+    before, gpu0, gpu1 = queue.get(timeout=300)
+    p.join()
+    assert (before, gpu1) == (0, 1)
+    assert gpu0 == 0
+
+
 #: How far the energy change of a relocated water may lie, in a backend, from stock OpenMM in double
 #: precision with an Ewald tolerance of 1e-6, in kT. Measured on 40 proposals in each of three windows of
 #: ``moves_leg`` with each water (spikes/m32_relocated_water_on_the_backends.py, 2026-11-24): the plugin at

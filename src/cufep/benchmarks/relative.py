@@ -374,7 +374,23 @@ def _cufep_settings(run_dir: Path) -> str:
     production = sampling.get("production_ns")
     if isinstance(production, dict):                       # one length for each leg
         production = f"{production.get('complex')} (complex leg) and {production.get('solvent')} (solvent leg)"
-    return (f"cuFEP: `cufep rbfe` with the settings of the set's relative example{membrane}, "
+    # what the records of the run tell: the ligand force field it had, and, where the index of its configuration files
+    # is kept, the settings put on top of the set's example; a directory without that index (the files kept of a run,
+    # benchmarks/results/) says nothing of the example (reviews of cd337cf and fa29a2b: a run with another force field
+    # was described as one with the settings of the example)
+    from cufep.benchmarks.configs import settings_on_top
+
+    on_top = settings_on_top(run_dir)
+    if on_top is None:
+        how = ""
+    elif not on_top:
+        how = " with the settings of the set's relative example"
+    else:
+        how = (" with the settings of the set's relative example and these on top: "
+               + ", ".join(f"`{key}: {value}`" for key, value in on_top))
+    forcefield = cfg.get("forcefield") or {}
+    return (f"cuFEP: `cufep rbfe`{how}{membrane}, "
+            f"ligand force field {forcefield.get('ligand')} with {forcefield.get('ligand_charges')} charges, "
             f"{production} ns of production per lambda window, "
             f"calculations per edge: {sampling.get('repeats', 1)}, lambda windows {schedule.get('mode')}, "
             f"backend {(cfg.get('backend') or {}).get('name')} (`resolved_config.yaml`)")

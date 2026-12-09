@@ -1,6 +1,7 @@
 """Benchmark registry, statistics and report; structural analysis."""
 import csv
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -45,9 +46,12 @@ def test_a_benchmark_run_says_of_the_file_of_its_example_what_cufep_run_says(tmp
     assert notices[0].startswith("lambda_schedule.adaptive.overlap_threshold is given without overlap_matrix: in "
                                  "the complex leg the threshold (0.18) is compared with the overlap of the two windows")
 
-    def not_run(cfg):
+    from cufep.benchmarks import configs
+
+    def not_run(*args, **kwargs):
         raise RuntimeError("not run in this test")
 
+    monkeypatch.setattr(configs, "run_benchmark", not_run)
     monkeypatch.setattr(driver, "run", not_run)
     result = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "--tier", "smoke", "-o", str(tmp_path / "out")])
     printed = result.output + (result.stderr if getattr(result, "stderr_bytes", None) is not None else "")
@@ -570,3 +574,447 @@ def test_frozen_schedules_go_to_the_run_directory_by_default(tmp_path, monkeypat
     assert sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*.yaml")) == ["ejm_31/complex_r0.yaml",
                                                                                      "ejm_31/solvent_r0.yaml"]
     assert not list((data / "benchmarks").iterdir())
+
+
+def _subset_files(tmp_path, settings: str | None = None):
+    """`cufep benchmark configs tyk2 --tier subset` into tmp_path/out, with a settings file if given."""
+    from click.testing import CliRunner
+
+    from cufep import cli
+
+    args = ["benchmark", "configs", "tyk2", "--tier", "subset", "-o", str(tmp_path / "out")]
+    if settings is not None:
+        (tmp_path / "settings.yaml").write_text(settings)
+        args += ["--settings", str(tmp_path / "settings.yaml")]
+    return CliRunner().invoke(cli.main, args)
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit")
+def test_a_benchmark_is_a_configuration_file_for_each_compound_with_the_settings_given_on_top(tmp_path):
+    """Owner, 2026-12-08: a benchmark is configuration files, one for each compound, each an ordinary configuration of
+    `cufep run`; a benchmark run with another setting (here the ligand force field) is that setting in a settings
+    file, put on top of the settings of the set's example, and nothing else differs."""
+    result = _subset_files(tmp_path, "forcefield: {ligand: openff-2.3.0}\n")
+    assert result.exit_code == 0, result.output
+    folder = tmp_path / "out" / "configs"
+    subset = load_registry()["tyk2"]["subset"]
+    names = [lig.name for lig in load_ligands(data_root() / "benchmarks" / "tyk2" / "ligands.sdf")]
+    expected = [n for n in names if n in subset]                      # the order of the set
+    files = [folder / f"{n}.yaml" for n in expected]
+    assert all(f.exists() for f in files)
+    whole = benchmark_config("tyk2", "subset", tmp_path / "out").model_dump(mode="json")
+    for name, path in zip(expected, files):
+        cfg = load_config(path)
+        assert cfg.system.ligand_names == [name] and cfg.forcefield.ligand == "openff-2.3.0"
+        assert cfg.output.dir == (tmp_path / "out").resolve()      # absolute: the same directory from anywhere
+        data = cfg.model_dump(mode="json")
+        data["system"]["ligand_names"], data["forcefield"]["ligand"] = whole["system"]["ligand_names"], "openff-2.2.1"
+        data["output"]["dir"] = whole["output"]["dir"]
+        assert data == whole
+    # written once: files that are there are run as they are
+    again = _subset_files(tmp_path)
+    assert again.exit_code != 0 and "holds the configuration files of a benchmark already" in again.output
+
+
+@pytest.mark.parametrize("settings", ["system: {ligand_names: [jmc_23]}\n", "output: {dir: elsewhere}\n"])
+def test_a_settings_file_that_names_the_inputs_or_the_output_is_refused_before_anything_is_written(tmp_path,
+                                                                                                   settings):
+    result = _subset_files(tmp_path, settings)
+    assert result.exit_code != 0 and "is given by the benchmark" in result.output
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit")
+@pytest.mark.parametrize("protocol", ["abfe", "rbfe"])
+def test_the_inputs_of_the_files_are_found_when_the_data_root_was_given_relative(protocol, tmp_path, monkeypatch):
+    """Review of cd337cf (P2): with ``CUFEP_DATA=.`` the files named the inputs of the set relative to the working
+    directory (benchmarks/tyk2/...), and a file is read against its own directory, <out>/configs: the inputs were not
+    found and the set stopped before it ran. Every input path in the files is absolute."""
+    from cufep.benchmarks import configs
+    from cufep.rbfe.config import load_rbfe_config
+
+    monkeypatch.chdir(data_root())
+    monkeypatch.setenv("CUFEP_DATA", ".")
+    folder = configs.write_files("tyk2", protocol, "smoke", tmp_path / "out")
+    for path in [folder / configs.SET_FILE] + sorted(folder.glob("*.yaml")):
+        if path.name == configs.INDEX:
+            continue
+        system = (load_config(path) if protocol == "abfe" else load_rbfe_config(path)).system
+        inputs = [system.protein, system.ligand] if protocol == "abfe" else [system.protein, system.ligands]
+        assert all(p.is_absolute() and p.exists() for p in inputs), (path.name, inputs)
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit")
+def test_a_relative_path_of_a_settings_file_is_read_against_the_directory_of_that_file(tmp_path, monkeypatch):
+    """Review of cd337cf (P2): ``lambda_schedule: {mode: fixed, file: frozen_schedules}`` in a settings file, the
+    frozen schedules beside it: the files of the set named ``frozen_schedules`` relative, read against <out>/configs,
+    not the schedules that were meant. Read against the settings file, as a configuration file's own paths are."""
+    from cufep.benchmarks import configs
+
+    study = tmp_path / "study"
+    (study / "frozen_schedules").mkdir(parents=True)
+    (study / "settings.yaml").write_text("lambda_schedule: {mode: fixed, file: frozen_schedules}\n")
+    monkeypatch.chdir(tmp_path)
+    folder = configs.write_files("tyk2", "abfe", "smoke", tmp_path / "out", settings_file=study / "settings.yaml")
+    for path in [folder / configs.SET_FILE] + [p for p in folder.glob("*.yaml") if p.name != configs.INDEX]:
+        assert load_config(path).lambda_schedule.file == (study / "frozen_schedules").resolve(), path.name
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit")
+def test_the_same_command_again_continues_a_set_and_other_settings_are_refused_with_what_differs(tmp_path,
+                                                                                                 monkeypatch):
+    """Review of cd337cf (P2): `cufep benchmark run tyk2 --repeats 3 -o DIR` sent again after a stop was refused
+    because it had settings, although they were those the files were written with; it continues the set. Other
+    settings are refused before anything runs, with the setting that differs."""
+    from click.testing import CliRunner
+
+    from cufep import cli
+    from cufep.benchmarks import configs, runner
+
+    out = (tmp_path / "out").resolve()
+    runs = []
+    monkeypatch.setattr(configs, "_run_files", lambda out_dir, index, only, log: runs.append(index) or ([], []))
+    monkeypatch.setattr(runner, "report", lambda name, out_dir: "the report")
+    command = ["benchmark", "run", "tyk2", "--tier", "subset", "--repeats", "3", "-o", str(out)]
+    first = CliRunner().invoke(cli.main, command)
+    again = CliRunner().invoke(cli.main, command)
+    assert first.exit_code == 0 and again.exit_code == 0, (first.output, again.output)
+    assert len(runs) == 2 and runs[1]["settings"] == {"sampling": {"repeats": 3}}
+    other = CliRunner().invoke(cli.main, command[:-4] + ["--repeats", "2", "-o", str(out)])
+    assert other.exit_code != 0 and len(runs) == 2
+    assert "sampling.repeats: 3 (the files) -> 2 (this command)" in other.output
+
+
+@pytest.fixture
+def set_of_two(tmp_path, monkeypatch):
+    """The files of the TYK2 subset; its first two ligands run with stand-ins for the preparation ahead (in the
+    worker process) and for the run of a compound (here: it writes started_<ligand>, waits for release_<ligand>, writes
+    finished_<ligand>; a compound named in fail_<ligand> raises)."""
+    import job_doubles
+
+    from cufep.benchmarks import configs
+
+    assert _subset_files(tmp_path).exit_code == 0
+    out = (tmp_path / "out").resolve()
+    names = [c["name"] for c in configs.read_index(out)["compounds"]][:2]
+    calls = []
+
+    def run_compound(protocol, name, cfg, out_dir, experiment, log, planned=None):
+        calls.append(name)
+        assert cfg.system.ligand_names == [name] and Path(out_dir) == out
+        (out / f"started_{name}").write_text("")
+        assert _wait_for(lambda: (out / f"release_{name}").exists()), f"{name} was not released"
+        (out / f"finished_{name}").write_text("")
+        if (out / f"fail_{name}").exists():
+            raise RuntimeError("the run failed")
+        return []
+
+    monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)
+    monkeypatch.setattr(configs, "RUN_COMPOUND", run_compound)
+    return out, names, calls
+
+
+def _wait_for(condition, timeout: float = 120.0) -> bool:
+    import time
+
+    end = time.time() + timeout
+    while time.time() < end:
+        if condition():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def _in_a_thread(out, names):
+    import threading
+
+    from cufep.benchmarks import configs
+
+    box = {}
+
+    def target():
+        try:
+            box["result"] = configs.run_files(out, only=names, log=lambda line: None)
+        except BaseException as exc:  # noqa: BLE001
+            box["error"] = exc
+
+    thread = threading.Thread(target=target)
+    thread.start()
+    return thread, box
+
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_the_next_compound_is_prepared_while_one_runs_and_runs_only_after_it(set_of_two):
+    """Review of 4b40bcb (acceptance): A held on the GPUs, B is prepared meanwhile, and its run has not started;
+    released, A gives way to B. The order is told by events, not by times."""
+    out, (a, b), calls = set_of_two
+    thread, box = _in_a_thread(out, [a, b])
+    assert _wait_for(lambda: (out / f"started_{a}").exists())
+    assert _wait_for(lambda: (out / f"prefetched_{b}").exists())       # prepared while A runs
+    assert not (out / f"started_{b}").exists()                          # and not run while A runs
+    (out / f"release_{a}").write_text("")
+    assert _wait_for(lambda: (out / f"started_{b}").exists())
+    (out / f"release_{b}").write_text("")
+    thread.join(120)
+    assert "error" not in box, box.get("error")
+    summary, failed = box["result"]
+    assert calls == [a, b] and failed == []
+    timing = json.loads((out / "timing.json").read_text())
+    assert [t["compound"] for t in timing["compounds"]] == [a, b] and timing["wall_seconds"] > 0
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_a_compound_runs_only_once_it_is_prepared_even_when_the_one_before_has_ended(set_of_two):
+    """Review of 4b40bcb (acceptance, the other way round): B held in its preparation, A released first: B does not
+    run until it is prepared."""
+    out, (a, b), _calls = set_of_two
+    (out / f"hold_prefetch_{b}").write_text("")
+    thread, box = _in_a_thread(out, [a, b])
+    assert _wait_for(lambda: (out / f"started_{a}").exists())
+    (out / f"release_{a}").write_text("")
+    assert _wait_for(lambda: (out / f"finished_{a}").exists())
+    (out / f"release_{b}").write_text("")                              # B may go once it is prepared
+    assert not (out / f"prefetched_{b}").exists() and not (out / f"started_{b}").exists()
+    (out / f"hold_prefetch_{b}").unlink()
+    assert _wait_for(lambda: (out / f"started_{b}").exists())
+    assert (out / f"prefetched_{b}").exists()
+    thread.join(120)
+    assert "error" not in box, box.get("error")
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_a_compound_whose_preparation_or_run_fails_is_a_row_of_the_set_with_its_reason(set_of_two):
+    """Review of 4b40bcb (P2): a compound that failed before it had a directory broke the results of the set
+    (combine_ligand wrote into a directory that is not there). Its preparation failed: it is not run, the next goes on,
+    and the summary of the set has a row with the reason; the command ends with an error."""
+    from click.testing import CliRunner
+
+    from cufep import cli
+    from cufep.benchmarks import configs
+
+    out, (a, b), calls = set_of_two
+    (out / f"fail_prefetch_{a}").write_text("")
+    (out / f"release_{b}").write_text("")
+    names = [c["name"] for c in configs.read_index(out)["compounds"]]
+    for name in names[2:]:
+        (out / f"release_{name}").write_text("")
+    result = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "-o", str(out)])
+    assert result.exit_code == 1
+    assert f"{a}: the preparation failed: RuntimeError: the preparation failed" in result.output
+    assert calls == names[1:]                                          # a was not run, every other was
+    rows = {s["ligand"]: s for s in json.loads((out / "summary.json").read_text())}
+    assert "the preparation failed" in "; ".join(rows[a]["failed_legs"]) and rows[a].get("dg_bind") is None
+    assert (out / "benchmark_report.md").exists()
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_files_that_are_not_of_one_set_or_a_set_whose_lock_is_held_run_nothing(set_of_two, tmp_path):
+    """Reviews of 4b40bcb and be20e03: a second run of the same directory wrote the records of the set while the
+    first ran, and the files were written and the report published outside the lock (P1); one compound's file with
+    another ligand force field was prepared with that of the set and run with its own (P1); a file with another number
+    of repeats was combined with that of the last file, one of another directory ran elsewhere, `run --tier full` ran
+    the files of another tier, and an index without a compound of the set ran as if it were all (P2). Each is refused
+    before a compound runs."""
+    import yaml
+    from click.testing import CliRunner
+
+    from cufep import cli
+    from cufep.benchmarks import configs
+    from cufep.run import lock_output_directory
+
+    out, (a, _b), calls = set_of_two
+    lock = lock_output_directory(out)
+    try:
+        held = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "-o", str(out)])
+        fresh = (tmp_path / "fresh").resolve()
+        fresh.mkdir()
+        fresh_lock = lock_output_directory(fresh)
+        try:
+            new = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "--tier", "subset", "-o", str(fresh)])
+            written = CliRunner().invoke(cli.main, ["benchmark", "configs", "tyk2", "--tier", "subset", "-o",
+                                                    str(fresh)])
+        finally:
+            fresh_lock.close()
+    finally:
+        lock.close()
+    assert held.exit_code != 0 and calls == [] and not (out / "summary.json").exists()
+    assert new.exit_code != 0 and written.exit_code != 0 and not (fresh / "configs").exists()
+    wrong_tier = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "--tier", "full", "-o", str(out)])
+    assert wrong_tier.exit_code != 0 and "tier full (the files: subset)" in wrong_tier.output
+    path = out / "configs" / f"{a}.yaml"
+    original = path.read_text()
+    for change, message in (({"sampling": {"repeats": 1}}, "differs from the set in sampling.repeats"),
+                            ({"forcefield": {"ligand": "openff-2.3.0"}}, "differs from the set in forcefield.ligand"),
+                            ({"output": {"dir": str(out.parent / "elsewhere")}}, "differs from the set in output.dir")):
+        data = yaml.safe_load(original)
+        for section, values in change.items():
+            data[section].update(values)
+        path.write_text(yaml.safe_dump(data))
+        refused = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "-o", str(out)])
+        assert refused.exit_code != 0 and message in refused.output and calls == [], refused.output
+    path.write_text(original)
+    index_path = out / "configs" / "benchmark.yaml"
+    index = yaml.safe_load(index_path.read_text())
+    for compounds, message in ((index["compounds"][1:], f"missing {a}"),
+                               (index["compounds"] + index["compounds"][:1], f"listed twice {a}")):
+        index_path.write_text(yaml.safe_dump({**index, "compounds": compounds}))
+        refused = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "-o", str(out)])
+        assert refused.exit_code != 0 and message in refused.output and calls == [], refused.output
+    index_path.write_text(yaml.safe_dump(index))
+    assert configs.load_files(out, configs.read_index(out))[2] == {}
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_a_file_that_cannot_be_read_is_that_compounds_failure_alone(set_of_two):
+    """Review of be20e03 (P2): one compound's file that could not be read stopped every compound of the set."""
+    from click.testing import CliRunner
+
+    from cufep import cli
+    from cufep.benchmarks import configs
+
+    out, (a, b), calls = set_of_two
+    names = [c["name"] for c in configs.read_index(out)["compounds"]]
+    for name in names:
+        (out / f"release_{name}").write_text("")
+    (out / "configs" / f"{a}.yaml").unlink()
+    result = CliRunner().invoke(cli.main, ["benchmark", "run", "tyk2", "-o", str(out)])
+    assert result.exit_code == 1 and f"{a}: {a}.yaml cannot be read" in result.output
+    assert calls == names[1:]
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_the_timing_of_a_set_is_of_this_run_alone(set_of_two):
+    """Review of be20e03 (P2): a compound that did not run in this run had the timing of its run before."""
+    from cufep.benchmarks import configs
+
+    out, (a, b), _calls = set_of_two
+    (out / "timing").mkdir()
+    (out / "timing" / f"{a}.json").write_text(json.dumps({"wall_seconds": 123}))
+    (out / f"fail_prefetch_{a}").write_text("")
+    (out / f"release_{b}").write_text("")
+    _summary, failed = configs.run_files(out, only=[a, b], log=lambda line: None)
+    rows = {r["compound"]: r for r in json.loads((out / "timing.json").read_text())["compounds"]}
+    assert rows[a]["run"] is None and rows[a]["run_seconds"] is None and "the preparation failed" in failed[0]
+    assert rows[b]["run_seconds"] is not None
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_a_compound_is_not_prepared_again_between_its_preparation_and_its_jobs(set_of_two, monkeypatch):
+    """Review of be20e03 (P2): a compound prepared ahead prepared the protein again (`plan`) in its run before its jobs
+    started, while the GPUs waited. The run of a compound gets what the process of the set made: `plan` once, every
+    compound reaches its jobs; a compound with prepared systems is not prepared ahead at all (not even its charges)."""
+    from cufep import run as driver
+    from cufep.benchmarks import configs
+
+    out, (a, b), _calls = set_of_two
+    monkeypatch.setattr(configs, "RUN_COMPOUND", configs._run_compound)
+    plans, reached = [], []
+    real_plan = driver.plan
+
+    def counted(*args, **kwargs):
+        plans.append(1)
+        return real_plan(*args, **kwargs)
+
+    def prepared(cfg, ligand, protein, lig_dir, membrane, box_shape, log):
+        (lig_dir / "prep").mkdir(parents=True, exist_ok=True)
+        (lig_dir / "prep" / "prep.json").write_text(json.dumps({"n_atoms_complex": 100, "n_atoms_solvent": 50}))
+
+    def the_gpus(jobs, gpus, factor, log):
+        reached.append(sorted({job.ligand for job in jobs}))
+        raise RuntimeError("the jobs are reached")
+
+    monkeypatch.setattr(driver, "plan", counted)
+    monkeypatch.setattr(driver, "prepare_ligand", prepared)
+    monkeypatch.setattr(driver, "execute_jobs", the_gpus)
+    monkeypatch.setattr(configs, "prepared_already", lambda protocol, cfg, ligands, out_dir:
+                        cfg.system.ligand_names == [b])
+    _summary, failed = configs.run_files(out, only=[a, b], log=lambda line: None)
+    assert reached == [[a], [b]] and len(plans) == 1
+    assert (out / f"prefetched_{a}").exists() and not (out / f"prefetched_{b}").exists()
+    assert all("the jobs are reached" in f for f in failed)
+
+
+@pytest.mark.parametrize("text", ["[]\n", "false\n", "0\n"])
+def test_a_settings_file_that_is_not_a_mapping_is_refused(tmp_path, text):
+    """Review of be20e03 (P2): [], false and 0 were read as no settings; only an empty file is."""
+    from cufep.benchmarks.configs import BenchmarkFilesError, read_settings_file
+
+    (tmp_path / "s.yaml").write_text(text)
+    with pytest.raises(BenchmarkFilesError, match="must be a mapping of settings"):
+        read_settings_file(tmp_path / "s.yaml")
+    (tmp_path / "empty.yaml").write_text("")
+    assert read_settings_file(tmp_path / "empty.yaml") == {}
+
+
+def test_the_directories_of_a_set_are_reserved_names():
+    """Review of be20e03 (P2): `configs` and `timing` at the root of a set's directory could be the directory of a
+    ligand of that name."""
+    from cufep.benchmarks.configs import CONFIG_DIR
+    from cufep.workflow import OUTPUT_ROOT_NAMES
+
+    assert {CONFIG_DIR, "timing"} <= OUTPUT_ROOT_NAMES
+
+
+def test_the_check_of_a_set_put_together_tells_a_known_difference(repo):
+    """Review of be20e03 (P2): spikes/m61 read the standard error of an edge under another key than it is written
+    (`se`), so two summaries that differ in it were the same."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("m61", repo / "spikes" / "m61_combine_set_check.py")
+    m61 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m61)
+    edge = {"edge": "a~b", "ddg": 1.0, "se": 0.1, "complex_dg": 2.0, "solvent_dg": 1.0, "not_reliable": False}
+    before = {"edges": [edge], "dg": {}}
+    assert m61.differences("rbfe", before, before) == []
+    assert m61.differences("rbfe", before, {"edges": [{**edge, "se": 0.7}], "dg": {}}) == ["a~b se: 0.1 / 0.7"]
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_a_ligand_that_did_not_run_in_this_run_gives_no_earlier_result_to_the_statistics(set_of_two, monkeypatch):
+    """Review of 36d0dcc (P1): a ligand whose file could not be read in this run had its directory from an earlier run
+    (another production) and its earlier dG entered this run's statistics. It is a row with the reason, without a dG,
+    and its directory is not combined."""
+    from cufep import workflow
+    from cufep.benchmarks import configs
+
+    out, (a, b), _calls = set_of_two
+    (out / a).mkdir()                                       # the directory of an earlier run
+    (out / "configs" / f"{a}.yaml").unlink()
+    (out / f"release_{b}").write_text("")
+    combined = []
+    real = workflow.combine_ligand
+    monkeypatch.setattr(workflow, "combine_ligand", lambda lig_dir, name, *args, **kwargs:
+                        combined.append(name) or real(lig_dir, name, *args, **kwargs))
+    configs.run_files(out, only=[a, b], log=lambda line: None)
+    rows = {s["ligand"]: s for s in json.loads((out / "summary.json").read_text())}
+    assert a not in combined and rows[a].get("dg_bind") is None
+    assert rows[a]["failed_legs"] == [f"not run in this run: {a}.yaml cannot be read: FileNotFoundError: "
+                                      + rows[a]["failed_legs"][0].split("FileNotFoundError: ", 1)[1]]
+    assert rows[a]["failed_legs"][0].endswith("its directory holds an earlier result, not used here")
+
+
+def test_the_timing_readers_read_a_run_and_both_forms_of_a_set(repo, monkeypatch):
+    """Review of 36d0dcc (P2): the timing.json of a set as be20e03 wrote it (rows, no "kind", no sums) broke m9 and
+    showed nothing prepared and nothing run in m44."""
+    import importlib.util
+    import sys as _sys
+
+    def load(name):
+        spec = importlib.util.spec_from_file_location(name, repo / "spikes" / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    monkeypatch.setattr(_sys, "argv", ["m9"])
+    m9, m44 = load("m9_validation_report"), load("m44_runs_side_by_side")
+    rows = [{"compound": "a", "prepared_ahead_seconds": 12.0, "run_seconds": 20.0, "run": None}]
+    earlier = {"wall_seconds": 40.0, "compounds": rows}
+    now = {"kind": "benchmark set", "wall_seconds": 40.0, "prepared_ahead_seconds": 12.0, "runs_seconds": 20.0,
+           "compounds": rows}
+    for t in (earlier, now):
+        assert "prepared ahead 12 s" in m44.timing_text(t) and "runs 20 s" in m44.timing_text(t)
+        assert "prepared ahead 0.2 min" in m9.timing_line(t) and "runs 0.3 min" in m9.timing_line(t)
+    run = {"wall_seconds": 60.0, "preparation_seconds": 6.0, "jobs_seconds": 54.0, "gpus": [0], "mps": True,
+           "gpu_utilization_percent": {"while_sampling": {"0": 90.0}}}
+    assert m44.timing_text(run).startswith("run: wall 60 s") and m9.timing_line(run).startswith("timing: wall 1.0 min")

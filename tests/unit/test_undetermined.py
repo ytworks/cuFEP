@@ -1,6 +1,7 @@
 """A number that the data do not determine is never reported as one, and a command ends by what it was asked
 to do (review of PR 1 on a3462a5)."""
 import json
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -113,20 +114,9 @@ def _summary(ligand, selected, failed=(), dg=None, inconsistent=()):
     return s
 
 
-@pytest.mark.parametrize("command", [["run", "config.yaml"], ["benchmark", "run", "tyk2"]])
-def test_a_command_ends_by_the_legs_it_ran(tmp_path, monkeypatch, command):
-    """P2: a leg of this run without a free energy ended with 0 because another ligand had a result; a solvent leg
-    run alone in a new directory ended with 1 because the complex leg was not there yet."""
-    from click.testing import CliRunner
-
-    from cufep import cli
-    from cufep import run as driver
-    from cufep.benchmarks import runner
-
-    (tmp_path / "config.yaml").write_text("system: {protein: p.pdb, ligand: l.sdf}\n")
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(runner, "report", lambda name, directory: "report")
-    cases = {
+#: summaries of a run and how the command that ran it ends
+def _cases() -> dict:
+    return {
         "a leg of this run has no free energy": ([_summary("a", [(0, "solvent")], failed=[(0, "solvent")]),
                                                   _summary("b", [(0, "complex"), (0, "solvent")], dg=-9.0)], 1),
         "a solvent leg alone, its complex leg not there yet": ([_summary("a", [(0, "solvent")])], 0),
@@ -134,12 +124,36 @@ def test_a_command_ends_by_the_legs_it_ran(tmp_path, monkeypatch, command):
         "every leg of this run has a result": ([_summary("a", [(0, "complex"), (0, "solvent")], dg=-9.0)], 0),
         "legs made under different conditions": ([_summary("a", [(0, "solvent")], inconsistent=["temperature"])], 1),
     }
-    for name, (summary, code) in cases.items():
+
+
+def test_a_command_ends_by_the_legs_it_ran(tmp_path, monkeypatch):
+    """P2: a leg of this run without a free energy ended with 0 because another ligand had a result; a solvent leg
+    run alone in a new directory ended with 1 because the complex leg was not there yet."""
+    from click.testing import CliRunner
+
+    from cufep import cli
+    from cufep import run as driver
+
+    (tmp_path / "config.yaml").write_text("system: {protein: p.pdb, ligand: l.sdf}\n")
+    monkeypatch.chdir(tmp_path)
+    for name, (summary, code) in _cases().items():
         monkeypatch.setattr(driver, "run", lambda *a, summary=summary, **k: summary)
-        result = CliRunner().invoke(cli.main, command)
+        result = CliRunner().invoke(cli.main, ["run", "config.yaml"])
         assert result.exit_code == code, (name, result.output)
         if name.startswith("a solvent leg alone"):
             assert "the binding free energy needs the complex leg as well" in result.output
+
+
+def test_a_compound_of_a_benchmark_set_ends_by_the_legs_it_ran(monkeypatch):
+    """The same rule for every compound of a benchmark set (`cufep benchmark run`, cufep.benchmarks.configs): what
+    its run gives as failed is what `cufep run` of its file would end with an error for."""
+    from cufep import run as driver
+    from cufep.benchmarks import configs
+
+    for name, (summary, code) in _cases().items():
+        monkeypatch.setattr(driver, "_run", lambda *a, summary=summary, **k: summary)
+        failed = configs._run_compound("abfe", "a", None, Path("out"), None, lambda line: None)
+        assert bool(failed) == bool(code), (name, failed)
 
 
 def test_the_ligand_records_which_legs_have_no_free_energy(tmp_path):

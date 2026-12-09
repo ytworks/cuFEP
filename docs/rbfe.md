@@ -411,7 +411,10 @@ lipid patch and given the water of the run afterwards, as in the ABFE.
 relative calculations: the settings of the set's relative example (`examples/rbfe_tyk2`,
 `examples/rbfe_a2a_membrane`), the protein and every compound of the set (TYK2 16, A2A 17 in the bilayer) on the
 LOMAP network above (the edges of the example are not used), and the experimental values of the set's table;
-`smoke` runs the first edge of the example with shortened sampling. `cufep benchmark plan NAME` shows the network
+`smoke` runs the first edge of the example with shortened sampling. Each edge has a configuration file of its own
+(`<directory>/configs/<edge>.yaml`: its two ligands and that edge), run one after another as a run of that edge alone;
+then the network of the set is put together from the results of its edges (`cufep benchmark configs` writes the
+files without running them; `--settings FILE` puts settings on top of those of the example). `cufep benchmark plan NAME` shows the network
 before anything runs: for TYK2 the 22 edges with which the OpenFE benchmark (IndustryBenchmarks2024, Baumann et
 al.) computed this set, in the same directions. `cufep benchmark report NAME DIR --protocol rbfe` compares a run
 with experiment and the published results (`rbfe_report.md`, `rbfe_report_ligands.csv`, `rbfe_report_edges.csv`,

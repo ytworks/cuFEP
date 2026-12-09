@@ -489,64 +489,128 @@ def benchmark_plan(name: str, tier: str, protocol: str) -> None:
         click.echo(line)
 
 
-def _benchmark_run_rbfe(name: str, tier: str, output, gpus, edges=None) -> None:
-    from cufep.benchmarks.relative import experiment
-    from cufep.benchmarks.relative import report as relative_report
-    from cufep.rbfe.run import failed_edges, run_rbfe
-
-    rcfg = _rbfe_benchmark_config(name, tier, output, gpus)
-    try:
-        summary = run_rbfe(rcfg, experiment=experiment(name), only_edges=list(edges) or None)
-        click.echo(relative_report(name, rcfg.output.dir))
-    except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(str(exc)) from exc
-    missing = failed_edges(summary)
-    if missing:
-        click.echo("no ddG: " + ", ".join(missing), err=True)
-    failed = summary.get("failed_in_this_run") or []
-    if failed:
-        click.echo("failed in this run: " + ", ".join(failed), err=True)
-        sys.exit(1)
+_TIER = click.option("--tier", type=click.Choice(["smoke", "subset", "full"]), default=None,
+                     help="smoke: one ligand (rbfe: one edge), very short; subset: five ligands (abfe only); full: "
+                          "every ligand. Default: smoke, or that of the files in the directory.")
+_SET_PROTOCOL = click.option("--protocol", type=click.Choice(["abfe", "rbfe"]), default=None,
+                             help="abfe: absolute binding free energies of every ligand (`cufep run`); rbfe: relative "
+                                  "binding free energies on the LOMAP network of the set (`cufep rbfe`). Default: "
+                                  "abfe, or that of the files in the directory.")
+_OUTPUT = click.option("-o", "--output", help="Directory of the set (default: runs/benchmark_<name>_<tier>, "
+                                              "runs/benchmark_rbfe_<name>_<tier> with --protocol rbfe); its "
+                                              "configuration files are in <directory>/configs.")
+_SETTINGS = click.option("--settings", "settings_file", type=click.Path(exists=True, dir_okay=False),
+                         help="A YAML of settings put on top of those of the set's example, e.g. "
+                              "'forcefield: {ligand: openff-2.3.0}' (not system or output: the benchmark gives them).")
+_GPUS = click.option("--gpus", help="'auto' or a comma separated list of CUDA device numbers.")
+_REPEATS = click.option("--repeats", type=int, help="The number of repeats (abfe).")
 
 
-@benchmark.command("run")
-@click.argument("name")
-@click.option("--tier", type=click.Choice(["smoke", "subset", "full"]), default="smoke", show_default=True,
-              help="smoke: one ligand (rbfe: one edge), very short; subset: five ligands (abfe only); full: every "
-                   "ligand.")
-@click.option("-o", "--output", help="Output directory (default: runs/benchmark_<name>_<tier>, "
-                                     "runs/benchmark_rbfe_<name>_<tier> with --protocol rbfe).")
-@click.option("--gpus", help="'auto' or a comma separated list of CUDA device numbers.")
-@click.option("--repeats", type=int, help="Override the number of repeats.")
-@click.option("--edge", "edges", multiple=True,
-              help="rbfe: run only this edge (A~B) of the network; repeat for several. The results of the other "
-                   "edges in the output directory are combined with it.")
-@_PROTOCOL
-def benchmark_run(name: str, tier: str, output, gpus, repeats, edges, protocol: str) -> None:
-    """Run benchmark NAME (resumable)."""
-    from cufep import run as driver
-    from cufep.benchmarks.runner import benchmark_config, example_notices, report
+def _benchmark_set(name: str, tier, protocol, output) -> tuple[str, str, Path]:
+    """(tier, protocol, directory). Where the directory holds the files of a set, the tier and the protocol are theirs
+    (the process of the set checks them again inside its lock; review of 4b40bcb: `run --tier full` ran the files of a
+    smoke tier)."""
+    import yaml
 
+    from cufep.benchmarks.configs import INDEX, config_dir
+
+    out = Path(output) if output else Path("runs") / (
+        f"benchmark_rbfe_{name}_{tier or 'smoke'}" if protocol == "rbfe" else f"benchmark_{name}_{tier or 'smoke'}")
+    path = config_dir(out) / INDEX
+    if not path.exists():
+        return tier or "smoke", protocol or "abfe", out
+    index = yaml.safe_load(path.read_text())
+    return tier or index["tier"], protocol or index["protocol"], out
+
+
+def _benchmark_settings(name: str, tier: str, repeats, gpus, protocol: str) -> dict:
+    """The settings of ``--repeats`` and ``--gpus``, for the files of the set; the notices of the set's example."""
     if protocol == "rbfe":
         if repeats is not None:
             raise click.ClickException("--repeats is a setting of the absolute benchmark; a relative benchmark runs "
                                        "the repeats of its example")
-        _benchmark_run_rbfe(name, tier, output, gpus, edges)
-        return
-    if edges:
-        raise click.ClickException("--edge is an option of a relative benchmark (--protocol rbfe)")
-    try:
+        if tier == "subset":
+            raise click.ClickException("a relative benchmark has the tiers smoke and full")
+    if protocol == "abfe":
+        from cufep.benchmarks.runner import example_notices
+
         example, notices = example_notices(name)
         for notice in notices:
             click.echo(f"note: {example}: {notice}", err=True)
-        cfg = _apply_overrides(benchmark_config(name, tier, output), repeats, None, gpus, None, None)
-        summary = driver.run(cfg)
-        click.echo(report(name, cfg.output.dir))
+    settings: dict = {}
+    if repeats is not None:
+        settings["sampling"] = {"repeats": int(repeats)}
+    if gpus:
+        settings["resources"] = {"gpus": "auto" if gpus == "auto" else [int(x) for x in gpus.split(",")]}
+    return settings
+
+
+@benchmark.command("configs")
+@click.argument("name")
+@_TIER
+@_OUTPUT
+@_SETTINGS
+@_GPUS
+@_REPEATS
+@_SET_PROTOCOL
+def benchmark_configs(name: str, tier, output, settings_file, gpus, repeats, protocol) -> None:
+    """Write the configuration files of benchmark NAME, one for each compound of the set (a ligand; with --protocol
+    rbfe an edge of its network), without running anything. `cufep benchmark run` runs them as they are."""
+    from cufep.benchmarks.configs import write_files
+
+    try:
+        tier, protocol, out = _benchmark_set(name, tier, protocol, output)
+        settings = _benchmark_settings(name, tier, repeats, gpus, protocol)
+        folder = write_files(name, protocol, tier, out, settings_file, settings,
+                             log=lambda line: click.echo(line, err=True))
+    except click.ClickException:
+        raise
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(str(exc)) from exc
-    for note in driver.waiting_for_partner(summary):
-        click.echo(f"note: {note}")
-    failed = driver.failed_legs(summary)
+    click.echo(f"configuration files written to {folder}")
+
+
+@benchmark.command("run")
+@click.argument("name")
+@_TIER
+@_OUTPUT
+@_SETTINGS
+@_GPUS
+@_REPEATS
+@click.option("--edge", "edges", multiple=True,
+              help="rbfe: run only the configuration file of this edge (A~B); repeat for several. The results of the "
+                   "other edges in the directory are combined with it.")
+@_SET_PROTOCOL
+def benchmark_run(name: str, tier, output, settings_file, gpus, repeats, edges, protocol) -> None:
+    """Run benchmark NAME (resumable): the configuration files of its compounds one after another, each as a run of
+    that compound alone, the next one prepared while one runs, then the results and the report of the set, all inside
+    the lock of its directory. The files are written first if the directory has none (as `cufep benchmark configs`
+    writes them); files that are there are run as they are."""
+    from cufep.benchmarks.configs import run_benchmark
+
+    try:
+        tier, protocol, out = _benchmark_set(name, tier, protocol, output)
+        if edges and protocol != "rbfe":
+            raise click.ClickException("--edge is an option of a relative benchmark (--protocol rbfe)")
+        settings = _benchmark_settings(name, tier, repeats, gpus, protocol)
+        summary, failed, text = run_benchmark(name, protocol, tier, out, settings_file, settings,
+                                              only=list(edges) or None)
+        click.echo(text)
+    except click.ClickException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(str(exc)) from exc
+    if protocol == "rbfe":
+        from cufep.rbfe.run import failed_edges
+
+        missing = failed_edges(summary)
+        if missing:
+            click.echo("no ddG: " + ", ".join(missing), err=True)
+    else:
+        from cufep import run as driver
+
+        for note in driver.waiting_for_partner(summary):
+            click.echo(f"note: {note}")
     if failed:
         click.echo("failed: " + "; ".join(failed), err=True)
         sys.exit(1)

@@ -1295,6 +1295,34 @@ def read_settings(path: str | Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+#: the settings of an absolute configuration that name input files or directories: a relative one is relative to the
+#: file it is written in (:func:`absolute_input_paths`)
+INPUT_PATHS = (("system", "protein"), ("system", "ligand"), ("system", "cofactors"), ("lambda_schedule", "file"))
+
+
+def absolute_input_paths(data: dict, fields, base: str | Path) -> dict:
+    """``data`` (the mapping of a configuration, or settings) with every relative path of ``fields`` (each the path of
+    keys to a setting; its value a path or a list of paths) made absolute against ``base``: the one rule by which
+    the loaders and the files of a benchmark read a relative path (review of cd337cf: a settings file's relative
+    schedule directory was read against the directory of the files written from it)."""
+    import copy
+
+    data, base = copy.deepcopy(data), Path(base).resolve()
+
+    def absolute(value):
+        return value if value is None or Path(value).is_absolute() else str((base / value).resolve())
+
+    for keys in fields:
+        block = data
+        for key in keys[:-1]:
+            block = block.get(key) if isinstance(block, dict) else None
+        if not isinstance(block, dict) or block.get(keys[-1]) is None:
+            continue
+        value = block[keys[-1]]
+        block[keys[-1]] = [absolute(v) for v in value] if isinstance(value, list) else absolute(value)
+    return data
+
+
 def load_config_with_notices(path: str | Path) -> tuple[Config, list[str]]:
     """:func:`load_config`, and the notices about settings of earlier versions in the file."""
     path = Path(path)
@@ -1302,18 +1330,9 @@ def load_config_with_notices(path: str | Path) -> tuple[Config, list[str]]:
     if not isinstance(data, dict):
         raise ValueError(f"{path}: the top level of the configuration must be a mapping")
     data, notices = migrate_settings(data)
+    data = absolute_input_paths(data, INPUT_PATHS, path.resolve().parent)
     cfg = Config.model_validate(data)
     notices += unpaired_threshold_notices(data, cfg)
-    base = path.resolve().parent
-
-    def resolve(p: Path) -> Path:
-        return p if p.is_absolute() else (base / p).resolve()
-
-    cfg.system.protein = resolve(cfg.system.protein)
-    cfg.system.ligand = resolve(cfg.system.ligand)
-    cfg.system.cofactors = [resolve(p) for p in cfg.system.cofactors]
-    if cfg.lambda_schedule.file is not None:
-        cfg.lambda_schedule.file = resolve(cfg.lambda_schedule.file)
     return cfg, notices
 
 

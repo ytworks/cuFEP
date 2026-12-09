@@ -59,9 +59,24 @@ def main(*args: str) -> None:
                 print(f"  edges.csv: ddG {d['ddg_kcal_mol']} ± {d['standard_error']}, "
                       f"experiment {d['exp_ddg_kcal_mol']}")
         if timing and (run_dir / "timing.json").exists():
-            t = json.loads((run_dir / "timing.json").read_text())
-            print(f"  run: wall {t.get('wall_seconds'):.0f} s, preparation {t.get('preparation_seconds'):.0f} s, jobs "
-                  f"{t.get('jobs_seconds'):.0f} s, GPUs {t.get('gpus')}")
+            print("  " + timing_text(json.loads((run_dir / "timing.json").read_text())))
+
+
+def timing_text(t: dict) -> str:
+    """The timing of a run (`cufep run`, `cufep rbfe run`) or of a benchmark set (`cufep benchmark run`, of this form or
+    of the one before it, without "kind" and the sums: its wall time, and apart from it the time its compounds were
+    prepared ahead, which overlaps the runs, and the time of the runs, summed from its rows)."""
+    rows = t.get("compounds")
+    if rows is not None:
+        ahead = t.get("prepared_ahead_seconds", sum(r.get("prepared_ahead_seconds") or 0.0 for r in rows))
+        runs = t.get("runs_seconds", sum(r.get("run_seconds") or 0.0 for r in rows))
+        parts = [f"{r['compound']}: prepared ahead {r.get('prepared_ahead_seconds') or 0:.0f} s"
+                 + (f", run {r['run_seconds']:.0f} s" if r.get("run_seconds") is not None else ", not run")
+                 for r in rows]
+        return (f"set: wall {t['wall_seconds']:.0f} s; prepared ahead {ahead:.0f} s (overlapping the runs); runs "
+                f"{runs:.0f} s; " + "; ".join(parts))
+    return (f"run: wall {t.get('wall_seconds', 0):.0f} s, preparation {t.get('preparation_seconds', 0):.0f} s, jobs "
+            f"{t.get('jobs_seconds', 0):.0f} s, GPUs {t.get('gpus')}")
 
 
 if __name__ == "__main__":

@@ -68,7 +68,9 @@ OUTPUT_ROOT_NAMES = frozenset({
     "frozen_schedules", ".cufep.lock",
     # the output of a relative run (cufep.rbfe.run) and of its benchmark report (cufep.benchmarks.relative)
     "edges", "network.json", "edges.csv", "ligands.csv", "rbfe_report.md", "rbfe_report.png",
-    "rbfe_report_edges.csv", "rbfe_report_edges.png", "rbfe_report_ligands.csv"})
+    "rbfe_report_edges.csv", "rbfe_report_edges.png", "rbfe_report_ligands.csv",
+    # a benchmark set as configuration files (cufep.benchmarks.configs): its files and the timing of its compounds
+    "configs", "timing"})
 
 
 def ligand_dir_name(name: str) -> str:

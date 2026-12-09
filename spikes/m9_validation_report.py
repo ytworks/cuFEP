@@ -19,6 +19,23 @@ args = [a for a in sys.argv[1:] if not a.startswith("--")]
 timing = "--timing" in sys.argv
 pairs = "--pairs" in sys.argv          # overlap and exchange of every pair of neighbouring windows
 
+
+def timing_line(t: dict) -> str:
+    """The timing of a run, or of a benchmark set (of this form or of the one before it, without "kind" and the sums:
+    its wall time, and apart from it the time its compounds were prepared ahead, overlapping the runs, and the runs,
+    summed from its rows)."""
+    rows = t.get("compounds")
+    if rows is not None:
+        ahead = t.get("prepared_ahead_seconds", sum(r.get("prepared_ahead_seconds") or 0.0 for r in rows))
+        runs = t.get("runs_seconds", sum(r.get("run_seconds") or 0.0 for r in rows))
+        return (f"timing: set wall {t['wall_seconds'] / 60:.1f} min; prepared ahead {ahead / 60:.1f} min (overlapping "
+                f"the runs); runs {runs / 60:.1f} min over {len(rows)} compound(s)")
+    util = t["gpu_utilization_percent"]["while_sampling"]
+    return (f"timing: wall {t['wall_seconds'] / 60:.1f} min, preparation {t['preparation_seconds'] / 60:.1f} min, "
+            f"MPS {t['mps']}; GPU utilization while sampling: "
+            + ", ".join(f"{g}: {v:.0f}%" for g, v in util.items() if v is not None))
+
+
 for run in map(Path, args):
     print(f"\n===== {run}")
     for lig_dir in sorted(p for p in run.iterdir() if (p / "prep").exists()):
@@ -81,10 +98,4 @@ for run in map(Path, args):
             sd = f", SD {np.std(binds, ddof=1):.2f}" if len(binds) > 1 else ""
             print(f"{lig_dir.name}: mean dG_bind {np.mean(binds):.2f} kcal/mol over {len(binds)} repeat(s){sd}")
     if timing and (run / "timing.json").exists():
-        t = json.loads((run / "timing.json").read_text())
-        util = t["gpu_utilization_percent"]["while_sampling"]
-        print(
-            f"timing: wall {t['wall_seconds'] / 60:.1f} min, preparation {t['preparation_seconds'] / 60:.1f} min, MPS "
-            f"{t['mps']}; "
-            "GPU utilization while sampling: " + ", ".join(f"{g}: {v:.0f}%" for g, v in util.items() if v is not None)
-        )
+        print(timing_line(json.loads((run / "timing.json").read_text())))
