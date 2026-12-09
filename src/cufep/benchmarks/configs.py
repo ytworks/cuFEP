@@ -4,7 +4,7 @@ Every compound of the set (an absolute benchmark: a ligand; a relative benchmark
 configuration file of its own, an ordinary configuration of ``cufep run`` or ``cufep rbfe run``: the inputs of the set,
 that ligand (``system.ligand_names``) or that edge (``network.edges`` and its two ligands), the directory of the set
 (absolute), and the settings of the set's example with the settings of a settings file on top (``--settings``: what a
-benchmark is run with, e.g. ``forcefield: {ligand: gaff-2.11}``). The files are written first (``cufep benchmark
+benchmark is run with, e.g. ``forcefield: {ligand: openff-2.3.0}``). The files are written first (``cufep benchmark
 configs``), so that they can be read before anything runs, and are run as they are.
 
 ``cufep benchmark run`` (owner, 2026-12-08: a compound runs in a set as it runs alone; review of 4b40bcb: how the

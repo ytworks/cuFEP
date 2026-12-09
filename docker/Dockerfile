@@ -64,14 +64,6 @@ COPY docker/environment-rbfe.yml /tmp/environment-rbfe.yml
 RUN micromamba install -y -n cufep -f /tmp/environment-rbfe.yml --freeze-installed \
  && micromamba clean -a -y
 
-# --- GAFF2 2.30 (forcefield.ligand: gaff-2.2.30): AmberTools 26.0 in an environment of its own ---------
-# Its antechamber, parmchk2 and gaff2.dat give the GAFF2 2.30 terms of a ligand (cufep.prep.forcefield.ADDED_GAFF);
-# it cannot join the environment above (its openmmforcefields needs OpenMM >= 8.5.1, the plugin is built for 8.4).
-# Nothing installed above changes.
-RUN micromamba create -y -n ambertools26 -c conda-forge "ambertools=26.0=cuda_None_nompi*" "python=3.12" \
- && micromamba clean -a -y \
- && head -1 /opt/conda/envs/ambertools26/dat/leap/parm/gaff2.dat | grep -q "(Version 2.2.30, Oct 2025)"
-
 # --- cuFEP itself -------------------------------------------------------------
 COPY pyproject.toml README.md LICENSE /opt/cufep/
 COPY src /opt/cufep/src

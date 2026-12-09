@@ -346,10 +346,9 @@ def _molecules(smiles_b: str = PHENOL, core_b: dict | None = None):
 
 
 def build_hybrid_edge(smiles_b: str = PHENOL, core_b: dict | None = None, box_nm: float = 2.4,
-                      with_topologies: bool = False, ligand_forcefield: str = "openff-2.2.1"):
+                      with_topologies: bool = False):
     """A relative transformation for the tests: toluene (A) into phenol (B, or ``smiles_b``) in a box of water,
-    Systems A and B with the same water, the ligand of A first and that of B last (as an edge is built); the
-    ligands with ``ligand_forcefield`` (``forcefield.ligand``).
+    Systems A and B with the same water, the ligand of A first and that of B last (as an edge is built).
     Returns (system A, positions A, ligand A, system B, positions B, ligand B, core map, box), indices of the
     Systems, positions in nm; with ``with_topologies`` also (topology A, topology B) at the end."""
     import openmm as mm
@@ -360,8 +359,8 @@ def build_hybrid_edge(smiles_b: str = PHENOL, core_b: dict | None = None, box_nm
 
     lig_a, lig_b = _molecules(smiles_b, core_b)
     # each end state with its own ligand alone, as cufep.rbfe.prep builds them
-    field = make_forcefield(ForceFieldSpec(ligand=ligand_forcefield), [lig_a])
-    field_b = make_forcefield(ForceFieldSpec(ligand=ligand_forcefield), [lig_b])
+    field = make_forcefield(ForceFieldSpec(), [lig_a])
+    field_b = make_forcefield(ForceFieldSpec(), [lig_b])
     top_a = lig_a.offmol.to_topology().to_openmm()
     pos_a = lig_a.offmol.conformers[0].m_as("nanometer") + 1.0
     modeller = app.Modeller(top_a, pos_a * u.nanometer)

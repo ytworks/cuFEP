@@ -50,8 +50,6 @@ jobs:
           cache-environment: true
       - name: Packages of relative binding free energies (as the image adds them)
         run: micromamba install -y -n cufep -f docker/environment-rbfe.yml --freeze-installed
-      - name: AmberTools 26.0 for GAFF2 2.30, in an environment of its own (as the image installs it)
-        run: micromamba create -y -n ambertools26 -c conda-forge "ambertools=26.0=cuda_None_nompi*" "python=3.12"
       - name: Install cuFEP
         run: pip install --no-deps -e .
       - name: Unit tests

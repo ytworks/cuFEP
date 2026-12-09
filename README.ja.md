@@ -301,13 +301,13 @@ cufep benchmark run tyk2 --tier smoke     # 1 リガンド、ごく短い: パ�
 cufep benchmark run tyk2 --tier subset    # 5 リガンド
 cufep benchmark run a2a --tier full       # 全リガンド
 cufep benchmark report tyk2 runs/benchmark_tyk2_subset
-cufep benchmark configs tyk2 --tier full --settings settings.yaml -o runs/tyk2_gaff   # 設定ファイルだけ
+cufep benchmark configs tyk2 --tier full --settings settings.yaml -o runs/tyk2_openff230   # 設定ファイルだけ
 ```
 
 ベンチマークは、セットの化合物ごと(リガンド。`--protocol rbfe` ではネットワークの辺)に 1 つの設定ファイルを
 `<ディレクトリ>/configs` に持ち、それぞれ `cufep run` / `cufep rbfe run` の普通の設定ファイルです。`run` はそれらを 1 つずつ
 順に、その化合物だけの実行として流し、最後にセットの結果と報告を書きます。`--settings` は YAML の設定(例:
-`forcefield: {ligand: gaff-2.11}`)をセットの例の設定の上に重ねます。`configs` は何も流さずにファイルだけを書き、`run` は
+`forcefield: {ligand: openff-2.3.0}`)をセットの例の設定の上に重ねます。`configs` は何も流さずにファイルだけを書き、`run` は
 あるファイルをそのまま流します。
 
 | セット | 標的 | リガンド |

@@ -169,3 +169,21 @@ Refs: this pull request; `docs/configuration.md` (`forcefield.ligand`); `docs/pr
   乱した形で最大 17 kJ/mol; GAFF のどの版でも同じ、#29 と同じ種類; この検証では変えない)。対照は記録と同じ系を作る
   (`spikes/m39` RBFE 6 脚、`spikes/m52` ABFE 12 脚)。設定ファイル: `runs/benchmark_rbfe_tyk2_full_{openff221,gaff230,
   openff230}_172ef9f/configs`(違いは `forcefield.ligand` と出力先だけ)。
+
+### 2026-12-09 RBFE TYK2 の結果と、GAFF を外した PR
+- RBFE TYK2(イメージ 172ef9f、22 辺、16 化合物、1 辺 1 回、`runs/benchmark_rbfe_tyk2_full_*_172ef9f`):
+
+  | 指標 | 対照 openff-2.2.1 | GAFF2 2.30 | FEP+ | OpenFE |
+  |---|---|---|---|---|
+  | 辺 RMSE | 0.69 | 0.71 | 0.62 | 0.61 |
+  | 中心化 dG RMSE | 0.59 | 0.76 | 0.47 | 0.59 |
+  | R^2 | 0.80 | 0.65 | 0.86 | 0.80 |
+  | Kendall τ | 0.68 | 0.60 | 0.81 | 0.68 |
+
+  FEP+ の辺の値は公表された化合物の dG の差。GAFF2 2.30 は ejm_54、ejm_55 で実験から 1.4〜1.6 離れた(辺 42→54)。
+  overlap は全脚で 0.03 を上回り、独立サンプルが 50 未満の窓は対照になく、GAFF2 2.30 の 3 辺にあった。
+- オーナーの決定(2026-12-09): GAFF2 は以後流さない(ABFE、A2A)。PR #31 は流し方(化合物ごとの設定ファイル、次の
+  化合物を先に準備)と水の移動の GPU 指定の修正だけにし、GAFF のコード(`forcefield.ligand: gaff-...`、知らない力場名の
+  拒否、AmberTools 26.0 の環境、そのテスト、`spikes/m58`)は外した。計算はイメージ 172ef9f のまま続ける(OpenFF の経路は
+  main と同じ: 系は記録と同じ、cuFEP の環境は 8465a80 と同じ 315 パッケージ)。続き: ABFE TYK2、RBFE A2A、ABFE A2A、
+  それぞれ対照 → openff-2.3.0。

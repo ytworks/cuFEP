@@ -309,13 +309,13 @@ cufep benchmark run tyk2 --tier smoke     # one ligand, very short: checks the p
 cufep benchmark run tyk2 --tier subset    # five ligands
 cufep benchmark run a2a --tier full       # every ligand
 cufep benchmark report tyk2 runs/benchmark_tyk2_subset
-cufep benchmark configs tyk2 --tier full --settings settings.yaml -o runs/tyk2_gaff   # the files only
+cufep benchmark configs tyk2 --tier full --settings settings.yaml -o runs/tyk2_openff230   # the files only
 ```
 
 A benchmark is a configuration file for each compound of the set (a ligand; with `--protocol rbfe` an edge of its
 network) in `<directory>/configs`, an ordinary configuration of `cufep run` or `cufep rbfe run`. `run` runs them one
 after another, each as a run of that compound alone, then writes the results and the report of the set. `--settings`
-puts the settings of a YAML (e.g. `forcefield: {ligand: gaff-2.11}`) on top of those of the set's example; `configs`
+puts the settings of a YAML (e.g. `forcefield: {ligand: openff-2.3.0}`) on top of those of the set's example; `configs`
 writes the files without running anything, and `run` runs files that are there as they are.
 
 | set | target | ligands |

@@ -594,7 +594,7 @@ def test_a_benchmark_is_a_configuration_file_for_each_compound_with_the_settings
     """Owner, 2026-12-08: a benchmark is configuration files, one for each compound, each an ordinary configuration of
     `cufep run`; a benchmark run with another setting (here the ligand force field) is that setting in a settings
     file, put on top of the settings of the set's example, and nothing else differs."""
-    result = _subset_files(tmp_path, "forcefield: {ligand: gaff-2.11}\n")
+    result = _subset_files(tmp_path, "forcefield: {ligand: openff-2.3.0}\n")
     assert result.exit_code == 0, result.output
     folder = tmp_path / "out" / "configs"
     subset = load_registry()["tyk2"]["subset"]
@@ -605,7 +605,7 @@ def test_a_benchmark_is_a_configuration_file_for_each_compound_with_the_settings
     whole = benchmark_config("tyk2", "subset", tmp_path / "out").model_dump(mode="json")
     for name, path in zip(expected, files):
         cfg = load_config(path)
-        assert cfg.system.ligand_names == [name] and cfg.forcefield.ligand == "gaff-2.11"
+        assert cfg.system.ligand_names == [name] and cfg.forcefield.ligand == "openff-2.3.0"
         assert cfg.output.dir == (tmp_path / "out").resolve()      # absolute: the same directory from anywhere
         data = cfg.model_dump(mode="json")
         data["system"]["ligand_names"], data["forcefield"]["ligand"] = whole["system"]["ligand_names"], "openff-2.2.1"
@@ -784,7 +784,7 @@ def test_files_that_are_not_of_one_set_or_a_set_whose_lock_is_held_run_nothing(s
     path = out / "configs" / f"{a}.yaml"
     original = path.read_text()
     for change, message in (({"sampling": {"repeats": 1}}, "differs from the set in sampling.repeats"),
-                            ({"forcefield": {"ligand": "gaff-2.11"}}, "differs from the set in forcefield.ligand"),
+                            ({"forcefield": {"ligand": "openff-2.3.0"}}, "differs from the set in forcefield.ligand"),
                             ({"output": {"dir": str(out.parent / "elsewhere")}}, "differs from the set in output.dir")):
         data = yaml.safe_load(original)
         for section, values in change.items():

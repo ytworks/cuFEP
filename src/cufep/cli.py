@@ -501,7 +501,7 @@ _OUTPUT = click.option("-o", "--output", help="Directory of the set (default: ru
                                               "configuration files are in <directory>/configs.")
 _SETTINGS = click.option("--settings", "settings_file", type=click.Path(exists=True, dir_okay=False),
                          help="A YAML of settings put on top of those of the set's example, e.g. "
-                              "'forcefield: {ligand: gaff-2.11}' (not system or output: the benchmark gives them).")
+                              "'forcefield: {ligand: openff-2.3.0}' (not system or output: the benchmark gives them).")
 _GPUS = click.option("--gpus", help="'auto' or a comma separated list of CUDA device numbers.")
 _REPEATS = click.option("--repeats", type=int, help="The number of repeats (abfe).")
 
