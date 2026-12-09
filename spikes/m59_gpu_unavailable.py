@@ -60,12 +60,24 @@ def stamped(lines: list[str]) -> list[tuple[int, str]]:
 
 
 def events(run: Path):
-    """The timed lines of the run's log and of the log of its command, merged in time (both begin the same day)."""
-    stamps = stamped((run / "cufep.log").read_text().splitlines())
-    outer = Path(f"{run}.log")
-    if outer.exists():
-        stamps += stamped(outer.read_text().splitlines())
-    return [ln for _t, ln in sorted(stamps, key=lambda item: item[0])]
+    """The timed lines of the run's log and of the log of its command, merged in time. The run's log (cufep.log) is
+    appended to by every command that runs the directory; the log of the command (``> RUN.log``) holds the last one
+    alone, and its lines are also in the run's log: the days of the command's log are those of the last place where
+    its first such line is in the run's log (review of fa29a2b: a run resumed the next day had its new lines laid over
+    the day before)."""
+    inner = stamped((run / "cufep.log").read_text().splitlines())
+    outer_path = Path(f"{run}.log")
+    if not outer_path.exists():
+        return [ln for _t, ln in inner]
+    outer = stamped(outer_path.read_text().splitlines())
+    last = {}
+    for t, ln in inner:
+        last[ln] = t
+    shift = next((last[ln] - t for t, ln in outer if ln in last), None)
+    if shift is None:
+        print(f"note: {outer_path} has no line of {run}/cufep.log; both are taken to begin the same day")
+        shift = 0
+    return [ln for _t, ln in sorted(inner + [(t + shift, ln) for t, ln in outer], key=lambda item: item[0])]
 
 
 def main(run: Path) -> None:

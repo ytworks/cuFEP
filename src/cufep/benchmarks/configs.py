@@ -74,12 +74,13 @@ def _flat(values: dict, prefix: str = "") -> dict:
     return out
 
 
-def settings_on_top(out_dir) -> list[tuple[str, object]]:
+def settings_on_top(out_dir) -> list[tuple[str, object]] | None:
     """The settings the configuration files of the set in ``out_dir`` were written with on top of the set's example,
-    setting by setting; none for a directory without them (a run of the example's settings, as before the files)."""
+    setting by setting (empty: the example's settings); None where the index of the files is not there, which then
+    tells nothing of them (the files kept of a run in benchmarks/results/ do not hold it)."""
     path = config_dir(out_dir) / INDEX
     if not path.exists():
-        return []
+        return None
     return sorted(_flat((yaml.safe_load(path.read_text()) or {}).get("settings") or {}).items())
 
 

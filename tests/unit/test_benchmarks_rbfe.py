@@ -434,6 +434,11 @@ def test_the_report_names_the_ligand_force_field_and_the_settings_put_on_top_of_
     resolved = yaml.safe_load((run / "resolved_config.yaml").read_text())
     resolved["forcefield"]["ligand"] = "openff-2.3.0"
     (run / "resolved_config.yaml").write_text(yaml.safe_dump(resolved))
+    # the files kept of a run (benchmarks/results/) hold resolved_config.yaml, not the index of the configuration
+    # files: the report says what that file tells and nothing of the example (review of fa29a2b)
+    kept = report("tyk2", run)
+    assert "- cuFEP: `cufep rbfe`, ligand force field openff-2.3.0 with am1bcc charges, 5.0 ns" in kept
+    assert "settings of the set's relative example" not in kept
     (run / "configs").mkdir()
     index = {"benchmark": "tyk2", "protocol": "rbfe", "tier": "full",
              "settings": {"forcefield": {"ligand": "openff-2.3.0"}}}
