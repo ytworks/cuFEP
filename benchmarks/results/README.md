@@ -1,8 +1,8 @@
 # Recorded benchmark results
 
 The latest run of each full set with the defaults of cuFEP, by absolute and by relative calculations, recorded as it
-came out: nothing was left out, rerun or adjusted. How to read them, with figures and the comparison with experiment,
-FEP+, OpenFE and another ABFE method, is in the wiki:
+came out: nothing was left out, rerun or adjusted. The figures and the comparison with experiment,
+FEP+, OpenFE and another ABFE method are in the wiki:
 [overview](../../docs/wiki/Accuracy.md), [absolute](../../docs/wiki/Accuracy-ABFE.md),
 [relative](../../docs/wiki/Accuracy-RBFE.md) (Japanese: [概要](../../docs/wiki/Accuracy-ja.md),
 [絶対](../../docs/wiki/Accuracy-ABFE-ja.md), [相対](../../docs/wiki/Accuracy-RBFE-ja.md)).
@@ -34,7 +34,7 @@ FEP+, OpenFE and another ABFE method, is in the wiki:
 - A2A 4m is NOT RELIABLE: in the complex leg of its third calculation the first two lambda windows of the restrain
   stage overlap by 0.019. It is compared with experiment like the others.
 - The records before these (one calculation per ligand, commit e77a6c5, 2026-11-22) are in the tree of commit
-  773cb0f; the wiki puts their statistics beside these.
+  773cb0f.
 
 ## Relative binding free energies
 
@@ -61,4 +61,4 @@ repeats of its complex and of its solvent leg.
 - Legs on stock OpenMM: their hybrid has hydrogens whose constraints the plugin's integrator cannot make (CCMA), so
   both legs of these edges ran on stock OpenMM; the report names them. TYK2: ejm_31~ejm_45, ejm_42~ejm_54, ejm_43~ejm_42, ejm_50~ejm_42, ejm_50~ejm_55. A2A: 4d~4f.
 - The records before these (commit 957a9cf, 2026-11-28, with the defaults a relative run had before 2026-11-30) are in
-  the tree of commit 773cb0f; the wiki puts their statistics beside these.
+  the tree of commit 773cb0f.
