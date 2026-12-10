@@ -358,9 +358,9 @@ A2A:
 The record before this one was one calculation per ligand at commit `e77a6c5` (22 November 2026; its files are in
 [benchmarks/results at commit 773cb0f](https://github.com/ytworks/cuFEP/tree/773cb0f/benchmarks/results)). Its
 recorded settings differ from these in the number of calculations (1, now 3) and in settings added since, at defaults
-that keep the behaviour of then; the code differs in one way that changes the sampling: since pull request #9 the
-windows of a leg start from a walk whatever the number of its workers, where a leg of e77a6c5 with one worker started
-each window from the end of the one before. By the definitions of the Felis paper (kcal/mol):
+that keep the behaviour of then; the code differs in one way that changes the sampling: the windows of a leg now
+start from a walk whatever the number of its workers, where a leg of e77a6c5 with one worker started each window
+from the end of the one before. By the definitions of the Felis paper (kcal/mol):
 
 TYK2:
 
@@ -395,8 +395,7 @@ scatter of single calculations), so the difference between them does not by itse
   for rank correlations.
 - The FEP+ values come from another force field and protocol and from relative calculations; differences between the
   two methods mix force field, sampling and protocol.
-- Nothing here concerns charged ligands, cofactors or other targets. The page gives no run times
-  ([docs/LICENSING.md](https://github.com/ytworks/cuFEP/blob/main/docs/LICENSING.md)).
+- Nothing here concerns charged ligands, cofactors or other targets.
 
 ## Reproducing the results
 
@@ -414,9 +413,7 @@ cufep benchmark report a2a runs/benchmark_a2a_full
 prepared while one runs; the same command again continues a set that was stopped. The report writes
 `benchmark_report.md`, `benchmark_report.csv`, `benchmark_report.png` and `benchmark_report_ligands.png` into the run
 directory; the recorded ones are in
-[benchmarks/results](https://github.com/ytworks/cuFEP/tree/main/benchmarks/results). The tables of this page are made
-from those files by
-[spikes/wiki_tables.py](https://github.com/ytworks/cuFEP/blob/main/spikes/wiki_tables.py).
+[benchmarks/results](https://github.com/ytworks/cuFEP/tree/main/benchmarks/results).
 
 ## Sources
 

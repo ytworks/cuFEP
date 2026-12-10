@@ -37,8 +37,7 @@ Nothing was left out, rerun or adjusted after the run. The page gives numbers, n
 ## What was calculated
 
 `cufep rbfe` with the settings of the set's relative example and the defaults of a relative run: TYK2 at commit
-`172ef9f` (the control arm, OpenFF 2.2.1, of the pull request that measured the ligand force field, #31; the code of
-that run that the pull request kept is that of main), A2A at commit `773cb0f` (main), each from a Docker image built
+`172ef9f`, A2A at commit `773cb0f`, each from a Docker image built
 from that commit on one machine with eight GPUs, with NVIDIA's cuPotential plugin for OpenMM as the compute backend.
 Read by the code of commit 773cb0f, the recorded configuration of each run is the one that commit writes for its set.
 The method is in [docs/rbfe.md](https://github.com/ytworks/cuFEP/blob/main/docs/rbfe.md).
@@ -79,8 +78,7 @@ The sets and the experimental values are those of the absolute page
 - ddG of the edges: every ddG in the direction of the edge of this run. cuFEP's own ddG of an edge and the one its
   two dG give ("from the network") are both shown. FEP+ and OpenFE have values only for the edges in their maps.
 - The values in brackets are 95 % bootstrap intervals over compounds or edges. One calculation per edge: two
-  calculations of one edge with the same settings have differed by 0.04 to 0.60 kcal/mol (the record of
-  `docs/plans/2026-11-28-rbfe-accuracy.md`).
+  calculations of one edge with the same settings have differed by 0.04 to 0.60 kcal/mol.
 - The two checks of the analysis, made on every leg: NOT RELIABLE where two neighbouring lambda windows overlap by
   less than 0.03 (Klimovich et al. 2015); few independent samples where a window gives MBAR fewer than 50
   uncorrelated samples (Mey et al. 2020).
@@ -359,8 +357,7 @@ A2A:
 <!-- /table -->
 
 Each record is one calculation per edge and the two differ in three settings at once, so the difference between them
-does not by itself show the effect of any one; the measurements of each setting are in
-[docs/plans/2026-11-28-rbfe-accuracy.md](https://github.com/ytworks/cuFEP/blob/main/docs/plans/2026-11-28-rbfe-accuracy.md).
+does not by itself show the effect of any one.
 
 ## What these results do not say
 
@@ -368,8 +365,7 @@ does not by itself show the effect of any one; the measurements of each setting 
 - Two targets, 43 edges and 33 compounds: the intervals are wide.
 - The FEP+ and OpenFE values come from other force fields, protocols and maps; differences between the methods mix
   all of these.
-- Nothing here concerns edges that change the net charge, cofactors or other targets. The page gives no run times
-  ([docs/LICENSING.md](https://github.com/ytworks/cuFEP/blob/main/docs/LICENSING.md)).
+- Nothing here concerns edges that change the net charge, cofactors or other targets.
 
 ## Reproducing the results
 
@@ -386,9 +382,7 @@ cufep benchmark report a2a runs/benchmark_rbfe_a2a_full --protocol rbfe
 prepared while one runs; the same command again continues a set that was stopped. The report writes
 `rbfe_report.md`, `rbfe_report_ligands.csv`, `rbfe_report_edges.csv`, `rbfe_report.png` and `rbfe_report_edges.png`
 into the run directory; the recorded ones are in
-[benchmarks/results](https://github.com/ytworks/cuFEP/tree/main/benchmarks/results). The tables of this page are made
-from those files by
-[spikes/wiki_tables.py](https://github.com/ytworks/cuFEP/blob/main/spikes/wiki_tables.py).
+[benchmarks/results](https://github.com/ytworks/cuFEP/tree/main/benchmarks/results).
 
 ## Sources
 

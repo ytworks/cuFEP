@@ -99,8 +99,6 @@ set. Force fields: ff14SB (protein), TIP3P (water), OpenFF 2.2.1 with AM1-BCC ch
 - Absolute: three independent calculations per ligand, the default of cuFEP (`sampling.repeats: 3`); a ligand's
   value is their mean. Relative: one calculation per edge, the default of a relative run, on the LOMAP network that
   `cufep rbfe` plans for the set (TYK2: the 22 edges of the OpenFE benchmark).
-- Commit 172ef9f is the head of the pull request that measured the ligand force field (#31); this run is its
-  control arm with the default OpenFF 2.2.1, and the code of that run that the pull request kept is that of main.
 - Stock OpenMM: the hybrid of these edges has hydrogens whose constraints the plugin's integrator cannot make, so
   both legs ran on stock OpenMM (the ABFE and RBFE pages name them).
 
@@ -128,11 +126,10 @@ set. Force fields: ff14SB (protein), TIP3P (water), OpenFF 2.2.1 with AM1-BCC ch
 - Two targets and 33 compounds; the intervals are wide, and the narrow experimental range of A2A (3.19 kcal/mol)
   leaves little room for rank correlations.
 - One calculation per edge for the relative runs: a second run gives other numbers. Two relative calculations of
-  one edge with the same settings have differed by 0.04 to 0.60 kcal/mol (`docs/plans/2026-11-28-rbfe-accuracy.md`).
+  one edge with the same settings have differed by 0.04 to 0.60 kcal/mol.
 - The published methods differ from cuFEP in force field, protocol and sampling; a difference between them mixes
   all of these.
 - MD on GPUs is not reproducible to the bit. Nothing here concerns charged ligands, cofactors or other targets.
-  No run time is given ([docs/LICENSING.md](https://github.com/ytworks/cuFEP/blob/main/docs/LICENSING.md)).
 
 ## Sources
 

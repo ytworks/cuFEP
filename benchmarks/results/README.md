@@ -13,8 +13,6 @@ FEP+, OpenFE and another ABFE method, is in the wiki:
   commit 773cb0f, each is the setting that commit writes for its set (`cufep benchmark configs`): the settings added
   after the run take their defaults, which are the behaviour of the run, and `solvation.box_shape: auto` is recorded
   as what it became (`dodecahedron` in water, `cube` in the bilayer).
-- No run time is recorded here (`docs/LICENSING.md`): the files of the runs that give it (`timing.json`, the logs) are
-  left out.
 
 ## Absolute binding free energies
 
@@ -53,9 +51,6 @@ repeats of its complex and of its solvent leg.
 | TYK2 (`tyk2`) | [tyk2_rbfe](tyk2_rbfe) | 22 of 22 | 16 of 16 | 2026-12-09, commit 172ef9f | made again by commit 773cb0f |
 | A2A (`a2a`) | [a2a_rbfe](a2a_rbfe) | 21 of 21 | 17 of 17 | 2026-12-10, commit 773cb0f | made again by commit 773cb0f |
 
-- Commit 172ef9f is the head of pull request #31 that measured the ligand force field
-  (`docs/plans/2026-12-07-gaff-ligand-benchmarks.md`); this is its control arm, `forcefield.ligand: openff-2.2.1`.
-  The code of that run that the pull request kept is the code of main (773cb0f).
 - Report: `cufep benchmark report <set> <directory> --protocol rbfe` of commit 773cb0f, from the files kept here (a unit
   test holds the recorded reports to that). The tables are those the runs wrote; the line that names the settings of
   cuFEP names the ligand force field instead of "the settings of the set's relative example", because the
@@ -64,7 +59,6 @@ repeats of its complex and of its solvent leg.
   `rbfe_report.png` (dG of the compounds, each method centred), `rbfe_report_edges.png` (ddG of the edges), and the
   run's `summary.json`, `edges.csv`, `ligands.csv`, `network.json`, `resolved_config.yaml`.
 - Legs on stock OpenMM: their hybrid has hydrogens whose constraints the plugin's integrator cannot make (CCMA), so
-  both legs of these edges ran on stock OpenMM (the owner's decision of 2026-11-27 to keep the fallback); the report
-  names them. TYK2: ejm_31~ejm_45, ejm_42~ejm_54, ejm_43~ejm_42, ejm_50~ejm_42, ejm_50~ejm_55. A2A: 4d~4f.
+  both legs of these edges ran on stock OpenMM; the report names them. TYK2: ejm_31~ejm_45, ejm_42~ejm_54, ejm_43~ejm_42, ejm_50~ejm_42, ejm_50~ejm_55. A2A: 4d~4f.
 - The records before these (commit 957a9cf, 2026-11-28, with the defaults a relative run had before 2026-11-30) are in
   the tree of commit 773cb0f; the wiki puts their statistics beside these.

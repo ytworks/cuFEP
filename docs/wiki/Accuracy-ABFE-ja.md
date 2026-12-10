@@ -355,8 +355,7 @@ A2A:
 この前の記録は、コミット `e77a6c5` でのリガンドごとに 1 回の計算でした (2026 年 11 月 22 日。ファイルは
 [コミット 773cb0f の benchmarks/results](https://github.com/ytworks/cuFEP/tree/773cb0f/benchmarks/results) にあります)。
 記録された設定の違いは、計算の回数 (1 回、今は 3 回) と、その後に加わった設定 (当時の動作を保つ既定値) です。
-コードにはサンプリングを変える違いが 1 つあります: pull request #9 から、leg の window はワーカーの数によらず walk から
-始まります。e77a6c5 ではワーカーが 1 つの leg は各 window を 1 つ前の window の終わりから始めていました。Felis の論文の
+コードにはサンプリングを変える違いが 1 つあります: 今は leg の window はワーカーの数によらず walk から始まります。e77a6c5 ではワーカーが 1 つの leg は各 window を 1 つ前の window の終わりから始めていました。Felis の論文の
 定義で (kcal/mol):
 
 TYK2:
@@ -391,8 +390,7 @@ A2A:
 - 2 標的、33 リガンド: 区間は広く、A2A の実験値の幅が狭いため順位相関の余地は小さくなります。
 - FEP+ の値は別の力場とプロトコル、相対計算から得られたものです。2 つの手法の差には力場、サンプリング、プロトコルが
   混ざっています。
-- 荷電リガンド、補因子、他の標的については何も言いません。実行時間は示しません
-  ([docs/LICENSING.md](https://github.com/ytworks/cuFEP/blob/main/docs/LICENSING.md))。
+- 荷電リガンド、補因子、他の標的については何も言いません。
 
 ## 結果の再現
 
@@ -408,9 +406,7 @@ cufep benchmark report a2a runs/benchmark_a2a_full
 `cufep benchmark run` はリガンドごとに設定ファイルを書き、それを順に流します。1 つを流している間に次のリガンドを
 準備します。止めたセットは同じコマンドでもう一度続きから流れます。レポートは `benchmark_report.md`、
 `benchmark_report.csv`、`benchmark_report.png`、`benchmark_report_ligands.png` を計算のディレクトリに書きます。記録した
-ものは [benchmarks/results](https://github.com/ytworks/cuFEP/tree/main/benchmarks/results) にあります。このページの表は
-それらのファイルから
-[spikes/wiki_tables.py](https://github.com/ytworks/cuFEP/blob/main/spikes/wiki_tables.py) で作りました。
+ものは [benchmarks/results](https://github.com/ytworks/cuFEP/tree/main/benchmarks/results) にあります。
 
 ## 出典
 

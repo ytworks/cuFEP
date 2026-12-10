@@ -94,8 +94,6 @@ TIP3P (水)、OpenFF 2.2.1 と AM1-BCC 電荷 (リガンド)、Lipid21 POPC (二
 - 絶対計算: リガンドごとに独立な計算 3 回 (cuFEP の既定、`sampling.repeats: 3`)。リガンドの値はその平均です。
   相対計算: edge ごとに 1 回 (相対計算の既定)。`cufep rbfe` がそのセットに立てる LOMAP ネットワーク上で計算します
   (TYK2: OpenFE ベンチマークの 22 edge)。
-- コミット 172ef9f は、リガンドの力場を測った pull request (#31) の先頭です。この計算はその対照群 (既定の OpenFF
-  2.2.1) で、その pull request が残したこの計算のコードは main のコードです。
 - stock OpenMM: これらの edge のハイブリッドには、プラグインの積分器が拘束できない水素があるため、両 leg を stock
   OpenMM で計算しました (ABFE と RBFE のページに edge 名があります)。
 
@@ -120,10 +118,9 @@ TIP3P (水)、OpenFF 2.2.1 と AM1-BCC 電荷 (リガンド)、Lipid21 POPC (二
 
 - 2 標的、33 化合物です。区間は広く、A2A の実験値の幅が狭い (3.19 kcal/mol) ため、順位相関の余地は小さくなります。
 - 相対計算は edge ごとに 1 回です。もう一度流せば別の数値になります。同じ設定での同じ edge の 2 回の相対計算は 0.04 から 0.60
-  kcal/mol 違ったことがあります (`docs/plans/2026-11-28-rbfe-accuracy.md`)。
+  kcal/mol 違ったことがあります。
 - 公開された手法は、力場・プロトコル・サンプリングが cuFEP と違います。手法の間の差にはそのすべてが混ざっています。
-- GPU 上の MD はビット単位では再現しません。荷電リガンド、補因子、他の標的については何も言いません。実行時間は
-  示しません ([docs/LICENSING.md](https://github.com/ytworks/cuFEP/blob/main/docs/LICENSING.md))。
+- GPU 上の MD はビット単位では再現しません。荷電リガンド、補因子、他の標的については何も言いません。
 
 ## 出典
 

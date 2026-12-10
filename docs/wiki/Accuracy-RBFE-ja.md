@@ -35,9 +35,8 @@ FEP+ の予測値、TYK2 では OpenFE ベンチマークの結果と並べま�
 
 ## 計算したもの
 
-セットの相対計算の例題の設定と、相対計算の既定値による `cufep rbfe` です。TYK2 はコミット `172ef9f` (リガンドの力場を
-測った pull request #31 の対照群、OpenFF 2.2.1。その pull request が残したこの計算のコードは main のコード)、A2A は
-コミット `773cb0f` (main) です。それぞれそのコミットから作った Docker イメージで、8 GPU の 1 台のマシンで、計算
+セットの相対計算の例題の設定と、相対計算の既定値による `cufep rbfe` です。TYK2 はコミット `172ef9f`、A2A はコミット
+`773cb0f` です。それぞれそのコミットから作った Docker イメージで、8 GPU の 1 台のマシンで、計算
 バックエンドは NVIDIA の OpenMM 用 cuPotential プラグインです。コミット 773cb0f のコードで読むと、各計算の記録された
 設定はそのコミットがそのセットに書き出す設定と同じです。方法は
 [docs/rbfe.md](https://github.com/ytworks/cuFEP/blob/main/docs/rbfe.md) にあります。
@@ -78,7 +77,7 @@ FEP+ の予測値、TYK2 では OpenFE ベンチマークの結果と並べま�
 - edge の ddG: すべての ddG はこの計算の edge の向きです。cuFEP の edge そのものの ddG と、その 2 つの dG から得られる
   ddG (「ネットワークから」) の両方を示します。FEP+ と OpenFE はそれぞれのマップにある edge だけ値をもちます。
 - 括弧内は化合物または edge についての 95 % ブートストラップ区間です。edge ごとに 1 回の計算: 同じ edge の 2 回の計算は
-  同じ設定で 0.04 から 0.60 kcal/mol 違ったことがあります (`docs/plans/2026-11-28-rbfe-accuracy.md` の記録)。
+  同じ設定で 0.04 から 0.60 kcal/mol 違ったことがあります。
 - 解析の 2 つのチェックをすべての leg に行います: NOT RELIABLE は隣り合う lambda window の overlap が 0.03 未満
   (Klimovich et al. 2015)、few independent samples はある window が MBAR に与える無相関サンプルが 50 未満
   (Mey et al. 2020)。
@@ -354,17 +353,13 @@ A2A:
 <!-- /table -->
 
 どちらの記録も edge ごとに 1 回の計算で、一度に 3 つの設定が違うので、その差だけからどれか 1 つの効果はわかりません。
-各設定の測定は
-[docs/plans/2026-11-28-rbfe-accuracy.md](https://github.com/ytworks/cuFEP/blob/main/docs/plans/2026-11-28-rbfe-accuracy.md)
-にあります。
 
 ## この結果が言っていないこと
 
 - edge ごとに 1 回の計算: もう一度流せば、上に書いた程度のばらつきで別の数値になります。
 - 2 標的、43 edge、33 化合物: 区間は広くなります。
 - FEP+ と OpenFE の値は別の力場、プロトコル、マップから得られたものです。手法の間の差にはそのすべてが混ざっています。
-- 正味の電荷が変わる edge、補因子、他の標的については何も言いません。実行時間は示しません
-  ([docs/LICENSING.md](https://github.com/ytworks/cuFEP/blob/main/docs/LICENSING.md))。
+- 正味の電荷が変わる edge、補因子、他の標的については何も言いません。
 
 ## 結果の再現
 
@@ -380,8 +375,7 @@ cufep benchmark report a2a runs/benchmark_rbfe_a2a_full --protocol rbfe
 `cufep benchmark run` は edge ごとに設定ファイルを書き、それを順に流します。1 つを流している間に次の edge を準備
 します。止めたセットは同じコマンドでもう一度続きから流れます。レポートは `rbfe_report.md`、`rbfe_report_ligands.csv`、
 `rbfe_report_edges.csv`、`rbfe_report.png`、`rbfe_report_edges.png` を計算のディレクトリに書きます。記録したものは
-[benchmarks/results](https://github.com/ytworks/cuFEP/tree/main/benchmarks/results) にあります。このページの表はそれらの
-ファイルから [spikes/wiki_tables.py](https://github.com/ytworks/cuFEP/blob/main/spikes/wiki_tables.py) で作りました。
+[benchmarks/results](https://github.com/ytworks/cuFEP/tree/main/benchmarks/results) にあります。
 
 ## 出典
 
