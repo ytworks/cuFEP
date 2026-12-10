@@ -360,8 +360,8 @@ leg NOT RELIABLE. Each method centred on the compounds of a set (kcal/mol):
 
 The absolute calculations come out more strongly bound than experiment by 1.04 kcal/mol on average
 for TYK2 and by 3.94 for A2A. The results are in [benchmarks/results](benchmarks/results/README.md);
-the figures, every ligand and edge, the uncertainties, the comparison with another ABFE method and with
-the records before are on the accuracy pages of the wiki
+the figures and every ligand and edge, with FEP+, OpenFE and another ABFE method beside them, are on the
+accuracy pages of the wiki
 ([docs/wiki/Accuracy.md](docs/wiki/Accuracy.md), [docs/wiki/Accuracy-ABFE.md](docs/wiki/Accuracy-ABFE.md),
 [docs/wiki/Accuracy-RBFE.md](docs/wiki/Accuracy-RBFE.md); Japanese
 [docs/wiki/Accuracy-ja.md](docs/wiki/Accuracy-ja.md), [docs/wiki/Accuracy-ABFE-ja.md](docs/wiki/Accuracy-ABFE-ja.md),

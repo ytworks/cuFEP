@@ -347,8 +347,8 @@ TYK2 は 16 リガンドすべて、A2A は 17 化合物すべてに結果があ
 | A2A | FEP+ (公開値) | 1.08 | 0.59 |
 
 絶対計算は実験値より強く結合する側に、TYK2 で平均 1.04 kcal/mol、A2A で 3.94 ずれています。結果は
-[benchmarks/results](benchmarks/results/README.md) にあり、図、全リガンドと全 edge、不確かさ、別の ABFE 手法
-との比較、前の記録との比較は wiki の精度のページにあります
+[benchmarks/results](benchmarks/results/README.md) にあり、図と全リガンド・全 edge の結果 (FEP+、OpenFE、別の ABFE
+手法と並べて) は wiki の精度のページにあります
 ([docs/wiki/Accuracy.md](docs/wiki/Accuracy.md)、[docs/wiki/Accuracy-ABFE.md](docs/wiki/Accuracy-ABFE.md)、
 [docs/wiki/Accuracy-RBFE.md](docs/wiki/Accuracy-RBFE.md)。日本語
 [docs/wiki/Accuracy-ja.md](docs/wiki/Accuracy-ja.md)、[docs/wiki/Accuracy-ABFE-ja.md](docs/wiki/Accuracy-ABFE-ja.md)、
