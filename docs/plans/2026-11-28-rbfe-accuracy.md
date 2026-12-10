@@ -1,5 +1,5 @@
 # RBFE の精度改善(issue #27): 窓の開始、末端回転 MC、ダミー原子の結合項、REST2 の hot 原子
-Status: Done (PR #28。2026-11-30 に main に入った(8465a80)。improper の件は issue #29、ベンチマークの記録は取り直していない)
+Status: Done (PR #28。2026-11-30 に main に入った(8465a80)。improper の件は issue #29、ベンチマークの記録は PR #32 で現行既定の計算 (TYK2 は 172ef9f、A2A は 773cb0f) に置き換えた)
 Refs: issue #27; this pull request; `docs/rbfe.md`; `docs/configuration.md`; `benchmarks/results/{tyk2,a2a}_rbfe/`
 
 ## Context

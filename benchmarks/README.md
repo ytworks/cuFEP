@@ -8,13 +8,24 @@
 A set runs with the settings of its example (`examples/kinase_tyk2/config.yaml`,
 `examples/membrane_a2a/config.yaml`; `src/cufep/benchmarks/registry.yaml`): everything in that
 configuration but the input files, the choice of ligands and the output directory (the smoke tier
-also shortens the sampling, never lengthening a setting of the example). The example's protein is the set's
-protein file and its ligand is one of the set's records.
+also shortens the sampling, never lengthening a setting of the example, and runs one calculation per ligand; the
+other tiers three, the default). The example's protein is the set's protein file and its ligand is one of the set's
+records.
+
+`cufep benchmark configs` writes these settings as one configuration file per compound into `<directory>/configs`
+(`--settings FILE`, `--repeats` and `--gpus` put settings on top); `cufep benchmark run` writes them if the directory
+has none and runs them one after another, each as a run of that compound alone, the next compound prepared on the
+processor while one runs. The same command again continues a set that was stopped; other settings are refused with
+what differs.
 
 By relative calculations (`--protocol rbfe`, tiers `smoke` and `full`; `docs/rbfe.md`, "Benchmarks") a set runs with
 the settings of its relative example (`examples/rbfe_tyk2/config.yaml`, `examples/rbfe_a2a_membrane/config.yaml`)
-on every compound of the set and the LOMAP network of `cufep rbfe` (TYK2 22 edges, A2A 21); its report compares
-the dG and the ddG with experiment, FEP+ (the published map, `edge_predictions_*_out.csv`) and OpenFE (TYK2 only).
+on every compound of the set and the LOMAP network of `cufep rbfe` (TYK2 22 edges, A2A 21), one configuration file
+and one calculation per edge; its report compares the dG and the ddG with experiment, FEP+ (the published map,
+`edge_predictions_*_out.csv`) and OpenFE (TYK2 only).
+
+The latest run of each full set is recorded in `results/` (`results/README.md`); the accuracy pages of the wiki
+(`docs/wiki/Accuracy*.md`) are made from those records.
 
 `*/inputs/` holds unmodified files from the Schrödinger
 [public binding free energy benchmark](https://github.com/schrodinger/public_binding_free_energy_benchmark)

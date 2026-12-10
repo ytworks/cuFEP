@@ -46,7 +46,7 @@ sampling:
       md_ns: 0.5
   rest2:
     scale: 1.5
-    region: pocket
+    region: perturbed
     pocket_cutoff_nm: 0.4
     residues: []
   relocation_mc:
@@ -71,6 +71,13 @@ sampling:
   repeats: 1
   seed: 20261118
   checkpoint_interval_ps: 250.0
+  record_every_window: false
+  boosted_end_replicas: 0
+  record_whole_system_frames: false
+  terminal_flip:
+    enabled: true
+    interval_ps: 2.5
+    opposite_substituent_stays: true
 analysis:
   estimator: mbar
   lrc: none
@@ -94,17 +101,61 @@ resources:
   - 3
   - 4
   - 5
+  - 6
+  - 7
   oversubscription_factor: auto
   cpu_threads_per_worker: 2
 output:
-  dir: runs/rbfe_bench_a2a_957a9cf
+  dir: /work/runs/benchmark_rbfe_a2a_full_773cb0f
 system:
-  protein: /opt/cufep/benchmarks/a2a/inputs/a2a_hip278_protein.pdb
-  ligands: /opt/cufep/benchmarks/a2a/ligands.sdf
+  protein: /work/benchmarks/a2a/inputs/a2a_hip278_protein.pdb
+  ligands: /work/benchmarks/a2a/ligands.sdf
   ligand_names: null
   experiment: null
 network:
-  edges: null
+  edges:
+  - - 4a
+    - 4o
+  - - 4a
+    - 4q
+  - - 4b
+    - 4e
+  - - 4b
+    - 4m
+  - - 4c
+    - 4d
+  - - 4c
+    - 4n
+  - - 4d
+    - 4f
+  - - 4f
+    - 4e
+  - - 4g
+    - 4d
+  - - 4g
+    - 4i
+  - - 4g
+    - 4j
+  - - 4g
+    - 4k
+  - - 4g
+    - 4l
+  - - 4g
+    - 4n
+  - - 4h
+    - 4l
+  - - 4h
+    - 4r
+  - - 4j
+    - 4i
+  - - 4k
+    - 4r
+  - - 4m
+    - 4n
+  - - 4m
+    - 4q
+  - - 4o
+    - 4e
   distance_cutoff: 0.4
   max_path_length: 6
   require_cycle_covering: true
@@ -116,9 +167,11 @@ mapping:
   allow_bond_breaks: false
 alchemy:
   softcore_alpha: 0.85
+  dummy_bonded_terms: separated
 lambda_schedule:
   mode: adaptive
   windows: 11
+  start_configurations: pre_equilibration
   adaptive:
     overlap_threshold: 0.04
     overlap_matrix: stage

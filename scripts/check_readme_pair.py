@@ -22,7 +22,11 @@ ROOT = Path(__file__).resolve().parent.parent
 WIKI = "https://github.com/ytworks/cuFEP/wiki/"
 #: the pairs of documents: the English file, the Japanese file, and how each is linked from the other
 PAIRS = (("README.md", "README.ja.md", "README.md", "README.ja.md"),
-         ("docs/wiki/Accuracy.md", "docs/wiki/Accuracy-ja.md", WIKI + "Accuracy", WIKI + "Accuracy-ja"))
+         ("docs/wiki/Accuracy.md", "docs/wiki/Accuracy-ja.md", WIKI + "Accuracy", WIKI + "Accuracy-ja"),
+         ("docs/wiki/Accuracy-ABFE.md", "docs/wiki/Accuracy-ABFE-ja.md", WIKI + "Accuracy-ABFE",
+          WIKI + "Accuracy-ABFE-ja"),
+         ("docs/wiki/Accuracy-RBFE.md", "docs/wiki/Accuracy-RBFE-ja.md", WIKI + "Accuracy-RBFE",
+          WIKI + "Accuracy-RBFE-ja"))
 PAIR = PAIRS[0][:2]
 #: a number: sign, digits, decimals
 NUMBER = re.compile(r"[-+\u2212]?\d+(?:\.\d+)?")

@@ -1,17 +1,17 @@
 ligand,dg_bind_kcal_mol,std_over_repeats,standard_error,mbar_error,n_repeats,exp_dg_kcal_mol,lowest_overlap,lowest_overlap_of_the_samples_used,failed_legs,inconsistent_legs,not_reliable,old_analysis,few_samples,origin_not_recorded,warnings
-jmc_23,-13.365,,0.302,0.201,1,-11.700,0.172,0.171,,,,,,,1
-ejm_47,-11.438,,0.427,0.202,1,-9.700,0.146,0.148,,,,,,,1
-ejm_49,-11.837,,0.571,0.237,1,-7.750,0.155,0.155,,,,,complex leg,,3
-ejm_31,-10.076,,0.368,0.191,1,-9.540,0.154,0.154,,,,,complex leg,,3
-ejm_45,-12.041,,0.611,0.273,1,-9.560,0.155,0.155,,,,,complex leg,,3
-ejm_44,-8.722,,0.474,0.246,1,-7.420,0.153,0.153,,,,,complex leg,,3
-ejm_43,-9.588,,0.409,0.224,1,-8.260,0.149,0.149,,,,,complex leg; solvent leg,,5
-ejm_50,-9.083,,0.543,0.213,1,-8.980,0.162,0.164,,,,,solvent leg,,2
-ejm_42,-10.617,,0.338,0.220,1,-9.780,0.155,0.154,,,,,,,1
-ejm_55,-9.020,,0.451,0.217,1,-9.210,0.153,0.153,,,,,complex leg,,2
-ejm_48,-10.209,,0.738,0.229,1,-9.000,0.157,0.158,,,,,complex leg,,3
-ejm_54,-13.509,,0.366,0.267,1,-10.530,0.143,0.145,,,,,complex leg,,3
-jmc_28,-10.387,,0.633,0.234,1,-10.980,0.144,0.143,,,,,,,1
-jmc_27,-12.405,,0.435,0.244,1,-11.280,0.140,0.136,,,,,complex leg; solvent leg,,4
-jmc_30,-12.422,,0.787,0.312,1,-10.940,0.159,0.162,,,,,complex leg; solvent leg,,4
-ejm_46,-10.401,,0.430,0.290,1,-11.310,0.153,0.154,,,,,complex leg,,3
+jmc_23,-12.060,0.790,0.609,0.236,3,-11.700,0.142,0.152,,,,,complex leg of repeat 0; solvent leg of repeat 0; complex leg of repeat 1; complex leg of repeat 2,,10
+ejm_47,-10.299,0.714,0.862,0.265,3,-9.700,0.150,0.151,,,,,complex leg of repeat 0; solvent leg of repeat 0; complex leg of repeat 1; solvent leg of repeat 1; complex leg of repeat 2,,12
+ejm_49,-9.360,0.875,0.485,0.237,3,-7.750,0.158,0.151,,,,,complex leg of repeat 0; solvent leg of repeat 1; complex leg of repeat 2,,7
+ejm_31,-9.963,0.334,0.521,0.235,3,-9.540,0.149,0.151,,,,,complex leg of repeat 0; solvent leg of repeat 1; complex leg of repeat 2,,9
+ejm_45,-10.984,0.528,0.356,0.237,3,-9.560,0.130,0.139,,,,,complex leg of repeat 0; solvent leg of repeat 0; solvent leg of repeat 1; solvent leg of repeat 2,,8
+ejm_44,-8.696,1.891,0.768,0.237,3,-7.420,0.147,0.149,,,,,complex leg of repeat 0; complex leg of repeat 1; complex leg of repeat 2,,8
+ejm_43,-9.476,0.264,0.611,0.226,3,-8.260,0.128,0.139,,,,,complex leg of repeat 0; complex leg of repeat 1; complex leg of repeat 2,,8
+ejm_50,-11.681,0.402,0.503,0.223,3,-8.980,0.146,0.145,,,,,complex leg of repeat 0; complex leg of repeat 2,,7
+ejm_42,-8.969,0.657,0.541,0.274,3,-9.780,0.142,0.138,,,,,complex leg of repeat 0; solvent leg of repeat 0; complex leg of repeat 1; complex leg of repeat 2; solvent leg of repeat 2,,10
+ejm_55,-10.799,1.428,0.473,0.249,3,-9.210,0.140,0.134,,,,,complex leg of repeat 0; solvent leg of repeat 0; complex leg of repeat 1; complex leg of repeat 2; solvent leg of repeat 2,,10
+ejm_48,-10.935,1.382,0.469,0.235,3,-9.000,0.147,0.146,,,,,complex leg of repeat 0; solvent leg of repeat 1,,6
+ejm_54,-12.674,1.596,0.511,0.253,3,-10.530,0.144,0.144,,,,,complex leg of repeat 1; complex leg of repeat 2; solvent leg of repeat 2,,9
+jmc_28,-10.740,2.228,0.370,0.261,3,-10.980,0.138,0.125,,,,,complex leg of repeat 0; solvent leg of repeat 0; complex leg of repeat 1; solvent leg of repeat 1; solvent leg of repeat 2,,12
+jmc_27,-12.010,1.432,0.515,0.220,3,-11.280,0.150,0.150,,,,,complex leg of repeat 0; solvent leg of repeat 0; complex leg of repeat 1; complex leg of repeat 2,,10
+jmc_30,-12.218,0.480,0.604,0.268,3,-10.940,0.100,0.124,,,,,complex leg of repeat 0; complex leg of repeat 1; complex leg of repeat 2; solvent leg of repeat 2,,11
+ejm_46,-11.681,1.398,0.437,0.286,3,-11.310,0.131,0.141,,,,,complex leg of repeat 0; complex leg of repeat 1; complex leg of repeat 2; solvent leg of repeat 2,,11

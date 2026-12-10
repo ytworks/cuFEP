@@ -5,6 +5,38 @@ Frozen history: entries are inserted at the marker and never edited or deleted.
 
 <!-- ARCHIVE-INSERT-POINT -->
 
+### 2026-12-08 — [design] A benchmark is a configuration file per compound, run one after another
+- What: `cufep benchmark configs` writes a configuration file for every compound of a set (a ligand; RBFE: an edge,
+  its two ligands) into `<dir>/configs`, the set's example settings with `--settings FILE` on top; `cufep benchmark
+  run` runs them in order, each as a run of that compound alone, then puts the set's results together. Before, a set
+  was one run that prepared every compound before any leg ran (GPUs idle 10 to 37 min per run).
+- Why: the owner's order of 2026-12-08 (a compound runs in a set as it runs alone; a benchmark is configuration files).
+- Refs: `src/cufep/benchmarks/configs.py`, README "Benchmarks", `docs/rbfe.md`; `spikes/m61` (the set put together
+  from the compounds gives the summary of a whole-set run: TYK2 ABFE 16 ligands, TYK2 RBFE 22 edges, the same).
+
+### 2026-12-08 — [progress] Water moves on the GPU leave no CUDA context on GPU 0
+- What: the CuPy stand-in of the water moves makes its device current and leaves it so; before, every worker of an RBFE
+  complex leg (grand canonical moves) left a context on GPU 0, which reached the NVIDIA MPS limit of 60 contexts per
+  device on eight GPUs (10 legs of the RBFE TYK2 run with GAFF failed to start; one leg on 2026-11-30 with six GPUs).
+- Why: found in the MPS log of the run (GPU 0 at 60, the others at 11 to 16); a GPU test fails before the fix.
+- Refs: plan `docs/plans/2026-12-07-gaff-ligand-benchmarks.md` (record of 2026-12-08), commit ae49535, `spikes/m59`, `spikes/m60`.
+
+### 2026-12-07 — [design] The ligand can have GAFF (`forcefield.ligand: gaff-2.11`)
+- What: a `forcefield.ligand` that begins with `gaff-` builds the ligand with openmmforcefields' `GAFFTemplateGenerator`
+  (antechamber, parmchk2) and the AM1-BCC charges cuFEP computed; other names stay SMIRNOFF; a name that is neither is
+  refused when the configuration is read (before, it stopped the preparation). Default unchanged (openff-2.2.1).
+- Why: the owner's request of 2026-12-07, the benchmarks measured again with GAFF 2.11 for the ligand.
+- Refs: plan `docs/plans/2026-12-07-gaff-ligand-benchmarks.md`, PR #31, `docs/configuration.md` (`forcefield.ligand`).
+
+### 2026-12-05 — [design] Three calculations per ligand by default (`sampling.repeats: 3`)
+- What: the default of `sampling.repeats` of the absolute calculation is 3 (was 1); a compound's binding free
+  energy is the mean of its repeats and its uncertainty their standard deviation. Examples and benchmark sets run
+  three (the smoke tier one); a relative calculation keeps one per edge.
+- Why: the owner's decision after both full sets with three calculations of 5 ns (OpenFE's default is 3; the Felis
+  paper averages three). RMSE after the mean error, mean of three against one alone: TYK2 0.88 against 1.00-1.43,
+  A2A 1.73 against 1.65-2.12.
+- Refs: `docs/configuration.md` (`sampling.repeats`), `docs/protocol.md`, `.claude/rules/fep-invariants.md`, the plan.
+
 ### 2026-12-04 — [progress] A2A full set, three calculations of 5 ns per ligand (the owner's order)
 - What: image 8465a80 (main), GPUs 0-7, no failed leg: mean of three, by the definitions of the Felis paper, R^2 0.27,
   Kendall tau 0.37, offset 3.94, RMSE after offset 1.73, correct order ratio 0.94 (Felis 5 ns x 3: 0.55, 0.65, 2.74,

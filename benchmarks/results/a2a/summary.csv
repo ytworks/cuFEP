@@ -1,18 +1,18 @@
 ligand,dg_bind_kcal_mol,std_over_repeats,standard_error,mbar_error,n_repeats,exp_dg_kcal_mol,lowest_overlap,lowest_overlap_of_the_samples_used,failed_legs,inconsistent_legs,not_reliable,old_analysis,few_samples,origin_not_recorded,warnings
-4g,-16.295,,0.446,0.253,1,-11.064,0.147,0.146,,,,,complex leg,,3
-4h,-13.737,,0.303,0.208,1,-10.655,0.145,0.146,,,,,,,1
-4j,-15.122,,0.285,0.183,1,-10.887,0.150,0.151,,,,,complex leg,,2
-4k,-20.322,,0.515,0.275,1,-11.541,0.148,0.147,,,,,complex leg,,3
-4l,-14.373,,0.519,0.214,1,-11.378,0.150,0.149,,,,,complex leg,,3
-4i,-16.221,,0.414,0.388,1,-10.314,0.105,0.104,,,,,complex leg,,4
-4a,-8.319,,0.462,0.197,1,-9.413,0.142,0.145,,,,,complex leg,,3
-4b,-14.134,,0.472,0.195,1,-9.959,0.145,0.145,,,,,,,1
-4c,-18.747,,0.878,0.264,1,-11.460,0.145,0.145,,,,,complex leg,,3
-4d,-11.564,,0.394,0.208,1,-10.505,0.145,0.147,,,,,complex leg,,3
-4o,-11.051,,0.511,0.217,1,-11.357,0.158,0.158,,,,,complex leg,,2
-4f,-14.955,,0.290,0.232,1,-11.446,0.160,0.161,,,,,complex leg,,2
-4e,-13.501,,0.343,0.339,1,-12.074,0.169,0.143,,,,,complex leg,,4
-4m,-17.175,,0.416,0.206,1,-10.550,0.152,0.152,,,,,complex leg,,3
-4q,-14.108,,0.267,0.266,1,-8.887,0.151,0.151,,,,,complex leg,,4
-4n,-19.166,,0.331,0.175,1,-11.550,0.147,0.148,,,,,complex leg,,3
-4r,-16.166,,0.263,0.174,1,-11.462,0.151,0.148,,,,,,,1
+4g,-15.695,0.912,0.463,0.224,3,-11.064,0.143,0.144,,,,,complex leg of repeat 0; complex leg of repeat 1; complex leg of repeat 2,,9
+4h,-14.673,1.212,0.613,0.320,3,-10.655,0.128,0.115,,,,,complex leg of repeat 0; complex leg of repeat 1; complex leg of repeat 2,,10
+4j,-15.543,0.897,0.420,0.275,3,-10.887,0.087,0.116,,,,,complex leg of repeat 0; complex leg of repeat 1; complex leg of repeat 2,,9
+4k,-16.036,0.845,0.616,0.294,3,-11.541,0.148,0.148,,,,,complex leg of repeat 1; complex leg of repeat 2,,7
+4l,-15.445,0.423,0.419,0.231,3,-11.378,0.130,0.140,,,,,complex leg of repeat 2,,5
+4i,-15.875,1.038,0.865,0.347,3,-10.314,0.121,0.124,,,,,complex leg of repeat 0; complex leg of repeat 1; complex leg of repeat 2,,9
+4a,-9.199,0.476,0.320,0.200,3,-9.413,0.143,0.141,,,,,complex leg of repeat 0; complex leg of repeat 1,,6
+4b,-13.264,1.068,0.542,0.210,3,-9.959,0.140,0.140,,,,,complex leg of repeat 1,,5
+4c,-15.024,1.347,0.408,0.185,3,-11.460,0.141,0.144,,,,,complex leg of repeat 0; complex leg of repeat 1,,7
+4d,-12.793,0.436,0.564,0.271,3,-10.505,0.142,0.145,,,,,complex leg of repeat 1; complex leg of repeat 2,,7
+4o,-11.963,1.003,0.489,0.250,3,-11.357,0.138,0.112,,,,,complex leg of repeat 1; complex leg of repeat 2,,7
+4f,-17.010,1.004,0.592,0.242,3,-11.446,0.150,0.150,,,,,complex leg of repeat 0; complex leg of repeat 2,,7
+4e,-16.062,0.573,0.341,0.221,3,-12.074,0.163,0.164,,,,,complex leg of repeat 0; complex leg of repeat 1,,7
+4m,-17.909,0.459,0.732,0.338,3,-10.550,0.019,0.029,,,complex leg of repeat 2,,complex leg of repeat 0; complex leg of repeat 1; complex leg of repeat 2,,11
+4q,-13.789,0.392,0.383,0.194,3,-8.887,0.123,0.143,,,,,complex leg of repeat 2,,5
+4n,-15.894,0.475,0.482,0.185,3,-11.550,0.147,0.147,,,,,complex leg of repeat 0; complex leg of repeat 1; complex leg of repeat 2,,7
+4r,-15.243,0.621,0.415,0.276,3,-11.462,0.144,0.149,,,,,complex leg of repeat 1; complex leg of repeat 2,,7

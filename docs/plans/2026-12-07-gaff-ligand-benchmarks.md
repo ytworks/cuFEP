@@ -1,5 +1,5 @@
 # リガンド力場を GAFF 2.11 にした ABFE・RBFE ベンチマークの測り直し
-Status: In progress
+Status: Done (PR #31, merged into main as 773cb0f on 2026-12-09 without the GAFF code: the benchmark run method and the GPU fix of the water moves; the calculations stopped on the owner's word of 2026-12-09, defaults unchanged; the control of RBFE TYK2 is the record of `benchmarks/results/tyk2_rbfe` since PR #32)
 Refs: this pull request; `docs/configuration.md` (`forcefield.ligand`); `docs/protocol.md` ("Systems");
 `docs/plans/2026-11-30-abfe-accuracy.md`(ABFE の対照: 2026-12-03/04 の記録); `docs/plans/2026-11-28-rbfe-accuracy.md`
 

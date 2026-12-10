@@ -1,5 +1,5 @@
 # ABFE の精度改善(issue #26): 複合体脚の開始状態と、窓数を固定した λ の配置
-Status: In progress
+Status: Done (PR #30, merged into main as f800a4d on 2026-12-05: every setting of the plan is off by default, and `sampling.repeats: 3` is the default of the absolute calculation; the full sets with three calculations of 5 ns are the records of `benchmarks/results/` since PR #32)
 Refs: issue #26; this pull request; `docs/protocol.md` ("Steps of one leg", "Lambda windows"); `docs/configuration.md`; `docs/plans/2026-11-22-accuracy-causes-and-fixes.md`(E3 の対照); `docs/plans/2026-11-28-rbfe-accuracy.md`(検証の枠の前例)
 
 ## Context
