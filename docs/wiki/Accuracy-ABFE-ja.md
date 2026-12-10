@@ -33,7 +33,7 @@
 - TYK2 の 16 リガンド中 14、A2A の 17 化合物中 16 が、実験値より強く結合する側に出ています。
 - NOT RELIABLE は 1 つ: A2A の 4m で、3 回の計算のうち 1 回の complex leg で 2 つの lambda window の overlap が 0.019
   でした。すべてのリガンドに、独立サンプルが 50 未満の lambda window をもつ leg があります。
-- 1 つのリガンドの 3 回の計算の標準偏差は TYK2 で 0.26 から 2.23 kcal/mol (中央値 0.87)、A2A で 0.39 から 1.35
+- 1 つのリガンドの 3 回の計算の標準偏差は TYK2 で 0.26 から 2.23 kcal/mol (中央値 0.83)、A2A で 0.39 から 1.35
   (中央値 0.85) です。1 回の計算だけでは、オフセット補正後の RMSE は 1.00 から 1.43 (TYK2)、1.65 から 2.12 (A2A) で、
   3 回の平均では 0.88 と 1.73 です。
 
@@ -189,7 +189,7 @@ adaptive scheduling の後の各計算の lambda window 数、3 回を通じた�
 
 17 化合物中 17 に、3 回ずつの計算から結合自由エネルギーがあります。NOT RELIABLE は 1 つ: 4m で、3 回目の計算の
 complex leg の restrain stage の lambda window 0 と 1 (lambda 0 と 0.2) の overlap が、全 iteration で 0.019、推定に
-使ったサンプルで 0.029 でした。他の計算の最小 overlap は 0.087 から 0.175 です。すべての化合物に、独立サンプルが
+使ったサンプルで 0.029 でした。他の 50 回の計算の最小 overlap は 0.049 (4m の 2 回目の計算の complex leg) から 0.175 です。すべての化合物に、独立サンプルが
 50 未満の lambda window をもつ complex leg があります。adaptive lambda scheduling の後、complex leg は 30 から 34
 window、solvent leg は 16 から 20 window でした。51 の拘束のうち 30 は ASN 253 との水素結合、13 は PHE 168 との
 スタッキング、8 は GLU 169 との水素結合から選ばれ、それらは解析した 800 フレーム中 736 から 798 フレームにありました。

@@ -22,6 +22,7 @@ import csv
 import json
 import re
 import shutil
+import statistics
 import sys
 from collections import Counter
 from pathlib import Path
@@ -459,13 +460,19 @@ def overview_abfe_rbfe_figure(path: Path) -> list[str]:
         hi = max(exp.max(), (a_c + a_err).max(), (b_c + b_err).max()) + 0.8
         ax.fill_between([lo, hi], [lo - 1, hi - 1], [lo + 1, hi + 1], color="0.93", zorder=0, lw=0)
         ax.plot([lo, hi], [lo, hi], color=GUIDE, lw=1, zorder=1)
-        for values, err, colour, marker, label in (
-                (a_c, a_err, ABFE_COLOUR, "o", "absolute, mean of 3 (error bar: SD)"),
-                (b_c, b_err, RBFE_COLOUR, "^", "relative (error bar: standard error)")):
+        # a NOT RELIABLE result is drawn open, as the figures of the reports draw it; it counts like the others
+        a_open = np.array(["NOT RELIABLE" in r["flags"] for r in common])
+        b_open = np.zeros(len(common), dtype=bool)
+        for values, err, open_, colour, marker, label in (
+                (a_c, a_err, a_open, ABFE_COLOUR, "o", "absolute, mean of 3"),
+                (b_c, b_err, b_open, RBFE_COLOUR, "^", "relative")):
             m = metrics(list(values), list(exp))
-            ax.errorbar(exp, values, yerr=err, fmt=marker, ms=6, color=colour, mec="white", mew=1, capsize=2,
-                        elinewidth=1, zorder=3,
+            ax.errorbar(exp[~open_], values[~open_], yerr=err[~open_], fmt=marker, ms=6, color=colour, mec="white",
+                        mew=1, capsize=2, elinewidth=1, zorder=3,
                         label=f"cuFEP {label}: RMSE {m['rmse']:.2f}, Kendall τ {m['kendall_tau']:.2f}")
+            if open_.any():
+                ax.errorbar(exp[open_], values[open_], yerr=err[open_], fmt=marker, ms=6, color=colour, mfc="white",
+                            mew=1.5, capsize=2, elinewidth=1, zorder=4)
             facts.append(f"{name} {label}: n {len(values)}, centred RMSE {m['rmse']:.3f}, tau {m['kendall_tau']:.3f}")
         diff = a_c - b_c
         facts.append(f"{name} absolute - relative after centring: RMS {np.sqrt(np.mean(diff ** 2)):.3f}, largest "
@@ -477,8 +484,11 @@ def overview_abfe_rbfe_figure(path: Path) -> list[str]:
         ax.set_xlabel("experiment dG (kcal/mol)")
         ax.set_ylabel("calculated dG, centred (kcal/mol)")
         ax.set_title(f"{TITLE[name]}: the same {len(common)} compounds")
-        ax.legend(frameon=False, fontsize=7, loc="upper left", bbox_to_anchor=(0.0, -0.13))
-    fig.tight_layout()
+        ax.legend(frameon=False, fontsize=7, loc="upper left")
+    fig.tight_layout(rect=(0, 0.06, 1, 1))
+    fig.text(0.01, 0.0, "Each protocol centred on the compounds of the set. Error bars: absolute, the standard "
+             "deviation of the three calculations; relative, the standard error.\nOpen circle: a NOT RELIABLE result "
+             "(counted like the others).", fontsize=7, color=GUIDE)
     fig.savefig(path, facecolor="white", bbox_inches="tight")
     plt.close(fig)
     return facts
@@ -503,7 +513,7 @@ def facts() -> list[str]:
                 f"{min(overlaps):.3f}-{max(overlaps):.3f}, legs by backend {dict(backends)}",
                 f"ABFE {name}: restraints {dict(restraints)}, frames {min(f for f in frames if f)}-"
                 f"{max(f for f in frames if f)} of 800",
-                f"ABFE {name}: SD over calculations median {sds[len(sds) // 2]:.2f} (sorted {sds}), largest "
+                f"ABFE {name}: SD over calculations median {statistics.median(sds):.2f} (sorted {sds}), largest "
                 + max(rows, key=lambda r: float(r["cufep_std"]))["ligand"],
                 f"ABFE {name}: few independent samples in {sum('few independent samples' in r['flags'] for r in rows)}"
                 f" ligands; NOT RELIABLE: {[r['ligand'] for r in rows if 'NOT RELIABLE' in r['flags']]}",

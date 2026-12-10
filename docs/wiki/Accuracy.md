@@ -74,9 +74,9 @@ What the numbers show, without a verdict:
   0.37, Felis 1.16 and 0.65.
 - The absolute calculations of cuFEP come out more strongly bound than experiment by 1.04 kcal/mol on average on
   TYK2 (14 of 16 ligands) and by 3.94 on A2A (16 of 17); Felis's offsets are 0.04 and 2.74 in the same direction.
-- After centring, the absolute and the relative dG of a compound differ by 0.92 kcal/mol RMS on TYK2 (largest
+- After centring, the absolute minus the relative dG of a compound is 0.92 kcal/mol RMS on TYK2 (largest
   ejm_54, -1.96) and by 1.12 on A2A (largest 4m, -2.59, the one NOT RELIABLE result of all four runs).
-- Three independent absolute calculations of a ligand have a standard deviation of 0.87 kcal/mol in the median on
+- Three independent absolute calculations of a ligand have a standard deviation of 0.83 kcal/mol in the median on
   TYK2 (0.26 to 2.23) and 0.85 on A2A (0.39 to 1.35); the uncertainties are on the
   [ABFE page](https://github.com/ytworks/cuFEP/wiki/Accuracy-ABFE).
 
@@ -128,7 +128,7 @@ set. Force fields: ff14SB (protein), TIP3P (water), OpenFF 2.2.1 with AM1-BCC ch
 - Two targets and 33 compounds; the intervals are wide, and the narrow experimental range of A2A (3.19 kcal/mol)
   leaves little room for rank correlations.
 - One calculation per edge for the relative runs: a second run gives other numbers. Two relative calculations of
-  one edge have differed by 0.1 to 0.6 kcal/mol (`docs/plans/2026-11-28-rbfe-accuracy.md`).
+  one edge with the same settings have differed by 0.04 to 0.60 kcal/mol (`docs/plans/2026-11-28-rbfe-accuracy.md`).
 - The published methods differ from cuFEP in force field, protocol and sampling; a difference between them mixes
   all of these.
 - MD on GPUs is not reproducible to the bit. Nothing here concerns charged ligands, cofactors or other targets.

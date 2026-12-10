@@ -79,7 +79,8 @@ The sets and the experimental values are those of the absolute page
 - ddG of the edges: every ddG in the direction of the edge of this run. cuFEP's own ddG of an edge and the one its
   two dG give ("from the network") are both shown. FEP+ and OpenFE have values only for the edges in their maps.
 - The values in brackets are 95 % bootstrap intervals over compounds or edges. One calculation per edge: two
-  calculations of one edge have differed by 0.1 to 0.6 kcal/mol, more than the standard error of one.
+  calculations of one edge with the same settings have differed by 0.04 to 0.60 kcal/mol (the record of
+  `docs/plans/2026-11-28-rbfe-accuracy.md`).
 - The two checks of the analysis, made on every leg: NOT RELIABLE where two neighbouring lambda windows overlap by
   less than 0.03 (Klimovich et al. 2015); few independent samples where a window gives MBAR fewer than 50
   uncorrelated samples (Mey et al. 2020).

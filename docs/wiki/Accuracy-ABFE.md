@@ -34,7 +34,7 @@ like all others, and marked. The page gives numbers, not verdicts.
 - 14 of the 16 TYK2 ligands and 16 of the 17 A2A compounds come out more strongly bound than experiment.
 - One result is NOT RELIABLE: A2A 4m, where two lambda windows of the complex leg of one of its three calculations
   overlap by 0.019. Every ligand has a leg with a lambda window of fewer than 50 independent samples.
-- The three calculations of a ligand have a standard deviation of 0.26 to 2.23 kcal/mol on TYK2 (median 0.87) and
+- The three calculations of a ligand have a standard deviation of 0.26 to 2.23 kcal/mol on TYK2 (median 0.83) and
   0.39 to 1.35 on A2A (median 0.85). One calculation alone gives an RMSE after the offset of 1.00 to 1.43 (TYK2) and
   1.65 to 2.12 (A2A), their mean 0.88 and 1.73.
 
@@ -190,8 +190,8 @@ What the numbers show, without a verdict:
 
 17 of 17 compounds have a binding free energy from three calculations each. One is NOT RELIABLE: 4m, where lambda
 windows 0 and 1 of the restrain stage (lambda 0 and 0.2) of the complex leg of its third calculation overlap by 0.019
-among all iterations and 0.029 among the samples of the estimate. In the other calculations the lowest overlap is
-0.087 to 0.175. Every compound has a complex leg with a lambda window of fewer than 50 independent samples.
+among all iterations and 0.029 among the samples of the estimate. In the other 50 calculations the lowest overlap is
+0.049 (the complex leg of the second calculation of 4m) to 0.175. Every compound has a complex leg with a lambda window of fewer than 50 independent samples.
 Adaptive lambda scheduling ended the complex legs with 30 to 34 windows and the solvent legs with 16 to 20. Of the
 51 restraints, 30 were chosen from the hydrogen bond with ASN 253, 13 from the stacking with PHE 168 and 8 from the
 hydrogen bond with GLU 169, present in 736 to 798 of the 800 frames analysed; the three calculations of 10 compounds

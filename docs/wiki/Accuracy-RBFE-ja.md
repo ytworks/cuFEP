@@ -78,7 +78,7 @@ FEP+ の予測値、TYK2 では OpenFE ベンチマークの結果と並べま�
 - edge の ddG: すべての ddG はこの計算の edge の向きです。cuFEP の edge そのものの ddG と、その 2 つの dG から得られる
   ddG (「ネットワークから」) の両方を示します。FEP+ と OpenFE はそれぞれのマップにある edge だけ値をもちます。
 - 括弧内は化合物または edge についての 95 % ブートストラップ区間です。edge ごとに 1 回の計算: 同じ edge の 2 回の計算は
-  0.1 から 0.6 kcal/mol 違ったことがあり、1 回の標準誤差より大きい差です。
+  同じ設定で 0.04 から 0.60 kcal/mol 違ったことがあります (`docs/plans/2026-11-28-rbfe-accuracy.md` の記録)。
 - 解析の 2 つのチェックをすべての leg に行います: NOT RELIABLE は隣り合う lambda window の overlap が 0.03 未満
   (Klimovich et al. 2015)、few independent samples はある window が MBAR に与える無相関サンプルが 50 未満
   (Mey et al. 2020)。
