@@ -46,7 +46,7 @@ sampling:
       md_ns: 0.5
   rest2:
     scale: 1.5
-    region: pocket
+    region: perturbed
     pocket_cutoff_nm: 0.4
     residues: []
   relocation_mc:
@@ -71,6 +71,13 @@ sampling:
   repeats: 1
   seed: 20261118
   checkpoint_interval_ps: 250.0
+  record_every_window: false
+  boosted_end_replicas: 0
+  record_whole_system_frames: false
+  terminal_flip:
+    enabled: true
+    interval_ps: 2.5
+    opposite_substituent_stays: true
 analysis:
   estimator: mbar
   lrc: none
@@ -91,17 +98,66 @@ resources:
   - 0
   - 1
   - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  - 7
   oversubscription_factor: auto
   cpu_threads_per_worker: 2
 output:
-  dir: runs/rbfe_bench_tyk2_957a9cf
+  dir: /work/runs/benchmark_rbfe_tyk2_full_openff221_172ef9f
 system:
-  protein: /opt/cufep/benchmarks/tyk2/inputs/tyk2_protein.pdb
-  ligands: /opt/cufep/benchmarks/tyk2/ligands.sdf
+  protein: /work/benchmarks/tyk2/inputs/tyk2_protein.pdb
+  ligands: /work/benchmarks/tyk2/ligands.sdf
   ligand_names: null
   experiment: null
 network:
-  edges: null
+  edges:
+  - - ejm_31
+    - ejm_42
+  - - ejm_31
+    - ejm_44
+  - - ejm_31
+    - ejm_45
+  - - ejm_31
+    - ejm_46
+  - - ejm_31
+    - ejm_48
+  - - ejm_42
+    - ejm_54
+  - - ejm_43
+    - ejm_42
+  - - ejm_44
+    - ejm_43
+  - - ejm_47
+    - ejm_31
+  - - ejm_47
+    - ejm_50
+  - - ejm_49
+    - ejm_31
+  - - ejm_49
+    - ejm_50
+  - - ejm_50
+    - ejm_42
+  - - ejm_50
+    - ejm_48
+  - - ejm_50
+    - ejm_55
+  - - ejm_55
+    - ejm_54
+  - - jmc_23
+    - ejm_31
+  - - jmc_23
+    - jmc_27
+  - - jmc_23
+    - jmc_28
+  - - jmc_27
+    - ejm_46
+  - - jmc_28
+    - jmc_30
+  - - jmc_30
+    - ejm_46
   distance_cutoff: 0.4
   max_path_length: 6
   require_cycle_covering: true
@@ -113,9 +169,11 @@ mapping:
   allow_bond_breaks: false
 alchemy:
   softcore_alpha: 0.85
+  dummy_bonded_terms: separated
 lambda_schedule:
   mode: adaptive
   windows: 11
+  start_configurations: pre_equilibration
   adaptive:
     overlap_threshold: 0.04
     overlap_matrix: stage

@@ -26,61 +26,68 @@
    "repeats": [
     {
      "repeat": 0,
-     "ddg": -3.490931546604025,
-     "se": 0.16949216505508413,
-     "complex_dg": -27.195215734742995,
-     "complex_se": 0.16370524905499131,
-     "solvent_dg": -23.70428418813897,
-     "solvent_se": 0.04391110846816719,
+     "ddg": -2.2977871526158595,
+     "se": 0.14099285005670628,
+     "complex_dg": -23.415553661054325,
+     "complex_se": 0.13403127047077698,
+     "solvent_dg": -21.117766508438464,
+     "solvent_se": 0.04375616874341601,
      "windows": {
       "complex": 9,
       "solvent": 9
      },
      "lowest_overlap": {
-      "complex": 0.11219021972259291,
-      "solvent": 0.1577857646941051
+      "complex": 0.14345376049444483,
+      "solvent": 0.16189725646669165
      },
      "lowest_overlap_used": {
-      "complex": 0.12042976306850531,
-      "solvent": 0.1581628189525311
+      "complex": 0.1429119952746107,
+      "solvent": 0.1616908785027645
      },
      "not_reliable": [],
      "fewest_independent_samples": {
-      "complex": 286.0,
+      "complex": 49.0,
       "solvent": 1000.0
      },
-     "few_samples": [],
+     "few_samples": [
+      "complex"
+     ],
      "water_moves": {
       "enabled": true,
       "excess_chemical_potential_kcal_per_mol": -6.09,
       "standard_volume_nm3": 0.030345,
       "velocities_of_an_inserted_water": "turned with it"
      },
+     "dummy_bonded_terms": "separated",
      "backend": {
       "complex": "cupotential",
       "solvent": "cupotential"
      },
-     "warnings": []
+     "warnings": [
+      "complex: few independent samples: lambda window 7 (morph stage) has 50 and gives MBAR 49 samples (its energy difference to the previous window is correlated over 40 iterations); 50 are recommended for MBAR (Mey et al. 2020). The free energy and its uncertainty rest on these samples. A longer production gives more: cufep rbfe run CONFIG --edge NAME --leg complex --production-ns NS (or sampling.production_ns)"
+     ]
     }
    ],
    "lomap_score": 0.9048374180359595,
-   "ddg": -3.490931546604025,
-   "complex_dg": -27.195215734742995,
-   "solvent_dg": -23.70428418813897,
-   "se": 0.16949216505508413,
+   "ddg": -2.2977871526158595,
+   "complex_dg": -23.415553661054325,
+   "solvent_dg": -21.117766508438464,
+   "se": 0.14099285005670628,
    "not_reliable": [],
-   "few_samples": [],
+   "few_samples": [
+    "complex"
+   ],
    "fewest_independent_samples": {
-    "complex": 286.0,
+    "complex": 49.0,
     "solvent": 1000.0
    },
    "lowest_overlap": {
-    "complex": 0.11219021972259291,
-    "solvent": 0.1577857646941051
+    "complex": 0.14345376049444483,
+    "solvent": 0.16189725646669165
    },
    "lowest_overlap_used": {
-    "complex": 0.12042976306850531,
-    "solvent": 0.1581628189525311
+    "complex": 0.1429119952746107,
+    "solvent": 0.1616908785027645
    },
    "windows": {
     "complex": [
@@ -107,7 +114,8 @@
      "excess_chemical_potential_kcal_per_mol": -6.09,
      "standard_volume_nm3": 0.030345,
      "velocities_of_an_inserted_water": "turned with it"
-    }
+    },
+    "dummy_bonded_terms": "separated"
    },
    "water_values_not_recorded": [],
    "water_rule_not_recorded": [],
@@ -120,23 +128,604 @@
    "repeats": [
     {
      "repeat": 0,
-     "ddg": -2.1996167862367377,
-     "se": 0.1359983603656867,
-     "complex_dg": -26.499162243990686,
-     "complex_se": 0.12560337686101372,
-     "solvent_dg": -24.299545457753947,
-     "solvent_se": 0.052147346464276954,
+     "ddg": -2.279540662233498,
+     "se": 0.07143239541950543,
+     "complex_dg": -24.533502984897495,
+     "complex_se": 0.058831486804985345,
+     "solvent_dg": -22.253962322663998,
+     "solvent_se": 0.0405147291202029,
      "windows": {
       "complex": 9,
       "solvent": 9
      },
      "lowest_overlap": {
-      "complex": 0.14571054983307952,
-      "solvent": 0.15914077853866565
+      "complex": 0.12023498779320406,
+      "solvent": 0.15753466542084932
      },
      "lowest_overlap_used": {
-      "complex": 0.13308807841130413,
-      "solvent": 0.15857765965487314
+      "complex": 0.12624205525025914,
+      "solvent": 0.15760533427143741
+     },
+     "not_reliable": [],
+     "fewest_independent_samples": {
+      "complex": 1000.0,
+      "solvent": 1000.0
+     },
+     "few_samples": [],
+     "water_moves": {
+      "enabled": true,
+      "excess_chemical_potential_kcal_per_mol": -6.09,
+      "standard_volume_nm3": 0.030345,
+      "velocities_of_an_inserted_water": "turned with it"
+     },
+     "dummy_bonded_terms": "separated",
+     "backend": {
+      "complex": "cupotential",
+      "solvent": "cupotential"
+     },
+     "warnings": []
+    }
+   ],
+   "lomap_score": 0.951229424500714,
+   "ddg": -2.279540662233498,
+   "complex_dg": -24.533502984897495,
+   "solvent_dg": -22.253962322663998,
+   "se": 0.07143239541950543,
+   "not_reliable": [],
+   "few_samples": [],
+   "fewest_independent_samples": {
+    "complex": 1000.0,
+    "solvent": 1000.0
+   },
+   "lowest_overlap": {
+    "complex": 0.12023498779320406,
+    "solvent": 0.15753466542084932
+   },
+   "lowest_overlap_used": {
+    "complex": 0.12624205525025914,
+    "solvent": 0.15760533427143741
+   },
+   "windows": {
+    "complex": [
+     9
+    ],
+    "solvent": [
+     9
+    ]
+   },
+   "backend": {
+    "complex": [
+     "cupotential"
+    ],
+    "solvent": [
+     "cupotential"
+    ]
+   },
+   "conditions": {
+    "temperature_K": 298.15,
+    "pressure_bar": 1.0,
+    "lrc_method": "none",
+    "water_moves": {
+     "enabled": true,
+     "excess_chemical_potential_kcal_per_mol": -6.09,
+     "standard_volume_nm3": 0.030345,
+     "velocities_of_an_inserted_water": "turned with it"
+    },
+    "dummy_bonded_terms": "separated"
+   },
+   "water_values_not_recorded": [],
+   "water_rule_not_recorded": [],
+   "exp_ddg": 0.5259999999999998
+  },
+  {
+   "edge": "4b~4e",
+   "ligand_a": "4b",
+   "ligand_b": "4e",
+   "repeats": [
+    {
+     "repeat": 0,
+     "ddg": -2.2100832822695615,
+     "se": 0.4472184895880275,
+     "complex_dg": -15.176808353546956,
+     "complex_se": 0.44469035638492077,
+     "solvent_dg": -12.966725071277395,
+     "solvent_se": 0.047485412156248685,
+     "windows": {
+      "complex": 9,
+      "solvent": 9
+     },
+     "lowest_overlap": {
+      "complex": 0.12372247967452671,
+      "solvent": 0.1607592723052299
+     },
+     "lowest_overlap_used": {
+      "complex": 0.11810492857305363,
+      "solvent": 0.16177758884097565
+     },
+     "not_reliable": [],
+     "fewest_independent_samples": {
+      "complex": 59.0,
+      "solvent": 1000.0
+     },
+     "few_samples": [],
+     "water_moves": {
+      "enabled": true,
+      "excess_chemical_potential_kcal_per_mol": -6.09,
+      "standard_volume_nm3": 0.030345,
+      "velocities_of_an_inserted_water": "turned with it"
+     },
+     "dummy_bonded_terms": "separated",
+     "backend": {
+      "complex": "cupotential",
+      "solvent": "cupotential"
+     },
+     "warnings": []
+    }
+   ],
+   "lomap_score": 0.9048374180359595,
+   "ddg": -2.2100832822695615,
+   "complex_dg": -15.176808353546956,
+   "solvent_dg": -12.966725071277395,
+   "se": 0.4472184895880275,
+   "not_reliable": [],
+   "few_samples": [],
+   "fewest_independent_samples": {
+    "complex": 59.0,
+    "solvent": 1000.0
+   },
+   "lowest_overlap": {
+    "complex": 0.12372247967452671,
+    "solvent": 0.1607592723052299
+   },
+   "lowest_overlap_used": {
+    "complex": 0.11810492857305363,
+    "solvent": 0.16177758884097565
+   },
+   "windows": {
+    "complex": [
+     9
+    ],
+    "solvent": [
+     9
+    ]
+   },
+   "backend": {
+    "complex": [
+     "cupotential"
+    ],
+    "solvent": [
+     "cupotential"
+    ]
+   },
+   "conditions": {
+    "temperature_K": 298.15,
+    "pressure_bar": 1.0,
+    "lrc_method": "none",
+    "water_moves": {
+     "enabled": true,
+     "excess_chemical_potential_kcal_per_mol": -6.09,
+     "standard_volume_nm3": 0.030345,
+     "velocities_of_an_inserted_water": "turned with it"
+    },
+    "dummy_bonded_terms": "separated"
+   },
+   "water_values_not_recorded": [],
+   "water_rule_not_recorded": [],
+   "exp_ddg": -2.115
+  },
+  {
+   "edge": "4b~4m",
+   "ligand_a": "4b",
+   "ligand_b": "4m",
+   "repeats": [
+    {
+     "repeat": 0,
+     "ddg": -1.8146700202158057,
+     "se": 0.08105644461064444,
+     "complex_dg": -31.573700614309537,
+     "complex_se": 0.07171515252648128,
+     "solvent_dg": -29.75903059409373,
+     "solvent_se": 0.03777676681535881,
+     "windows": {
+      "complex": 9,
+      "solvent": 9
+     },
+     "lowest_overlap": {
+      "complex": 0.12682612447594505,
+      "solvent": 0.15712097058581445
+     },
+     "lowest_overlap_used": {
+      "complex": 0.13279861602515244,
+      "solvent": 0.1582040417102567
+     },
+     "not_reliable": [],
+     "fewest_independent_samples": {
+      "complex": 1000.0,
+      "solvent": 1000.0
+     },
+     "few_samples": [],
+     "water_moves": {
+      "enabled": true,
+      "excess_chemical_potential_kcal_per_mol": -6.09,
+      "standard_volume_nm3": 0.030345,
+      "velocities_of_an_inserted_water": "turned with it"
+     },
+     "dummy_bonded_terms": "separated",
+     "backend": {
+      "complex": "cupotential",
+      "solvent": "cupotential"
+     },
+     "warnings": []
+    }
+   ],
+   "lomap_score": 0.951229424500714,
+   "ddg": -1.8146700202158057,
+   "complex_dg": -31.573700614309537,
+   "solvent_dg": -29.75903059409373,
+   "se": 0.08105644461064444,
+   "not_reliable": [],
+   "few_samples": [],
+   "fewest_independent_samples": {
+    "complex": 1000.0,
+    "solvent": 1000.0
+   },
+   "lowest_overlap": {
+    "complex": 0.12682612447594505,
+    "solvent": 0.15712097058581445
+   },
+   "lowest_overlap_used": {
+    "complex": 0.13279861602515244,
+    "solvent": 0.1582040417102567
+   },
+   "windows": {
+    "complex": [
+     9
+    ],
+    "solvent": [
+     9
+    ]
+   },
+   "backend": {
+    "complex": [
+     "cupotential"
+    ],
+    "solvent": [
+     "cupotential"
+    ]
+   },
+   "conditions": {
+    "temperature_K": 298.15,
+    "pressure_bar": 1.0,
+    "lrc_method": "none",
+    "water_moves": {
+     "enabled": true,
+     "excess_chemical_potential_kcal_per_mol": -6.09,
+     "standard_volume_nm3": 0.030345,
+     "velocities_of_an_inserted_water": "turned with it"
+    },
+    "dummy_bonded_terms": "separated"
+   },
+   "water_values_not_recorded": [],
+   "water_rule_not_recorded": [],
+   "exp_ddg": -0.5910000000000011
+  },
+  {
+   "edge": "4c~4d",
+   "ligand_a": "4c",
+   "ligand_b": "4d",
+   "repeats": [
+    {
+     "repeat": 0,
+     "ddg": 2.529228401224021,
+     "se": 0.12589223978967296,
+     "complex_dg": 8.528815668954511,
+     "complex_se": 0.08689616934783113,
+     "solvent_dg": 5.999587267730489,
+     "solvent_se": 0.09109287453985393,
+     "windows": {
+      "complex": 9,
+      "solvent": 9
+     },
+     "lowest_overlap": {
+      "complex": 0.19905547315177038,
+      "solvent": 0.17809834099300248
+     },
+     "lowest_overlap_used": {
+      "complex": 0.19574610418183783,
+      "solvent": 0.1780988304770488
+     },
+     "not_reliable": [],
+     "fewest_independent_samples": {
+      "complex": 667.0,
+      "solvent": 1000.0
+     },
+     "few_samples": [],
+     "water_moves": {
+      "enabled": true,
+      "excess_chemical_potential_kcal_per_mol": -6.09,
+      "standard_volume_nm3": 0.030345,
+      "velocities_of_an_inserted_water": "turned with it"
+     },
+     "dummy_bonded_terms": "separated",
+     "backend": {
+      "complex": "cupotential",
+      "solvent": "cupotential"
+     },
+     "warnings": []
+    }
+   ],
+   "lomap_score": 0.9048374180359595,
+   "ddg": 2.529228401224021,
+   "complex_dg": 8.528815668954511,
+   "solvent_dg": 5.999587267730489,
+   "se": 0.12589223978967296,
+   "not_reliable": [],
+   "few_samples": [],
+   "fewest_independent_samples": {
+    "complex": 667.0,
+    "solvent": 1000.0
+   },
+   "lowest_overlap": {
+    "complex": 0.19905547315177038,
+    "solvent": 0.17809834099300248
+   },
+   "lowest_overlap_used": {
+    "complex": 0.19574610418183783,
+    "solvent": 0.1780988304770488
+   },
+   "windows": {
+    "complex": [
+     9
+    ],
+    "solvent": [
+     9
+    ]
+   },
+   "backend": {
+    "complex": [
+     "cupotential"
+    ],
+    "solvent": [
+     "cupotential"
+    ]
+   },
+   "conditions": {
+    "temperature_K": 298.15,
+    "pressure_bar": 1.0,
+    "lrc_method": "none",
+    "water_moves": {
+     "enabled": true,
+     "excess_chemical_potential_kcal_per_mol": -6.09,
+     "standard_volume_nm3": 0.030345,
+     "velocities_of_an_inserted_water": "turned with it"
+    },
+    "dummy_bonded_terms": "separated"
+   },
+   "water_values_not_recorded": [],
+   "water_rule_not_recorded": [],
+   "exp_ddg": 0.9550000000000001
+  },
+  {
+   "edge": "4c~4n",
+   "ligand_a": "4c",
+   "ligand_b": "4n",
+   "repeats": [
+    {
+     "repeat": 0,
+     "ddg": -2.0714391480197407,
+     "se": 0.09453555320625054,
+     "complex_dg": -34.310397238028045,
+     "complex_se": 0.08573000761117908,
+     "solvent_dg": -32.2389580900083,
+     "solvent_se": 0.03984139323616837,
+     "windows": {
+      "complex": 9,
+      "solvent": 9
+     },
+     "lowest_overlap": {
+      "complex": 0.11422889339007151,
+      "solvent": 0.16158757119732425
+     },
+     "lowest_overlap_used": {
+      "complex": 0.12401509811450927,
+      "solvent": 0.16198335087968477
+     },
+     "not_reliable": [],
+     "fewest_independent_samples": {
+      "complex": 1000.0,
+      "solvent": 1000.0
+     },
+     "few_samples": [],
+     "water_moves": {
+      "enabled": true,
+      "excess_chemical_potential_kcal_per_mol": -6.09,
+      "standard_volume_nm3": 0.030345,
+      "velocities_of_an_inserted_water": "turned with it"
+     },
+     "dummy_bonded_terms": "separated",
+     "backend": {
+      "complex": "cupotential",
+      "solvent": "cupotential"
+     },
+     "warnings": []
+    }
+   ],
+   "lomap_score": 0.951229424500714,
+   "ddg": -2.0714391480197407,
+   "complex_dg": -34.310397238028045,
+   "solvent_dg": -32.2389580900083,
+   "se": 0.09453555320625054,
+   "not_reliable": [],
+   "few_samples": [],
+   "fewest_independent_samples": {
+    "complex": 1000.0,
+    "solvent": 1000.0
+   },
+   "lowest_overlap": {
+    "complex": 0.11422889339007151,
+    "solvent": 0.16158757119732425
+   },
+   "lowest_overlap_used": {
+    "complex": 0.12401509811450927,
+    "solvent": 0.16198335087968477
+   },
+   "windows": {
+    "complex": [
+     9
+    ],
+    "solvent": [
+     9
+    ]
+   },
+   "backend": {
+    "complex": [
+     "cupotential"
+    ],
+    "solvent": [
+     "cupotential"
+    ]
+   },
+   "conditions": {
+    "temperature_K": 298.15,
+    "pressure_bar": 1.0,
+    "lrc_method": "none",
+    "water_moves": {
+     "enabled": true,
+     "excess_chemical_potential_kcal_per_mol": -6.09,
+     "standard_volume_nm3": 0.030345,
+     "velocities_of_an_inserted_water": "turned with it"
+    },
+    "dummy_bonded_terms": "separated"
+   },
+   "water_values_not_recorded": [],
+   "water_rule_not_recorded": [],
+   "exp_ddg": -0.08999999999999986
+  },
+  {
+   "edge": "4d~4f",
+   "ligand_a": "4d",
+   "ligand_b": "4f",
+   "repeats": [
+    {
+     "repeat": 0,
+     "ddg": -3.2406840173614615,
+     "se": 0.26890259749782,
+     "complex_dg": -10.999886652314402,
+     "complex_se": 0.2653208269796983,
+     "solvent_dg": -7.75920263495294,
+     "solvent_se": 0.0437431790326629,
+     "windows": {
+      "complex": 9,
+      "solvent": 9
+     },
+     "lowest_overlap": {
+      "complex": 0.13371022057338097,
+      "solvent": 0.15031129657903394
+     },
+     "lowest_overlap_used": {
+      "complex": 0.13868464494362528,
+      "solvent": 0.149952608873011
+     },
+     "not_reliable": [],
+     "fewest_independent_samples": {
+      "complex": 84.0,
+      "solvent": 1000.0
+     },
+     "few_samples": [],
+     "water_moves": {
+      "enabled": true,
+      "excess_chemical_potential_kcal_per_mol": -6.09,
+      "standard_volume_nm3": 0.030345,
+      "velocities_of_an_inserted_water": "turned with it"
+     },
+     "dummy_bonded_terms": "separated",
+     "backend": {
+      "complex": "openmm",
+      "solvent": "openmm"
+     },
+     "warnings": [
+      "complex: the pre-equilibration MD failed on cupotential and was repeated on stock OpenMM",
+      "complex: the cuPotential run failed; the whole leg was repeated on stock OpenMM (samples from the two backends are never mixed; the failed run is kept in hrex_failed_cupotential/)",
+      "solvent: the pre-equilibration MD failed on cupotential and was repeated on stock OpenMM",
+      "solvent: the cuPotential run failed; the whole leg was repeated on stock OpenMM (samples from the two backends are never mixed; the failed run is kept in hrex_failed_cupotential/)"
+     ]
+    }
+   ],
+   "lomap_score": 0.9048374180359595,
+   "ddg": -3.2406840173614615,
+   "complex_dg": -10.999886652314402,
+   "solvent_dg": -7.75920263495294,
+   "se": 0.26890259749782,
+   "not_reliable": [],
+   "few_samples": [],
+   "fewest_independent_samples": {
+    "complex": 84.0,
+    "solvent": 1000.0
+   },
+   "lowest_overlap": {
+    "complex": 0.13371022057338097,
+    "solvent": 0.15031129657903394
+   },
+   "lowest_overlap_used": {
+    "complex": 0.13868464494362528,
+    "solvent": 0.149952608873011
+   },
+   "windows": {
+    "complex": [
+     9
+    ],
+    "solvent": [
+     9
+    ]
+   },
+   "backend": {
+    "complex": [
+     "openmm"
+    ],
+    "solvent": [
+     "openmm"
+    ]
+   },
+   "conditions": {
+    "temperature_K": 298.15,
+    "pressure_bar": 1.0,
+    "lrc_method": "none",
+    "water_moves": {
+     "enabled": true,
+     "excess_chemical_potential_kcal_per_mol": -6.09,
+     "standard_volume_nm3": 0.030345,
+     "velocities_of_an_inserted_water": "turned with it"
+    },
+    "dummy_bonded_terms": "separated"
+   },
+   "water_values_not_recorded": [],
+   "water_rule_not_recorded": [],
+   "exp_ddg": -0.940999999999999
+  },
+  {
+   "edge": "4f~4e",
+   "ligand_a": "4f",
+   "ligand_b": "4e",
+   "repeats": [
+    {
+     "repeat": 0,
+     "ddg": -0.2639941993293771,
+     "se": 0.14388550753807072,
+     "complex_dg": -3.9138658179650383,
+     "complex_se": 0.0994788257714467,
+     "solvent_dg": -3.649871618635661,
+     "solvent_se": 0.1039567338012423,
+     "windows": {
+      "complex": 9,
+      "solvent": 9
+     },
+     "lowest_overlap": {
+      "complex": 0.1304952269806939,
+      "solvent": 0.12452531668408566
+     },
+     "lowest_overlap_used": {
+      "complex": 0.12833901228553818,
+      "solvent": 0.1305310605007875
      },
      "not_reliable": [],
      "fewest_independent_samples": {
@@ -150,582 +739,7 @@
       "standard_volume_nm3": 0.030345,
       "velocities_of_an_inserted_water": "turned with it"
      },
-     "backend": {
-      "complex": "cupotential",
-      "solvent": "cupotential"
-     },
-     "warnings": []
-    }
-   ],
-   "lomap_score": 0.951229424500714,
-   "ddg": -2.1996167862367377,
-   "complex_dg": -26.499162243990686,
-   "solvent_dg": -24.299545457753947,
-   "se": 0.1359983603656867,
-   "not_reliable": [],
-   "few_samples": [],
-   "fewest_independent_samples": {
-    "complex": 400.0,
-    "solvent": 1000.0
-   },
-   "lowest_overlap": {
-    "complex": 0.14571054983307952,
-    "solvent": 0.15914077853866565
-   },
-   "lowest_overlap_used": {
-    "complex": 0.13308807841130413,
-    "solvent": 0.15857765965487314
-   },
-   "windows": {
-    "complex": [
-     9
-    ],
-    "solvent": [
-     9
-    ]
-   },
-   "backend": {
-    "complex": [
-     "cupotential"
-    ],
-    "solvent": [
-     "cupotential"
-    ]
-   },
-   "conditions": {
-    "temperature_K": 298.15,
-    "pressure_bar": 1.0,
-    "lrc_method": "none",
-    "water_moves": {
-     "enabled": true,
-     "excess_chemical_potential_kcal_per_mol": -6.09,
-     "standard_volume_nm3": 0.030345,
-     "velocities_of_an_inserted_water": "turned with it"
-    }
-   },
-   "water_values_not_recorded": [],
-   "water_rule_not_recorded": [],
-   "exp_ddg": 0.5259999999999998
-  },
-  {
-   "edge": "4b~4e",
-   "ligand_a": "4b",
-   "ligand_b": "4e",
-   "repeats": [
-    {
-     "repeat": 0,
-     "ddg": -4.051553343456264,
-     "se": 0.2388904202712367,
-     "complex_dg": -17.216238375448114,
-     "complex_se": 0.23545462395018424,
-     "solvent_dg": -13.164685031991851,
-     "solvent_se": 0.040370198882906334,
-     "windows": {
-      "complex": 9,
-      "solvent": 9
-     },
-     "lowest_overlap": {
-      "complex": 0.10088924002821725,
-      "solvent": 0.15673704157408155
-     },
-     "lowest_overlap_used": {
-      "complex": 0.09603839633330648,
-      "solvent": 0.1567350298414564
-     },
-     "not_reliable": [],
-     "fewest_independent_samples": {
-      "complex": 167.0,
-      "solvent": 1000.0
-     },
-     "few_samples": [],
-     "water_moves": {
-      "enabled": true,
-      "excess_chemical_potential_kcal_per_mol": -6.09,
-      "standard_volume_nm3": 0.030345,
-      "velocities_of_an_inserted_water": "turned with it"
-     },
-     "backend": {
-      "complex": "cupotential",
-      "solvent": "cupotential"
-     },
-     "warnings": []
-    }
-   ],
-   "lomap_score": 0.9048374180359595,
-   "ddg": -4.051553343456264,
-   "complex_dg": -17.216238375448114,
-   "solvent_dg": -13.164685031991851,
-   "se": 0.2388904202712367,
-   "not_reliable": [],
-   "few_samples": [],
-   "fewest_independent_samples": {
-    "complex": 167.0,
-    "solvent": 1000.0
-   },
-   "lowest_overlap": {
-    "complex": 0.10088924002821725,
-    "solvent": 0.15673704157408155
-   },
-   "lowest_overlap_used": {
-    "complex": 0.09603839633330648,
-    "solvent": 0.1567350298414564
-   },
-   "windows": {
-    "complex": [
-     9
-    ],
-    "solvent": [
-     9
-    ]
-   },
-   "backend": {
-    "complex": [
-     "cupotential"
-    ],
-    "solvent": [
-     "cupotential"
-    ]
-   },
-   "conditions": {
-    "temperature_K": 298.15,
-    "pressure_bar": 1.0,
-    "lrc_method": "none",
-    "water_moves": {
-     "enabled": true,
-     "excess_chemical_potential_kcal_per_mol": -6.09,
-     "standard_volume_nm3": 0.030345,
-     "velocities_of_an_inserted_water": "turned with it"
-    }
-   },
-   "water_values_not_recorded": [],
-   "water_rule_not_recorded": [],
-   "exp_ddg": -2.115
-  },
-  {
-   "edge": "4b~4m",
-   "ligand_a": "4b",
-   "ligand_b": "4m",
-   "repeats": [
-    {
-     "repeat": 0,
-     "ddg": -1.3602397279775333,
-     "se": 0.09875507123986456,
-     "complex_dg": -30.86234994928691,
-     "complex_se": 0.09042130358852914,
-     "solvent_dg": -29.502110221309376,
-     "solvent_se": 0.03970581762086977,
-     "windows": {
-      "complex": 9,
-      "solvent": 9
-     },
-     "lowest_overlap": {
-      "complex": 0.13552600405761253,
-      "solvent": 0.15884043629597247
-     },
-     "lowest_overlap_used": {
-      "complex": 0.13725138509466567,
-      "solvent": 0.15860680613659328
-     },
-     "not_reliable": [],
-     "fewest_independent_samples": {
-      "complex": 334.0,
-      "solvent": 1000.0
-     },
-     "few_samples": [],
-     "water_moves": {
-      "enabled": true,
-      "excess_chemical_potential_kcal_per_mol": -6.09,
-      "standard_volume_nm3": 0.030345,
-      "velocities_of_an_inserted_water": "turned with it"
-     },
-     "backend": {
-      "complex": "cupotential",
-      "solvent": "cupotential"
-     },
-     "warnings": []
-    }
-   ],
-   "lomap_score": 0.951229424500714,
-   "ddg": -1.3602397279775333,
-   "complex_dg": -30.86234994928691,
-   "solvent_dg": -29.502110221309376,
-   "se": 0.09875507123986456,
-   "not_reliable": [],
-   "few_samples": [],
-   "fewest_independent_samples": {
-    "complex": 334.0,
-    "solvent": 1000.0
-   },
-   "lowest_overlap": {
-    "complex": 0.13552600405761253,
-    "solvent": 0.15884043629597247
-   },
-   "lowest_overlap_used": {
-    "complex": 0.13725138509466567,
-    "solvent": 0.15860680613659328
-   },
-   "windows": {
-    "complex": [
-     9
-    ],
-    "solvent": [
-     9
-    ]
-   },
-   "backend": {
-    "complex": [
-     "cupotential"
-    ],
-    "solvent": [
-     "cupotential"
-    ]
-   },
-   "conditions": {
-    "temperature_K": 298.15,
-    "pressure_bar": 1.0,
-    "lrc_method": "none",
-    "water_moves": {
-     "enabled": true,
-     "excess_chemical_potential_kcal_per_mol": -6.09,
-     "standard_volume_nm3": 0.030345,
-     "velocities_of_an_inserted_water": "turned with it"
-    }
-   },
-   "water_values_not_recorded": [],
-   "water_rule_not_recorded": [],
-   "exp_ddg": -0.5910000000000011
-  },
-  {
-   "edge": "4c~4d",
-   "ligand_a": "4c",
-   "ligand_b": "4d",
-   "repeats": [
-    {
-     "repeat": 0,
-     "ddg": 2.0747722458848323,
-     "se": 0.17541753039025618,
-     "complex_dg": 6.695579256763404,
-     "complex_se": 0.1604339027411478,
-     "solvent_dg": 4.620807010878571,
-     "solvent_se": 0.07093851435898822,
-     "windows": {
-      "complex": 9,
-      "solvent": 9
-     },
-     "lowest_overlap": {
-      "complex": 0.18189340315349728,
-      "solvent": 0.17685131641223123
-     },
-     "lowest_overlap_used": {
-      "complex": 0.18102252375305614,
-      "solvent": 0.17787521693418926
-     },
-     "not_reliable": [],
-     "fewest_independent_samples": {
-      "complex": 36.0,
-      "solvent": 1000.0
-     },
-     "few_samples": [
-      "complex"
-     ],
-     "water_moves": {
-      "enabled": true,
-      "excess_chemical_potential_kcal_per_mol": -6.09,
-      "standard_volume_nm3": 0.030345,
-      "velocities_of_an_inserted_water": "turned with it"
-     },
-     "backend": {
-      "complex": "cupotential",
-      "solvent": "cupotential"
-     },
-     "warnings": [
-      "complex: few independent samples: lambda window 4 (morph stage) has 36 and gives MBAR 36 samples (its energy difference to the previous window is correlated over 55 iterations); 50 are recommended for MBAR (Mey et al. 2020). The free energy and its uncertainty rest on these samples. A longer production gives more: cufep rbfe run CONFIG --edge NAME --leg complex --production-ns NS (or sampling.production_ns)",
-      "complex: parts of the production without an estimate (1; they are not shown in analysis.png): reverse point 0.10 (iterations 1800-2000 of the production): lambda window 4 keeps 3 sample(s) there; 4 are needed for an estimate"
-     ]
-    }
-   ],
-   "lomap_score": 0.9048374180359595,
-   "ddg": 2.0747722458848323,
-   "complex_dg": 6.695579256763404,
-   "solvent_dg": 4.620807010878571,
-   "se": 0.17541753039025618,
-   "not_reliable": [],
-   "few_samples": [
-    "complex"
-   ],
-   "fewest_independent_samples": {
-    "complex": 36.0,
-    "solvent": 1000.0
-   },
-   "lowest_overlap": {
-    "complex": 0.18189340315349728,
-    "solvent": 0.17685131641223123
-   },
-   "lowest_overlap_used": {
-    "complex": 0.18102252375305614,
-    "solvent": 0.17787521693418926
-   },
-   "windows": {
-    "complex": [
-     9
-    ],
-    "solvent": [
-     9
-    ]
-   },
-   "backend": {
-    "complex": [
-     "cupotential"
-    ],
-    "solvent": [
-     "cupotential"
-    ]
-   },
-   "conditions": {
-    "temperature_K": 298.15,
-    "pressure_bar": 1.0,
-    "lrc_method": "none",
-    "water_moves": {
-     "enabled": true,
-     "excess_chemical_potential_kcal_per_mol": -6.09,
-     "standard_volume_nm3": 0.030345,
-     "velocities_of_an_inserted_water": "turned with it"
-    }
-   },
-   "water_values_not_recorded": [],
-   "water_rule_not_recorded": [],
-   "exp_ddg": 0.9550000000000001
-  },
-  {
-   "edge": "4c~4n",
-   "ligand_a": "4c",
-   "ligand_b": "4n",
-   "repeats": [
-    {
-     "repeat": 0,
-     "ddg": -1.9805259478568629,
-     "se": 0.12628108688273074,
-     "complex_dg": -34.02742837650485,
-     "complex_se": 0.11744531655894222,
-     "solvent_dg": -32.04690242864799,
-     "solvent_se": 0.046405931976996696,
-     "windows": {
-      "complex": 9,
-      "solvent": 9
-     },
-     "lowest_overlap": {
-      "complex": 0.13362074727134463,
-      "solvent": 0.16180056715841115
-     },
-     "lowest_overlap_used": {
-      "complex": 0.1352972765601967,
-      "solvent": 0.16110022665948326
-     },
-     "not_reliable": [],
-     "fewest_independent_samples": {
-      "complex": 72.0,
-      "solvent": 1000.0
-     },
-     "few_samples": [],
-     "water_moves": {
-      "enabled": true,
-      "excess_chemical_potential_kcal_per_mol": -6.09,
-      "standard_volume_nm3": 0.030345,
-      "velocities_of_an_inserted_water": "turned with it"
-     },
-     "backend": {
-      "complex": "cupotential",
-      "solvent": "cupotential"
-     },
-     "warnings": []
-    }
-   ],
-   "lomap_score": 0.951229424500714,
-   "ddg": -1.9805259478568629,
-   "complex_dg": -34.02742837650485,
-   "solvent_dg": -32.04690242864799,
-   "se": 0.12628108688273074,
-   "not_reliable": [],
-   "few_samples": [],
-   "fewest_independent_samples": {
-    "complex": 72.0,
-    "solvent": 1000.0
-   },
-   "lowest_overlap": {
-    "complex": 0.13362074727134463,
-    "solvent": 0.16180056715841115
-   },
-   "lowest_overlap_used": {
-    "complex": 0.1352972765601967,
-    "solvent": 0.16110022665948326
-   },
-   "windows": {
-    "complex": [
-     9
-    ],
-    "solvent": [
-     9
-    ]
-   },
-   "backend": {
-    "complex": [
-     "cupotential"
-    ],
-    "solvent": [
-     "cupotential"
-    ]
-   },
-   "conditions": {
-    "temperature_K": 298.15,
-    "pressure_bar": 1.0,
-    "lrc_method": "none",
-    "water_moves": {
-     "enabled": true,
-     "excess_chemical_potential_kcal_per_mol": -6.09,
-     "standard_volume_nm3": 0.030345,
-     "velocities_of_an_inserted_water": "turned with it"
-    }
-   },
-   "water_values_not_recorded": [],
-   "water_rule_not_recorded": [],
-   "exp_ddg": -0.08999999999999986
-  },
-  {
-   "edge": "4d~4f",
-   "ligand_a": "4d",
-   "ligand_b": "4f",
-   "repeats": [
-    {
-     "repeat": 0,
-     "ddg": -3.5876401905538366,
-     "se": 0.1746619982093136,
-     "complex_dg": -11.592121347303772,
-     "complex_se": 0.16765481682778127,
-     "solvent_dg": -8.004481156749936,
-     "solvent_se": 0.04897628010489752,
-     "windows": {
-      "complex": 9,
-      "solvent": 9
-     },
-     "lowest_overlap": {
-      "complex": 0.14719620295648622,
-      "solvent": 0.14660871849655757
-     },
-     "lowest_overlap_used": {
-      "complex": 0.13071715374451745,
-      "solvent": 0.14686504757166627
-     },
-     "not_reliable": [],
-     "fewest_independent_samples": {
-      "complex": 58.0,
-      "solvent": 1000.0
-     },
-     "few_samples": [],
-     "water_moves": {
-      "enabled": true,
-      "excess_chemical_potential_kcal_per_mol": -6.09,
-      "standard_volume_nm3": 0.030345,
-      "velocities_of_an_inserted_water": "turned with it"
-     },
-     "backend": {
-      "complex": "openmm",
-      "solvent": "openmm"
-     },
-     "warnings": [
-      "complex: the pre-equilibration MD failed on cupotential and was repeated on stock OpenMM",
-      "complex: the leg was continued on openmm, the backend its samples were made with",
-      "solvent: the pre-equilibration MD failed on cupotential and was repeated on stock OpenMM",
-      "solvent: the leg was continued on openmm, the backend its samples were made with"
-     ]
-    }
-   ],
-   "lomap_score": 0.9048374180359595,
-   "ddg": -3.5876401905538366,
-   "complex_dg": -11.592121347303772,
-   "solvent_dg": -8.004481156749936,
-   "se": 0.1746619982093136,
-   "not_reliable": [],
-   "few_samples": [],
-   "fewest_independent_samples": {
-    "complex": 58.0,
-    "solvent": 1000.0
-   },
-   "lowest_overlap": {
-    "complex": 0.14719620295648622,
-    "solvent": 0.14660871849655757
-   },
-   "lowest_overlap_used": {
-    "complex": 0.13071715374451745,
-    "solvent": 0.14686504757166627
-   },
-   "windows": {
-    "complex": [
-     9
-    ],
-    "solvent": [
-     9
-    ]
-   },
-   "backend": {
-    "complex": [
-     "openmm"
-    ],
-    "solvent": [
-     "openmm"
-    ]
-   },
-   "conditions": {
-    "temperature_K": 298.15,
-    "pressure_bar": 1.0,
-    "lrc_method": "none",
-    "water_moves": {
-     "enabled": true,
-     "excess_chemical_potential_kcal_per_mol": -6.09,
-     "standard_volume_nm3": 0.030345,
-     "velocities_of_an_inserted_water": "turned with it"
-    }
-   },
-   "water_values_not_recorded": [],
-   "water_rule_not_recorded": [],
-   "exp_ddg": -0.940999999999999
-  },
-  {
-   "edge": "4f~4e",
-   "ligand_a": "4f",
-   "ligand_b": "4e",
-   "repeats": [
-    {
-     "repeat": 0,
-     "ddg": -0.8591815581660799,
-     "se": 0.33059981148552725,
-     "complex_dg": -3.0575831535969717,
-     "complex_se": 0.3229286028061441,
-     "solvent_dg": -2.198401595430892,
-     "solvent_se": 0.07080503402963505,
-     "windows": {
-      "complex": 9,
-      "solvent": 9
-     },
-     "lowest_overlap": {
-      "complex": 0.08861423603890586,
-      "solvent": 0.12703928686386073
-     },
-     "lowest_overlap_used": {
-      "complex": 0.07996891218649527,
-      "solvent": 0.12716601807609235
-     },
-     "not_reliable": [],
-     "fewest_independent_samples": {
-      "complex": 96.0,
-      "solvent": 1000.0
-     },
-     "few_samples": [],
-     "water_moves": {
-      "enabled": true,
-      "excess_chemical_potential_kcal_per_mol": -6.09,
-      "standard_volume_nm3": 0.030345,
-      "velocities_of_an_inserted_water": "turned with it"
-     },
+     "dummy_bonded_terms": "separated",
      "backend": {
       "complex": "cupotential",
       "solvent": "cupotential"
@@ -734,23 +748,23 @@
     }
    ],
    "lomap_score": 0.8607079764250578,
-   "ddg": -0.8591815581660799,
-   "complex_dg": -3.0575831535969717,
-   "solvent_dg": -2.198401595430892,
-   "se": 0.33059981148552725,
+   "ddg": -0.2639941993293771,
+   "complex_dg": -3.9138658179650383,
+   "solvent_dg": -3.649871618635661,
+   "se": 0.14388550753807072,
    "not_reliable": [],
    "few_samples": [],
    "fewest_independent_samples": {
-    "complex": 96.0,
+    "complex": 400.0,
     "solvent": 1000.0
    },
    "lowest_overlap": {
-    "complex": 0.08861423603890586,
-    "solvent": 0.12703928686386073
+    "complex": 0.1304952269806939,
+    "solvent": 0.12452531668408566
    },
    "lowest_overlap_used": {
-    "complex": 0.07996891218649527,
-    "solvent": 0.12716601807609235
+    "complex": 0.12833901228553818,
+    "solvent": 0.1305310605007875
    },
    "windows": {
     "complex": [
@@ -777,7 +791,8 @@
      "excess_chemical_potential_kcal_per_mol": -6.09,
      "standard_volume_nm3": 0.030345,
      "velocities_of_an_inserted_water": "turned with it"
-    }
+    },
+    "dummy_bonded_terms": "separated"
    },
    "water_values_not_recorded": [],
    "water_rule_not_recorded": [],
@@ -790,27 +805,27 @@
    "repeats": [
     {
      "repeat": 0,
-     "ddg": 2.519029921598082,
-     "se": 0.189753661986541,
-     "complex_dg": 45.27900120394125,
-     "complex_se": 0.1843515067118315,
-     "solvent_dg": 42.759971282343166,
-     "solvent_se": 0.04495524675029597,
+     "ddg": 2.8933261072323146,
+     "se": 0.07029199133368333,
+     "complex_dg": 45.926944574318675,
+     "complex_se": 0.05994327382918651,
+     "solvent_dg": 43.03361846708636,
+     "solvent_se": 0.03671195947227247,
      "windows": {
       "complex": 9,
       "solvent": 9
      },
      "lowest_overlap": {
-      "complex": 0.10923010752998571,
-      "solvent": 0.16005117372614786
+      "complex": 0.10327602338486475,
+      "solvent": 0.15964989109424424
      },
      "lowest_overlap_used": {
-      "complex": 0.11946181707319313,
-      "solvent": 0.16033282729120663
+      "complex": 0.10455037468997286,
+      "solvent": 0.15971562808270273
      },
      "not_reliable": [],
      "fewest_independent_samples": {
-      "complex": 223.0,
+      "complex": 1000.0,
       "solvent": 1000.0
      },
      "few_samples": [],
@@ -820,6 +835,7 @@
       "standard_volume_nm3": 0.030345,
       "velocities_of_an_inserted_water": "turned with it"
      },
+     "dummy_bonded_terms": "separated",
      "backend": {
       "complex": "cupotential",
       "solvent": "cupotential"
@@ -828,23 +844,23 @@
     }
    ],
    "lomap_score": 0.951229424500714,
-   "ddg": 2.519029921598082,
-   "complex_dg": 45.27900120394125,
-   "solvent_dg": 42.759971282343166,
-   "se": 0.189753661986541,
+   "ddg": 2.8933261072323146,
+   "complex_dg": 45.926944574318675,
+   "solvent_dg": 43.03361846708636,
+   "se": 0.07029199133368333,
    "not_reliable": [],
    "few_samples": [],
    "fewest_independent_samples": {
-    "complex": 223.0,
+    "complex": 1000.0,
     "solvent": 1000.0
    },
    "lowest_overlap": {
-    "complex": 0.10923010752998571,
-    "solvent": 0.16005117372614786
+    "complex": 0.10327602338486475,
+    "solvent": 0.15964989109424424
    },
    "lowest_overlap_used": {
-    "complex": 0.11946181707319313,
-    "solvent": 0.16033282729120663
+    "complex": 0.10455037468997286,
+    "solvent": 0.15971562808270273
    },
    "windows": {
     "complex": [
@@ -871,7 +887,8 @@
      "excess_chemical_potential_kcal_per_mol": -6.09,
      "standard_volume_nm3": 0.030345,
      "velocities_of_an_inserted_water": "turned with it"
-    }
+    },
+    "dummy_bonded_terms": "separated"
    },
    "water_values_not_recorded": [],
    "water_rule_not_recorded": [],
@@ -884,27 +901,27 @@
    "repeats": [
     {
      "repeat": 0,
-     "ddg": 0.9056458395705845,
-     "se": 0.07706092693463035,
-     "complex_dg": -10.528804338962555,
-     "complex_se": 0.07005112410713653,
-     "solvent_dg": -11.43445017853314,
-     "solvent_se": 0.03211271510400501,
+     "ddg": 0.7961707928486633,
+     "se": 0.07716161198660293,
+     "complex_dg": -10.593791615493291,
+     "complex_se": 0.0644153269488549,
+     "solvent_dg": -11.389962408341955,
+     "solvent_se": 0.04248034861489712,
      "windows": {
       "complex": 9,
       "solvent": 9
      },
      "lowest_overlap": {
-      "complex": 0.14462654053955037,
-      "solvent": 0.1173688737068126
+      "complex": 0.12013857021041642,
+      "solvent": 0.1260872454663694
      },
      "lowest_overlap_used": {
-      "complex": 0.12011600105618733,
-      "solvent": 0.11783654695381833
+      "complex": 0.1161291920168536,
+      "solvent": 0.1262251145513037
      },
      "not_reliable": [],
      "fewest_independent_samples": {
-      "complex": 334.0,
+      "complex": 1000.0,
       "solvent": 1000.0
      },
      "few_samples": [],
@@ -914,6 +931,7 @@
       "standard_volume_nm3": 0.030345,
       "velocities_of_an_inserted_water": "turned with it"
      },
+     "dummy_bonded_terms": "separated",
      "backend": {
       "complex": "cupotential",
       "solvent": "cupotential"
@@ -922,23 +940,23 @@
     }
    ],
    "lomap_score": 0.8187307530779818,
-   "ddg": 0.9056458395705845,
-   "complex_dg": -10.528804338962555,
-   "solvent_dg": -11.43445017853314,
-   "se": 0.07706092693463035,
+   "ddg": 0.7961707928486633,
+   "complex_dg": -10.593791615493291,
+   "solvent_dg": -11.389962408341955,
+   "se": 0.07716161198660293,
    "not_reliable": [],
    "few_samples": [],
    "fewest_independent_samples": {
-    "complex": 334.0,
+    "complex": 1000.0,
     "solvent": 1000.0
    },
    "lowest_overlap": {
-    "complex": 0.14462654053955037,
-    "solvent": 0.1173688737068126
+    "complex": 0.12013857021041642,
+    "solvent": 0.1260872454663694
    },
    "lowest_overlap_used": {
-    "complex": 0.12011600105618733,
-    "solvent": 0.11783654695381833
+    "complex": 0.1161291920168536,
+    "solvent": 0.1262251145513037
    },
    "windows": {
     "complex": [
@@ -965,7 +983,8 @@
      "excess_chemical_potential_kcal_per_mol": -6.09,
      "standard_volume_nm3": 0.030345,
      "velocities_of_an_inserted_water": "turned with it"
-    }
+    },
+    "dummy_bonded_terms": "separated"
    },
    "water_values_not_recorded": [],
    "water_rule_not_recorded": [],
@@ -978,27 +997,27 @@
    "repeats": [
     {
      "repeat": 0,
-     "ddg": -0.44170286202469794,
-     "se": 0.06990940993838546,
-     "complex_dg": -0.7685754715558112,
-     "complex_se": 0.0665407910045017,
-     "solvent_dg": -0.32687260953111325,
-     "solvent_se": 0.021439420011475405,
+     "ddg": -0.347787417223351,
+     "se": 0.040830922233453956,
+     "complex_dg": -0.6223519389511052,
+     "complex_se": 0.035712361935935785,
+     "solvent_dg": -0.27456452172775425,
+     "solvent_se": 0.01979372161547922,
      "windows": {
       "complex": 9,
       "solvent": 9
      },
      "lowest_overlap": {
-      "complex": 0.1184649604014882,
-      "solvent": 0.12124117155314419
+      "complex": 0.11980571452163485,
+      "solvent": 0.12273866761862263
      },
      "lowest_overlap_used": {
-      "complex": 0.11806328519601318,
-      "solvent": 0.12096883036395731
+      "complex": 0.11820505866228581,
+      "solvent": 0.1228109393446724
      },
      "not_reliable": [],
      "fewest_independent_samples": {
-      "complex": 667.0,
+      "complex": 1000.0,
       "solvent": 1000.0
      },
      "few_samples": [],
@@ -1008,6 +1027,7 @@
       "standard_volume_nm3": 0.030345,
       "velocities_of_an_inserted_water": "turned with it"
      },
+     "dummy_bonded_terms": "separated",
      "backend": {
       "complex": "cupotential",
       "solvent": "cupotential"
@@ -1016,23 +1036,23 @@
     }
    ],
    "lomap_score": 0.9048374180359595,
-   "ddg": -0.44170286202469794,
-   "complex_dg": -0.7685754715558112,
-   "solvent_dg": -0.32687260953111325,
-   "se": 0.06990940993838546,
+   "ddg": -0.347787417223351,
+   "complex_dg": -0.6223519389511052,
+   "solvent_dg": -0.27456452172775425,
+   "se": 0.040830922233453956,
    "not_reliable": [],
    "few_samples": [],
    "fewest_independent_samples": {
-    "complex": 667.0,
+    "complex": 1000.0,
     "solvent": 1000.0
    },
    "lowest_overlap": {
-    "complex": 0.1184649604014882,
-    "solvent": 0.12124117155314419
+    "complex": 0.11980571452163485,
+    "solvent": 0.12273866761862263
    },
    "lowest_overlap_used": {
-    "complex": 0.11806328519601318,
-    "solvent": 0.12096883036395731
+    "complex": 0.11820505866228581,
+    "solvent": 0.1228109393446724
    },
    "windows": {
     "complex": [
@@ -1059,7 +1079,8 @@
      "excess_chemical_potential_kcal_per_mol": -6.09,
      "standard_volume_nm3": 0.030345,
      "velocities_of_an_inserted_water": "turned with it"
-    }
+    },
+    "dummy_bonded_terms": "separated"
    },
    "water_values_not_recorded": [],
    "water_rule_not_recorded": [],
@@ -1072,27 +1093,27 @@
    "repeats": [
     {
      "repeat": 0,
-     "ddg": -0.9519023814255326,
-     "se": 0.21856555283181026,
-     "complex_dg": 56.93826904372775,
-     "complex_se": 0.21474236607073485,
-     "solvent_dg": 57.890171425153284,
-     "solvent_se": 0.040701561383039556,
+     "ddg": -0.9618576733341648,
+     "se": 0.10002324006158395,
+     "complex_dg": 57.011284657332375,
+     "complex_se": 0.08511705575600347,
+     "solvent_dg": 57.97314233066654,
+     "solvent_se": 0.052533183530475744,
      "windows": {
       "complex": 9,
       "solvent": 9
      },
      "lowest_overlap": {
-      "complex": 0.11456755538260682,
-      "solvent": 0.11657286738248783
+      "complex": 0.11734206399590967,
+      "solvent": 0.11304136794927773
      },
      "lowest_overlap_used": {
-      "complex": 0.10825152861257592,
-      "solvent": 0.11531391932545784
+      "complex": 0.11029562498787114,
+      "solvent": 0.11297532221215802
      },
      "not_reliable": [],
      "fewest_independent_samples": {
-      "complex": 200.0,
+      "complex": 667.0,
       "solvent": 1000.0
      },
      "few_samples": [],
@@ -1102,6 +1123,7 @@
       "standard_volume_nm3": 0.030345,
       "velocities_of_an_inserted_water": "turned with it"
      },
+     "dummy_bonded_terms": "separated",
      "backend": {
       "complex": "cupotential",
       "solvent": "cupotential"
@@ -1110,23 +1132,23 @@
     }
    ],
    "lomap_score": 0.7408182206817179,
-   "ddg": -0.9519023814255326,
-   "complex_dg": 56.93826904372775,
-   "solvent_dg": 57.890171425153284,
-   "se": 0.21856555283181026,
+   "ddg": -0.9618576733341648,
+   "complex_dg": 57.011284657332375,
+   "solvent_dg": 57.97314233066654,
+   "se": 0.10002324006158395,
    "not_reliable": [],
    "few_samples": [],
    "fewest_independent_samples": {
-    "complex": 200.0,
+    "complex": 667.0,
     "solvent": 1000.0
    },
    "lowest_overlap": {
-    "complex": 0.11456755538260682,
-    "solvent": 0.11657286738248783
+    "complex": 0.11734206399590967,
+    "solvent": 0.11304136794927773
    },
    "lowest_overlap_used": {
-    "complex": 0.10825152861257592,
-    "solvent": 0.11531391932545784
+    "complex": 0.11029562498787114,
+    "solvent": 0.11297532221215802
    },
    "windows": {
     "complex": [
@@ -1153,7 +1175,8 @@
      "excess_chemical_potential_kcal_per_mol": -6.09,
      "standard_volume_nm3": 0.030345,
      "velocities_of_an_inserted_water": "turned with it"
-    }
+    },
+    "dummy_bonded_terms": "separated"
    },
    "water_values_not_recorded": [],
    "water_rule_not_recorded": [],
@@ -1166,27 +1189,27 @@
    "repeats": [
     {
      "repeat": 0,
-     "ddg": -0.08946673003671433,
-     "se": 0.17828117787694753,
-     "complex_dg": 50.06611809603786,
-     "complex_se": 0.16776523006778493,
-     "solvent_dg": 50.15558482607457,
-     "solvent_se": 0.0603241739727532,
+     "ddg": -0.044622897391615346,
+     "se": 0.14557059022658148,
+     "complex_dg": 50.11374474655854,
+     "complex_se": 0.12887943006668226,
+     "solvent_dg": 50.15836764395016,
+     "solvent_se": 0.06768226684001098,
      "windows": {
       "complex": 9,
       "solvent": 9
      },
      "lowest_overlap": {
-      "complex": 0.08051034303637487,
-      "solvent": 0.10995703504376815
+      "complex": 0.11261777890813512,
+      "solvent": 0.11458594302227924
      },
      "lowest_overlap_used": {
-      "complex": 0.08266875172075866,
-      "solvent": 0.10994467461786782
+      "complex": 0.11032545870433495,
+      "solvent": 0.11480136495881434
      },
      "not_reliable": [],
      "fewest_independent_samples": {
-      "complex": 200.0,
+      "complex": 400.0,
       "solvent": 1000.0
      },
      "few_samples": [],
@@ -1196,6 +1219,7 @@
       "standard_volume_nm3": 0.030345,
       "velocities_of_an_inserted_water": "turned with it"
      },
+     "dummy_bonded_terms": "separated",
      "backend": {
       "complex": "cupotential",
       "solvent": "cupotential"
@@ -1204,23 +1228,23 @@
     }
    ],
    "lomap_score": 0.6703200460356393,
-   "ddg": -0.08946673003671433,
-   "complex_dg": 50.06611809603786,
-   "solvent_dg": 50.15558482607457,
-   "se": 0.17828117787694753,
+   "ddg": -0.044622897391615346,
+   "complex_dg": 50.11374474655854,
+   "solvent_dg": 50.15836764395016,
+   "se": 0.14557059022658148,
    "not_reliable": [],
    "few_samples": [],
    "fewest_independent_samples": {
-    "complex": 200.0,
+    "complex": 400.0,
     "solvent": 1000.0
    },
    "lowest_overlap": {
-    "complex": 0.08051034303637487,
-    "solvent": 0.10995703504376815
+    "complex": 0.11261777890813512,
+    "solvent": 0.11458594302227924
    },
    "lowest_overlap_used": {
-    "complex": 0.08266875172075866,
-    "solvent": 0.10994467461786782
+    "complex": 0.11032545870433495,
+    "solvent": 0.11480136495881434
    },
    "windows": {
     "complex": [
@@ -1247,7 +1271,8 @@
      "excess_chemical_potential_kcal_per_mol": -6.09,
      "standard_volume_nm3": 0.030345,
      "velocities_of_an_inserted_water": "turned with it"
-    }
+    },
+    "dummy_bonded_terms": "separated"
    },
    "water_values_not_recorded": [],
    "water_rule_not_recorded": [],
@@ -1260,27 +1285,27 @@
    "repeats": [
     {
      "repeat": 0,
-     "ddg": -1.7749679350558487,
-     "se": 0.1770446885197724,
-     "complex_dg": 4.540888851496626,
-     "complex_se": 0.16307378424574898,
-     "solvent_dg": 6.315856786552475,
-     "solvent_se": 0.0689330299989355,
+     "ddg": -1.3424307955163317,
+     "se": 0.11371224402696961,
+     "complex_dg": 3.3895417324820585,
+     "complex_se": 0.09241504989201424,
+     "solvent_dg": 4.731972527998391,
+     "solvent_se": 0.06625656944866376,
      "windows": {
       "complex": 9,
       "solvent": 9
      },
      "lowest_overlap": {
-      "complex": 0.16513687213877656,
-      "solvent": 0.17742502090119464
+      "complex": 0.20956431880643114,
+      "solvent": 0.18054648095196857
      },
      "lowest_overlap_used": {
-      "complex": 0.18065460461180868,
-      "solvent": 0.17742382005891938
+      "complex": 0.2037460310972896,
+      "solvent": 0.18104601189380265
      },
      "not_reliable": [],
      "fewest_independent_samples": {
-      "complex": 667.0,
+      "complex": 1000.0,
       "solvent": 1000.0
      },
      "few_samples": [],
@@ -1290,6 +1315,7 @@
       "standard_volume_nm3": 0.030345,
       "velocities_of_an_inserted_water": "turned with it"
      },
+     "dummy_bonded_terms": "separated",
      "backend": {
       "complex": "cupotential",
       "solvent": "cupotential"
@@ -1298,23 +1324,23 @@
     }
    ],
    "lomap_score": 0.9048374180359595,
-   "ddg": -1.7749679350558487,
-   "complex_dg": 4.540888851496626,
-   "solvent_dg": 6.315856786552475,
-   "se": 0.1770446885197724,
+   "ddg": -1.3424307955163317,
+   "complex_dg": 3.3895417324820585,
+   "solvent_dg": 4.731972527998391,
+   "se": 0.11371224402696961,
    "not_reliable": [],
    "few_samples": [],
    "fewest_independent_samples": {
-    "complex": 667.0,
+    "complex": 1000.0,
     "solvent": 1000.0
    },
    "lowest_overlap": {
-    "complex": 0.16513687213877656,
-    "solvent": 0.17742502090119464
+    "complex": 0.20956431880643114,
+    "solvent": 0.18054648095196857
    },
    "lowest_overlap_used": {
-    "complex": 0.18065460461180868,
-    "solvent": 0.17742382005891938
+    "complex": 0.2037460310972896,
+    "solvent": 0.18104601189380265
    },
    "windows": {
     "complex": [
@@ -1341,7 +1367,8 @@
      "excess_chemical_potential_kcal_per_mol": -6.09,
      "standard_volume_nm3": 0.030345,
      "velocities_of_an_inserted_water": "turned with it"
-    }
+    },
+    "dummy_bonded_terms": "separated"
    },
    "water_values_not_recorded": [],
    "water_rule_not_recorded": [],
@@ -1354,27 +1381,27 @@
    "repeats": [
     {
      "repeat": 0,
-     "ddg": -0.32804559814851075,
-     "se": 0.1513475376079328,
-     "complex_dg": 57.66939779370759,
-     "complex_se": 0.1435051866795565,
-     "solvent_dg": 57.9974433918561,
-     "solvent_se": 0.04808678130266436,
+     "ddg": -0.4053514857697601,
+     "se": 0.11817262810918118,
+     "complex_dg": 57.65674272265538,
+     "complex_se": 0.11047523544140975,
+     "solvent_dg": 58.062094208425144,
+     "solvent_se": 0.04195226320946128,
      "windows": {
       "complex": 9,
       "solvent": 9
      },
      "lowest_overlap": {
-      "complex": 0.09402154771037785,
-      "solvent": 0.11535185909799922
+      "complex": 0.10981457807179772,
+      "solvent": 0.11404201626012873
      },
      "lowest_overlap_used": {
-      "complex": 0.09559300912520569,
-      "solvent": 0.11513865204369807
+      "complex": 0.10813717803598832,
+      "solvent": 0.11495273954165233
      },
      "not_reliable": [],
      "fewest_independent_samples": {
-      "complex": 223.0,
+      "complex": 118.0,
       "solvent": 1000.0
      },
      "few_samples": [],
@@ -1384,6 +1411,7 @@
       "standard_volume_nm3": 0.030345,
       "velocities_of_an_inserted_water": "turned with it"
      },
+     "dummy_bonded_terms": "separated",
      "backend": {
       "complex": "cupotential",
       "solvent": "cupotential"
@@ -1392,23 +1420,23 @@
     }
    ],
    "lomap_score": 0.7408182206817179,
-   "ddg": -0.32804559814851075,
-   "complex_dg": 57.66939779370759,
-   "solvent_dg": 57.9974433918561,
-   "se": 0.1513475376079328,
+   "ddg": -0.4053514857697601,
+   "complex_dg": 57.65674272265538,
+   "solvent_dg": 58.062094208425144,
+   "se": 0.11817262810918118,
    "not_reliable": [],
    "few_samples": [],
    "fewest_independent_samples": {
-    "complex": 223.0,
+    "complex": 118.0,
     "solvent": 1000.0
    },
    "lowest_overlap": {
-    "complex": 0.09402154771037785,
-    "solvent": 0.11535185909799922
+    "complex": 0.10981457807179772,
+    "solvent": 0.11404201626012873
    },
    "lowest_overlap_used": {
-    "complex": 0.09559300912520569,
-    "solvent": 0.11513865204369807
+    "complex": 0.10813717803598832,
+    "solvent": 0.11495273954165233
    },
    "windows": {
     "complex": [
@@ -1435,7 +1463,8 @@
      "excess_chemical_potential_kcal_per_mol": -6.09,
      "standard_volume_nm3": 0.030345,
      "velocities_of_an_inserted_water": "turned with it"
-    }
+    },
+    "dummy_bonded_terms": "separated"
    },
    "water_values_not_recorded": [],
    "water_rule_not_recorded": [],
@@ -1448,68 +1477,62 @@
    "repeats": [
     {
      "repeat": 0,
-     "ddg": -2.4864263882578355,
-     "se": 0.26600384378727854,
-     "complex_dg": 59.53521499860941,
-     "complex_se": 0.25864051935452015,
-     "solvent_dg": 62.021641386867245,
-     "solvent_se": 0.062154055842165136,
+     "ddg": -2.0119998312422807,
+     "se": 0.1859767793146086,
+     "complex_dg": 59.14412492688272,
+     "complex_se": 0.17449527858403743,
+     "solvent_dg": 61.156124758125,
+     "solvent_se": 0.0643331966881313,
      "windows": {
       "complex": 9,
       "solvent": 9
      },
      "lowest_overlap": {
-      "complex": 0.13019839077791429,
-      "solvent": 0.1549292134250345
+      "complex": 0.1141077027883831,
+      "solvent": 0.15778624084413806
      },
      "lowest_overlap_used": {
-      "complex": 0.12697146357875644,
-      "solvent": 0.15459356315526257
+      "complex": 0.15592209620283706,
+      "solvent": 0.15783085603764566
      },
      "not_reliable": [],
      "fewest_independent_samples": {
-      "complex": 26.8380340124505,
+      "complex": 400.0,
       "solvent": 1000.0
      },
-     "few_samples": [
-      "complex"
-     ],
+     "few_samples": [],
      "water_moves": {
       "enabled": true,
       "excess_chemical_potential_kcal_per_mol": -6.09,
       "standard_volume_nm3": 0.030345,
       "velocities_of_an_inserted_water": "turned with it"
      },
+     "dummy_bonded_terms": "separated",
      "backend": {
       "complex": "cupotential",
       "solvent": "cupotential"
      },
-     "warnings": [
-      "complex: few independent samples: lambda window 4 (morph stage) has 27 and gives MBAR 27 samples (its energy difference to the next window is correlated over 75 iterations); 50 are recommended for MBAR (Mey et al. 2020). The free energy and its uncertainty rest on these samples. A longer production gives more: cufep rbfe run CONFIG --edge NAME --leg complex --production-ns NS (or sampling.production_ns)",
-      "complex: parts of the production without an estimate (2; they are not shown in analysis.png): forward point 0.10 (iterations 0-200 of the production): lambda window 4 keeps 3 sample(s) there; 4 are needed for an estimate; reverse point 0.10 (iterations 1800-2000 of the production): lambda window 4 keeps 3 sample(s) there; 4 are needed for an estimate"
-     ]
+     "warnings": []
     }
    ],
    "lomap_score": 0.7046880897187134,
-   "ddg": -2.4864263882578355,
-   "complex_dg": 59.53521499860941,
-   "solvent_dg": 62.021641386867245,
-   "se": 0.26600384378727854,
+   "ddg": -2.0119998312422807,
+   "complex_dg": 59.14412492688272,
+   "solvent_dg": 61.156124758125,
+   "se": 0.1859767793146086,
    "not_reliable": [],
-   "few_samples": [
-    "complex"
-   ],
+   "few_samples": [],
    "fewest_independent_samples": {
-    "complex": 26.8380340124505,
+    "complex": 400.0,
     "solvent": 1000.0
    },
    "lowest_overlap": {
-    "complex": 0.13019839077791429,
-    "solvent": 0.1549292134250345
+    "complex": 0.1141077027883831,
+    "solvent": 0.15778624084413806
    },
    "lowest_overlap_used": {
-    "complex": 0.12697146357875644,
-    "solvent": 0.15459356315526257
+    "complex": 0.15592209620283706,
+    "solvent": 0.15783085603764566
    },
    "windows": {
     "complex": [
@@ -1536,7 +1559,8 @@
      "excess_chemical_potential_kcal_per_mol": -6.09,
      "standard_volume_nm3": 0.030345,
      "velocities_of_an_inserted_water": "turned with it"
-    }
+    },
+    "dummy_bonded_terms": "separated"
    },
    "water_values_not_recorded": [],
    "water_rule_not_recorded": [],
@@ -1549,23 +1573,23 @@
    "repeats": [
     {
      "repeat": 0,
-     "ddg": 1.3842889932972064,
-     "se": 0.04710763630425,
-     "complex_dg": -9.72328578638682,
-     "complex_se": 0.041105447203748785,
-     "solvent_dg": -11.107574779684025,
-     "solvent_se": 0.023010250071507546,
+     "ddg": 0.9744655147013558,
+     "se": 0.055515909525870974,
+     "complex_dg": -10.099284652435433,
+     "complex_se": 0.0510705984518458,
+     "solvent_dg": -11.073750167136788,
+     "solvent_se": 0.021767181357608453,
      "windows": {
       "complex": 9,
       "solvent": 9
      },
      "lowest_overlap": {
-      "complex": 0.11127470828331762,
-      "solvent": 0.12071129372765729
+      "complex": 0.11761831184500272,
+      "solvent": 0.12004339615118767
      },
      "lowest_overlap_used": {
-      "complex": 0.11605958505172342,
-      "solvent": 0.12009917560949816
+      "complex": 0.1191602028111896,
+      "solvent": 0.11977452648226566
      },
      "not_reliable": [],
      "fewest_independent_samples": {
@@ -1579,6 +1603,7 @@
       "standard_volume_nm3": 0.030345,
       "velocities_of_an_inserted_water": "turned with it"
      },
+     "dummy_bonded_terms": "separated",
      "backend": {
       "complex": "cupotential",
       "solvent": "cupotential"
@@ -1587,10 +1612,10 @@
     }
    ],
    "lomap_score": 0.9048374180359595,
-   "ddg": 1.3842889932972064,
-   "complex_dg": -9.72328578638682,
-   "solvent_dg": -11.107574779684025,
-   "se": 0.04710763630425,
+   "ddg": 0.9744655147013558,
+   "complex_dg": -10.099284652435433,
+   "solvent_dg": -11.073750167136788,
+   "se": 0.055515909525870974,
    "not_reliable": [],
    "few_samples": [],
    "fewest_independent_samples": {
@@ -1598,12 +1623,12 @@
     "solvent": 1000.0
    },
    "lowest_overlap": {
-    "complex": 0.11127470828331762,
-    "solvent": 0.12071129372765729
+    "complex": 0.11761831184500272,
+    "solvent": 0.12004339615118767
    },
    "lowest_overlap_used": {
-    "complex": 0.11605958505172342,
-    "solvent": 0.12009917560949816
+    "complex": 0.1191602028111896,
+    "solvent": 0.11977452648226566
    },
    "windows": {
     "complex": [
@@ -1630,7 +1655,8 @@
      "excess_chemical_potential_kcal_per_mol": -6.09,
      "standard_volume_nm3": 0.030345,
      "velocities_of_an_inserted_water": "turned with it"
-    }
+    },
+    "dummy_bonded_terms": "separated"
    },
    "water_values_not_recorded": [],
    "water_rule_not_recorded": [],
@@ -1643,27 +1669,27 @@
    "repeats": [
     {
      "repeat": 0,
-     "ddg": -0.8755589892479148,
-     "se": 0.29174621020416935,
-     "complex_dg": -4.56304534989482,
-     "complex_se": 0.28269745245417793,
-     "solvent_dg": -3.687486360646905,
-     "solvent_se": 0.07209716738134164,
+     "ddg": -0.8219773066834202,
+     "se": 0.07334609822791065,
+     "complex_dg": -5.293045254951493,
+     "complex_se": 0.04965737955337613,
+     "solvent_dg": -4.471067948268073,
+     "solvent_se": 0.05397957744508807,
      "windows": {
       "complex": 9,
       "solvent": 9
      },
      "lowest_overlap": {
-      "complex": 0.1517037491828091,
-      "solvent": 0.18823213099911282
+      "complex": 0.20412782004828092,
+      "solvent": 0.1816142778948603
      },
      "lowest_overlap_used": {
-      "complex": 0.18507699398770028,
-      "solvent": 0.18939155120619391
+      "complex": 0.1952702819756668,
+      "solvent": 0.18303820940110027
      },
      "not_reliable": [],
      "fewest_independent_samples": {
-      "complex": 143.0,
+      "complex": 1000.0,
       "solvent": 1000.0
      },
      "few_samples": [],
@@ -1673,6 +1699,7 @@
       "standard_volume_nm3": 0.030345,
       "velocities_of_an_inserted_water": "turned with it"
      },
+     "dummy_bonded_terms": "separated",
      "backend": {
       "complex": "cupotential",
       "solvent": "cupotential"
@@ -1681,23 +1708,23 @@
     }
    ],
    "lomap_score": 0.8607079764250578,
-   "ddg": -0.8755589892479148,
-   "complex_dg": -4.56304534989482,
-   "solvent_dg": -3.687486360646905,
-   "se": 0.29174621020416935,
+   "ddg": -0.8219773066834202,
+   "complex_dg": -5.293045254951493,
+   "solvent_dg": -4.471067948268073,
+   "se": 0.07334609822791065,
    "not_reliable": [],
    "few_samples": [],
    "fewest_independent_samples": {
-    "complex": 143.0,
+    "complex": 1000.0,
     "solvent": 1000.0
    },
    "lowest_overlap": {
-    "complex": 0.1517037491828091,
-    "solvent": 0.18823213099911282
+    "complex": 0.20412782004828092,
+    "solvent": 0.1816142778948603
    },
    "lowest_overlap_used": {
-    "complex": 0.18507699398770028,
-    "solvent": 0.18939155120619391
+    "complex": 0.1952702819756668,
+    "solvent": 0.18303820940110027
    },
    "windows": {
     "complex": [
@@ -1724,7 +1751,8 @@
      "excess_chemical_potential_kcal_per_mol": -6.09,
      "standard_volume_nm3": 0.030345,
      "velocities_of_an_inserted_water": "turned with it"
-    }
+    },
+    "dummy_bonded_terms": "separated"
    },
    "water_values_not_recorded": [],
    "water_rule_not_recorded": [],
@@ -1737,23 +1765,23 @@
    "repeats": [
     {
      "repeat": 0,
-     "ddg": -1.8678798673714823,
-     "se": 0.08880984851370712,
-     "complex_dg": -11.700666506368886,
-     "complex_se": 0.08205984989734925,
-     "solvent_dg": -9.832786638997405,
-     "solvent_se": 0.03396130486085767,
+     "ddg": -1.9196504804999657,
+     "se": 0.09080836890860022,
+     "complex_dg": -11.682503336067697,
+     "complex_se": 0.0830126999475897,
+     "solvent_dg": -9.762852855567731,
+     "solvent_se": 0.03681102431679773,
      "windows": {
       "complex": 9,
       "solvent": 9
      },
      "lowest_overlap": {
-      "complex": 0.12168045029111516,
-      "solvent": 0.12304951274235713
+      "complex": 0.136213817631359,
+      "solvent": 0.13630949261844558
      },
      "lowest_overlap_used": {
-      "complex": 0.12065501624564579,
-      "solvent": 0.12262576922986
+      "complex": 0.13774988545160502,
+      "solvent": 0.136309492618447
      },
      "not_reliable": [],
      "fewest_independent_samples": {
@@ -1767,6 +1795,7 @@
       "standard_volume_nm3": 0.030345,
       "velocities_of_an_inserted_water": "turned with it"
      },
+     "dummy_bonded_terms": "separated",
      "backend": {
       "complex": "cupotential",
       "solvent": "cupotential"
@@ -1775,10 +1804,10 @@
     }
    ],
    "lomap_score": 0.9048374180359595,
-   "ddg": -1.8678798673714823,
-   "complex_dg": -11.700666506368886,
-   "solvent_dg": -9.832786638997405,
-   "se": 0.08880984851370712,
+   "ddg": -1.9196504804999657,
+   "complex_dg": -11.682503336067697,
+   "solvent_dg": -9.762852855567731,
+   "se": 0.09080836890860022,
    "not_reliable": [],
    "few_samples": [],
    "fewest_independent_samples": {
@@ -1786,12 +1815,12 @@
     "solvent": 1000.0
    },
    "lowest_overlap": {
-    "complex": 0.12168045029111516,
-    "solvent": 0.12304951274235713
+    "complex": 0.136213817631359,
+    "solvent": 0.13630949261844558
    },
    "lowest_overlap_used": {
-    "complex": 0.12065501624564579,
-    "solvent": 0.12262576922986
+    "complex": 0.13774988545160502,
+    "solvent": 0.136309492618447
    },
    "windows": {
     "complex": [
@@ -1818,7 +1847,8 @@
      "excess_chemical_potential_kcal_per_mol": -6.09,
      "standard_volume_nm3": 0.030345,
      "velocities_of_an_inserted_water": "turned with it"
-    }
+    },
+    "dummy_bonded_terms": "separated"
    },
    "water_values_not_recorded": [],
    "water_rule_not_recorded": [],
@@ -1831,27 +1861,27 @@
    "repeats": [
     {
      "repeat": 0,
-     "ddg": 3.6395020044324,
-     "se": 0.07606027694503839,
-     "complex_dg": 13.684201466216503,
-     "complex_se": 0.06538988257162943,
-     "solvent_dg": 10.044699461784104,
-     "solvent_se": 0.03885008347770249,
+     "ddg": 3.4748298265527504,
+     "se": 0.04730462082436112,
+     "complex_dg": 13.471125990377551,
+     "complex_se": 0.03611683393599508,
+     "solvent_dg": 9.9962961638248,
+     "solvent_se": 0.03054998294232475,
      "windows": {
       "complex": 9,
       "solvent": 9
      },
      "lowest_overlap": {
-      "complex": 0.12943353764040172,
-      "solvent": 0.12640549165495496
+      "complex": 0.132349029130699,
+      "solvent": 0.13564068173406343
      },
      "lowest_overlap_used": {
-      "complex": 0.1273834087099061,
-      "solvent": 0.126718580282307
+      "complex": 0.13319340401847832,
+      "solvent": 0.13626471855348402
      },
      "not_reliable": [],
      "fewest_independent_samples": {
-      "complex": 286.0,
+      "complex": 667.0,
       "solvent": 1000.0
      },
      "few_samples": [],
@@ -1861,6 +1891,7 @@
       "standard_volume_nm3": 0.030345,
       "velocities_of_an_inserted_water": "turned with it"
      },
+     "dummy_bonded_terms": "separated",
      "backend": {
       "complex": "cupotential",
       "solvent": "cupotential"
@@ -1869,23 +1900,23 @@
     }
    ],
    "lomap_score": 0.9048374180359595,
-   "ddg": 3.6395020044324,
-   "complex_dg": 13.684201466216503,
-   "solvent_dg": 10.044699461784104,
-   "se": 0.07606027694503839,
+   "ddg": 3.4748298265527504,
+   "complex_dg": 13.471125990377551,
+   "solvent_dg": 9.9962961638248,
+   "se": 0.04730462082436112,
    "not_reliable": [],
    "few_samples": [],
    "fewest_independent_samples": {
-    "complex": 286.0,
+    "complex": 667.0,
     "solvent": 1000.0
    },
    "lowest_overlap": {
-    "complex": 0.12943353764040172,
-    "solvent": 0.12640549165495496
+    "complex": 0.132349029130699,
+    "solvent": 0.13564068173406343
    },
    "lowest_overlap_used": {
-    "complex": 0.1273834087099061,
-    "solvent": 0.126718580282307
+    "complex": 0.13319340401847832,
+    "solvent": 0.13626471855348402
    },
    "windows": {
     "complex": [
@@ -1912,7 +1943,8 @@
      "excess_chemical_potential_kcal_per_mol": -6.09,
      "standard_volume_nm3": 0.030345,
      "velocities_of_an_inserted_water": "turned with it"
-    }
+    },
+    "dummy_bonded_terms": "separated"
    },
    "water_values_not_recorded": [],
    "water_rule_not_recorded": [],
@@ -1925,27 +1957,27 @@
    "repeats": [
     {
      "repeat": 0,
-     "ddg": -4.747502177397823,
-     "se": 0.050103173311392656,
-     "complex_dg": 0.9579043026869031,
-     "complex_se": 0.028503027940394422,
-     "solvent_dg": 5.705406480084727,
-     "solvent_se": 0.04120564735689205,
+     "ddg": -4.026465643323237,
+     "se": 0.08031506744820056,
+     "complex_dg": 1.651285792099694,
+     "complex_se": 0.06978205003552784,
+     "solvent_dg": 5.677751435422932,
+     "solvent_se": 0.03976148327273639,
      "windows": {
       "complex": 9,
       "solvent": 9
      },
      "lowest_overlap": {
-      "complex": 0.12126005838097165,
-      "solvent": 0.12807499345399306
+      "complex": 0.13353370213773796,
+      "solvent": 0.13181208395799182
      },
      "lowest_overlap_used": {
-      "complex": 0.12897987338380898,
-      "solvent": 0.12769414730332196
+      "complex": 0.13044322827145813,
+      "solvent": 0.1321924344745855
      },
      "not_reliable": [],
      "fewest_independent_samples": {
-      "complex": 500.0,
+      "complex": 125.0,
       "solvent": 1000.0
      },
      "few_samples": [],
@@ -1955,6 +1987,7 @@
       "standard_volume_nm3": 0.030345,
       "velocities_of_an_inserted_water": "turned with it"
      },
+     "dummy_bonded_terms": "separated",
      "backend": {
       "complex": "cupotential",
       "solvent": "cupotential"
@@ -1963,23 +1996,23 @@
     }
    ],
    "lomap_score": 0.9048374180359595,
-   "ddg": -4.747502177397823,
-   "complex_dg": 0.9579043026869031,
-   "solvent_dg": 5.705406480084727,
-   "se": 0.050103173311392656,
+   "ddg": -4.026465643323237,
+   "complex_dg": 1.651285792099694,
+   "solvent_dg": 5.677751435422932,
+   "se": 0.08031506744820056,
    "not_reliable": [],
    "few_samples": [],
    "fewest_independent_samples": {
-    "complex": 500.0,
+    "complex": 125.0,
     "solvent": 1000.0
    },
    "lowest_overlap": {
-    "complex": 0.12126005838097165,
-    "solvent": 0.12807499345399306
+    "complex": 0.13353370213773796,
+    "solvent": 0.13181208395799182
    },
    "lowest_overlap_used": {
-    "complex": 0.12897987338380898,
-    "solvent": 0.12769414730332196
+    "complex": 0.13044322827145813,
+    "solvent": 0.1321924344745855
    },
    "windows": {
     "complex": [
@@ -2006,7 +2039,8 @@
      "excess_chemical_potential_kcal_per_mol": -6.09,
      "standard_volume_nm3": 0.030345,
      "velocities_of_an_inserted_water": "turned with it"
-    }
+    },
+    "dummy_bonded_terms": "separated"
    },
    "water_values_not_recorded": [],
    "water_rule_not_recorded": [],
@@ -2042,8 +2076,8 @@
     "4q",
     "4m"
    ],
-   "sum_kcal_mol": -0.29199868214601965,
-   "se_kcal_mol": 0.34977112335783417
+   "sum_kcal_mol": 0.1744690450990929,
+   "se_kcal_mol": 0.49014725617445026
   },
   {
    "ligands": [
@@ -2057,8 +2091,8 @@
     "4n",
     "4g"
    ],
-   "sum_kcal_mol": 0.37861117389524335,
-   "se_kcal_mol": 0.5201539713182745
+   "sum_kcal_mol": -0.6186894872893096,
+   "se_kcal_mol": 0.3908951939647428
   },
   {
    "ligands": [
@@ -2067,8 +2101,8 @@
     "4n",
     "4g"
    ],
-   "sum_kcal_mol": 0.23869966291223577,
-   "se_kcal_mol": 0.3377417605847194
+   "sum_kcal_mol": -0.36491064649511484,
+   "se_kcal_mol": 0.20653635357141376
   },
   {
    "ligands": [
@@ -2078,8 +2112,8 @@
     "4k",
     "4r"
    ],
-   "sum_kcal_mol": 0.42038614947259134,
-   "se_kcal_mol": 0.5082667139287733
+   "sum_kcal_mol": -0.13256373715344916,
+   "se_kcal_mol": 0.29176570719509914
   },
   {
    "ligands": [
@@ -2087,8 +2121,8 @@
     "4j",
     "4g"
    ],
-   "sum_kcal_mol": -0.03694029170192403,
-   "se_kcal_mol": 0.11421401602312721
+   "sum_kcal_mol": 0.16949269537065847,
+   "se_kcal_mol": 0.1034557624556995
   }
  ],
  "dg": {
@@ -2114,72 +2148,72 @@
   ],
   "values": {
    "4g": {
-    "dg": -11.40011267456167,
-    "se": 0.09622075848667673
+    "dg": -11.799430642277608,
+    "se": 0.06493152211100162
    },
    "4h": {
-    "dg": -11.072536878961758,
-    "se": 0.19962815244773988
+    "dg": -11.493447796577005,
+    "se": 0.14045759115841064
    },
    "4j": {
-    "dg": -11.855655431370609,
-    "se": 0.1081359690126085
+    "dg": -12.120817082837613,
+    "se": 0.07313609708585674
    },
    "4k": {
-    "dg": -12.429752184132745,
-    "se": 0.1974952433429879
+    "dg": -12.745708651692128,
+    "se": 0.10130585688240673
    },
    "4l": {
-    "dg": -11.437857316415524,
-    "se": 0.16819677217312412
+    "dg": -11.877052748951971,
+    "se": 0.12669808228319324
    },
    "4i": {
-    "dg": -10.477650553336009,
-    "se": 0.10886300572608874
+    "dg": -11.097545195290802,
+    "se": 0.08023752031128485
    },
    "4a": {
-    "dg": -5.399249430627355,
-    "se": 0.14775087663056402
+    "dg": -5.6500866116339035,
+    "se": 0.09906575171251474
    },
    "4b": {
-    "dg": -9.812808149095197,
-    "se": 0.1302261562828392
+    "dg": -9.581090909602121,
+    "se": 0.1087069628941276
    },
    "4c": {
-    "dg": -11.089431755324304,
-    "se": 0.12377561123530399
+    "dg": -11.270629771553878,
+    "se": 0.08952434028282202
    },
    "4d": {
-    "dg": -8.982981035282481,
-    "se": 0.12563088844645084
+    "dg": -8.853825990058507,
+    "se": 0.07584373317591987
    },
    "4o": {
-    "dg": -8.930495889149576,
-    "se": 0.1557786683691677
+    "dg": -7.993042085179492,
+    "se": 0.12888161287880132
    },
    "4f": {
-    "dg": -12.62554934719756,
-    "se": 0.17604598732484145
+    "dg": -11.842363482898456,
+    "se": 0.15494652053526584
    },
    "4e": {
-    "dg": -13.68152093905735,
-    "se": 0.15498543995294983
+    "dg": -12.034164348374663,
+    "se": 0.13406954450997943
    },
    "4m": {
-    "dg": -11.204293837010665,
-    "se": 0.10449827424767547
+    "dg": -11.387778699028614,
+    "se": 0.08092543763967584
    },
    "4q": {
-    "dg": -7.572910453534577,
-    "se": 0.11845190108777483
+    "dg": -7.918033356638076,
+    "se": 0.08642264274143234
    },
    "4n": {
-    "dg": -13.086374744537025,
-    "se": 0.09571956794623533
+    "dg": -13.278674088837771,
+    "se": 0.06980247427747711
    },
    "4r": {
-    "dg": -13.443819380405603,
-    "se": 0.2413183025679884
+    "dg": -13.559308538567382,
+    "se": 0.11478240728510561
    }
   }
  },
