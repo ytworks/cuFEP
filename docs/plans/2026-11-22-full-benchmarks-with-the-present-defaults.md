@@ -1,5 +1,5 @@
 # 現在の既定値でベンチマーク full を 1 回実行し、wiki に記載する
-Status: Done (PR #8; オーナーの指示で 2026-11-22 にマージ。手順 1〜6 済み: イメージ e77a6c5、TYK2 full 16/16 と A2A full 17/17 を計算して `benchmarks/results/` に記録、wiki の原稿と README・`PROGRESS.md`・`docs/protocol.md`・`docs/configuration.md` を更新; 残り: 手順 7 の GitHub Wiki への公開 (ページがまだない))
+Status: Done (PR #8; オーナーの指示で 2026-11-22 にマージ。手順 1〜6 済み: イメージ e77a6c5、TYK2 full 16/16 と A2A full 17/17 を計算して `benchmarks/results/` に記録、wiki の原稿と README・`PROGRESS.md`・`docs/protocol.md`・`docs/configuration.md` を更新; 残り: 手順 7 の GitHub Wiki への公開 (PR #32 で、2026 年 12 月の記録に書き直したページとして公開))
 Refs: this pull request; `benchmarks/results/`; `docs/wiki/Accuracy.md`, `docs/wiki/Accuracy-ja.md`; `docs/plans/2026-11-20-full-benchmarks-and-accuracy-wiki.md`
 
 ## Context

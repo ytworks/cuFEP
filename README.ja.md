@@ -141,7 +141,7 @@ cufep run config.yaml                             # 実行、または再開
 `cufep run` はリガンドごとに、時刻に続けて次のような 1 行を表示します。
 
 ```text
-RESULT ejm_31: dG_bind = ... ± ... kcal/mol (standard error from time blocks, 1 repeat)
+RESULT ejm_31: dG_bind = ... ± ... kcal/mol (standard deviation over 3 repeats)
 ```
 
 ## 出力
@@ -261,9 +261,9 @@ cufep benchmark run tyk2 --tier smoke
 ```
 
 2 つの example は lambda window あたり 5 ns の production を設定しています (既定は 10 ns)。それ以外の
-設定は既定値です。各 example のリガンドはそのベンチマークセットに入っており、この設定で 2026 年
-11 月 22 日に行った全セットのベンチマーク計算では TYK2 ejm_31 が -10.08 ± 0.37 kcal/mol、A2A 4e が
--13.50 ± 0.34 kcal/mol でした (1 回の計算の標準誤差。
+設定は既定値で、リガンドごとに独立な計算を 3 回します。各 example のリガンドはそのベンチマークセットに
+入っており、この設定での全セットのベンチマーク計算 (コミット 8465a80、2026 年 12 月) では TYK2 ejm_31 が
+-9.96 ± 0.33 kcal/mol、A2A 4e が -16.06 ± 0.57 kcal/mol でした (3 回の計算の平均 ± その標準偏差。
 [benchmarks/results](benchmarks/results/README.md))。complex leg を繰り返し計算した値どうしは、1 回の
 計算の標準誤差より大きく違います ([protocol: REST2](docs/protocol.md#rest2))。以前の既定値 (拘束を
 `restraints.selection: auto` で選び、complex leg の adaptive lambda scheduling を 15 window から
@@ -275,9 +275,11 @@ cufep benchmark run tyk2 --tier smoke
 
 `cufep rbfe` は、タンパク質の PDB と、ネットワークの全リガンドをポケットの pose で入れた 1 つの SDF と、
 専用の YAML ([docs/rbfe.md](docs/rbfe.md)) を受け取ります。リガンドの各対の原子を pose から対応させ
-(Kartograf)、OpenFE の相対計算のプロトコルの規則で各 edge の hybrid topology を作り、論文が相対変換に
-定めたとおりの adaptive lambda scheduling で lambda window を選び、2 つの leg を REST2 付きの Hamiltonian
-replica exchange で全 GPU に配って回します。`membrane.enabled` のときは complex leg を二重膜に入れます。
+(Kartograf)、OpenFE の相対計算のプロトコルの規則で各 edge の hybrid topology を作り (接合部のダミー原子の
+結合項は分ける。Fleck, Wieder and Boresch 2021)、論文が相対変換に定めた規則の adaptive lambda scheduling で
+leg ごとに前計算して lambda window を選び、2 つの leg を Hamiltonian replica exchange で全 GPU に配って回します:
+REST2 は変換で変わる原子にかけ、環の末端反転 (terminal flip) の move と、complex leg では水の grand canonical
+move を行い、`membrane.enabled` のときは complex leg を二重膜に入れます。既定では edge ごとに 1 回計算します。
 各 edge の ddG、cycle closure、edge だけから求めた各リガンドの dG (最尤推定) を報告し、dG の基準は
 与えた実験値の平均、実験値が無ければネットワークの平均です。
 
@@ -306,7 +308,8 @@ cufep benchmark configs tyk2 --tier full --settings settings.yaml -o runs/tyk2_o
 
 ベンチマークは、セットの化合物ごと(リガンド。`--protocol rbfe` ではネットワークの辺)に 1 つの設定ファイルを
 `<ディレクトリ>/configs` に持ち、それぞれ `cufep run` / `cufep rbfe run` の普通の設定ファイルです。`run` はそれらを 1 つずつ
-順に、その化合物だけの実行として流し、最後にセットの結果と報告を書きます。`--settings` は YAML の設定(例:
+順に、その化合物だけの実行として流し (1 つを流している間に次の化合物をプロセッサで準備する。二重膜ではその電荷)、
+最後にセットの結果と報告を書きます。`--settings` は YAML の設定(例:
 `forcefield: {ligand: openff-2.3.0}`)をセットの例の設定の上に重ねます。`configs` は何も流さずにファイルだけを書き、`run` は
 あるファイルをそのまま流します。止まったセットは同じコマンドで続きを流し、違う設定は違いを示して断ります。
 
@@ -316,8 +319,11 @@ cufep benchmark configs tyk2 --tier full --settings settings.yaml -o runs/tyk2_o
 | `a2a` | アデノシン A2A 受容体 (PDB 5OLZ)、二重膜中 | 17 化合物 (29 状態) |
 
 セットは、その example の設定 (`examples/kinase_tyk2/config.yaml`、`examples/membrane_a2a/config.yaml`:
-lambda window あたり 5 ns の production、それ以外は既定値) で動きます。違うのは入力ファイル、計算するリガンドの
-選び方と出力先だけで (smoke はさらにサンプリングを短くする)、example のリガンドはセットのリガンドの 1 つです。リガンドごとに 3 回計算します (既定値)。`--repeats` で回数を変えられます。入力は
+lambda window あたり 5 ns の production、それ以外は既定値) で動きます。`--settings`、`--repeats`、`--gpus` が
+なければ、違うのは入力ファイル、計算するリガンドの選び方と出力先だけで (smoke はさらにサンプリングを短くし、計算は
+1 回)、example のリガンドはセットのリガンドの 1 つです。リガンドごとに 3 回計算します (既定値)。`--repeats` で回数を
+変えられます。相対計算のセット (`--protocol rbfe`) は、そのセットの相対計算の example の設定で、edge ごとに 1 回
+計算します。入力は
 [Schrödinger の公開結合自由エネルギーベンチマーク](https://github.com/schrodinger/public_binding_free_energy_benchmark)
 (Ross ら 2023、MIT ライセンス。[benchmarks/README.md](benchmarks/README.md)) のものです。レポートは
 cuFEP を、実験値と、セットとともに公開されている FEP+ の予測値と比較します。FEP+ の値は相対計算を
@@ -325,13 +331,28 @@ cuFEP を、実験値と、セットとともに公開されている FEP+ の�
 示します。結果のあるリガンドはすべて、NOT RELIABLE のものも含めて比較します。さらに NOT RELIABLE の
 リガンドとそれ以外を分けて比較し、NOT RELIABLE の leg がどこで overlap の基準を下回ったかを示します。
 
-全セットをこの設定で 1 回ずつ計算しました (2026 年 11 月 22 日、コミット e77a6c5): TYK2 は 16 リガンド
-すべて、A2A は 17 化合物すべてに結果があり、NOT RELIABLE の結果はありません。平均誤差を除いた RMSE は
-TYK2 で 1.25 kcal/mol、A2A で 2.68 (FEP+ は 0.47 と 1.08)、Kendall τ は 0.47 と 0.34 (FEP+ は 0.81 と
-0.59)、平均符号誤差は -1.20 と -4.14 です。結果は [benchmarks/results](benchmarks/results/README.md) に
-あり、実験値、FEP+、別の ABFE 手法との比較と、両セットの前回の計算との比較は wiki の精度のページに
-あります
-([docs/wiki/Accuracy.md](docs/wiki/Accuracy.md)、日本語 [docs/wiki/Accuracy-ja.md](docs/wiki/Accuracy-ja.md))。
+既定の設定で全セットを流した最新の計算 (2026 年 12 月): 絶対計算はコミット 8465a80 でリガンドごとに 3 回、
+TYK2 は 16 リガンドすべて、A2A は 17 化合物すべてに結果があり、NOT RELIABLE は 1 つ (A2A 4m)。相対計算は
+コミット 172ef9f (TYK2、22 edge) と 773cb0f (A2A、21 edge) で、NOT RELIABLE の leg はありません。各手法を
+セットの化合物で中心化して (kcal/mol):
+
+| セット | 手法 | 中心化後の RMSE | Kendall τ |
+|---|---|---|---|
+| TYK2 | cuFEP、絶対 (3 回の平均) | 0.88 | 0.43 |
+| TYK2 | cuFEP、相対 | 0.59 | 0.68 |
+| TYK2 | FEP+ (公開値) | 0.47 | 0.81 |
+| TYK2 | OpenFE (公開値、相対) | 0.59 | 0.68 |
+| A2A | cuFEP、絶対 (3 回の平均) | 1.73 | 0.37 |
+| A2A | cuFEP、相対 | 1.58 | 0.62 |
+| A2A | FEP+ (公開値) | 1.08 | 0.59 |
+
+絶対計算は実験値より強く結合する側に、TYK2 で平均 1.04 kcal/mol、A2A で 3.94 ずれています。結果は
+[benchmarks/results](benchmarks/results/README.md) にあり、図、全リガンドと全 edge、不確かさ、別の ABFE 手法
+との比較、前の記録との比較は wiki の精度のページにあります
+([docs/wiki/Accuracy.md](docs/wiki/Accuracy.md)、[docs/wiki/Accuracy-ABFE.md](docs/wiki/Accuracy-ABFE.md)、
+[docs/wiki/Accuracy-RBFE.md](docs/wiki/Accuracy-RBFE.md)。日本語
+[docs/wiki/Accuracy-ja.md](docs/wiki/Accuracy-ja.md)、[docs/wiki/Accuracy-ABFE-ja.md](docs/wiki/Accuracy-ABFE-ja.md)、
+[docs/wiki/Accuracy-RBFE-ja.md](docs/wiki/Accuracy-RBFE-ja.md))。
 
 ## 制限
 
@@ -340,10 +361,10 @@ TYK2 で 1.25 kcal/mol、A2A で 2.68 (FEP+ は 0.47 と 1.08)、Kendall τ は 
 - 中性のリガンドのみ (正味の電荷を持つリガンドはメッセージを出して止まる)。補因子は未対応。
 - 対称性の補正はしない。リガンドのグラフの対称数は報告する。ポケットの中で裏返る小さな対称な
   リガンドでは、restraint のない window の overlap がなくなり、そのことが結果に出る。
-- 対称な POPC 型の二重膜のみ。grand canonical による水のサンプリングは、複合体レグのオプション
-  (`sampling.gcmc`、既定は off)としてのみ。
-- REST2 はリガンドとそこから 0.4 nm 以内の残基にかかる。それより遠い遅い再配置は、その残基を
-  指定したときだけ速くサンプリングされる (`sampling.rest2.residues`)。
+- 対称な POPC 型の二重膜のみ。grand canonical による水のサンプリングは複合体レグのみ
+  (`sampling.gcmc`: `cufep run` では既定で off、`cufep rbfe` では on)。
+- REST2 はリガンドとそこから 0.4 nm 以内の残基にかかる (`cufep rbfe` では変換で変わる原子)。それより遠い
+  遅い再配置は、その残基を指定したときだけ速くサンプリングされる (`sampling.rest2.residues`)。
 
 [protocol: Limits of version 0.1](docs/protocol.md#limits-of-version-01) を参照してください。
 

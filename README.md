@@ -143,7 +143,7 @@ files in the output directory and says so.
 `cufep run` prints one line per ligand after the time of day, for example
 
 ```text
-RESULT ejm_31: dG_bind = ... ± ... kcal/mol (standard error from time blocks, 1 repeat)
+RESULT ejm_31: dG_bind = ... ± ... kcal/mol (standard deviation over 3 repeats)
 ```
 
 ## Outputs
@@ -267,9 +267,10 @@ cufep benchmark run tyk2 --tier smoke
 ```
 
 Both examples set 5 ns of production per lambda window (the default is 10 ns); every other
-setting is the default. The ligand of each example is in its benchmark set, and the full benchmark
-runs of 22 November 2026, with these settings, gave -10.08 ± 0.37 kcal/mol for TYK2 ejm_31 and
--13.50 ± 0.34 kcal/mol for A2A 4e (standard errors of the one calculation;
+setting is the default, three independent calculations per ligand among them. The ligand of each
+example is in its benchmark set, and the full benchmark runs with these settings (commit 8465a80,
+December 2026) gave -9.96 ± 0.33 kcal/mol for TYK2 ejm_31 and -16.06 ± 0.57 kcal/mol for A2A 4e
+(the mean of three calculations ± their standard deviation;
 [benchmarks/results](benchmarks/results/README.md)). Runs of a complex leg differ among
 themselves by more than the standard error of one run ([protocol: REST2](docs/protocol.md#rest2)):
 single calculations of the two examples with earlier defaults (the restraint chosen with
@@ -282,10 +283,13 @@ calculations of the examples are in [PROGRESS.md](PROGRESS.md).
 
 `cufep rbfe` takes a protein PDB and one SDF with every ligand of a network in its pose in the pocket, and
 its own YAML ([docs/rbfe.md](docs/rbfe.md)). It maps the atoms of each pair of ligands from their poses
-(Kartograf), builds the hybrid topology of each edge with the rules of OpenFE's relative protocol, chooses
-the lambda windows by adaptive lambda scheduling as the paper sets it for relative transformations, and
-runs both legs with Hamiltonian replica exchange and REST2 on all GPUs, the complex leg in a bilayer when
-`membrane.enabled` is set. It reports the ddG of every edge, the cycle closures, and the dG of every ligand
+(Kartograf), builds the hybrid topology of each edge with the rules of OpenFE's relative protocol, the
+bonded terms of dummy atoms at junctions separated (Fleck, Wieder and Boresch 2021), chooses the lambda
+windows by adaptive lambda scheduling by the rule of the paper for relative transformations, each leg by
+its own precalculation, and runs both legs with Hamiltonian replica exchange on all GPUs: REST2 on the atoms
+the transformation changes, terminal flip moves of rings, grand canonical moves of water in the complex leg,
+the complex leg in a bilayer when `membrane.enabled` is set; one calculation per edge by default. It
+reports the ddG of every edge, the cycle closures, and the dG of every ligand
 from the edges alone (maximum likelihood estimate), referenced to the mean of the experimental values that
 are given, else to the mean of the network.
 
@@ -314,7 +318,8 @@ cufep benchmark configs tyk2 --tier full --settings settings.yaml -o runs/tyk2_o
 
 A benchmark is a configuration file for each compound of the set (a ligand; with `--protocol rbfe` an edge of its
 network) in `<directory>/configs`, an ordinary configuration of `cufep run` or `cufep rbfe run`. `run` runs them one
-after another, each as a run of that compound alone, then writes the results and the report of the set. `--settings`
+after another, each as a run of that compound alone, the next one prepared on the processor while one runs (in a
+bilayer, its charges), then writes the results and the report of the set. `--settings`
 puts the settings of a YAML (e.g. `forcefield: {ligand: openff-2.3.0}`) on top of those of the set's example; `configs`
 writes the files without running anything, and `run` runs files that are there as they are: the same command again continues a set that stopped, and other settings are refused with what differs.
 
@@ -325,8 +330,11 @@ writes the files without running anything, and `run` runs files that are there a
 
 A set runs with the settings of its example (`examples/kinase_tyk2/config.yaml`,
 `examples/membrane_a2a/config.yaml`: 5 ns of production per lambda window, every other setting
-the default); only the input files, the choice of ligands and the output directory differ (the
-smoke tier also shortens the sampling), and the example's ligand is one of the set's. Three calculations per ligand are run (the default); `--repeats` sets another number. The inputs come from the
+the default); without `--settings`, `--repeats` or `--gpus` only the input files, the choice of ligands and the
+output directory differ (the smoke tier also shortens the sampling and runs one calculation), and the example's
+ligand is one of the set's. Three calculations per ligand are run (the default); `--repeats` sets another number.
+A relative set (`--protocol rbfe`) runs with the settings of the set's relative example, one calculation per edge.
+The inputs come from the
 [Schrödinger public binding free energy benchmark](https://github.com/schrodinger/public_binding_free_energy_benchmark)
 (Ross et al. 2023, MIT licence; [benchmarks/README.md](benchmarks/README.md)). The report
 compares cuFEP with experiment and with the FEP+ predictions published with the set. The FEP+
@@ -335,13 +343,29 @@ the raw errors (cuFEP only) from the like-for-like statistics. Every ligand with
 compared, NOT RELIABLE ones included; the report also compares the NOT RELIABLE ligands and the
 others apart and says where each NOT RELIABLE leg is below the level of overlap.
 
-The full sets were run once with these settings (22 November 2026, commit e77a6c5): TYK2 16 of
-16 ligands, A2A 17 of 17 compounds, no result NOT RELIABLE. The RMSE after removing the mean
-error is 1.25 kcal/mol for TYK2 and 2.68 for A2A (FEP+ 0.47 and 1.08), Kendall tau 0.47 and 0.34
-(FEP+ 0.81 and 0.59), and the mean signed error -1.20 and -4.14. The results are in
-[benchmarks/results](benchmarks/results/README.md); the comparison with experiment, FEP+ and
-another ABFE method, and with an earlier run of both sets, is on the accuracy page of the wiki
-([docs/wiki/Accuracy.md](docs/wiki/Accuracy.md), Japanese [docs/wiki/Accuracy-ja.md](docs/wiki/Accuracy-ja.md)).
+The latest runs of the full sets with the defaults (December 2026): absolute calculations at commit
+8465a80, three per ligand, TYK2 16 of 16 ligands and A2A 17 of 17 compounds, one result NOT RELIABLE
+(A2A 4m); relative calculations at commits 172ef9f (TYK2, 22 edges) and 773cb0f (A2A, 21 edges), no
+leg NOT RELIABLE. Each method centred on the compounds of a set (kcal/mol):
+
+| set | method | RMSE after centring | Kendall tau |
+|---|---|---|---|
+| TYK2 | cuFEP, absolute (mean of 3) | 0.88 | 0.43 |
+| TYK2 | cuFEP, relative | 0.59 | 0.68 |
+| TYK2 | FEP+ (published) | 0.47 | 0.81 |
+| TYK2 | OpenFE (published, relative) | 0.59 | 0.68 |
+| A2A | cuFEP, absolute (mean of 3) | 1.73 | 0.37 |
+| A2A | cuFEP, relative | 1.58 | 0.62 |
+| A2A | FEP+ (published) | 1.08 | 0.59 |
+
+The absolute calculations come out more strongly bound than experiment by 1.04 kcal/mol on average
+for TYK2 and by 3.94 for A2A. The results are in [benchmarks/results](benchmarks/results/README.md);
+the figures, every ligand and edge, the uncertainties, the comparison with another ABFE method and with
+the records before are on the accuracy pages of the wiki
+([docs/wiki/Accuracy.md](docs/wiki/Accuracy.md), [docs/wiki/Accuracy-ABFE.md](docs/wiki/Accuracy-ABFE.md),
+[docs/wiki/Accuracy-RBFE.md](docs/wiki/Accuracy-RBFE.md); Japanese
+[docs/wiki/Accuracy-ja.md](docs/wiki/Accuracy-ja.md), [docs/wiki/Accuracy-ABFE-ja.md](docs/wiki/Accuracy-ABFE-ja.md),
+[docs/wiki/Accuracy-RBFE-ja.md](docs/wiki/Accuracy-RBFE-ja.md)).
 
 ## Limitations
 
@@ -351,10 +375,11 @@ Version 0.1:
 - no symmetry correction: the graph symmetry number of the ligand is reported, and a small
   symmetric ligand that turns over in its pocket leaves the unrestrained window without overlap,
   which the result reports;
-- symmetric POPC-type bilayers only; grand canonical water sampling only as an option of the complex leg
-  (`sampling.gcmc`, off by default);
-- REST2 covers the ligand and the residues within 0.4 nm of it; a slow rearrangement further away
-  is sampled faster only if its residues are named (`sampling.rest2.residues`).
+- symmetric POPC-type bilayers only; grand canonical water sampling only in the complex leg
+  (`sampling.gcmc`: off by default in `cufep run`, on in `cufep rbfe`);
+- REST2 covers the ligand and the residues within 0.4 nm of it (in `cufep rbfe` the atoms the
+  transformation changes); a slow rearrangement further away is sampled faster only if its residues
+  are named (`sampling.rest2.residues`).
 
 See [protocol: Limits of version 0.1](docs/protocol.md#limits-of-version-01).
 

@@ -622,10 +622,13 @@ C have as many and more windows than A. Three runs give a standard deviation onl
 95 % interval of a standard deviation of three values reaches from about half of it to about
 six times it), and this is one ligand of one target. The owner's choice (2026-11-22): A is the
 default start of the complex leg, with the overlap of a pair alone and the threshold 0.30. Both
-full benchmark sets ran once with it on 2026-11-22 (commit e77a6c5; `benchmarks/results/`): the
+full benchmark sets ran once with it on 2026-11-22 (commit e77a6c5; `benchmarks/results/` in the tree of commit 773cb0f): the
 complex legs had 31 to 36 windows for TYK2 and 30 to 32 for A2A, where 7 of the 17 kept the 30
 of the start, and no result is below the level of overlap of 0.03 (the lowest overlap of a
-ligand is 0.140 to 0.172 for TYK2 and 0.105 to 0.169 for A2A).
+ligand is 0.140 to 0.172 for TYK2 and 0.105 to 0.169 for A2A). With three calculations per
+ligand (commit 8465a80, December 2026; the records in `benchmarks/results/`) the complex legs
+had 32 to 36 windows for TYK2 and 30 to 34 for A2A, and one of the 51 A2A calculations is below
+that level (4m, 0.019 in the restrain stage).
 
 *What windows do not cure.* Before that comparison, runs of TYK2 ejm_31 differed by the same
 amount with 13 to 34 windows per leg. In the solvent leg the free energy follows the orientation of the ligand's
@@ -720,7 +723,9 @@ kcal/mol over runs with thresholds of 0.10 to 0.18). The owner made the pocket t
 37.61 in the earlier run (the record of those runs is in the tree of commit cda6965). The full
 benchmark runs of 2026-11-22 (commit e77a6c5; the restraint from interactions and the complex
 leg from 30 windows, the defaults since) gave -10.08 ± 0.37 for ejm_31 and -13.50 ± 0.34 for 4e,
-whose complex leg was 39.76 (`benchmarks/results/`).
+whose complex leg was 39.76 (`benchmarks/results/` in the tree of commit 773cb0f). With three
+calculations per ligand (commit 8465a80, the records in `benchmarks/results/`) they were -9.96 ± 0.33 and -16.06 ± 0.57 (the mean of the three ± their
+standard deviation).
 
 Only the free energy of a whole leg is a physical quantity then. The scale is not 1 where one
 stage ends and the next begins, so the free energies of the single stages in the results

@@ -118,8 +118,8 @@ between dummies and physical atoms break that (Fleck, Wieder and Boresch, J. Che
 errors of up to 0.6 kcal/mol in relative solvation free energies at triple junctions, and none that was apparent
 at terminal and dual ones). What was measured here (kcal/mol; the record of the plan of 2026-11-28): with `all` the
 physical atoms at the junctions of TYK2 ejm_55 -> ejm_54 have another distribution at both ends than in the ligand
-alone, with `separated` that of the ligand alone (`spikes/m47_core_distributions.py`); both recorded benchmark sets
-run with each, one calculation per edge, the other settings the same: root mean square difference from experiment
+alone, with `separated` that of the ligand alone (`spikes/m47_core_distributions.py`); both benchmark sets (the
+prepared edges of the records of commit 957a9cf) run with each, one calculation per edge, the other settings the same: root mean square difference from experiment
 over the 6 TYK2 edges with a triple junction 0.59 with `separated` against 0.91 with `all` (the same in two more
 calculations of each of those edges), over the edges with dual junctions 0.79 against 0.73 (TYK2, 12 edges) and 1.61
 against 1.68 (A2A, 16 edges; it has no triple junction), where the two differ by the spread between two
@@ -244,8 +244,8 @@ defaults of OpenFE's relative protocol. One calculation per edge (`sampling.repe
 REST2 on the atoms that a transformation changes (`sampling.rest2.region: perturbed`, the default since 2026-11-30
 by the owner's decision; item 4 of the plan of 2026-11-28, issue #27; until then the default was `pocket`, that of
 the ABFE: the whole hybrid ligand and the residues around it). What was measured (kcal/mol; the record of the
-plan): both recorded benchmark sets run again with this region and the terminal flip moves below, one calculation
-per edge, against the records with the pocket hot: the median of the round trips of the complex leg 58 against 8
+plan): both benchmark sets run again with this region and the terminal flip moves below, one calculation per edge,
+against the records of commit 957a9cf with the pocket hot: the median of the round trips of the complex leg 58 against 8
 (TYK2, 22 edges) and 123 against 38 (A2A, 21 edges), that of the standard error of a ddG 0.14 against 0.28 and 0.11
 against 0.17, the root mean square difference from experiment 0.78 against 0.89 and 1.52 against 1.66 (a difference
 that one calculation per edge does not separate from the spread between two calculations); on two TYK2 edges the
@@ -479,6 +479,7 @@ lambda_schedule:
 sampling:
   production_ns: 5.0
   equilibration_ns: 1.0
+  repeats: 1                      # one calculation per edge (the ABFE runs three)
   rest2:
     scale: 1.5
     region: perturbed             # perturbed (the atoms of the ligand the transformation changes) | ligand | pocket
@@ -517,9 +518,10 @@ output:
 | `lambda_schedule.windows` | 11 | OpenFE's relative protocol (`lambda_windows`) |
 | `lambda_schedule.start_configurations` | pre_equilibration | windows a leg does not choose start from the end of its pre-equilibration, minimised in their own state, as OpenFE minimises every replica; `precalculation` (the start of the windows of the first iteration of adaptive lambda scheduling, Midgley et al. 2025, for given windows) is cuFEP's own, for comparisons of given windows with chosen ones |
 | `sampling.production_ns`, `equilibration_ns` | 5 ns, 1 ns per window | OpenFE's relative protocol |
+| `sampling.repeats` | 1 | the owner's decision of 2026-12-05: the absolute calculation runs three by default, a relative one one calculation per edge |
 | `sampling.gcmc.enabled` | true (the complex leg) | the owner's decision of 2026-11-28; the moves and their other settings are those of the ABFE, with their basis (`docs/configuration.md`), where they are off by default |
 | `sampling.terminal_flip.enabled`, `interval_ps` | true; 2.5 ps | the owner's decision of 2026-11-30 (plan of 2026-11-28, issue #27): over the 21 A2A edges, 13 of which have a group the moves turn, the root mean square difference from experiment was 1.66 kcal/mol without the moves and 1.56 with them, one calculation each (two calculations with the moves on an edge that ends in an asymmetric ring differed by 0.5 to 0.6); one attempt per replica and iteration of the default length, as SOMD2 attempts one move per cycle of its replica exchange |
 | `sampling.terminal_flip.opposite_substituent_stays` | true | the owner's decision of 2026-11-30; cuFEP's own second move ("Sampling" above), for rings whose substituent opposite the pivot has a hydrogen off the axis: with it the complex leg of 4o -> 4e accepted 31 moves where it had accepted none, and moved by +0.42 kcal/mol (kT ln 2 is 0.41) |
-| `sampling.rest2` | 1.5 in the middle of a leg (the ABFE's); the region `perturbed` | REST2 (Wang, Friesner and Berne 2011) for relative binding free energies: Wang, Berne and Friesner, PNAS 2012, 109, 1937; the scale is that of the ABFE (`docs/configuration.md`). The region `perturbed` (the atoms of the ligand that the transformation changes; the rule is cuFEP's own, "Sampling" above, with what was measured) is the owner's decision of 2026-11-30; `pocket`, the default of the ABFE, was that of a relative run until then, and the recorded benchmark results (`benchmarks/results/`, commit 957a9cf) are of it |
+| `sampling.rest2` | 1.5 in the middle of a leg (the ABFE's); the region `perturbed` | REST2 (Wang, Friesner and Berne 2011) for relative binding free energies: Wang, Berne and Friesner, PNAS 2012, 109, 1937; the scale is that of the ABFE (`docs/configuration.md`). The region `perturbed` (the atoms of the ligand that the transformation changes; the rule is cuFEP's own, "Sampling" above, with what was measured) is the owner's decision of 2026-11-30; `pocket`, the default of the ABFE, was that of a relative run until then, and the benchmark records of commit 957a9cf (in the tree of commit 773cb0f) are of it; those in `benchmarks/results/` are of `perturbed` |
 | `analysis.lrc` | none | OpenFE's `use_dispersion_correction: False` for the hybrid |
 | the constant of the dG (no setting) | the mean of the experimental values, else the mean of the network | the dG of the public benchmark (Ross et al. 2023) and of the OpenFE benchmark (Baumann et al. 2026) are referenced to the mean of the experimental values; cinnabar gives estimates of mean 0 |

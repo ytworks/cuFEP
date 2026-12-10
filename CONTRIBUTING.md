@@ -78,7 +78,8 @@ contribution meets most often:
   [.claude/rules/progress-log.md](.claude/rules/progress-log.md) describes.
 - The user documentation is in English and Japanese: a change of `README.md` is made in
   `README.ja.md` too (`scripts/check_readme_pair.py` checks that the two keep the same
-  headings, commands and links).
+  headings, commands, links and numbers in tables; it holds the accuracy pages of the wiki,
+  `docs/wiki/Accuracy*.md`, to the same rules).
 - The README and this page do not describe a design decision of cuFEP as following or copying a
   commercial FEP product. Other programs are named only to compare accuracy or to cite a source.
 
