@@ -429,3 +429,26 @@ def test_a_cpu_context_has_the_threads_of_the_configuration(monkeypatch):
     assert context.getPlatform().getPropertyValue(context, "Threads") == "1"
     assert get_backend("openmm", platform="OpenCL", precision="double").platform_properties(0) == {
         "Precision": "double", "DeviceIndex": "0"}
+
+
+def test_jobs_that_ask_for_workers_they_cannot_give_back_each_get_their_share():
+    """Six legs start their lambda windows a moment after one another, a part in which a leg cannot give workers
+    back. Taking every free slot, the first three left the others one worker each for the whole part while GPUs
+    stood idle (issue #34: the complex legs of an arm); with its share of the slots every leg gets ten."""
+    gpus, factor, windows = list(range(8)), 8, [48, 48, 48, 69, 69, 69]
+
+    def workers(cap) -> list[int]:
+        demands = [scheduler.Demand(job=i, phase="serial", factor=factor, devices=[i]) for i in range(6)]
+        for i, n in enumerate(windows):
+            demands[i].phase, demands[i].max_workers = "sampling", min(n, cap)
+            plan = scheduler.allocate(gpus, demands)
+            demands[i].devices, demands[i].phase = plan[i], "pinned"
+        plan = scheduler.allocate(gpus, demands)
+        for g in gpus:                                            # no GPU holds more than it can take
+            assert sum(devices.count(g) for devices in plan.values()) <= factor
+        return [len(plan[i]) for i in range(6)]
+
+    share = scheduler.pinned_share(len(gpus) * factor, len(windows))
+    assert share == 10 and workers(share) == [10] * 6
+    assert workers(10 ** 6)[3:] == [1, 1, 1]                      # what taking every free slot did
+    assert scheduler.pinned_share(64, 1) == 64 and scheduler.pinned_share(4, 6) == 1

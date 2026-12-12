@@ -176,6 +176,14 @@ class Demand:
     devices: list[int] = field(default_factory=list)     # GPU of each current worker
 
 
+def pinned_share(slots: int, running: int) -> int:
+    """How many workers a job may take for a part in which it cannot give them back (the start of its lambda
+    windows, the precalculation of adaptive lambda scheduling): its share of the ``slots`` of all GPUs among the
+    ``running`` jobs, at least one. A job that asks first no longer takes every free slot, which left the jobs
+    that asked a moment later with one worker for the whole part while GPUs stood idle."""
+    return max(1, int(slots) // max(1, int(running)))
+
+
 def allocate(gpus: list[int], demands: list[Demand], strict: bool = False) -> dict[int, list[int]] | None:
     """GPU of every worker of every job, as ``{job: [gpu, gpu, ...]}``.
 
@@ -507,7 +515,10 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                     while r["conn"].poll():
                         msg = r["conn"].recv()
                         if msg.get("event") == "sampling":
-                            r.update(phase="sampling", max_workers=int(msg["replicas"]), work=float(msg["work"]),
+                            wanted = int(msg["replicas"])
+                            if msg.get("pinned"):
+                                wanted = min(wanted, pinned_share(len(gpus) * jobs[i].oversubscription, len(running)))
+                            r.update(phase="sampling", max_workers=wanted, work=float(msg["work"]),
                                      waiting_for_devices=True)
                             rebalance(f"{jobs[i].tag} starts "
                                       + (msg.get("what") or f"sampling {msg['replicas']} lambda windows"))
