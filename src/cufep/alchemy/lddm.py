@@ -35,6 +35,12 @@ What is cuFEP's own, and why
     (the variance of the logarithm of a count n is 1 / n). For a harmonic distribution it gives
     k = RT / sigma^2. Five bins weighted alike, the first rule here, gave no spring or a spring wrong
     by a factor of two for a fifth of sets of 100 independent samples (tests/unit/test_lddm.py).
+
+The coordinates of the paper themselves (``restraints.coordinates: spherical_euler``)
+    The last part of this module, :class:`SphericalEulerRestraint`: the spherical coordinates and the Euler
+    angles as the reference program of the paper and Colvars compute them, their force made of forces of stock
+    OpenMM (no one force gives the Euler angles; twenty ``OrientationRestraintForce`` give the two rotation
+    matrices they are made of), and the release with their own measure.
 """
 from __future__ import annotations
 
@@ -751,8 +757,9 @@ class SphericalEulerRestraint:
     def create_force(self, parts: bool = False, particles: int | None = None) -> mm.CustomCVForce:
         """The restraint as a force of stock OpenMM, scaled by ``lambda_restraints``: a ``CustomCVForce`` whose
         energy is that of :meth:`energy` in the 23 numbers that forces of OpenMM give of a configuration.
-        ``particles``: the number of particles of the System the force is for (its forces of a rotation need a
-        reference position for every particle); without it, one more than the highest atom of the restraint.
+        ``particles``: the number of particles of the System the force is for (OpenMM asks a force of a rotation
+        for a reference position of every particle of the System: twenty such lists, 44 MB of the written System
+        for 60,000 particles); without it, one more than the highest atom of the restraint.
 
         * A least-squares rotation: ``OrientationRestraintForce`` has the energy 2 k sin^2(angle / 2) of the
           least-squares rotation of its particles from its reference positions, which is 2 k (1 - q0^2) of the

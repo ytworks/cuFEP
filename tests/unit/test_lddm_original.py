@@ -880,10 +880,16 @@ def test_the_atoms_are_the_heavy_atoms_of_the_chain_at_the_ligand_and_of_the_lig
 
 
 def test_a_record_names_its_coordinates_and_one_that_names_none_is_of_the_centres_of_groups():
+    import json
+
     x_ref, _masses, probe = _reference()
     r = _restraint(probe, x_ref)
     assert restraint_from_dict(r.to_dict()) == r
     assert restraint_atoms(r) == (list(HOST), list(GUEST))
+    # a run that starts again builds the System of its leg from the record: the same force, to the last digit
+    again = restraint_from_dict(json.loads(json.dumps(r.to_dict())))
+    assert mm.XmlSerializer.serialize(again.create_force(particles=N_ATOMS)) == \
+        mm.XmlSerializer.serialize(r.create_force(particles=N_ATOMS))
     groups = GroupRestraint(((0, 1, 2), (3, 4), (5, 6, 7, 8)), ((9, 10, 11, 12), (9, 10), (12,)), 0.9, 1.5, 1.2, 0.7,
                             -2.9, 2.0)
     written = groups.to_dict()
@@ -928,6 +934,42 @@ def test_the_coordinates_of_the_restraint_are_a_setting_and_its_default_is_recor
     assert "coordinates" not in restraint_made_with(_config(restraints={"type": "lddm"}))
     assert "coordinates" not in restraint_made_with(_config())
     assert restraint_made_with(cfg)["coordinates"] == "spherical_euler"
+
+
+def test_a_stored_restraint_gives_its_release_and_is_of_the_coordinates_the_run_asks_for(tmp_path):
+    """Re-analysis and restart: the release of a stored restraint of these coordinates is that of its record, and
+    a stored restraint is used again only by a run that asks for its coordinates; one made before they could be
+    named is of the centres of groups."""
+    import json
+
+    from test_lddm import _config
+
+    from cufep.workflow import WorkflowError, check_restraint_file, restraint_made_with, restraint_release_of
+
+    x_ref, _masses, probe = _reference()
+    r = _restraint(probe, x_ref)
+    euler = _config(restraints={"type": "lddm", "coordinates": "spherical_euler"})
+    groups = _config(restraints={"type": "lddm"})
+    leg_dir = tmp_path / "complex"
+    leg_dir.mkdir()
+    rfile = leg_dir / "restraint.json"
+    stored = {"restraint": r.to_dict(), "info": {"selection": "interactions", "type": "lddm",
+                                                 "coordinates": "spherical_euler", "force_constants": "openfe"},
+              "made_with": restraint_made_with(euler)}
+    rfile.write_text(json.dumps(stored))
+    attrs = {"states": [{"lambda_restraints": 0.0}, {"lambda_restraints": 1.0}]}
+    assert restraint_release_of(leg_dir, attrs, 300.0) == pytest.approx(
+        (r.release_free_energy(300.0), r.release_free_energy(300.0, "analytical")))
+    assert check_restraint_file(json.loads(rfile.read_text()), rfile, euler, lambda line: None) is True
+    with pytest.raises(WorkflowError, match="coordinates: spherical_euler -> not given"):
+        check_restraint_file(stored, rfile, groups, lambda line: None)
+    # a restraint between the centres of groups whose record was written before the setting existed
+    earlier = {"restraint": {}, "info": {"selection": "interactions", "type": "lddm", "force_constants": "openfe"},
+               "made_with": {key: value for key, value in groups.restraints.model_dump(mode="json").items()
+                             if key != "coordinates"}}
+    assert check_restraint_file(earlier, rfile, groups, lambda line: None) is True
+    with pytest.raises(WorkflowError, match="coordinates: not recorded -> spherical_euler"):
+        check_restraint_file(earlier, rfile, euler, lambda line: None)
 
 
 def test_the_restraint_of_a_leg_in_the_coordinates_of_the_paper_is_fitted_to_its_frames():
