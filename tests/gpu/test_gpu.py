@@ -1328,3 +1328,71 @@ def test_replica_exchange_of_a_hybrid_leg_with_grand_canonical_moves_of_water(tm
         [0, k * moves.attempts] * 5
     assert counts[:, :, 1].sum() > 0                                        # (insertions were made)
     assert np.allclose(data["volume"], abs(np.linalg.det(box)), rtol=1e-6)  # no barostat
+
+
+# ------------------------------------------------------------------------- the restraint on the receptor
+@needs_cuda
+@pytest.mark.parametrize("backend", ["openmm", pytest.param("cupotential", marks=needs_plugin)])
+def test_the_receptor_restraint_of_the_context_is_the_one_of_the_positions(backend):
+    """The restraint on the conformation of the receptor (a force of collective variables) on both backends:
+    after dynamics with it, its energy in the Context is the one the positions give, at every strength, with
+    the peptide it acts on written a cell away, and inside its flat bottom it is zero."""
+    import openmm.unit as u
+    from conftest import build_dipeptides_in_water
+
+    from cufep.alchemy.receptor_restraint import LAMBDA_RECEPTOR, RECEPTOR_GROUP, ReceptorRestraint
+
+    system, top, pos, box, ligand, other = build_dipeptides_in_water(box_nm=3.2)
+    atoms = list(top.atoms())
+    names = {(a.residue.chain.index, a.residue.name, a.name): a.index for a in atoms}
+    heavy = [i for i in other if atoms[i].element.symbol != "H"]
+    pairs = tuple((heavy[i], heavy[j]) for i in range(len(heavy)) for j in range(i + 2, len(heavy), 3))
+    phi = tuple(names[0, residue, atom] for residue, atom in (("ACE", "C"), ("ALA", "N"), ("ALA", "CA"), ("ALA", "C")))
+    psi = tuple(names[0, residue, atom] for residue, atom in (("ALA", "N"), ("ALA", "CA"), ("ALA", "C"), ("NME", "N")))
+    probe = ReceptorRestraint(pairs, (0.0,) * len(pairs), (phi, psi), (0.0, 0.0), (1, 2), boundary=0.0, k=0.0)
+    d, a = probe.features(pos, box)
+    # a reference a little off the start, and a boundary so near that the dynamics leaves the flat bottom
+    restraint = ReceptorRestraint(pairs, tuple(float(v) + 0.03 for v in d[0]), (phi, psi),
+                                  tuple(float(v) + 0.4 for v in a[0]), (1, 2), boundary=0.05, k=40.0)
+    assert float(restraint.q(pos, box)[0]) > 0.05
+    system.addForce(restraint.create_force(group=RECEPTOR_GROUP))
+    be = get_backend(backend)
+    integ = be.make_integrator(300 * u.kelvin, 1 / u.picosecond, 2 * u.femtoseconds, seed=3)
+    ctx = be.make_context(be.prepare_system(system), integ, 0)
+    ctx.setPeriodicBoxVectors(*[mm.Vec3(*r) for r in box])
+    ctx.setPositions(pos)
+    ctx.setVelocitiesToTemperature(300 * u.kelvin, 5)
+
+    def of_context() -> tuple[float, np.ndarray, np.ndarray]:
+        state = ctx.getState(getEnergy=True, getPositions=True, groups={RECEPTOR_GROUP})
+        return (state.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole),
+                np.asarray(state.getPositions(asNumpy=True).value_in_unit(u.nanometer)),
+                np.asarray(state.getPeriodicBoxVectors(asNumpy=True).value_in_unit(u.nanometer)))
+
+    seen = []
+    for _ in range(4):
+        integ.step(100)
+        for eta in (1.0, 0.25):
+            ctx.setParameter(LAMBDA_RECEPTOR, eta)
+            energy, now, cell = of_context()
+            w = float(restraint.energy(now, cell)[0])
+            assert energy == pytest.approx(eta * w, rel=2e-4, abs=2e-3)
+        ctx.setParameter(LAMBDA_RECEPTOR, 1.0)
+        seen.append(w)
+    assert max(seen) > 0.1 and np.all(np.isfinite(seen))
+    # the peptide a cell further
+    energy, now, cell = of_context()
+    moved = now.copy()
+    moved[other] += cell[0]
+    ctx.setPositions(moved)
+    assert of_context()[0] == pytest.approx(energy, rel=2e-4, abs=2e-3)
+    # a boundary the peptide is inside of: no energy
+    wide = ReceptorRestraint(pairs, restraint.distances, (phi, psi), restraint.angles, (1, 2), boundary=50.0, k=40.0)
+    system2, *_rest = build_dipeptides_in_water(box_nm=3.2)
+    system2.addForce(wide.create_force(group=RECEPTOR_GROUP))
+    ctx2 = be.make_context(be.prepare_system(system2),
+                           be.make_integrator(300 * u.kelvin, 1 / u.picosecond, 2 * u.femtoseconds, seed=4), 0)
+    ctx2.setPeriodicBoxVectors(*[mm.Vec3(*r) for r in box])
+    ctx2.setPositions(now)
+    state = ctx2.getState(getEnergy=True, groups={RECEPTOR_GROUP})
+    assert state.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole) == 0.0
