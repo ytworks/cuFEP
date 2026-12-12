@@ -545,6 +545,23 @@ def test_legs_whose_results_are_not_in_kj_per_mol_are_not_combined(tmp_path):
         said + "complex leg of repeat 0 kJ/mol, solvent leg of repeat 0 kJ/mol, complex leg of repeat 1 kJ/mol, "
                "solvent leg of repeat 1 kcal/mol"]
 
+    # a ligand that is not part of a run and that a version before this check had combined from such legs: its
+    # stored number is not shown, the ligand is combined again as this version combines
+    from cufep import workflow
+    from cufep.config.schema import Config
+
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}})
+    lig = tmp_path / "mixed"
+    earlier = combine_ligand(tmp_path / "kj", "lig", 1, cfg, publish=False)
+    assert "dg_bind" in earlier
+    compared_then = [key for key in earlier["cycle_conditions"] if key not in workflow.COMBINATION_CHECKS]
+    (lig / "result.json").write_text(json.dumps(dict(
+        earlier, cycle_conditions=compared_then,
+        leg_digests={f"0/{leg}": workflow.leg_digest(lig / "repeat_0" / leg) for leg in ("complex", "solvent")})))
+    shown = workflow.stored_ligand_result(lig, "lig")
+    assert "dg_bind" not in shown and shown["not_part_of_this_run"]
+    assert shown["inconsistent_legs"] == [said + "complex leg kcal/mol, solvent leg kJ/mol"]
+
 
 def test_a_leg_whose_analysis_gave_no_free_energy_is_a_failed_leg(tmp_path):
     """Windows without any overlap: the result file holds null, and the ligand gets no number from it."""
