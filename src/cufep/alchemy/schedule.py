@@ -71,7 +71,8 @@ from cufep.engine.protocol import (
 )
 from cufep.sampling.states import R_GAS, set_state
 
-__all__ = ["Schedule", "AlsSettings", "stage_values", "schedule_from_windows", "fixed_schedule", "initial_indices",
+__all__ = ["Schedule", "AlsSettings", "stage_values", "schedule_from_windows", "schedule_from_table", "fixed_schedule",
+           "initial_indices",
            "initial_window_indices", "bad_sections", "choose_section", "redistribute", "als_step", "stage_overlap",
            "pair_overlap", "adaptive_schedule", "run_window", "STAGE_ALIASES"]
 
@@ -92,30 +93,45 @@ class Schedule:
     rest2_scale: float = 1.0
     #: the leg the schedule was written for, if the file says so
     leg: str | None = None
+    #: the path of the leg (cufep.alchemy.paths.LegPath.to_dict()) if it is not the path of every run
+    #: before paths existed; a schedule of that path does not name one, and its file is as it was
+    path: dict | None = None
 
-    def check_leg(self, leg: str, stages: list[str]) -> None:
-        """Raise ValueError unless this is a schedule of the given leg.
+    def check_leg(self, leg: str, stages: list[str], path=None) -> None:
+        """Raise ValueError unless this is a schedule of the given leg, and of the given path
+        (:class:`cufep.alchemy.paths.LegPath`; None: the path of every run before paths existed).
 
         A schedule of the solvent leg has no restrain stage and its states carry the restraint at
         full strength; used for a complex leg it would leave out the free energy of switching the
         restraint on, while the correction for releasing it is still applied. So the stages must
         be those of the leg, and the first and the last state must be its physical ends: the
         ligand fully interacting (in a complex leg without the restraint) and the ligand
-        decoupled (in a complex leg with the restraint).
+        decoupled (in a complex leg with the restraint). The states between the ends are those of
+        one path, so the path must be the one the leg is run with.
         """
         stages = [canonical_stage(s) for s in stages]
         if self.leg is not None and self.leg != leg:
             raise ValueError(f"it was written for the {self.leg} leg")
+        wanted_path = None if path is None or path.is_first_path else path.to_dict()
+        if self.path != wanted_path:
+            def named(p) -> str:
+                return "the path of the first versions" if p is None else ", ".join(f"{k} {v}" for k, v in p.items())
+            raise ValueError(f"it is of another path ({named(self.path)}) than the leg is run with "
+                             f"({named(wanted_path)})")
         if list(self.stages) != stages:
             raise ValueError(f"its stages are {', '.join(self.stages)}; the {leg} leg has {', '.join(stages)}")
 
         def described(state) -> str:
             return ", ".join(f"{name} {value:g}" for name, value in state.to_dict().items())
 
-        # the ends: the states of the protocol at the start of the first stage and the end of the last, without REST2
-        for which, state, wanted in (("first", self.states[0], stage_state(stages[0], 0.0)),
-                                     ("last", self.states[-1], stage_state(stages[-1], 1.0))):
-            have, want = state.to_dict(), wanted.to_dict()
+        def coefficients(state) -> dict:
+            # every coefficient, those a state does not write too (a state of another protocol writes all)
+            return getattr(state, "coefficients", state.to_dict)()
+
+        # the ends: the states of the path at the start of the first stage and the end of the last, without REST2
+        first, last = (stage_state(stages[0], 0.0), stage_state(stages[-1], 1.0)) if path is None else path.ends()
+        for which, state, wanted in (("first", self.states[0], first), ("last", self.states[-1], last)):
+            have, want = coefficients(state), coefficients(wanted)
             if type(state) is not type(wanted) or any(abs(have[k] - want[k]) > 1e-9 for k in want):
                 raise ValueError(f"its {which} state ({described(state)}) is not the {which} end of the {leg} leg "
                                  f"({described(wanted)})")
@@ -131,10 +147,13 @@ class Schedule:
         return out
 
     def to_dict(self) -> dict:
-        return {"mode": self.mode, "stages": self.stages, "windows": self.windows(),
-                "states": [s.to_dict() for s in self.states], "stage_of_state": self.stage_of_state,
-                "stage_lambda": [float(v) for v in self.stage_lambda], "rest2_scale": float(self.rest2_scale),
-                "provenance": self.provenance, "notes": self.notes}
+        d = {"mode": self.mode, "stages": self.stages, "windows": self.windows(),
+             "states": [s.to_dict() for s in self.states], "stage_of_state": self.stage_of_state,
+             "stage_lambda": [float(v) for v in self.stage_lambda], "rest2_scale": float(self.rest2_scale),
+             "provenance": self.provenance, "notes": self.notes}
+        if self.path is not None:
+            d["path"] = dict(self.path)
+        return d
 
     @property
     def protocol(self) -> str:
@@ -168,7 +187,7 @@ class Schedule:
                    stage_lambda=list(d.get("stage_lambda", d.get("progress", [0.0] * n))),
                    mode=str(d.get("mode", "fixed")), provenance=dict(d.get("provenance", {})),
                    notes=list(d.get("notes", [])), rest2_scale=float(d.get("rest2_scale", 1.0)),
-                   leg=d.get("leg"))
+                   leg=d.get("leg"), path=None if d.get("path") is None else dict(d["path"]))
 
 
 def stage_values(spec, recommended) -> list[float]:
@@ -195,25 +214,38 @@ def stage_values(spec, recommended) -> list[float]:
 
 
 def _assemble(stages: list[str], values: dict[str, list[float]], mode: str, rest2_scale: float = 1.0,
-              **extra) -> Schedule:
+              path=None, **extra) -> Schedule:
+    """The schedule of the lambda ``values`` per stage. ``path`` (cufep.alchemy.paths.LegPath) gives the
+    states of a leg that is not on the path of the first versions; its stages are then the leg's."""
+    if path is not None and list(path.stages) != list(stages):
+        raise ValueError(f"the stages {', '.join(stages)} are not those of the path ({', '.join(path.stages)})")
     states, stage_of, lam = [], [], []
     for k, name in enumerate(stages):
         for j, v in enumerate(values[name]):
             if k > 0 and j == 0:
                 continue                                   # shared with the end of the previous stage
-            states.append(stage_state(name, v, stages, rest2_scale))
+            states.append(stage_state(name, v, stages, rest2_scale) if path is None
+                          else path.state(name, v, rest2_scale))
             stage_of.append(k)
             lam.append(float(v))
     validate_states(states)
     return Schedule(stages=list(stages), states=states, stage_of_state=stage_of, stage_lambda=lam, mode=mode,
-                    rest2_scale=float(rest2_scale), **extra)
+                    rest2_scale=float(rest2_scale),
+                    path=None if path is None or path.is_first_path else path.to_dict(), **extra)
 
 
-def schedule_from_windows(stages: list[str], windows: dict, recommended: dict, rest2_scale: float = 1.0) -> Schedule:
+def schedule_from_windows(stages: list[str], windows: dict, recommended: dict, rest2_scale: float = 1.0,
+                          path=None) -> Schedule:
     """Fixed schedule from the ``lambda_schedule.windows`` section of the configuration."""
     stages = [canonical_stage(s) for s in stages]
     values = {name: stage_values(windows[name], recommended[name]) for name in stages}
-    return _assemble(stages, values, "fixed", rest2_scale)
+    return _assemble(stages, values, "fixed", rest2_scale, path=path)
+
+
+def schedule_from_table(path, rest2_scale: float = 1.0) -> Schedule:
+    """Fixed schedule whose windows are the rows of the reference table of ``path``
+    (:class:`cufep.alchemy.paths.LegPath`)."""
+    return _assemble(list(path.stages), path.reference_windows(), "fixed", rest2_scale, path=path)
 
 
 def fixed_schedule(stages: list[str], n_per_stage: dict[str, int], rest2_scale: float = 1.0) -> Schedule:

@@ -113,6 +113,13 @@ class AlchemicalState:
                 LAMBDA_STERICS: self.lambda_sterics,
                 REST2_DQ: a - 1.0, REST2_DS: s - 1.0}
 
+    def coefficients(self) -> dict[str, float]:
+        """Every coefficient of the state by its name, those that are not written too: two states are the
+        same Hamiltonian if these agree."""
+        return {"lambda_restraints": self.lambda_restraints, "lambda_restraint_dihedrals": self.restraint_dihedrals,
+                "lambda_electrostatics": self.lambda_electrostatics, "lambda_sterics": self.lambda_sterics,
+                "lambda_torsions": self.lambda_torsions, "rest2_scale": self.rest2_scale}
+
     def to_dict(self) -> dict:
         """The state as it is written. A coefficient that is not there is not written, so a state
         without it is written as before the coefficient existed."""
