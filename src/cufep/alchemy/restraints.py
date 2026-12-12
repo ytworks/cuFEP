@@ -37,6 +37,36 @@ class RestraintError(RuntimeError):
     """No acceptable restraint could be chosen."""
 
 
+#: the parameters of a bond of the restraint force, in the order they are given
+RESTRAINT_PARAMETERS = ("k_r", "r0", "k_ta", "ta0", "k_tb", "tb0", "k_pa", "pa0", "k_pb", "pb0", "k_pc", "pc0")
+
+
+def restraint_energy_expression(parts: bool, point: str) -> str:
+    """The energy of the six harmonic terms of a Boresch restraint between six points, as an OpenMM expression:
+    ``point`` is "p" for the particles of a ``CustomCompoundBondForce`` and "g" for the group centres of a
+    ``CustomCentroidBondForce``, in the order H2, H1, H0, G0, G1, G2. With ``parts`` the distance and the two
+    angles are scaled by ``lambda_restraints`` and the three dihedral terms by ``lambda_restraint_dihedrals``;
+    without, the whole by ``lambda_restraints``. One text for every force of the restraint (for particles and
+    without parts it is the one the force always had: the checksum of the System of a stored leg is taken of it).
+    """
+    p = [None, *(f"{point}{i}" for i in range(1, 7))]
+    distance_angles = (f"0.5*k_r*(distance({p[3]},{p[4]})-r0)^2"
+                       f"+0.5*k_ta*(angle({p[2]},{p[3]},{p[4]})-ta0)^2+0.5*k_tb*(angle({p[3]},{p[4]},{p[5]})-tb0)^2")
+    dihedrals = "0.5*k_pa*da^2+0.5*k_pb*db^2+0.5*k_pc*dc^2"
+    if parts:
+        head = (f"{LAMBDA_RESTRAINTS}*Er+{LAMBDA_RESTRAINT_DIHEDRALS}*Ep;"
+                f"Er={distance_angles};Ep={dihedrals};")
+    else:
+        head = f"{LAMBDA_RESTRAINTS}*E;E={distance_angles}+{dihedrals};"
+    return (
+        head +
+        f"da=xa-floor(xa/twopi+0.5)*twopi; xa=dihedral({p[1]},{p[2]},{p[3]},{p[4]})-pa0;"
+        f"db=xb-floor(xb/twopi+0.5)*twopi; xb=dihedral({p[2]},{p[3]},{p[4]},{p[5]})-pb0;"
+        f"dc=xc-floor(xc/twopi+0.5)*twopi; xc=dihedral({p[3]},{p[4]},{p[5]},{p[6]})-pc0;"
+        f"twopi={2 * math.pi!r}"
+    )
+
+
 @dataclass
 class BoreschRestraint:
     host_atoms: tuple[int, int, int]       # (H0, H1, H2)
@@ -64,37 +94,24 @@ class BoreschRestraint:
         force constants, the wrapping of the dihedrals and the periodic distances are those of the force
         with one coefficient, so with both coefficients equal the energy and the forces are the same.
         """
-        distance_angles = ("0.5*k_r*(distance(p3,p4)-r0)^2"
-                           "+0.5*k_ta*(angle(p2,p3,p4)-ta0)^2+0.5*k_tb*(angle(p3,p4,p5)-tb0)^2")
-        dihedrals = "0.5*k_pa*da^2+0.5*k_pb*db^2+0.5*k_pc*dc^2"
-        if parts:
-            head = (f"{LAMBDA_RESTRAINTS}*Er+{LAMBDA_RESTRAINT_DIHEDRALS}*Ep;"
-                    f"Er={distance_angles};Ep={dihedrals};")
-        else:
-            head = f"{LAMBDA_RESTRAINTS}*E;E={distance_angles}+{dihedrals};"
-        energy = (
-            head +
-            "da=xa-floor(xa/twopi+0.5)*twopi; xa=dihedral(p1,p2,p3,p4)-pa0;"
-            "db=xb-floor(xb/twopi+0.5)*twopi; xb=dihedral(p2,p3,p4,p5)-pb0;"
-            "dc=xc-floor(xc/twopi+0.5)*twopi; xc=dihedral(p3,p4,p5,p6)-pc0;"
-            f"twopi={2 * math.pi!r}"
-        )
-        force = mm.CustomCompoundBondForce(6, energy)
+        force = mm.CustomCompoundBondForce(6, restraint_energy_expression(parts, "p"))
         force.setName("cufep_boresch_restraint")
         force.addGlobalParameter(LAMBDA_RESTRAINTS, 1.0)
         if parts:
             force.addGlobalParameter(LAMBDA_RESTRAINT_DIHEDRALS, 1.0)
-        names = ["k_r", "r0", "k_ta", "ta0", "k_tb", "tb0", "k_pa", "pa0", "k_pb", "pb0", "k_pc", "pc0"]
-        for n in names:
+        for n in RESTRAINT_PARAMETERS:
             force.addPerBondParameter(n)
         h0, h1, h2 = self.host_atoms
         g0, g1, g2 = self.guest_atoms
-        force.addBond([h2, h1, h0, g0, g1, g2],
-                      [self.k_r, self.r0, self.k_theta_a, self.theta_a0, self.k_theta_b, self.theta_b0,
-                       self.k_phi_a, self.phi_a0, self.k_phi_b, self.phi_b0, self.k_phi_c, self.phi_c0])
+        force.addBond([h2, h1, h0, g0, g1, g2], self.parameters())
         force.setUsesPeriodicBoundaryConditions(True)
         force.setForceGroup(RESTRAINT_GROUP)
         return force
+
+    def parameters(self) -> list[float]:
+        """The force constants and reference values in the order of ``RESTRAINT_PARAMETERS``."""
+        return [self.k_r, self.r0, self.k_theta_a, self.theta_a0, self.k_theta_b, self.theta_b0,
+                self.k_phi_a, self.phi_a0, self.k_phi_b, self.phi_b0, self.k_phi_c, self.phi_c0]
 
     # -- geometry ---------------------------------------------------------------
     def values(self, positions: np.ndarray) -> np.ndarray:
