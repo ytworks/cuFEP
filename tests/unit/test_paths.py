@@ -408,7 +408,10 @@ def test_a_precalculation_chooses_windows_on_the_path_of_the_leg(dipeptides_in_w
     path = LegPath("complex", "staged", "rotatable")
     integ = mm.LangevinMiddleIntegrator(300.0, 1.0, 0.002)
     integ.setRandomNumberSeed(3)
-    ctx = mm.Context(alch.system, integ, mm.Platform.getPlatformByName("CPU"))
+    # (one thread and deterministic forces: two evaluations of a state are then the same number, and the windows
+    # the precalculation chooses do not depend on the load of the machine)
+    ctx = mm.Context(alch.system, integ, mm.Platform.getPlatformByName("CPU"),
+                     {"Threads": "1", "DeterministicForces": "true"})
     ctx.setPeriodicBoxVectors(*[mm.Vec3(*r) for r in box])
     ctx.setPositions(pos)
     ctx.setVelocitiesToTemperature(300.0, 2)

@@ -218,6 +218,27 @@ def _end(atoms: list[int], points: np.ndarray, axis: np.ndarray) -> tuple[int, .
     return tuple(sorted(atoms[i] for i in np.argsort(-along, kind="stable")[:n]))
 
 
+def _cos(a: np.ndarray, b: np.ndarray) -> float:
+    """The cosine of the angle between two vectors (1 for a vector without a length: no angle is defined)."""
+    length = float(np.linalg.norm(a) * np.linalg.norm(b))
+    return float(a @ b) / length if length > 0.0 else 1.0
+
+
+def _order(x: np.ndarray, whole, ends, other: np.ndarray) -> tuple[int, int]:
+    """Which of the two ``ends`` of a molecule comes first in the chain of the six centres: ``(first, second)``
+    as numbers of ``ends``. The chain runs other - whole - first - second (``other``: the centre of the whole
+    other molecule), and the order is the one whose two angles, at the centre of the whole and at the first
+    end, are farther from a straight line in the prepared pose: the smaller of the two largest absolute
+    cosines, the ends in the order of their axes where the two are equal."""
+    centre = x[list(whole)].mean(axis=0)
+    at = [x[list(end)].mean(axis=0) for end in ends]
+
+    def straightest(first: int, second: int) -> float:
+        return max(abs(_cos(other - centre, at[first] - centre)), abs(_cos(centre - at[first], at[second] - at[first])))
+
+    return (0, 1) if straightest(0, 1) <= straightest(1, 0) else (1, 0)
+
+
 def choose_groups(topology, positions_nm, ligand_atoms, protein_atoms) -> tuple[tuple, tuple, dict]:
     """The three groups of receptor atoms and the three groups of ligand atoms of a :class:`GroupRestraint`,
     from the prepared complex (its OpenMM topology and positions, nm): ``(host_groups, guest_groups, record)``.
@@ -225,10 +246,16 @@ def choose_groups(topology, positions_nm, ligand_atoms, protein_atoms) -> tuple[
     cuFEP's own rule (the paper restrains the vector between the centres of mass of protein and ligand and the
     rotation of the whole ligand; module docstring):
 
-    * the ligand: L0 is all its heavy atoms; L1 and L2 are the thirds of them that lie farthest out along the
-      first and the second principal axis of the heavy atoms in the prepared pose;
+    * the ligand: L0 is all its heavy atoms; L1 and L2 are the two thirds of them that lie farthest out along
+      the first and along the second principal axis of the heavy atoms in the prepared pose;
     * the receptor: of the chain with the C-alpha atom nearest to the ligand, P0 is all C-alpha atoms, and P1
-      and P2 are the thirds of them farthest out along the first and the second principal axis of those atoms.
+      and P2 are the two thirds of them farthest out along the first and along the second principal axis of
+      those atoms;
+    * which of the two ends is L1 (P1) and which L2 (P2): the order in which the three centres of the molecule
+      and the centre of the other molecule are farther from a straight line in the prepared pose
+      (:func:`_order`). The end of the long axis as L1 puts L0, L1 and L2 of a long ligand nearly on a line
+      (an angle of atan(b / a) at L1, for ends a and b from the centre), which the rule every restraint is
+      held to refuses; the other order has atan(a / b) there.
 
     Every group is of one molecule, as the force needs it. Raises :class:`RestraintError` for a ligand with
     fewer than three heavy atoms or with its heavy atoms on a line (no second axis: its orientation is not
@@ -242,7 +269,7 @@ def choose_groups(topology, positions_nm, ligand_atoms, protein_atoms) -> tuple[
     axes, variance = _axes(x[heavy])
     if variance[1] < 1.0e-4 * variance[0] or variance[1] < 1.0e-6:
         raise RestraintError("the heavy atoms of the ligand lie on a line: its orientation is not defined")
-    guest = (tuple(sorted(heavy)), _end(heavy, x[heavy], axes[0]), _end(heavy, x[heavy], axes[1]))
+    guest_ends = (_end(heavy, x[heavy], axes[0]), _end(heavy, x[heavy], axes[1]))
     centre = x[heavy].mean(axis=0)
     by_chain: dict[int, list[int]] = {}
     for atom in atoms:
@@ -255,9 +282,15 @@ def choose_groups(topology, positions_nm, ligand_atoms, protein_atoms) -> tuple[
     if len(ca) < 3:
         raise RestraintError("the chain of the receptor at the ligand has fewer than three C-alpha atoms")
     host_axes, _variance = _axes(x[ca])
-    host = (tuple(sorted(ca)), _end(ca, x[ca], host_axes[0]), _end(ca, x[ca], host_axes[1]))
+    host_ends = (_end(ca, x[ca], host_axes[0]), _end(ca, x[ca], host_axes[1]))
+    host_order = _order(x, ca, host_ends, centre)
+    guest_order = _order(x, heavy, guest_ends, x[ca].mean(axis=0))
+    host = (tuple(sorted(ca)), host_ends[host_order[0]], host_ends[host_order[1]])
+    guest = (tuple(sorted(heavy)), guest_ends[guest_order[0]], guest_ends[guest_order[1]])
+    # (the axes of P1, P2 and of L1, L2: 1 the first principal axis, 2 the second)
     record = {"rule": "centres of groups along principal axes", "chain": atoms[ca[0]].residue.chain.id,
-              "c_alpha_atoms": len(ca), "ligand_heavy_atoms": len(heavy), "end_share": END_SHARE}
+              "c_alpha_atoms": len(ca), "ligand_heavy_atoms": len(heavy), "end_share": END_SHARE,
+              "receptor_axes": [i + 1 for i in host_order], "ligand_axes": [i + 1 for i in guest_order]}
     return host, guest, record
 
 
@@ -265,6 +298,17 @@ def coordinates_of_frames(host_groups, guest_groups, frames_nm, frame_atoms, fra
     """The six coordinates of a group restraint in every frame (frames x 6; nm and rad), as its force measures
     them across the periodic boundary (:func:`cufep.alchemy.restraints.as_the_force_measures`). ``frames_nm``
     holds the atoms ``frame_atoms`` of the System, whole molecules in whatever image they are written."""
+    return POINTS.values(centres_of_frames(host_groups, guest_groups, frames_nm, frame_atoms, frame_boxes))
+
+
+#: the six centres as six points, in the order of the force (P2, P1, P0, L0, L1, L2): what measures them
+POINTS = BoreschRestraint((2, 1, 0), (3, 4, 5), 0, 0, 0, 0, 0, 0)
+
+
+def centres_of_frames(host_groups, guest_groups, frames_nm, frame_atoms, frame_boxes) -> np.ndarray:
+    """The six centres of a group restraint in every frame (frames x 6 x 3, nm; P2, P1, P0, L0, L1, L2), laid out
+    as its force sees them across the periodic boundary: each from the one before it by the periodic
+    displacement (:func:`cufep.alchemy.restraints.as_the_force_measures`)."""
     from cufep.alchemy.restraints import as_the_force_measures
 
     row = {int(a): i for i, a in enumerate(np.asarray(frame_atoms, dtype=int))}
@@ -273,8 +317,7 @@ def coordinates_of_frames(host_groups, guest_groups, frames_nm, frame_atoms, fra
         raise RestraintError(f"the frames hold no positions of the atoms {missing[:5]} of the groups of the restraint")
     probe = GroupRestraint(tuple(tuple(row[int(a)] for a in g) for g in host_groups),
                            tuple(tuple(row[int(a)] for a in g) for g in guest_groups), 0, 0, 0, 0, 0, 0)
-    laid_out = as_the_force_measures(probe.centres(np.asarray(frames_nm, dtype=float)), frame_boxes)
-    return probe.between_points().values(laid_out)
+    return as_the_force_measures(probe.centres(np.asarray(frames_nm, dtype=float)), frame_boxes)
 
 
 #: the coordinates in the order of the restraint, and whether each is an angle on the whole circle
@@ -298,3 +341,30 @@ def fitted_restraint(host_groups, guest_groups, values: np.ndarray, temperature_
         springs = [float(fixed[0]), *[float(fixed[1])] * 5]
     return GroupRestraint(tuple(tuple(g) for g in host_groups), tuple(tuple(g) for g in guest_groups),
                           *centres, *springs), fits
+
+
+def restraint_from_dict(d: dict):
+    """The restraint a ``restraint.json`` holds: a :class:`GroupRestraint` if it says ``type: lddm``, else the
+    Boresch restraint between six atoms (every file written before there was another type names none)."""
+    return GroupRestraint.from_dict(d) if d.get("type") == "lddm" else BoreschRestraint.from_dict(d)
+
+
+def restraint_atoms(restraint) -> tuple[list[int], list[int]]:
+    """The atoms of the receptor and those of the ligand that a restraint of either type acts on."""
+    if isinstance(restraint, GroupRestraint):
+        return (sorted({int(i) for group in restraint.host_groups for i in group}),
+                sorted({int(i) for group in restraint.guest_groups for i in group}))
+    return [int(i) for i in restraint.host_atoms], [int(i) for i in restraint.guest_atoms]
+
+
+def energy_in_cell(restraint, positions, box) -> float:
+    """The energy of a restraint of either type (kJ/mol, at its full strength) in one configuration of the whole
+    System (``positions`` and its cell ``box``, nm), of the six coordinates as the periodic force measures them
+    in whatever images the molecules are written."""
+    from cufep.alchemy.restraints import as_the_force_measures, energy_as_the_force_measures
+
+    if not isinstance(restraint, GroupRestraint):
+        return energy_as_the_force_measures(restraint, positions, box)
+    laid_out = as_the_force_measures(restraint.centres(np.asarray(positions, dtype=float))[None],
+                                     np.asarray(box, dtype=float)[None])[0]
+    return float(restraint.between_points().energy(laid_out))

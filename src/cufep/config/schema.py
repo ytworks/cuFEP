@@ -174,15 +174,21 @@ class InteractionsConfig(_Section):
 
 
 class RestraintConfig(_Section):
-    type: Literal["boresch"] = "boresch"
+    #: boresch: six harmonic terms between three atoms of the protein and three atoms of the ligand. lddm: the
+    #: same six coordinates between the centres of three groups of receptor atoms and three groups of ligand
+    #: atoms, their centres (and with ``force_constants: fitted`` their springs) fitted to the unrestrained MD of
+    #: the complex that ``selection: interactions`` runs (:mod:`cufep.alchemy.lddm`)
+    type: Literal["boresch", "lddm"] = "boresch"
     #: interactions: anchors from the protein-ligand interactions of unrestrained MD of the complex
     #: (the section ``interactions``); auto: anchors with the smallest fluctuations in the
     #: pre-equilibration (the search of OpenFE); manual: host_atoms and guest_atoms
     selection: Literal["interactions", "auto", "manual"] = "interactions"
     #: openfe or custom: the two values below; auto: kT / sigma^2 of each restrained coordinate over
     #: the frames the restraint is made from (the pre-equilibration; with selection interactions the
-    #: analysed frames of the MD for the restraint), kept within 0.25-4 times the two values' defaults
-    force_constants: Literal["openfe", "auto", "custom"] = "openfe"
+    #: analysed frames of the MD for the restraint), kept within 0.25-4 times the two values' defaults;
+    #: fitted (``type: lddm``): each spring from a parabola fitted to the free energy of its coordinate in the
+    #: unrestrained MD of the complex
+    force_constants: Literal["openfe", "auto", "custom", "fitted"] = "openfe"
     k_r_kcal_per_A2: float = 10.0
     k_angle_kcal_per_rad2: float = 80.0
     #: manual selection: atom indices in the prepared complex (H0,H1,H2 / G0,G1,G2)
@@ -1118,7 +1124,22 @@ def decoupled_side_of_a_precalculation_problems(cfg: "Config", what: str) -> lis
 def path_problems(cfg: "Config") -> list[str]:
     """What a leg on another path than that of the first versions (``alchemy.restraint_schedule``,
     ``alchemy.torsion_softening``; :mod:`cufep.alchemy.paths`) cannot be run with."""
-    a, problems = cfg.alchemy, []
+    a, rc, problems = cfg.alchemy, cfg.restraints, []
+    if rc.type == "lddm":
+        # the groups and the springs come from the unrestrained MD of the complex, which only this selection runs
+        if rc.selection != "interactions":
+            problems.append("restraints.type: lddm fits its restraint to the unrestrained MD of the complex, which "
+                            f"only restraints.selection: interactions runs (it is '{rc.selection}')")
+        if rc.force_constants == "auto":
+            problems.append("restraints.force_constants: auto is the rule of the Boresch restraint between atoms; "
+                            "with restraints.type: lddm use fitted (springs fitted to the MD) or openfe / custom "
+                            "(the two given force constants)")
+        if cfg.membrane.for_restraint_only:
+            problems.append("restraints.type: lddm with membrane.complex_leg: water: the restraint would be fitted "
+                            "in another system than the one of the leg; not available")
+    elif rc.force_constants == "fitted":
+        problems.append("restraints.force_constants: fitted is the fit of restraints.type: lddm; a Boresch "
+                        "restraint between atoms takes openfe, custom or auto")
     if a.restraint_schedule != "sequential" and cfg.sampling.boosted_end_replicas:
         # the boosted replicas of the coupled end are attached to the first window with the whole restraint on, the
         # end of the restrain stage; on these paths the restraint is whole only at the decoupled end

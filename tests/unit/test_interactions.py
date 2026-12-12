@@ -229,6 +229,8 @@ def test_without_prolif_the_reason_is_given(monkeypatch):
 
 # --------------------------------------------------------------------------- the restraint stage of a leg
 BOX = 12.0 * np.eye(3)
+#: the states of a leg with a restrain stage, as its samples record them: the whole restraint is on at the end
+RESTRAINED = {"states": [{"lambda_restraints": 0.0}, {"lambda_restraints": 1.0}]}
 
 
 def leg_inputs(tyk2, tmp_path, **interactions):
@@ -256,7 +258,7 @@ def leg_inputs(tyk2, tmp_path, **interactions):
     return cfg, job, leg_dir, prep, eq
 
 
-def trajectories_by_hand(monkeypatch, pos, stop_at=None):
+def trajectories_by_hand(monkeypatch, pos, stop_at=None, n_frames=20):
     """In the place of the MD: every trajectory is the input pose with thermal noise, written as the MD
     writes it. Returns the list of the trajectories that were made; ``stop_at`` fails at that one."""
     import json
@@ -272,7 +274,7 @@ def trajectories_by_hand(monkeypatch, pos, stop_at=None):
         for task in tasks:
             if task.index == stop_at:
                 raise RuntimeError("the machine stopped")
-            n = 20
+            n = n_frames
             rng = np.random.default_rng(100 + task.index)
             frames = (pos[None, task.frame_atoms] + rng.normal(scale=0.01, size=(n, len(task.frame_atoms), 3)))
             Path(task.path).parent.mkdir(parents=True, exist_ok=True)
@@ -778,7 +780,7 @@ def test_stored_trajectories_are_checked_before_any_job_of_a_run(tyk2, tmp_path,
     with pytest.raises(workflow.WorkflowError, match="was chosen from MD that started from the pre-equilibration"):
         workflow.check_leg_reuse(cfg, lig_dir, "complex", 0, prep_info, 5.0)
     with pytest.raises(workflow.WorkflowError, match="cannot be checked"):
-        workflow.restraint_release_of(leg_dir, {"states": [{"lambda_restraints": 0.0}]}, 298.15)
+        workflow.restraint_release_of(leg_dir, RESTRAINED, 298.15)
     (leg_dir / "equil.npz").write_bytes(kept)
     (leg_dir / "restraint.json").unlink()
     (leg_dir / "equil.npz").unlink()

@@ -141,6 +141,28 @@ def restraint_anchor_problems(host_atoms, guest_atoms, prep: dict) -> list[str]:
     return out
 
 
+def restraint_members_problems(restraint, prep: dict) -> list[str]:
+    """Why a stored restraint of either type cannot restrain the ligand to the protein in the prepared complex
+    ``prep``: a Boresch restraint by :func:`restraint_anchor_problems`; a restraint between the centres of
+    groups (``restraints.type: lddm``) must have three groups of protein atoms and three groups of ligand
+    atoms."""
+    from cufep.alchemy.lddm import GroupRestraint, restraint_atoms
+
+    if not isinstance(restraint, GroupRestraint):
+        return restraint_anchor_problems(restraint.host_atoms, restraint.guest_atoms, prep)
+    out = []
+    host, guest = restraint_atoms(restraint)
+    for what, groups, atoms, members in (("receptor", restraint.host_groups, host, prep["protein"]),
+                                         ("ligand", restraint.guest_groups, guest, prep["ligand"])):
+        if len(groups) != 3 or not all(len(group) for group in groups):
+            out.append(f"the restraint must have three groups of {what} atoms, each with an atom")
+        outside = [i for i in atoms if i not in set(int(m) for m in members)]
+        if outside:
+            out.append(f"the atoms {outside[:5]} of the groups of the restraint are not atoms of the {what} in the "
+                       "prepared complex")
+    return out
+
+
 def solute_correspondence(prep_from: dict, prep_to: dict) -> dict[int, int]:
     """For two prepared systems of one complex (``topology``, ``solute``, ``protein`` and
     ``ligand`` as :func:`load_prepared` gives them): the atom of ``prep_to`` for every atom of the
@@ -618,7 +640,7 @@ def restraint_contradictions(stored: dict, cfg: Config) -> list[str]:
                 out.append(f"restraints.{key}: {list(restraint[key])} -> {list(asked)}")
     # the six force constants, where the run sets them (not taken from the fluctuations, for chosen
     # and for manual anchors alike): the file holds them in kJ/mol/nm^2 and kJ/mol/rad^2
-    if rc.force_constants != "auto":
+    if rc.force_constants not in ("auto", "fitted"):
         from cufep.sampling.storage import _same
         if "k_r" in restraint and not _same(float(restraint["k_r"]), rc.k_r_kcal_per_A2 * KCAL * 100.0):
             out.append(
@@ -1258,7 +1280,7 @@ def conditions_of_this_run(cfg: Config, lig_dir: Path, leg: str, repeat: int, pr
     ConditionsError if a file that is needed for that is not there.
     """
 
-    from cufep.alchemy.restraints import BoreschRestraint
+    from cufep.alchemy.lddm import restraint_from_dict
     from cufep.alchemy.schedule import Schedule
     from cufep.sampling.storage import ConditionsError
 
@@ -1278,7 +1300,7 @@ def conditions_of_this_run(cfg: Config, lig_dir: Path, leg: str, repeat: int, pr
             "the leg anew, use --reschedule.")
     prep = load_prepared(lig_dir / "prep", leg)
     eq = np.load(leg_dir / "equil.npz")
-    restraint = BoreschRestraint.from_dict(json.loads((leg_dir / "restraint.json").read_text())["restraint"]) \
+    restraint = restraint_from_dict(json.loads((leg_dir / "restraint.json").read_text())["restraint"]) \
         if is_complex else None
     system, gcmc = leg_system(cfg, prep, leg)
     built = alchemical_leg(
@@ -1966,11 +1988,11 @@ def start_at_representative_frame(leg_dir: Path, made_with: dict, restraint, rdm
     """The configuration the lambda windows of a complex leg start from with ``lambda_schedule.start_from:
     representative_frame`` (:func:`representative_of_md0`) and the record of it, with the energy of the restraint
     of the leg there as a number. MD ``START_TRAJECTORY`` is held to :func:`check_start_trajectory` first."""
-    from cufep.alchemy.restraints import energy_as_the_force_measures
+    from cufep.alchemy.lddm import energy_in_cell
 
     check_start_trajectory(leg_dir, made_with, log, "representative_frame", discard_ps)
     state, record = representative_of_md0(leg_dir, rdmol, ligand)
-    energy = energy_as_the_force_measures(restraint, state["positions"], state["box"])
+    energy = energy_in_cell(restraint, state["positions"], state["box"])
     record["restraint_energy_kJ_per_mol"] = float(energy)
     log(f"lambda windows: started from {record['configuration']} ({record['frame_time_ps']:g} ps of "
         f"{record['frames_compared']} frames, {record['rotatable_torsions']} torsions, "
@@ -2093,12 +2115,12 @@ def start_at_restraint_md(leg_dir: Path, made_with: dict, restraint, log=print) 
     :func:`cufep.sampling.restraint_md.end_state`), its digest, the time step and the backend that trajectory
     ended with, and the energy of the restraint of the leg in it, as a number (kJ/mol, at full strength; no
     verdict). The trajectory is held to :func:`check_start_trajectory` first."""
-    from cufep.alchemy.restraints import energy_as_the_force_measures
+    from cufep.alchemy.lddm import energy_in_cell
     from cufep.sampling.restraint_md import end_state, start_digest
 
     check_start_trajectory(leg_dir, made_with, log)
     end = end_state(leg_dir, START_TRAJECTORY)
-    energy = energy_as_the_force_measures(restraint, end["positions"], end["box"])
+    energy = energy_in_cell(restraint, end["positions"], end["box"])
     record = {"configuration": f"the last configuration of MD {START_TRAJECTORY} for the restraint",
               "trajectory": START_TRAJECTORY,
               "digest": start_digest(end["positions"], end["velocities"], end["box"]),
@@ -2470,6 +2492,67 @@ def interaction_restraint(cfg: Config, prep: dict, rdmol, eq, trajectories, temp
     return restraint, info, report
 
 
+def group_restraint(cfg: Config, prep: dict, eq, trajectories, temperature_K: float) -> tuple:
+    """The restraint of ``restraints.type: lddm`` from the trajectories of the leg (the unrestrained MD of the
+    complex that ``restraints.selection: interactions`` runs): ``(restraint, info)``, ``info`` what
+    ``restraint.json`` records of it.
+
+    The groups are chosen in the prepared pose (:func:`cufep.alchemy.lddm.choose_groups`); the six coordinates
+    of the frames later than ``discard_ns`` are measured as the force measures them, and a spring is fitted to
+    each (:func:`cufep.alchemy.lddm.fitted_restraint`; with ``restraints.force_constants`` other than ``fitted``
+    the centres are the fitted ones and the force constants the two that are given). The restraint is held to
+    the rules every restraint of cuFEP is held to (:func:`cufep.alchemy.restraints.anchor_geometry_problem`,
+    :func:`cufep.alchemy.restraints.flat_rule_problem`), of its six centres: not on a line in every frame, the
+    dihedral angles defined where the alchemical run starts, and theta_A and theta_B 10 kT from a straight line
+    in every frame, at that start and at their reference values, by the force constants the restraint has."""
+    from cufep.alchemy.lddm import POINTS, centres_of_frames, choose_groups, fitted_restraint
+    from cufep.alchemy.restraints import (
+        COORDINATES,
+        RestraintError,
+        anchor_geometry_problem,
+        coordinate_fluctuations,
+        flat_rule_problem,
+    )
+
+    rc, ri = cfg.restraints, cfg.restraints.interactions
+    analysed = trajectories.after(ri.discard_ns)
+    n = int(analysed.frames.shape[0])
+    if n == 0:
+        raise WorkflowError(f"no frame of the MD for the restraint is later than restraints.interactions.discard_ns = "
+                            f"{ri.discard_ns:g} ns: there is nothing to fit a restraint to")
+    fixed = None if rc.force_constants == "fitted" else (rc.k_r_kcal_per_A2 * KCAL * 100.0,
+                                                         rc.k_angle_kcal_per_rad2 * KCAL)
+    try:
+        host, guest, groups = choose_groups(prep["topology"], prep["positions"], prep["ligand"], prep["protein"])
+        centres = centres_of_frames(host, guest, analysed.frames, analysed.frame_atoms, analysed.boxes)
+        values = POINTS.values(centres)
+        restraint, fits = fitted_restraint(host, guest, values, temperature_K, fixed)
+    except RestraintError as exc:
+        raise WorkflowError(f"restraints.type: lddm: no restraint can be fitted to the MD of the complex: {exc}. "
+                            "Nothing was sampled") from exc
+    positions = np.asarray(eq["positions"], dtype=float)
+    start = centres_of_frames(host, guest, positions[None], np.arange(len(positions)),
+                              np.asarray(eq["box"], dtype=float)[None])
+    held = np.concatenate([values[:, 1:3], POINTS.values(start)[:, 1:3],
+                           [[restraint.theta_a0, restraint.theta_b0]]])
+    problem = anchor_geometry_problem(POINTS, centres, None, reference_copies=[start[0]],
+                                      last_frame_is_reference=False) \
+        or flat_rule_problem(restraint.k_theta_a, restraint.k_theta_b, held, temperature_K)
+    if problem:
+        raise WorkflowError(f"restraints.type: lddm: the restraint between the centres of the groups cannot be "
+                            f"used: {problem}. Nothing was sampled")
+    in_degrees = lambda v: [float(v[0]), *[float(np.degrees(x)) for x in v[1:]]]             # noqa: E731
+    info = {"selection": "interactions", "type": "lddm", "method": "lddm", "force_constants": rc.force_constants,
+            "flat_angle_rule": FLAT_ANGLE_RULE, "frames": n, "groups": groups, "fits": fits,
+            "fluctuations": coordinate_fluctuations(values),
+            "start_values": dict(zip(COORDINATES, in_degrees(POINTS.values(start)[0]))),
+            "start_values_units": {"r": "nm", "angles": "degrees"},          # the restraint itself is in nm and radians
+            "md": {"trajectories": int(ri.trajectories), "frames_analysed": n, "backends": list(trajectories.backends),
+                   "timesteps_fs": [float(x) for x in trajectories.timesteps_fs]},
+            "notes": list(trajectories.notes)}
+    return restraint, info
+
+
 def restraint_from_interactions(cfg: Config, job: "LegJob", leg_dir: Path, prep: dict, rdmol, eq, in_membrane: bool,
                                 seed: int, n_atoms: int, log=print, start=None):
     """The restraint stage of a complex leg with ``restraints.selection: interactions``:
@@ -2486,14 +2569,20 @@ def restraint_from_interactions(cfg: Config, job: "LegJob", leg_dir: Path, prep:
     from cufep.alchemy.restraints import ligand_pose_rmsd
     from cufep.analysis.interactions import packages_problem
 
-    problem = packages_problem()
+    between_groups = cfg.restraints.type == "lddm"
+    problem = None if between_groups else packages_problem()
     if problem:
         raise WorkflowError(problem)
     t_md = time.perf_counter()
     trajectories = restraint_trajectories(cfg, job, leg_dir, prep, eq, in_membrane, seed, log)
     md_seconds = time.perf_counter() - t_md
-    restraint, info, report = interaction_restraint(cfg, prep, rdmol, eq, trajectories,
-                                                    cfg.thermodynamics.temperature_K, start=start)
+    if between_groups:
+        # restraints.type: lddm: the same MD, the restraint between the centres of groups fitted to it
+        restraint, info = group_restraint(cfg, prep, eq, trajectories, cfg.thermodynamics.temperature_K)
+        report = None
+    else:
+        restraint, info, report = interaction_restraint(cfg, prep, rdmol, eq, trajectories,
+                                                        cfg.thermodynamics.temperature_K, start=start)
     # how far the ligand moved from the pose it was given, measured as for every selection, over the free MD
     # of this one: the analysed frames of the trajectories (at most 200 of them, evenly spaced, as whole systems)
     analysed = trajectories.after(cfg.restraints.interactions.discard_ns)
@@ -2508,6 +2597,14 @@ def restraint_from_interactions(cfg: Config, job: "LegJob", leg_dir: Path, prep:
 
     info.update(ligand_rmsd_A=10 * rmsd, ligand_rmsd_reference="input pose",
                 start=start_digest(eq["positions"], eq["velocities"], eq["box"]))
+    if report is None:
+        springs = ", ".join(f"{fit['coordinate']} {fit['centre']:.3f} / {k:.0f}" for fit, k in zip(
+            info["fits"], restraint.between_points().parameters()[0::2], strict=True))
+        log(f"restraint (lddm, between the centres of groups: {info['groups']['c_alpha_atoms']} C-alpha atoms of "
+            f"chain {info['groups']['chain']} and {info['groups']['ligand_heavy_atoms']} heavy atoms of the ligand; "
+            f"force constants {info['force_constants']}) from {info['frames']} frames: centre / force constant "
+            f"(nm, rad; kJ/mol per square of them) {springs} | ligand RMSD {10 * rmsd:.2f} A")
+        return restraint, info, md_seconds
     report["made_with"] = restraint_made_with(cfg)
     report["start"] = info["start"]              # with the anchors, what ties this analysis to the restraint of the leg
     publish_text(leg_dir / "interactions.json", json.dumps(report, indent=1))
@@ -3367,8 +3464,8 @@ def run_leg(job: LegJob) -> dict:
     """Run (or resume, or extend) one leg and return its result dictionary."""
     import openmm as mm
 
+    from cufep.alchemy.lddm import restraint_from_dict
     from cufep.alchemy.restraints import (
-        BoreschRestraint,
         RestraintSearchSettings,
         find_boresch_restraint,
         ligand_symmetry_number,
@@ -3447,8 +3544,8 @@ def run_leg(job: LegJob) -> dict:
             if not check_restraint_file(stored, rfile, cfg, log):
                 origin_not_recorded.append("the restraint")
             check_restraint_of_leg(stored, rfile, leg_dir)
-            restraint = BoreschRestraint.from_dict(stored["restraint"])
-            problems = restraint_anchor_problems(restraint.host_atoms, restraint.guest_atoms, prep)
+            restraint = restraint_from_dict(stored["restraint"])
+            problems = restraint_members_problems(restraint, prep)
             if problems:
                 raise WorkflowError(f"the restraint in {rfile} cannot be used: " + "; ".join(problems))
         else:
@@ -4433,6 +4530,10 @@ def restraint_choice(info: dict) -> dict | None:
         # the MD was made on another prepared system than the alchemical run (membrane.complex_leg: water: the
         # complex in the bilayer); said only then, so that every other result stays as it was
         choice["md_system"] = info["md_system"]["name"]
+    if info.get("type") == "lddm":
+        # the restraint between the centres of groups (restraints.type: lddm): its groups and the fit of every
+        # spring, said only then
+        choice.update(type="lddm", groups=info.get("groups"), fits=info.get("fits"), frames=info.get("frames"))
     return choice
 
 
@@ -4474,7 +4575,7 @@ def restraint_release_of(leg_dir: Path, attrs: dict, temperature_K: float) -> tu
     cannot be taken at another temperature than the free energy it is added to. A leg whose
     stored states have a restrain stage must have the file.
     """
-    from cufep.alchemy.restraints import BoreschRestraint
+    from cufep.alchemy.lddm import restraint_from_dict
 
     states = attrs.get("states") if isinstance(attrs.get("states"), list) else []
     restrained = any(float(state.get("lambda_restraints", 1.0)) < 1.0 for state in states)
@@ -4496,7 +4597,7 @@ def restraint_release_of(leg_dir: Path, attrs: dict, temperature_K: float) -> tu
     # a restraint chosen from interactions belongs to the pre-equilibration its MD started from: the run of a
     # leg refuses another one, and so does every reading of its samples
     check_restraint_of_leg(stored, found, leg_dir)
-    restraint = BoreschRestraint.from_dict(stored.get("restraint") or {})
+    restraint = restraint_from_dict(stored.get("restraint") or {})
     return (float(restraint.release_free_energy(temperature_K, "numerical")),
             float(restraint.release_free_energy(temperature_K, "analytical")))
 
