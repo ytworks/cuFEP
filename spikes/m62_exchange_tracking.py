@@ -4,12 +4,15 @@ that the legs recorded (``sampling.record_torsions``), arm by arm, leg by leg, r
 
     scripts/in_docker.sh python spikes/m62_exchange_tracking.py LIGAND WELLS_RUN NAME=RUN_DIR [NAME=RUN_DIR ...]
 
-The wells of every torsion are made once, from the preliminary trajectories of WELLS_RUN (the control): the
-frames of the MD for the restraint of its complex legs after their discarded part, and the frames of the
-pre-equilibration of its solvent legs, of all repeats together; they are the same for every arm and leg. Then for
-every arm (NAME=RUN_DIR): per leg and torsion, summed over the repeats, the crossings between wells that one
-replica made, those made outside the coupled window and how many of them were carried to it; and per repeat the
-shares of the wells in the coupled window with the number of independent iterations. Numbers without a verdict.
+The wells of every torsion are made once per leg, from the physical end of that leg in WELLS_RUN (the control):
+its preliminary trajectory (the frames of the MD for the restraint of the complex legs after their discarded
+part; the frames of the pre-equilibration of the solvent legs) and the configurations of the coupled window of
+its production, of all repeats together; they are the same for every arm. (The preliminary frames of both legs
+pooled, the first rule here, hid the wells of the ligand in water: a few frames of water beside thousands of
+the complex.) Then for every arm (NAME=RUN_DIR): per leg and torsion, summed over the repeats, the crossings
+between wells that one replica made, those made outside the coupled window and how many of them were carried to
+it; per repeat the shares of the wells in the coupled window with the number of independent iterations; and
+the spread of every torsion in the windows of the leg. Numbers without a verdict.
 """
 from __future__ import annotations
 
@@ -80,27 +83,70 @@ def tracked(leg_dir: Path, wells: list[dict]) -> list[dict] | None:
     return track_torsions(np.asarray(samples["site"], dtype=float)[first:][:, :, columns], states, wells)
 
 
+def spreads(leg_dir: Path, symmetry: list[int]) -> np.ndarray | None:
+    """(lambda windows, torsions): the circular standard deviation (deg, on the circle of the torsion) of every
+    torsion among the configurations sampled in each window over the production of one leg; None for a leg
+    without the record or samples. A torsion with one well has no crossing to count; this says how far it moved
+    in each window all the same."""
+    record = record_of(leg_dir)
+    if record is None or not (leg_dir / "hrex").exists():
+        return None
+    samples = read_samples(leg_dir / "hrex")
+    if "site" not in samples or "replica_states" in samples:
+        return None
+    columns = [i for i, name in enumerate(record["columns"]) if name.startswith(TORSION_COLUMN)]
+    first = int(samples.get("attrs", {}).get("n_equilibration_iterations", 0))
+    angles = np.asarray(samples["site"], dtype=float)[first:][:, :, columns]           # iterations, windows, torsions
+    n = np.asarray(symmetry, dtype=float)
+    on_circle = angles * n                                   # (the circle of the torsion laid on a whole turn)
+    length = np.hypot(np.sin(on_circle).mean(axis=0), np.cos(on_circle).mean(axis=0))
+    return np.sqrt(-2.0 * np.log(np.clip(length, 1e-12, 1.0))) / n * DEG
+
+
+def coupled_angles(run: Path, ligand: str, n_torsions: int) -> dict:
+    """Per leg, the torsion angles of the configurations sampled in the coupled window over the production of all
+    repeats of ``run`` (frames x torsions)."""
+    out = {"complex": [], "solvent": []}
+    for repeat in sorted((run / ligand).glob("repeat_*")):
+        for leg in out:
+            record = record_of(repeat / leg)
+            if record is None or not (repeat / leg / "hrex").exists():
+                continue
+            samples = read_samples(repeat / leg / "hrex")
+            if "site" not in samples or "replica_states" in samples:
+                continue
+            columns = [i for i, name in enumerate(record["columns"]) if name.startswith(TORSION_COLUMN)]
+            first = int(samples.get("attrs", {}).get("n_equilibration_iterations", 0))
+            out[leg].append(np.asarray(samples["site"], dtype=float)[first:][:, 0, columns])
+    return {leg: np.concatenate(a) if a else np.zeros((0, n_torsions)) for leg, a in out.items()}
+
+
 def main() -> None:
     ligand, wells_run = sys.argv[1], Path(sys.argv[2])
     arms = [(arg.split("=", 1)[0], Path(arg.split("=", 1)[1])) for arg in sys.argv[3:]]
     torsions, symmetry, preliminary = preliminary_angles(wells_run, ligand)
-    pooled = np.concatenate([preliminary["complex"], preliminary["solvent"]])
-    wells = [find_wells(pooled[:, t], symmetry[t]) for t in range(len(torsions))]
-    print(f"# {ligand}: {len(torsions)} torsions; wells from the preliminary trajectories of {wells_run} "
+    coupled = coupled_angles(wells_run, ligand, len(torsions))
+    # the wells of each leg: of the physical end of that leg in WELLS_RUN (its preliminary trajectory and the
+    # coupled window of its production); the ligand in water and the bound ligand need not have the same wells
+    of_leg = {leg: np.concatenate([preliminary[leg], coupled[leg]]) for leg in preliminary}
+    wells = {leg: [find_wells(of_leg[leg][:, t], symmetry[t]) for t in range(len(torsions))] for leg in of_leg}
+    print(f"# {ligand}: {len(torsions)} torsions; wells of each leg from {wells_run}: its preliminary trajectory "
           f"({len(preliminary['complex'])} frames of the complex, {len(preliminary['solvent'])} of the ligand in "
-          "water)")
-    for t, (quad, n, well) in enumerate(zip(torsions, symmetry, wells, strict=True)):
-        shares = {leg: [float(np.mean(_shares(preliminary[leg][:, t], well) == w)) for w in range(len(
-            well["centres"]))] if len(preliminary[leg]) else [] for leg in preliminary}
-        print(f"torsion {t} (atoms {'-'.join(map(str, quad))}, turns into itself {n} time(s) in a turn): wells at "
-              + ", ".join(f"{c * DEG:.0f}" for c in well["centres"]) + " deg"
-              + (", borders at " + ", ".join(f"{b * DEG:.0f}" for b in well["borders"]) if well["borders"] else "")
-              + "; shares in the preliminary MD: complex " + _fractions(shares["complex"])
-              + ", water " + _fractions(shares["solvent"]))
+          f"water) and the coupled window of its production ({len(coupled['complex'])} and "
+          f"{len(coupled['solvent'])} configurations)")
+    for t, (quad, n) in enumerate(zip(torsions, symmetry, strict=True)):
+        print(f"torsion {t} (atoms {'-'.join(map(str, quad))}, turns into itself {n} time(s) in a turn):")
+        for leg in ("complex", "solvent"):
+            well = wells[leg][t]
+            shares = [float(np.mean(_shares(of_leg[leg][:, t], well) == w)) for w in range(len(well["centres"]))] \
+                if len(of_leg[leg]) else []
+            print(f"  {leg}: wells at " + ", ".join(f"{c * DEG:.0f}" for c in well["centres"]) + " deg"
+                  + (", borders at " + ", ".join(f"{b * DEG:.0f}" for b in well["borders"])
+                     if well["borders"] else "") + "; shares there: " + _fractions(shares))
     for name, run in arms:
         print(f"\n## {name} ({run})")
         for leg in ("complex", "solvent"):
-            per_repeat = [tracked(repeat / leg, wells) for repeat in sorted((run / ligand).glob("repeat_*"))]
+            per_repeat = [tracked(repeat / leg, wells[leg]) for repeat in sorted((run / ligand).glob("repeat_*"))]
             per_repeat = [numbers for numbers in per_repeat if numbers is not None]
             if not per_repeat:
                 print(f"{leg}: no record of the torsions")
@@ -117,6 +163,19 @@ def main() -> None:
                                    for r in rows)
                 print(f"  {t:7d}  {rows[0]['wells']:5d}  {total['crossings']:9d}  "
                       f"{total['crossings_outside_the_coupled_window']:26d}  {total['arrivals']:13d}  {shares}")
+            wide = [s for s in (spreads(repeat / leg, symmetry) for repeat in sorted((run / ligand).glob("repeat_*")))
+                    if s is not None]
+            if wide and len({s.shape for s in wide}) == 1:
+                mean = np.mean(wide, axis=0)                 # over the repeats (the same windows in each)
+                print("  spread of each torsion (circular standard deviation, deg; mean of the repeats): in the "
+                      "coupled window, the largest of any window (and that window), in the last window")
+                for t in range(len(torsions)):
+                    print(f"  {t:7d}  {mean[0, t]:6.1f}  {mean[:, t].max():6.1f} ({int(np.argmax(mean[:, t]))})  "
+                          f"{mean[-1, t]:6.1f}")
+            elif wide:
+                print("  spread of each torsion in the coupled and in the last window (deg), repeat by repeat: "
+                      + "; ".join("/".join(f"{s[0, t]:.0f}-{s[-1, t]:.0f}" for t in range(len(torsions)))
+                                  for s in wide))
 
 
 def _shares(angles: np.ndarray, well: dict) -> np.ndarray:
