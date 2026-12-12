@@ -190,3 +190,111 @@ def fit_spring(samples, temperature_K: float, periodic: bool = False) -> dict:
         centre = float((centre + np.pi) % (2.0 * np.pi) - np.pi)
     return {"centre": centre, "k": float(2.0 * a), "low": low, "high": high,
             "samples": int(counts[taken].sum()), "bin": float(width)}
+
+
+#: a group at the end of an axis holds this share of the atoms it is made from (at least one)
+END_SHARE = 1.0 / 3.0
+
+
+def _axes(points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The principal axes of a cloud of points (rows of the result, the longest first) and the variance along
+    each. An axis points to the side of the point that lies farthest out along it (the one of lowest number
+    among equals), so that the same cloud gives the same axes."""
+    centred = points - points.mean(axis=0)
+    variance, vectors = np.linalg.eigh(centred.T @ centred / len(points))
+    order = np.argsort(variance)[::-1]
+    axes = vectors[:, order].T.copy()
+    for axis in axes:
+        along = centred @ axis
+        if along[int(np.argmax(np.abs(along)))] < 0.0:
+            axis *= -1.0
+    return axes, variance[order]
+
+
+def _end(atoms: list[int], points: np.ndarray, axis: np.ndarray) -> tuple[int, ...]:
+    """The atoms at the far end of ``axis``: the share ``END_SHARE`` of them with the largest projections."""
+    along = (points - points.mean(axis=0)) @ axis
+    n = max(1, int(np.ceil(END_SHARE * len(atoms))))
+    return tuple(sorted(atoms[i] for i in np.argsort(-along, kind="stable")[:n]))
+
+
+def choose_groups(topology, positions_nm, ligand_atoms, protein_atoms) -> tuple[tuple, tuple, dict]:
+    """The three groups of receptor atoms and the three groups of ligand atoms of a :class:`GroupRestraint`,
+    from the prepared complex (its OpenMM topology and positions, nm): ``(host_groups, guest_groups, record)``.
+
+    cuFEP's own rule (the paper restrains the vector between the centres of mass of protein and ligand and the
+    rotation of the whole ligand; module docstring):
+
+    * the ligand: L0 is all its heavy atoms; L1 and L2 are the thirds of them that lie farthest out along the
+      first and the second principal axis of the heavy atoms in the prepared pose;
+    * the receptor: of the chain with the C-alpha atom nearest to the ligand, P0 is all C-alpha atoms, and P1
+      and P2 are the thirds of them farthest out along the first and the second principal axis of those atoms.
+
+    Every group is of one molecule, as the force needs it. Raises :class:`RestraintError` for a ligand with
+    fewer than three heavy atoms or with its heavy atoms on a line (no second axis: its orientation is not
+    defined), and for a chain with fewer than three C-alpha atoms."""
+    x = np.asarray(positions_nm, dtype=float)
+    atoms = list(topology.atoms())
+    ligand, protein = [int(i) for i in ligand_atoms], {int(i) for i in protein_atoms}
+    heavy = [i for i in ligand if atoms[i].element is not None and atoms[i].element.symbol != "H"]
+    if len(heavy) < 3:
+        raise RestraintError("the ligand has fewer than three heavy atoms: its orientation cannot be restrained")
+    axes, variance = _axes(x[heavy])
+    if variance[1] < 1.0e-4 * variance[0] or variance[1] < 1.0e-6:
+        raise RestraintError("the heavy atoms of the ligand lie on a line: its orientation is not defined")
+    guest = (tuple(sorted(heavy)), _end(heavy, x[heavy], axes[0]), _end(heavy, x[heavy], axes[1]))
+    centre = x[heavy].mean(axis=0)
+    by_chain: dict[int, list[int]] = {}
+    for atom in atoms:
+        if atom.index in protein and atom.name == "CA":
+            by_chain.setdefault(atom.residue.chain.index, []).append(atom.index)
+    if not by_chain:
+        raise RestraintError("the receptor has no C-alpha atom")
+    chain = min(by_chain, key=lambda c: (float(np.linalg.norm(x[by_chain[c]] - centre, axis=1).min()), c))
+    ca = by_chain[chain]
+    if len(ca) < 3:
+        raise RestraintError("the chain of the receptor at the ligand has fewer than three C-alpha atoms")
+    host_axes, _variance = _axes(x[ca])
+    host = (tuple(sorted(ca)), _end(ca, x[ca], host_axes[0]), _end(ca, x[ca], host_axes[1]))
+    record = {"rule": "centres of groups along principal axes", "chain": atoms[ca[0]].residue.chain.id,
+              "c_alpha_atoms": len(ca), "ligand_heavy_atoms": len(heavy), "end_share": END_SHARE}
+    return host, guest, record
+
+
+def coordinates_of_frames(host_groups, guest_groups, frames_nm, frame_atoms, frame_boxes) -> np.ndarray:
+    """The six coordinates of a group restraint in every frame (frames x 6; nm and rad), as its force measures
+    them across the periodic boundary (:func:`cufep.alchemy.restraints.as_the_force_measures`). ``frames_nm``
+    holds the atoms ``frame_atoms`` of the System, whole molecules in whatever image they are written."""
+    from cufep.alchemy.restraints import as_the_force_measures
+
+    row = {int(a): i for i, a in enumerate(np.asarray(frame_atoms, dtype=int))}
+    missing = [a for group in (*host_groups, *guest_groups) for a in group if int(a) not in row]
+    if missing:
+        raise RestraintError(f"the frames hold no positions of the atoms {missing[:5]} of the groups of the restraint")
+    probe = GroupRestraint(tuple(tuple(row[int(a)] for a in g) for g in host_groups),
+                           tuple(tuple(row[int(a)] for a in g) for g in guest_groups), 0, 0, 0, 0, 0, 0)
+    laid_out = as_the_force_measures(probe.centres(np.asarray(frames_nm, dtype=float)), frame_boxes)
+    return probe.between_points().values(laid_out)
+
+
+#: the coordinates in the order of the restraint, and whether each is an angle on the whole circle
+SPRINGS = (("r", False), ("theta_a", False), ("theta_b", False), ("phi_a", True), ("phi_b", True), ("phi_c", True))
+
+
+def fitted_restraint(host_groups, guest_groups, values: np.ndarray, temperature_K: float,
+                     fixed: tuple[float, float] | None = None) -> tuple[GroupRestraint, list[dict]]:
+    """The group restraint whose six springs are fitted to the coordinates of the unrestrained complex
+    (``values``: frames x 6, :func:`coordinates_of_frames`), and the record of every fit
+    (:func:`fit_spring`, with the name of the coordinate). ``fixed``: the force constants of the distance and
+    of the five angles (kJ/mol/nm^2, kJ/mol/rad^2) in place of the fitted ones; the centres are the fitted
+    ones either way."""
+    values = np.asarray(values, dtype=float)
+    fits = [{"coordinate": name, **fit_spring(values[:, i], temperature_K, periodic=periodic)}
+            for i, (name, periodic) in enumerate(SPRINGS)]
+    centres = [fit["centre"] for fit in fits]
+    if fixed is None:
+        springs = [fit["k"] for fit in fits]
+    else:
+        springs = [float(fixed[0]), *[float(fixed[1])] * 5]
+    return GroupRestraint(tuple(tuple(g) for g in host_groups), tuple(tuple(g) for g in guest_groups),
+                          *centres, *springs), fits
