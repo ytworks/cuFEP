@@ -402,17 +402,51 @@ def path_leg():
     return alch, schedule, pos, box, ligand, restraint
 
 
+@pytest.fixture(scope="module")
+def group_leg():
+    """The same two dipeptides on a synchronous path with REST2: the ligand is restrained to the other peptide
+    by the restraint between the centres of groups of atoms (``restraints.type: lddm``), which comes on with
+    the progress of the leg."""
+    from conftest import build_dipeptides_in_water
+
+    from cufep.alchemy.lddm import GroupRestraint
+    from cufep.alchemy.paths import LegPath
+    from cufep.alchemy.schedule import schedule_from_windows
+
+    system, top, pos, box, ligand, other = build_dipeptides_in_water(box_nm=3.2)
+    atoms = list(top.atoms())
+
+    def groups(molecule):
+        heavy = [i for i in molecule if atoms[i].element.symbol != "H"]
+        third = max(1, len(heavy) // 3)
+        return tuple(heavy), tuple(heavy[:third]), tuple(heavy[-third:])
+
+    host, guest = groups(other), groups(ligand)
+    here = GroupRestraint(host, guest, 0, 0, 0, 0, 0, 0).values(pos)
+    restraint = GroupRestraint(host, guest, *(float(v) + 0.05 for v in here))
+    path = LegPath("complex", "synchronous")
+    alch = make_alchemical_system(system, ligand, rest2=True, rest2_atoms=other[:12])
+    alch.system.addForce(restraint.create_force(parts=path.restraint_in_parts))
+    windows = {"discharge": [0.0, 0.5, 1.0], "vanish": [0.0, 0.2, 0.5, 0.8, 1.0]}
+    schedule = schedule_from_windows(list(path.stages), windows, windows, rest2_scale=2.0, path=path)
+    assert len(schedule.states) == 7 and 0.0 < schedule.states[3].lambda_restraints < 1.0
+    return alch, schedule, pos, box, ligand, restraint
+
+
 @needs_cuda
+@pytest.mark.parametrize("leg", ["path_leg", "group_leg"])
 @pytest.mark.parametrize("backend", ["openmm", pytest.param("cupotential", marks=needs_plugin)])
-def test_path_state_energies_match_setting_each_state(path_leg, backend):
-    """The restraint in two parts and the softened torsions, with REST2: the evaluation of all state energies
-    equals switching the Context to each state, after dynamics in a window where the dihedral part of the
-    restraint is on alone; and a ligand moved by a cell vector has the same energies."""
+def test_path_state_energies_match_setting_each_state(request, leg, backend):
+    """The restraint in two parts and the softened torsions, with REST2 (``path_leg``), and the restraint
+    between the centres of groups that comes on with the progress of the leg (``group_leg``): the evaluation of
+    all state energies equals switching the Context to each state, after dynamics in a window where the
+    restraint is partly on; and a ligand moved by a cell vector has the same energies. On the second leg the
+    restraint of the Context is also the one the positions give (the force on the GPU against numpy)."""
     import openmm.unit as u
 
     from cufep.sampling.states import set_state
 
-    alch, schedule, pos, box, ligand, _restraint = path_leg
+    alch, schedule, pos, box, ligand, restraint = request.getfixturevalue(leg)
     be = get_backend(backend)
     integ = be.make_integrator(300 * u.kelvin, 1 / u.picosecond, 2 * u.femtoseconds, seed=3)
     ctx = be.make_context(be.prepare_system(alch.system), integ, 0)
@@ -435,6 +469,17 @@ def test_path_state_energies_match_setting_each_state(path_leg, backend):
     assert np.all(np.isfinite(red))
     error = (red - red[0]) - (direct - direct[0])
     assert np.max(np.abs(error)) < 0.02, error         # kT, single-precision energies of a 3,300-atom box
+    if leg == "group_leg":
+        from cufep.alchemy.factory import RESTRAINT_GROUP
+        from cufep.alchemy.lddm import energy_in_cell
+
+        set_state(ctx, schedule.states[-1])            # the decoupled end: the whole restraint
+        state = ctx.getState(getEnergy=True, getPositions=True, groups={RESTRAINT_GROUP})
+        now = np.asarray(state.getPositions(asNumpy=True).value_in_unit(u.nanometer))
+        cell = np.asarray(state.getPeriodicBoxVectors(asNumpy=True).value_in_unit(u.nanometer))
+        on_gpu = state.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
+        assert on_gpu > 0.1 and on_gpu == pytest.approx(energy_in_cell(restraint, now, cell), rel=1e-4, abs=5e-3)
+        set_state(ctx, schedule.states[3])
     # the ligand one cell further: the restraint is between the nearest images, the torsions are inside the molecule
     moved = np.asarray(ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.nanometer))
     moved[ligand] += box[0]
