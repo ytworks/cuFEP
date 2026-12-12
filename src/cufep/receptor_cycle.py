@@ -103,6 +103,18 @@ def stored_restraint(complex_dir: Path):
     return ReceptorRestraint.from_dict(stored["restraint"]), stored
 
 
+def check_stored_restraint(cfg, leg_dir: Path, log=print):
+    """The restraint on the receptor that a complex leg has, if this run can use it: WorkflowError if it was
+    made with other settings. One check for the run of the leg and for the check before a run writes anything
+    (:func:`cufep.workflow.check_leg_reuse`)."""
+    from cufep.workflow import check_made_from
+
+    restraint, stored = stored_restraint(leg_dir)
+    check_made_from("the restraint on the receptor of this leg", Path(leg_dir) / RESTRAINT_FILE,
+                    stored.get("made_with"), restraint_made_with(cfg), log)
+    return restraint
+
+
 def receptor_restraint_of_leg(cfg, leg_dir: Path, prep: dict, log=print):
     """The restraint on the receptor of a complex leg (module docstring): the one its directory holds, checked
     against the settings of this run, or made from the trajectories of the leg and written there."""
@@ -110,14 +122,12 @@ def receptor_restraint_of_leg(cfg, leg_dir: Path, prep: dict, log=print):
     from cufep.alchemy.restraints import RestraintError
     from cufep.files import publish_text
     from cufep.sampling.restraint_md import TrajectoryError, read_trajectories
-    from cufep.workflow import WorkflowError, check_made_from, residue_names
+    from cufep.workflow import WorkflowError, residue_names
 
     path = Path(leg_dir) / RESTRAINT_FILE
     made_with = restraint_made_with(cfg)
     if path.exists():
-        restraint, stored = stored_restraint(leg_dir)
-        check_made_from("the restraint on the receptor of this leg", path, stored.get("made_with"), made_with, log)
-        return restraint
+        return check_stored_restraint(cfg, leg_dir, log)
     r, ri = cfg.receptor_reorganization, cfg.restraints.interactions
     try:
         analysed = read_trajectories(leg_dir, ri.trajectories).after(ri.discard_ns)
@@ -152,19 +162,32 @@ def apo_made_from(cfg, ligand, membrane: bool, box_shape: str) -> dict:
     return {key: value for key, value in prep_made_from(cfg, ligand, membrane, box_shape).items() if key != "ligand"}
 
 
+def check_apo(cfg, ligand, lig_dir: Path, membrane: bool, box_shape: str, log=print) -> dict | None:
+    """The record of the prepared receptor without the ligand, if it is there and this run can use it (None:
+    not prepared yet); WorkflowError if it was made from other input or settings."""
+    from cufep.workflow import check_made_from
+
+    done = Path(lig_dir) / "prep" / "apo.json"
+    if not done.exists():
+        return None
+    info = json.loads(done.read_text())
+    check_made_from("the prepared receptor without the ligand", done, info.get("made_from"),
+                    apo_made_from(cfg, ligand, membrane, box_shape), log)
+    return info
+
+
 def prepare_apo(cfg, ligand, protein, lig_dir: Path, membrane: bool, box_shape: str, log=print) -> dict:
     """Build and save the receptor without the ligand (``prep/apo*``), in the bilayer or the water the complex of
     the leg is in; the site the ligand leaves is filled with water as every other place is. Returns its record
     (``prep/apo.json``); a system that is there is checked against this run and kept."""
     from cufep.files import publish_text
-    from cufep.workflow import _write_system, check_made_from, receptor_in_its_environment
+    from cufep.workflow import _write_system, receptor_in_its_environment
 
     prep_dir = Path(lig_dir) / "prep"
     done = prep_dir / "apo.json"
     made_from = apo_made_from(cfg, ligand, membrane, box_shape)
-    if done.exists():
-        info = json.loads(done.read_text())
-        check_made_from("the prepared receptor without the ligand", done, info.get("made_from"), made_from, log)
+    info = check_apo(cfg, ligand, lig_dir, membrane, box_shape, log)
+    if info is not None:
         return info
     built = receptor_in_its_environment(cfg, protein, None, bool(membrane), bool(membrane), box_shape, log,
                                         name=f"{ligand.name}: the receptor without the ligand")
@@ -195,10 +218,60 @@ def receptor_atom_map(complex_prep: dict, apo_prep: dict) -> dict[int, int]:
 
 # --------------------------------------------------------------------------------------------------- a leg
 def leg_settings(cfg, stored: dict) -> dict:
-    """The settings the samples of a leg that confines the receptor depend on beyond its System."""
-    return {"receptor_reorganization": cfg.receptor_reorganization.model_dump(mode="json"),
-            "receptor_restraint_sha256": restraint_digest(stored),
+    """The settings the windows and the samples of a leg that confines the receptor depend on beyond its System:
+    the region of the receptor, the restraint itself and the length of an iteration. Not the number of lambda
+    windows (``receptor_reorganization.windows``): a leg that has its windows keeps them, as every leg does."""
+    from cufep.workflow import receptor_region_settings
+
+    return {"receptor_region": receptor_region_settings(cfg), "receptor_restraint_sha256": restraint_digest(stored),
             "time_per_iteration_ps": float(cfg.sampling.time_per_iteration_ps)}
+
+
+def analysis_of_leg(analysis, leg: str | None):
+    """The settings with which the result of a leg is made (:func:`cufep.workflow.analysis_settings`): those
+    given, and for a leg that confines the receptor without the tail correction (the leg changes no
+    Lennard-Jones interaction and records no tail energies). One rule for the run of such a leg, for a result
+    that is made again, for ``cufep analyze`` and for the combination of a ligand."""
+    from types import SimpleNamespace
+
+    from cufep.workflow import analysis_settings
+
+    settings = analysis_settings(analysis)
+    if leg not in LEGS or settings.analysis.lrc == "none":
+        return settings
+    return SimpleNamespace(analysis=settings.analysis.model_copy(update={"lrc": "none"}))
+
+
+def check_before_a_run(cfg, ligand, lig_dir: Path, repeats, membrane: bool, box_shape: str,
+                       reschedule: bool) -> None:
+    """Before a run with ``receptor_reorganization.mode: confine_release`` writes anything, for the repeats of a
+    ligand whose complex leg it runs: the prepared receptor without the ligand, and the windows and samples the
+    two legs that confine the receptor have, must be usable by it (WorkflowError otherwise). With
+    ``reschedule`` the windows and samples are set aside and are not asked about."""
+    from cufep.sampling.storage import stored_conditions
+    from cufep.workflow import WorkflowError, settings_differences, stored_windows
+
+    if cfg.receptor_reorganization.mode == "off":
+        return
+    quiet = lambda message: None                                    # noqa: E731
+    check_apo(cfg, ligand, lig_dir, membrane, box_shape, quiet)
+    for repeat in repeats:
+        complex_dir = Path(lig_dir) / f"repeat_{repeat}" / "complex"
+        if reschedule or not (complex_dir / RESTRAINT_FILE).exists():
+            continue                    # (the restraint itself is held to the run by cufep.workflow.check_leg_reuse)
+        settings = leg_settings(cfg, stored_restraint(complex_dir)[1])
+        for leg in LEGS:
+            leg_dir = Path(lig_dir) / f"repeat_{repeat}" / leg
+            stored_windows(leg_dir, leg, STAGES, settings, quiet)
+            _n, conditions = stored_conditions(leg_dir / "hrex")
+            recorded = (conditions or {}).get("settings")
+            differing = settings_differences(recorded, settings) if isinstance(recorded, dict) else []
+            if differing:
+                raise WorkflowError(
+                    f"the samples in {leg_dir / 'hrex'} cannot be continued: they were made with another restraint "
+                    f"on the receptor or other settings than this run gives ({'; '.join(differing[:6])}). Nothing "
+                    "was changed. A calculation with other settings needs a new output.dir (or --reschedule, "
+                    "which starts the legs of the repeat anew)")
 
 
 def run_receptor_leg(job: ReceptorLegJob) -> dict:
@@ -334,9 +407,12 @@ def run_receptor_leg(job: ReceptorLegJob) -> dict:
         # ---- 4. replica exchange ----------------------------------------------------------------
         spec = spec_of([s.to_dict() for s in schedule.states], backend, seed=seed + 17, frame_atoms=frame_atoms,
                        frame_ligand=frame_ligand, frame_ca=frame_ca)
+        # (the settings of the analysis that the samples record before the run begins are those of this leg:
+        # without the tail correction, analysis_of_leg)
         return sample_leg(spec, leg_dir / "hrex", job, configs, plan.n_equilibration,
-                          plan.n_equilibration + plan.n_production, cfg, log, run.timing, run.timed,
-                          ckpt_stride), schedule
+                          plan.n_equilibration + plan.n_production,
+                          cfg.model_copy(update={"analysis": analysis_of_leg(cfg, job.leg).analysis}), log,
+                          run.timing, run.timed, ckpt_stride), schedule
 
     (samples, schedule), backend_name = with_fallback(run, backend_name, run_with)
 
@@ -356,41 +432,47 @@ def run_receptor_leg(job: ReceptorLegJob) -> dict:
     return result
 
 
-def receptor_leg_result(leg_dir: Path, cfg, run_record: dict, samples=None, schedule=None) -> dict:
-    """The result of a leg that confines the receptor: the analysis of its samples
+def receptor_leg_result(leg_dir: Path, analysis, run_record: dict, samples=None, schedule=None,
+                        n_equilibration: int | None = None) -> dict:
+    """The result of a leg that confines the receptor from the samples in its directory: their analysis
     (:func:`cufep.engine.leg.path_result`), whose free energy along the path (``delta_g``, kJ/mol) is
-    C = F(W) - F(0). The leg changes no Lennard-Jones interaction: it has no tail correction."""
+    C = F(W) - F(0), without a tail correction (:func:`analysis_of_leg`), and the restraint the samples were made
+    with, as they record it. One function for a leg that has just been sampled, a result that is made again and
+    ``cufep analyze`` (:func:`cufep.workflow.result_from_samples`)."""
     from cufep.engine.leg import path_result
 
-    analysis = cfg.analysis.model_copy(update={"lrc": "none"})
-    result, _of = path_result(leg_dir, analysis, run_record, {"ligand": run_record.get("ligand")}, samples=samples,
-                              schedule=schedule)
-    result["receptor_restraint_sha256"] = run_record.get("receptor_restraint_sha256")
+    result, of = path_result(leg_dir, analysis_of_leg(analysis, run_record.get("leg") or Path(leg_dir).name),
+                             run_record, {"ligand": run_record.get("ligand")}, samples=samples, schedule=schedule,
+                             n_equilibration=n_equilibration)
+    settings = (of["conditions"] or {}).get("settings")
+    recorded = settings.get("receptor_restraint_sha256") if isinstance(settings, dict) else None
+    result["receptor_restraint_sha256"] = recorded or run_record.get("receptor_restraint_sha256")
     return result
 
 
 # --------------------------------------------------------------------------------------- the terms of a repeat
-def receptor_terms(lig_dir: Path, repeat: int, complex_result: dict) -> tuple[dict | None, list[str]]:
+def receptor_terms(lig_dir: Path, repeat: int, complex_result: dict) -> tuple[dict | None, list[tuple[str, str]]]:
     """The two terms that a confined complex leg needs for a binding free energy, from the results of the two
     legs of its repeat: ``({"c_apo", "c_holo" and their errors in kJ/mol, "results": the result of each leg},
-    [])``, or ``(None, why there is none)``. The legs must have confined the receptor by the restraint of this
-    complex leg."""
+    [])``, or ``(None, [(leg, why it gives no term)])``: ``failed``, ``no result`` (the leg has not run),
+    ``no free energy`` (its analysis gave none) or ``another restraint`` (the leg confined the receptor by
+    another restraint than this complex leg)."""
     from cufep.workflow import leg_state
 
     wanted = complex_result.get("receptor_restraint_sha256")
     out: dict = {}
-    problems: list[str] = []
+    problems: list[tuple[str, str]] = []
     for leg, key in ((APO, "c_apo"), (HOLO, "c_holo")):
         state, data = leg_state(Path(lig_dir) / f"repeat_{repeat}" / leg)
         if state != "finished":
-            problems.append(f"the leg {leg} " + ("failed" if state == "failed" else "has no result"))
+            problems.append((leg, "failed" if state == "failed" else "no result"))
             continue
         value, error = data.get("delta_g"), data.get("delta_g_error")
         if not all(isinstance(x, (int, float)) and np.isfinite(x) for x in (value, error)):
-            problems.append(f"the analysis of the leg {leg} gave no free energy")
+            problems.append((leg, "no free energy"))
             continue
         if data.get("receptor_restraint_sha256") != wanted:
-            problems.append(f"the leg {leg} confined the receptor by another restraint than the complex leg")
+            problems.append((leg, "another restraint"))
             continue
         out[key], out[f"{key}_error"] = float(value), float(error)
         out.setdefault("results", {})[leg] = data

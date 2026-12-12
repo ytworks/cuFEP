@@ -281,14 +281,18 @@ def test_confining_a_state_that_the_ligand_favours_adds_what_the_receptor_pays_t
 
 
 def test_a_confined_complex_leg_without_the_two_terms_of_its_restraint_gives_no_binding_free_energy(tmp_path):
+    """A leg that confines the receptor and has not run leaves its repeat incomplete; one that ran and gives no
+    term is a failed leg of the ligand, and the command that ran it ends with an error (review of 8266aef: a
+    failed receptor leg was a warning alone, and `cufep run` ended with 0 on the mean of the other repeats)."""
     from cufep.receptor_cycle import receptor_leg_result, receptor_terms
+    from cufep.run import failed_legs
     from cufep.workflow import combine_ligand, write_leg_error, write_leg_result
 
     cfg = _config(**ON)
     lig_dir = tmp_path / "lig"
     _other_legs(lig_dir, 0, "w")
     out = combine_ligand(lig_dir, "lig", 1)
-    assert out["n_repeats"] == 0 and "dg_bind" not in out
+    assert out["n_repeats"] == 0 and "dg_bind" not in out and out["failed_legs"] == [] == out["failed_leg_ids"]
     assert out["warnings"] == ["repeat 0 is incomplete: its complex leg was run with the receptor confined, and the "
                                f"leg {APO} has no result; the leg {HOLO} has no result"]
     for name, seed, digest in ((APO, 5, "w"), (HOLO, 6, "another")):
@@ -298,11 +302,119 @@ def test_a_confined_complex_leg_without_the_two_terms_of_its_restraint_gives_no_
             "ligand": "lig", "leg": name, "repeat": 0, "backend": "openmm", "notes": [],
             "receptor_restraint_sha256": digest}))
     complex_result = json.loads((lig_dir / "repeat_0" / "complex" / "result.json").read_text())
-    assert receptor_terms(lig_dir, 0, complex_result) == (
-        None, [f"the leg {HOLO} confined the receptor by another restraint than the complex leg"])
-    assert combine_ligand(lig_dir, "lig", 1)["n_repeats"] == 0
+    assert receptor_terms(lig_dir, 0, complex_result) == (None, [(HOLO, "another restraint")])
+    out = combine_ligand(lig_dir, "lig", 1)
+    assert out["n_repeats"] == 0 and out["failed_leg_ids"] == [[0, HOLO]] and out["failed_legs"] == [f"{HOLO} leg"]
     write_leg_error(lig_dir / "repeat_0" / APO, "RuntimeError: the machine stopped")
-    assert receptor_terms(lig_dir, 0, complex_result)[1][0] == f"the leg {APO} failed"
+    assert receptor_terms(lig_dir, 0, complex_result)[1] == [(APO, "failed"), (HOLO, "another restraint")]
+    out = combine_ligand(lig_dir, "lig", 1)
+    assert out["failed_leg_ids"] == [[0, APO], [0, HOLO]]
+    assert f"the leg {APO} failed; the leg {HOLO} confined the receptor by another restraint" in out["warnings"][0]
+    # the command that ran these legs ends with an error; one that ran the solvent leg alone does not
+    ran_all = dict(out, selected_legs=[[0, "complex"], [0, APO], [0, HOLO], [0, "solvent"]], n_repeats_planned=1)
+    assert failed_legs([ran_all]) == [f"lig: {APO} leg failed or has no free energy",
+                                      f"lig: {HOLO} leg failed or has no free energy"]
+    assert failed_legs([dict(out, selected_legs=[[0, "solvent"]], n_repeats_planned=1)]) == []
+
+
+def test_what_the_receptor_cycle_has_is_held_to_a_run_before_the_run_writes(tmp_path):
+    """Review of 8266aef: a restraint on the receptor made with other settings was refused only inside the job
+    of the complex leg, after --reschedule had set its windows and samples aside; and another number of
+    windows of the legs that confine the receptor was refused inside their jobs, after the result they had was
+    moved. Now the restraint of a complex leg and what the two legs have are checked before anything is written,
+    and a leg that has its windows keeps them whatever the setting says."""
+    from cufep.alchemy.schedule import schedule_from_windows
+    from cufep.receptor_cycle import STAGES, check_before_a_run, leg_settings, receptor_restraint_of_leg
+    from cufep.workflow import WorkflowError, check_leg_reuse, publish_windows
+
+    md = {"interactions": {"trajectories": 2, "length_ns": 0.6, "discard_ns": 0.2}}
+    cfg = _config(restraints=md, **ON)
+    prep = _prep()
+    lig_dir = tmp_path / "lig"
+    leg_dir = lig_dir / "repeat_0" / "complex"
+    _trajectories(leg_dir, prep["positions"])
+    receptor_restraint_of_leg(cfg, leg_dir, prep, lambda line: None)
+    stored = json.loads((leg_dir / RESTRAINT_FILE).read_text())
+    (leg_dir / "restraint_md").rename(tmp_path / "set_aside")          # (not what this test asks about)
+    info = {"complex_barostat": "isotropic"}
+    for reschedule in (False, True):
+        check_leg_reuse(cfg, lig_dir, "complex", 0, info, 5.0, reschedule, lambda line: None)
+    wider = _config(restraints=md, receptor_reorganization={"mode": "confine_release", "region_cutoff_nm": 0.8})
+    for reschedule in (False, True):
+        with pytest.raises(WorkflowError, match="the restraint on the receptor of this leg .* cannot be used again"):
+            check_leg_reuse(wider, lig_dir, "complex", 0, info, 5.0, reschedule, lambda line: None)
+    # the windows of a leg that confines the receptor: made with 8, kept when the setting says 12
+    more = _config(restraints=md, receptor_reorganization={"mode": "confine_release", "windows": 12})
+    settings = leg_settings(cfg, stored)
+    assert settings == leg_settings(more, stored) and "windows" not in json.dumps(settings)
+    schedule = schedule_from_windows(STAGES, {"confine": 8}, {"confine": 8}, 1.0)
+    start = (np.zeros((3, 3)), np.eye(3), np.zeros((3, 3)))
+    record = {"start_configurations": "pre_equilibration", "windows": "given", "settings": settings,
+              "states": [s.to_dict() for s in schedule.states]}
+    for name in (HOLO, APO):
+        (lig_dir / "repeat_0" / name).mkdir()
+    publish_windows(lig_dir / "repeat_0" / HOLO, schedule, [start] * 8, record, leg=HOLO)
+    ligand = type("Ligand", (), {"name": "lig", "digest": lambda self: "d"})()
+    check_before_a_run(more, ligand, lig_dir, [0], False, "cube", False)
+    # windows of another restraint are refused before the run writes, and not asked about with --reschedule
+    other = dict(stored, restraint=dict(stored["restraint"], k=1.0))
+    publish_windows(lig_dir / "repeat_0" / APO, schedule, [start] * 8,
+                    dict(record, settings=leg_settings(cfg, other)), leg=APO)
+    with pytest.raises(WorkflowError, match="receptor_restraint_sha256"):
+        check_before_a_run(cfg, ligand, lig_dir, [0], False, "cube", False)
+    check_before_a_run(cfg, ligand, lig_dir, [0], False, "cube", True)
+    check_before_a_run(_config(restraints=md), ligand, lig_dir, [0], False, "cube", False)       # the mode is off
+
+
+def test_the_result_of_a_leg_that_confines_the_receptor_is_made_again_as_such(tmp_path):
+    """Review of 8266aef: a result of such a leg was never made again when the settings of the analysis changed
+    (the terms of an earlier analysis were combined with legs of the present one, without a word), and
+    `cufep analyze` of its directory took it for a leg of the ABFE and stopped."""
+    from click.testing import CliRunner
+
+    from cufep.cli import main
+    from cufep.receptor_cycle import analysis_of_leg, receptor_leg_result
+    from cufep.workflow import (
+        analyse_leg_directory,
+        analysis_record,
+        combine_ligand,
+        refresh_leg_result,
+        write_leg_result,
+    )
+
+    cfg = _config(**ON)
+    assert cfg.analysis.lrc == "reweight" and analysis_of_leg(cfg, APO).analysis.lrc == "none"
+    assert analysis_of_leg(cfg, "complex") is cfg
+    lig_dir = tmp_path / "lig"
+    _other_legs(lig_dir, 0, "w")
+    for name, seed in ((APO, 1), (HOLO, 2)):
+        leg_dir = lig_dir / "repeat_0" / name
+        _confining_leg(leg_dir, 0.3, seed, n=600)
+        write_leg_result(leg_dir, receptor_leg_result(leg_dir, cfg, {
+            "ligand": "lig", "leg": name, "repeat": 0, "backend": "openmm", "notes": [],
+            "receptor_restraint_sha256": "w"}))
+    apo = lig_dir / "repeat_0" / APO
+    first = json.loads((apo / "result.json").read_text())
+    assert first["analysis_record"] == analysis_record(analysis_of_leg(cfg, APO)) and first["lrc_method"] == "none"
+    assert refresh_leg_result(apo, cfg, lambda line: None) == "current"
+    # other settings of the analysis: the result is made again, as that of a leg that confines the receptor
+    blocks = _config(analysis={"convergence_blocks": 3}, **ON)
+    assert refresh_leg_result(apo, blocks, lambda line: None) == "reanalysed"
+    again = json.loads((apo / "result.json").read_text())
+    assert again["delta_g"] == first["delta_g"] and "delta_g_decouple" not in again
+    assert len(again["analysis"]["blocks"]) == 3 and again["receptor_restraint_sha256"] == "w"
+    assert again["analysis_record"] == analysis_record(analysis_of_leg(blocks, APO))
+    # cufep analyze of the directory gives the free energy of the leg, with the settings its result records
+    done = analyse_leg_directory(apo)
+    assert done["result"]["delta_g"] == first["delta_g"] and done["result"]["lrc_method"] == "none"
+    shown = CliRunner().invoke(main, ["analyze", str(apo)])
+    assert shown.exit_code == 0 and json.loads(shown.output)["delta_g"] == first["delta_g"]
+    # a term of another analysis whose samples are gone is combined as it is, and the result of the ligand says so
+    (lig_dir / "repeat_0" / HOLO / "hrex" / "samples.h5").unlink()
+    assert refresh_leg_result(lig_dir / "repeat_0" / HOLO, blocks, lambda line: None) == "stale"
+    out = combine_ligand(lig_dir, "lig", 1, blocks)
+    assert [item.split(":")[0] for item in out["old_analysis"]] == ["complex leg", "solvent leg", f"{HOLO} leg"]
+    assert "convergence_blocks" in out["old_analysis"][2] and "lrc" not in out["old_analysis"][2]
 
 
 def test_the_jobs_that_confine_the_receptor_follow_the_complex_legs_that_made_their_restraint(tmp_path):

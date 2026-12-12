@@ -1475,6 +1475,13 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
             made_with = restraint_md_made_with(cfg, leg_seed(cfg, repeat, leg), md_in_membrane, np.load(md_equil))
             for k in stored:
                 check_restraint_md_file(trajectory_file(leg_dir, k), k, made_with, quiet)
+    if receptor_confined(cfg, leg):
+        # receptor_reorganization.mode: confine_release: the restraint on the receptor the leg has, if it has one,
+        # is one of this run (the leg keeps it, also when its windows are determined again)
+        from cufep.receptor_cycle import RESTRAINT_FILE, check_stored_restraint
+
+        if (leg_dir / RESTRAINT_FILE).exists():
+            check_stored_restraint(cfg, leg_dir, quiet)
     if starts_from_restraint_md(cfg, leg):
         # the trajectory whose end the lambda windows start from: once the leg has its restraint, or that
         # trajectory, it is the one this run would read (a leg without either makes it, with its end)
@@ -4490,8 +4497,8 @@ def analyse_leg_directory(directory, config=None, equilibration_ns: float | None
         settings = analysis_settings_of({"lrc": tail}, attrs)
         source = "the defaults: the leg has no record of the settings it was analysed with"
     try:
-        result = leg_result_from_samples(d, settings, run_record_of(earlier, d), samples=samples,
-                                         n_equilibration=n_equilibration)
+        result = result_from_samples(d, settings, run_record_of(earlier, d), samples=samples,
+                                     n_equilibration=n_equilibration)
     except NoProduction as exc:
         raise WorkflowError(f"{hrex}: no production yet: {exc}") from exc
     return {"result": result, "samples": samples, "n_equilibration": n_equilibration, "source": source,
@@ -4761,6 +4768,20 @@ def run_record_of(result: dict | None, leg_dir: Path | None = None) -> dict:
     return record
 
 
+def result_from_samples(leg_dir: Path, analysis, run: dict, samples: dict | None = None, schedule=None,
+                        n_equilibration: int | None = None) -> dict:
+    """The result of a leg from the samples in its directory, whatever the leg is: a leg of the ABFE
+    (:func:`leg_result_from_samples`), or one that confines the receptor
+    (:func:`cufep.receptor_cycle.receptor_leg_result`; the record of its run, or its directory, names it). The
+    one way for a result that is made again and for ``cufep analyze`` (review of 8266aef: both took every leg
+    for a leg of the ABFE)."""
+    from cufep.receptor_cycle import LEGS, receptor_leg_result
+
+    name = run.get("leg") or Path(leg_dir).name
+    made = receptor_leg_result if name in LEGS else leg_result_from_samples
+    return made(leg_dir, analysis, run, samples=samples, schedule=schedule, n_equilibration=n_equilibration)
+
+
 def leg_result_from_samples(leg_dir: Path, analysis, run: dict, samples: dict | None = None, schedule=None,
                             n_equilibration: int | None = None) -> dict:
     """The result of a leg of the ABFE from the samples in its directory. Needs no GPU.
@@ -5010,16 +5031,20 @@ def refresh_leg_result(leg_dir: Path, analysis, log=print) -> str:
     result could not be made again; it is left as it is and :func:`combine_ligand` says so) or
     "not finished". The result that is replaced is kept as ``result.replaced.json``.
     """
+    from cufep.receptor_cycle import analysis_of_leg
+
     state, data = leg_state(leg_dir)
     if state != "finished":
         return "not finished"
+    # (the settings of the analysis of this leg: for a leg that confines the receptor without the tail correction)
+    analysis = analysis_of_leg(analysis, data.get("leg") or leg_dir.name)
     if data.get("analysis_record") == analysis_record(analysis):
         return "current"
     where = "/".join(leg_dir.parts[-3:])
     try:
         if not (leg_dir / "hrex" / "samples.h5").exists():
             raise WorkflowError("its samples are not there")
-        result = leg_result_from_samples(leg_dir, analysis, run_record_of(data, leg_dir))
+        result = result_from_samples(leg_dir, analysis, run_record_of(data, leg_dir))
     except Exception as exc:  # noqa: BLE001  whatever keeps the samples from being analysed
         log(f"{where}: the result of this leg is of another analysis ({analysis_differences(data, analysis)}) and "
             f"could not be made again from its samples: {type(exc).__name__}: {exc}")
@@ -5241,6 +5266,7 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
                for r in range(repeats) for leg in legs_with_a_result(lig_dir, r)}
     per_repeat = []
     complete: list[tuple[str, dict]] = []      # the legs of the complete repeats
+    confining_legs: list[tuple[str, dict]] = []    # and the legs that confine the receptor, where a repeat has them
     warnings: list[str] = []
     # legs whose analysis does not meet a level of cufep.analysis.mbar.quality_checks; the checks and their
     # messages are made again from the numbers of every leg with the levels of the run that combines, so that
@@ -5288,8 +5314,16 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
 
             receptor, why = receptor_terms(lig_dir, r, c)
             if receptor is None:
+                said = {"failed": "failed", "no result": "has no result", "no free energy": "gave no free energy",
+                        "another restraint": "confined the receptor by another restraint than the complex leg"}
                 warnings.append(f"repeat {r} is incomplete: its complex leg was run with the receptor confined, and "
-                                + "; ".join(why))
+                                + "; ".join(f"the leg {leg} {said[what]}" for leg, what in why))
+                for leg, what in why:
+                    if what != "no result":
+                        # a leg that ran and gives no term is a failed leg, as a complex or a solvent leg without
+                        # a free energy is: the command that ran it ends with an error (review of 8266aef)
+                        failed_legs.append(f"{leg} leg" + (f" of repeat {r}" if repeats > 1 else ""))
+                        failed_leg_ids.append([r, leg])
                 continue
         complete += [(f"{leg} leg" + (f" of repeat {r}" if repeats > 1 else ""),
                       with_cycle_conditions(lig_dir / f"repeat_{r}" / leg, states[leg][1]))
@@ -5341,6 +5375,8 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
         confining = []
         if receptor is not None:
             confining = [receptor["results"][leg] for leg in sorted(receptor["results"])]
+            confining_legs += [(f"{leg['leg']} leg" + (f" of repeat {r}" if repeats > 1 else ""), leg)
+                               for leg in confining]
             entry = per_repeat[-1]
             entry.update(
                 dg_bind_confined=dg, dg_bind=dg + receptor["c_apo"] - receptor["c_holo"],
@@ -5380,8 +5416,11 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
     # legs whose result is of another analysis than this run's and could not be made again
     old_analysis = []
     if run_record is not None:
-        for where, result in complete:
-            differs = record_differences(result.get("analysis_record"), run_record)
+        # (a leg that confines the receptor is analysed without the tail correction: its record says none,
+        # cufep.receptor_cycle.analysis_of_leg)
+        for where, result in (*complete, *confining_legs):
+            wanted = dict(run_record, lrc="none") if (where, result) in confining_legs else run_record
+            differs = record_differences(result.get("analysis_record"), wanted)
             if differs:
                 # what the numbers of such a result cannot decide (it lacks those of the samples)
                 quality = leg_quality(result["analysis"], levels)
@@ -5394,8 +5433,8 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
             for item in old_analysis
         ]
     # the version of the analysis behind every leg that is combined (None: not recorded)
-    versions = sorted({(result.get("analysis_record") or {}).get("version") for _where, result in complete},
-                      key=lambda v: -1 if v is None else v)
+    versions = sorted({(result.get("analysis_record") or {}).get("version")
+                       for _where, result in (*complete, *confining_legs)}, key=lambda v: -1 if v is None else v)
     out: dict = {
         "ligand": ligand_name,
         "units": "kcal/mol",

@@ -12,7 +12,7 @@ from cufep.benchmarks.runner import LEG_FLAGS, flags_of
 from cufep.config.auto import AutoReport, resolve
 from cufep.config.schema import CommonConfig, Config, check_configuration, dump_config, read_settings
 from cufep.files import publish_text, publish_with
-from cufep.receptor_cycle import prepare_apo, receptor_jobs
+from cufep.receptor_cycle import check_before_a_run, prepare_apo, receptor_jobs
 from cufep.scheduler import GpuMonitor, run_jobs
 from cufep.workflow import (
     KCAL,
@@ -28,6 +28,7 @@ from cufep.workflow import (
     check_prepared,
     check_solvent_start_of_the_representative_frame,
     combine_ligand,
+    legs_with_a_result,
     ligand_directories,
     ligands_of_run,
     prepare_ligand,
@@ -156,6 +157,8 @@ def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, res
             info = check_prepared(resolved, lig, lig_dirs[lig.name], membrane, resolved.solvation.box_shape,
                                   lambda message: None)
             check_partner_legs(lig_dirs[lig.name], lig.name, mine, repeats, resolved, info)
+            check_before_a_run(resolved, lig, lig_dirs[lig.name], sorted({r for r, leg in mine if leg == "complex"}),
+                               membrane, resolved.solvation.box_shape, reschedule)
             if info is not None:
                 check_before_jobs(resolved, lig_dirs[lig.name], mine)
             for r, leg in sorted(mine):
@@ -234,6 +237,8 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
             f"{resolved.receptor_reorganization.windows} lambda windows each")
         more, _monitor, more_mps = execute_jobs(confining, gpus, resolved.resources.oversubscription_factor, log)
         results, jobs, mps_used = results + more, jobs + confining, mps_used or more_mps
+    # the legs this command ran, the legs that confine the receptor among them
+    ran = list(selected) + [(job.ligand, job.repeat, job.leg) for job in confining]
     failed_now: dict[str, list[str]] = {}
     for r in results:
         if "error" in r:
@@ -256,7 +261,7 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         if lig.name not in to_run:
             continue
         for r in range(repeats):
-            for leg in ("complex", "solvent"):
+            for leg in legs_with_a_result(lig_dirs[lig.name], r):
                 refresh_leg_result(lig_dirs[lig.name] / f"repeat_{r}" / leg, resolved, log)
     summary = [combine_ligand(lig_dirs[lig.name], lig.name, repeats, resolved) if lig.name in to_run
                else stored_ligand_result(lig_dirs[lig.name], lig.name) for lig in ligands]
@@ -264,7 +269,7 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         # legs that this run was to do and that failed; the command ends with an error because of them
         s["failed_in_this_run"] = failed_now.get(s["ligand"], [])
         # the legs this command ran, which decide how it ends (failed_legs)
-        s["selected_legs"] = sorted([r, leg] for name, r, leg in selected if name == s["ligand"])
+        s["selected_legs"] = sorted([r, leg] for name, r, leg in ran if name == s["ligand"])
         # a ligand that is not part of this run keeps the repeats of the run that combined it
         s["n_repeats_planned"] = repeats if s["ligand"] in to_run else int(s.get("repeats_planned") or 0)
     if part_of_set is None:
