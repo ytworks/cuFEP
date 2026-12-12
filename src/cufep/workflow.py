@@ -701,6 +701,37 @@ def configured_schedule(cfg: Config, leg: str):
     return None
 
 
+def window_record(cfg: Config, prep: dict, is_complex: bool) -> tuple[dict | None, dict | None]:
+    """What every replica of a leg records in the state it is simulated in, and what is written beside the samples
+    about it (``site_record.json``): the numbers of the binding site of the complex leg
+    (``sampling.record_every_window``, :func:`cufep.sampling.site.site_spec`) and the torsions of the rotatable
+    bonds of the ligand in both legs (``sampling.record_torsions``, :func:`cufep.sampling.site.torsion_spec`).
+    Returns (what the workers are given, the record); (None, None) for a leg that records neither."""
+    from cufep.sampling.site import site_spec, torsion_spec, with_torsions
+
+    site, record = None, {}
+    if is_complex and cfg.sampling.record_every_window:
+        site = site_spec(prep["topology"], prep["positions"], prep["ligand"], prep["protein"])
+        record = {"pocket": site["pocket"], "water_nm": site["water_nm"], "protein_nm": site["protein_nm"],
+                  "pocket_nm": site["pocket_nm"], "ligand_heavy_atoms": len(site["ligand"]),
+                  "pocket_heavy_atoms": len(site["protein"]), "water_molecules": len(site["waters"])}
+    if cfg.sampling.record_torsions:
+        source = prep.get("ligand_json")
+        if source is None or not Path(source).exists():
+            raise WorkflowError("sampling.record_torsions needs the prepared ligand (prep/ligand.json), from which "
+                                "the rotatable bonds are chosen; it is not there")
+        from openff.toolkit import Molecule
+
+        torsions = torsion_spec(Molecule.from_json(Path(source).read_text()).to_rdkit(), prep["ligand"])
+        site = with_torsions(site, torsions)
+        # by the atom numbers of the prepared ligand, the same in both legs
+        record["ligand_torsions"] = {"atoms": torsions["torsion_ligand_atoms"],
+                                     "symmetry": torsions["torsion_symmetry"]}
+    if site is None:
+        return None, None
+    return site, {"columns": site["columns"], **record}
+
+
 #: what a leg on another path than that of the first versions writes beside its samples: the path, and the
 #: rotatable bonds of the ligand whose torsions it softens
 PATH_RECORD = "path.json"
@@ -782,6 +813,8 @@ SETTINGS_ADDED = {"alchemy": ALCHEMY_SETTINGS_ADDED, "analysis": ANALYSIS_SETTIN
                                         "standard_volume_nm3": "auto"},
                                # (no record of the binding site in every lambda window)
                                "record_every_window": False,
+                               # (no record of the torsions of the ligand in every lambda window)
+                               "record_torsions": False,
                                # (no boosted replicas at the end states)
                                "boosted_end_replicas": 0,
                                # (MD 0 for the restraint stored the frames of the solute alone)
@@ -3544,19 +3577,24 @@ def run_leg(job: LegJob) -> dict:
     frame_ca = [where[i] for i in prep["protein"] if top_atoms[i].name == "CA" and i in where] if is_complex else []
     # sampling.record_every_window: every replica of the complex leg records the numbers of the binding site in the
     # state it is simulated in; what the columns of that record are is written beside the samples
-    site = None
-    if is_complex and cfg.sampling.record_every_window:
-        from cufep.sampling.site import site_spec
-
-        site = site_spec(prep["topology"], prep["positions"], prep["ligand"], prep["protein"])
-        publish_text(leg_dir / SITE_RECORD, json.dumps({
-            "columns": site["columns"], "pocket": site["pocket"], "water_nm": site["water_nm"],
-            "protein_nm": site["protein_nm"], "pocket_nm": site["pocket_nm"],
-            "ligand_heavy_atoms": len(site["ligand"]), "pocket_heavy_atoms": len(site["protein"]),
-            "water_molecules": len(site["waters"])}, indent=1))
-        log(f"record of every lambda window: {len(site['columns'])} numbers of the binding site per configuration "
-            f"(waters and atoms of the pocket at the ligand, {len(site['ca_pairs'])} C-alpha distances and "
-            f"{len(site['chi1'])} chi1 angles of {len(site['pocket'])} residues)")
+    # sampling.record_torsions: every replica of both legs records the torsions of the rotatable bonds of the ligand
+    site, site_record = window_record(cfg, prep, is_complex)
+    if site is not None:
+        record_file = leg_dir / SITE_RECORD
+        if record_file.exists() and stored_conditions(leg_dir / "hrex")[0]:
+            # the samples of a leg hold one record: its columns cannot change while the leg has samples
+            had = (_read_json(record_file) or {}).get("columns")
+            if had is not None and list(had) != list(site["columns"]):
+                raise WorkflowError(
+                    f"the samples in {leg_dir / 'hrex'} hold a record of every lambda window with other columns "
+                    f"({len(had)}) than this run would record ({len(site['columns'])}): "
+                    "sampling.record_every_window or sampling.record_torsions was changed. Nothing was changed. "
+                    "Use the settings the samples were made with, or start the leg anew with --reschedule")
+        publish_text(record_file, json.dumps(site_record, indent=1))
+        log(f"record of every lambda window: {len(site['columns'])} numbers per configuration"
+            + (f" (waters and atoms of the pocket at the ligand, {len(site['ca_pairs'])} C-alpha distances and "
+               f"{len(site['chi1'])} chi1 angles of {len(site['pocket'])} residues)" if "waters" in site else "")
+            + (f"; {len(site['torsions'])} torsions of the ligand" if site.get("torsions") else ""))
 
     def run_with(backend_name: str) -> tuple[dict, Schedule]:
         hrex_dir = leg_dir / "hrex"

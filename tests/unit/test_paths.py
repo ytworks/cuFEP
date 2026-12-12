@@ -361,3 +361,24 @@ def test_the_legs_of_a_ligand_must_agree_in_the_softened_torsions():
     assert stage_boundaries(staged) == {"discharge": (0, 20), "vanish": (20, 63)}
     sequential = [s.to_dict() for s in schedule_from_table(LegPath("complex", "sequential", "rotatable")).states]
     assert stage_boundaries(sequential) == {"restrain": (0, 5), "discharge": (5, 25), "vanish": (25, 68)}
+
+
+def test_the_record_of_every_window_of_a_leg_is_made_from_the_configuration(prepared_ligand):
+    """``sampling.record_torsions`` from a Config to what the workers of a leg are given, in both legs."""
+    from cufep.alchemy.torsions import rotatable_axes
+    from cufep.workflow import WorkflowError, load_prepared, window_record
+
+    prep_dir, molecule, _box = prepared_ligand
+    prep = load_prepared(prep_dir, "solvent")
+    assert window_record(_config(), prep, False) == (None, None)
+    # the numbers of the binding site are of the complex leg alone: the solvent leg records nothing with them
+    assert window_record(_config(sampling={"record_every_window": True}), prep, False) == (None, None)
+    spec, record = window_record(_config(sampling={"record_torsions": True}), prep, False)
+    axes = rotatable_axes(molecule.to_rdkit())
+    assert [tuple(quad[1:3]) for quad in record["ligand_torsions"]["atoms"]] == list(axes)
+    assert spec["torsions"] == [[prep["ligand"][i] for i in quad] for quad in record["ligand_torsions"]["atoms"]]
+    assert record["columns"] == spec["columns"] and len(spec["columns"]) == len(axes) == 4
+    assert all(name.startswith("ligand_torsion_rad ") for name in spec["columns"]) and "waters" not in spec
+    assert len(record["ligand_torsions"]["symmetry"]) == 4
+    with pytest.raises(WorkflowError, match="prepared ligand"):
+        window_record(_config(sampling={"record_torsions": True}), {**prep, "ligand_json": None}, False)

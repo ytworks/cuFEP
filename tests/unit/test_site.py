@@ -128,3 +128,51 @@ def test_every_replica_records_the_site_in_the_state_it_is_simulated_in(water_li
         s.initialize(pos, box)
         s.run(2, record_stride=1, checkpoint_stride=2)
     assert "site" not in read_samples(tmp_path / "plain")
+
+
+# ----------------------------------------------------------------------------- the torsions of the ligand
+def _with_hydrogens(smiles: str):
+    from rdkit import Chem
+
+    return Chem.AddHs(Chem.MolFromSmiles(smiles))
+
+
+def test_the_torsions_of_the_rotatable_bonds_are_named_by_the_atoms_of_the_ligand():
+    """``sampling.record_torsions``: one torsion per rotatable bond, through the heavy neighbours of lowest number,
+    in the atoms of the System; its column holds the atom numbers of the prepared ligand."""
+    from cufep.sampling.site import TORSION_COLUMN, torsion_spec, with_torsions
+
+    # ethylbenzene bound to a methyl: C0-C1-C2-c3(ring): the bonds C1-C2 and C2-c3 turn
+    mol = _with_hydrogens("CCCc1ccccc1")
+    atoms = list(range(100, 100 + mol.GetNumAtoms()))            # the ligand is not the first molecule of the System
+    spec = torsion_spec(mol, atoms)
+    assert spec["torsion_ligand_atoms"] == [[0, 1, 2, 3], [1, 2, 3, 4]]
+    assert spec["torsions"] == [[100, 101, 102, 103], [101, 102, 103, 104]]
+    assert spec["columns"] == [TORSION_COLUMN + "0-1-2-3", TORSION_COLUMN + "1-2-3-4"]
+    # the phenyl ring turns into itself after half a turn, the chain after a whole one
+    assert spec["torsion_symmetry"] == [1, 2]
+    assert torsion_spec(_with_hydrogens("CC"), [0] * 8) == {"torsions": [], "torsion_ligand_atoms": [],
+                                                            "torsion_symmetry": [], "columns": []}
+    site = {"ligand": [0], "waters": [], "protein": [], "ca_pairs": [], "chi1": [], "water_nm": WATER_NM,
+            "protein_nm": PROTEIN_NM, "columns": ["waters", "protein_atoms"]}
+    both = with_torsions(site, spec)
+    assert both["columns"] == ["waters", "protein_atoms", *spec["columns"]] and both["waters"] == []
+    assert both["torsions"] == spec["torsions"] and with_torsions(None, spec) == spec
+
+
+def test_the_torsion_angles_follow_the_numbers_of_the_site():
+    """Four atoms with a dihedral angle of 60 degrees, and its mirror image: the angle and its sign, after the
+    numbers of the site where the record has both, alone where it has the torsions alone."""
+    def quad(angle: float):
+        a = np.radians(angle)
+        return [[1.0, 1.1, 1.0], [1.0, 1.0, 1.0], [1.1, 1.0, 1.0], [1.1, 1.0 + 0.1 * np.cos(a), 1.0 + 0.1 * np.sin(a)]]
+
+    x = np.array([[0.0, 0.0, 0.0], [0.0, 0.3, 0.0]] + quad(60.0) + quad(-60.0))
+    torsions = {"torsions": [[2, 3, 4, 5], [6, 7, 8, 9]], "columns": ["ligand_torsion_rad a", "ligand_torsion_rad b"]}
+    alone = site_numbers(x, 3.0 * np.eye(3), torsions)
+    assert alone.dtype == np.float32 and alone.shape == (2,)
+    assert abs(np.degrees(alone[0])) == pytest.approx(60.0, abs=1e-4) and alone[1] == pytest.approx(-alone[0])
+    site = {"ligand": [0], "waters": [1], "protein": [], "ca_pairs": [], "chi1": [], "water_nm": WATER_NM,
+            "protein_nm": PROTEIN_NM, "columns": ["waters", "protein_atoms"], **torsions}
+    site["columns"] = ["waters", "protein_atoms", *torsions["columns"]]
+    assert site_numbers(x, 3.0 * np.eye(3), site).tolist() == [1.0, 0.0, *alone.tolist()]

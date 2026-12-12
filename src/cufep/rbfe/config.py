@@ -275,6 +275,9 @@ class RbfeSampling(SamplingConfig):
         if self.record_every_window:
             raise ValueError("sampling.record_every_window is a record of the complex leg of the ABFE; a relative "
                              "calculation does not make it")
+        if self.record_torsions:
+            raise ValueError("sampling.record_torsions is a record of the legs of the ABFE; a relative calculation "
+                             "does not make it")
         if self.record_whole_system_frames:
             raise ValueError("sampling.record_whole_system_frames is a record of the MD for the restraint of the ABFE; "
                              "a relative calculation does not make that MD")

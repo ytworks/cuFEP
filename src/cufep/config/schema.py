@@ -692,6 +692,13 @@ class SamplingConfig(_Section):
     #: pocket. By default the production stores the solute of the coupled window alone. It changes nothing of the
     #: sampling and is not a condition of the samples
     record_every_window: bool = False
+    #: a record of the ligand in every lambda window of both legs, as numbers without a verdict: in every
+    #: iteration and for the configuration of every window, the torsion angle about each rotatable bond of the
+    #: ligand (:func:`cufep.sampling.site.torsion_spec`; the bonds of :mod:`cufep.alchemy.torsions`). With the
+    #: state every replica was in, which the samples hold, it tells where each replica's ligand turned and whether
+    #: a turn reached the coupled window (:mod:`cufep.analysis.exchange_tracking`). It changes nothing of the
+    #: sampling and is not a condition of the samples
+    record_torsions: bool = False
     #: boosted replicas at the end states of the complex leg (reduced FEP/(lambda,H)-REMD of Jiang, Thirman, Jo and
     #: Roux, J. Phys. Chem. B 2018, 122, 9435; the paper: 4): this many replicas at the lambda of the coupled end and
     #: as many at that of the decoupled end, with the REST2 hot region scaled more the farther they are from the end,
