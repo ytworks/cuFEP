@@ -238,6 +238,71 @@ def test_each_part_of_the_restraint_has_its_own_coefficient():
         assert np.all(forces[[0, 5]] == 0.0) and np.any(forces[[1, 2, 3, 4]] != 0.0)
 
 
+def _with_restraint(water_ligand_system, alch, parts: bool):
+    """The alchemical test System with a restraint between the oxygens of the three waters nearest to the
+    ligand and its three atoms (near enough for the same geometry with and without periodic images)."""
+    system, pos, box, ligand = water_ligand_system
+    oxygens = np.array([i for i in range(0, system.getNumParticles(), 3) if i not in set(ligand)])
+    nearest = oxygens[np.argsort(np.linalg.norm(pos[oxygens] - pos[ligand[0]], axis=1))[:3]]
+    assert np.linalg.norm(pos[nearest] - pos[ligand[0]], axis=1).max() < 0.5
+    host, guest = tuple(int(i) for i in nearest), tuple(ligand[:3])
+    r = BoreschRestraint(host, guest, *(float(x) + 0.05 for x in BoreschRestraint(
+        host, guest, 0, 0, 0, 0, 0, 0).values(np.asarray(pos))))
+    restrained = clone_system(alch.system)
+    restrained.addForce(r.create_force(parts=parts))
+    return restrained, r
+
+
+def test_a_state_without_a_coefficient_for_the_dihedrals_is_written_as_before():
+    assert AlchemicalState(0.4, 1.0, 1.0).to_dict() == {
+        "lambda_restraints": 0.4, "lambda_electrostatics": 1.0, "lambda_sterics": 1.0, "rest2_scale": 1.0}
+    # dihedrals with the coefficient of the rest are the same state, written the same way
+    same = AlchemicalState(0.4, 1.0, 1.0, lambda_restraint_dihedrals=0.4)
+    assert same == AlchemicalState(0.4, 1.0, 1.0) and same.to_dict() == AlchemicalState(0.4, 1.0, 1.0).to_dict()
+    assert same.restraint_dihedrals == 0.4
+    parts = AlchemicalState(0.0, 0.0, 0.7, lambda_restraint_dihedrals=1.0)
+    assert parts.to_dict()["lambda_restraint_dihedrals"] == 1.0 and parts.restraint_dihedrals == 1.0
+    assert AlchemicalState(**parts.to_dict()) == parts
+    with pytest.raises(ValueError, match="outside"):
+        validate_states([AlchemicalState(0.0, 1.0, 1.0),
+                         AlchemicalState(1.0, 0.0, 0.0, lambda_restraint_dihedrals=1.2)])
+
+
+def test_evaluator_gives_the_energies_of_states_whose_restraint_parts_differ(water_ligand_system, alch):
+    system, pos, box, ligand = water_ligand_system
+    restrained, r = _with_restraint(water_ligand_system, alch, parts=True)
+    # the dihedrals come on while the charges go, the distance and the angles while the sterics go
+    states = [AlchemicalState(0.0, 1.0, 1.0), AlchemicalState(0.0, 0.5, 1.0, lambda_restraint_dihedrals=0.02),
+              AlchemicalState(0.0, 0.0, 1.0, lambda_restraint_dihedrals=0.18),
+              AlchemicalState(0.0, 0.0, 0.7, lambda_restraint_dihedrals=1.0),
+              AlchemicalState(0.1, 0.0, 0.4, lambda_restraint_dihedrals=1.0),
+              AlchemicalState(0.6, 0.0, 0.1, lambda_restraint_dihedrals=1.0), AlchemicalState(1.0, 0.0, 0.0)]
+    validate_states(states)
+    ctx = reference_context(restrained, pos, box)
+    T, P = 298.15, 1.0
+    evaluator = StateEnergyEvaluator(ctx, states, T, P)
+    distance_angles, dihedrals = evaluator.restraint_parts()
+    expected = [float(x) for x in r.energy_parts(np.asarray(pos))]
+    assert [distance_angles, dihedrals] == pytest.approx(expected, rel=1e-5) and min(expected) > 1e-3
+    red, vol = evaluator.reduced_potentials(restore=states[3])
+    assert ctx.getParameter("lambda_restraints") == 0.0 and ctx.getParameter("lambda_restraint_dihedrals") == 1.0
+    kt = 8.31446261815324e-3 * T
+    for k, s in enumerate(states):
+        set_state(ctx, s)
+        brute = (potential(ctx) + P * vol * 0.0602214076) / kt
+        assert red[k] == pytest.approx(brute, abs=1e-4)
+    # the same states on the restraint with one coefficient: the equal ones agree, the others are refused
+    whole, _r = _with_restraint(water_ligand_system, alch, parts=False)
+    ctx_whole = reference_context(whole, pos, box)
+    equal = [states[0], states[-1]]
+    red_whole, _vol = StateEnergyEvaluator(ctx_whole, equal, T, P).reduced_potentials()
+    assert red_whole == pytest.approx([red[0], red[-1]], abs=1e-6)
+    with pytest.raises(ValueError, match="two parts"):
+        StateEnergyEvaluator(ctx_whole, states, T, P)
+    with pytest.raises(ValueError, match="two parts"):
+        set_state(ctx_whole, states[3])
+
+
 def test_restraint_values_at_reference_geometry_give_zero_energy():
     # build six points that realise the reference values exactly
     def place(a, b, c, dist, angle, dihedral):
