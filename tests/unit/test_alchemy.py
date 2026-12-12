@@ -171,6 +171,73 @@ def test_restraint_force_matches_numpy_energy():
         assert potential(ctx) == pytest.approx(0.25 * float(r.energy(pos)), rel=1e-6, abs=1e-6)
 
 
+def _six_particles(force):
+    system = mm.System()
+    for _ in range(6):
+        system.addParticle(12.0)
+    system.setDefaultPeriodicBoxVectors(mm.Vec3(30, 0, 0), mm.Vec3(0, 30, 0), mm.Vec3(0, 0, 30))
+    system.addForce(force)
+    return system
+
+
+def _forces(ctx) -> np.ndarray:
+    import openmm.unit as u
+
+    return ctx.getState(getForces=True).getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer)
+
+
+def test_the_restraint_with_one_coefficient_is_built_as_before():
+    # the System of a run that does not ask for the two parts is the one of the recorded runs
+    force = _restraint().create_force()
+    assert force.getEnergyFunction() == (
+        "lambda_restraints*E;"
+        "E=0.5*k_r*(distance(p3,p4)-r0)^2"
+        "+0.5*k_ta*(angle(p2,p3,p4)-ta0)^2+0.5*k_tb*(angle(p3,p4,p5)-tb0)^2"
+        "+0.5*k_pa*da^2+0.5*k_pb*db^2+0.5*k_pc*dc^2;"
+        "da=xa-floor(xa/twopi+0.5)*twopi; xa=dihedral(p1,p2,p3,p4)-pa0;"
+        "db=xb-floor(xb/twopi+0.5)*twopi; xb=dihedral(p2,p3,p4,p5)-pb0;"
+        "dc=xc-floor(xc/twopi+0.5)*twopi; xc=dihedral(p3,p4,p5,p6)-pc0;"
+        f"twopi={2 * math.pi!r}")
+    assert [force.getGlobalParameterName(i) for i in range(force.getNumGlobalParameters())] == ["lambda_restraints"]
+
+
+def test_the_restraint_in_two_parts_is_the_restraint_when_both_coefficients_are_equal():
+    r = _restraint()
+    whole, parts = _six_particles(r.create_force()), _six_particles(r.create_force(parts=True))
+    rng = np.random.default_rng(11)
+    for _ in range(20):
+        # near the edge of the box, so that some of the six atoms are on the other side of it
+        pos = rng.normal(scale=0.6, size=(6, 3)) + rng.choice([0.2, 15.0, 29.9])
+        a, b = reference_context(whole, pos, np.eye(3) * 30), reference_context(parts, pos, np.eye(3) * 30)
+        for coefficient in (1.0, 0.37, 0.0):
+            a.setParameter("lambda_restraints", coefficient)
+            b.setParameter("lambda_restraints", coefficient)
+            b.setParameter("lambda_restraint_dihedrals", coefficient)
+            assert potential(b) == pytest.approx(potential(a), rel=1e-9, abs=1e-9)
+            np.testing.assert_allclose(_forces(b), _forces(a), rtol=1e-9, atol=1e-7)
+
+
+def test_each_part_of_the_restraint_has_its_own_coefficient():
+    r = _restraint()
+    system = _six_particles(r.create_force(parts=True))
+    rng = np.random.default_rng(12)
+    for _ in range(20):
+        pos = rng.normal(scale=0.6, size=(6, 3)) + 15.0
+        distance_angles, dihedrals = (float(x) for x in r.energy_parts(pos))
+        assert distance_angles + dihedrals == pytest.approx(float(r.energy(pos)), rel=1e-12)
+        assert distance_angles > 0.0 and dihedrals > 0.0
+        ctx = reference_context(system, pos, np.eye(3) * 30)
+        for b_rtheta, b_phi in ((1.0, 0.0), (0.0, 1.0), (0.25, 0.8), (0.0, 0.0)):
+            ctx.setParameter("lambda_restraints", b_rtheta)
+            ctx.setParameter("lambda_restraint_dihedrals", b_phi)
+            assert potential(ctx) == pytest.approx(b_rtheta * distance_angles + b_phi * dihedrals, rel=1e-6, abs=1e-6)
+        # with the dihedrals off, the atoms that only a dihedral holds (H2 and G2) feel nothing
+        ctx.setParameter("lambda_restraints", 1.0)
+        ctx.setParameter("lambda_restraint_dihedrals", 0.0)
+        forces = _forces(ctx)
+        assert np.all(forces[[0, 5]] == 0.0) and np.any(forces[[1, 2, 3, 4]] != 0.0)
+
+
 def test_restraint_values_at_reference_geometry_give_zero_energy():
     # build six points that realise the reference values exactly
     def place(a, b, c, dist, angle, dihedral):
