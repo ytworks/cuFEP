@@ -373,6 +373,84 @@ def test_rest2_backends_agree(rest2_leg):
     assert_backends_give_the_energies_of_a_tight_ewald_sum(alch.system, schedule.states, pos, box, pressure=1.0)
 
 
+# ------------------------------------------------------------------------------------- paths of a leg
+@pytest.fixture(scope="module")
+def path_leg():
+    """Two dipeptides in a 3.2 nm water box on a staged path with softened torsions and REST2: one peptide is
+    the ligand, restrained to the other with the restraint in two parts, the torsions about its N-CA and CA-C
+    bonds softened. Windows in both stages, where the dihedral part is on alone and where both parts are."""
+    from conftest import build_dipeptides_in_water
+
+    from cufep.alchemy.paths import LegPath
+    from cufep.alchemy.restraints import BoreschRestraint
+    from cufep.alchemy.schedule import schedule_from_windows
+
+    system, top, pos, box, ligand, other = build_dipeptides_in_water(box_nm=3.2)
+    names = {(a.residue.chain.index, a.residue.name, a.name): a.index for a in top.atoms()}
+    host = tuple(names[0, "ALA", n] for n in ("CA", "N", "C"))
+    guest = tuple(names[1, "ALA", n] for n in ("CA", "N", "C"))
+    here = BoreschRestraint(host, guest, 0, 0, 0, 0, 0, 0).values(pos)
+    restraint = BoreschRestraint(host, guest, *(float(v) + 0.05 for v in here))
+    axes = [(names[1, "ALA", "N"], names[1, "ALA", "CA"]), (names[1, "ALA", "CA"], names[1, "ALA", "C"])]
+    alch = make_alchemical_system(system, ligand, rest2=True, rest2_atoms=other[:12], softened_axes=axes)
+    alch.system.addForce(restraint.create_force(parts=True))
+    path = LegPath("complex", "staged", "rotatable")
+    windows = {"discharge": [0.0, 0.5, 1.0], "vanish": [0.0, 0.2, 0.5, 0.8, 1.0]}
+    schedule = schedule_from_windows(list(path.stages), windows, windows, rest2_scale=2.0, path=path)
+    assert alch.softened_torsions > 0 and len(schedule.states) == 7
+    assert schedule.states[3].lambda_restraint_dihedrals is not None and 0.0 < schedule.states[5].lambda_restraints < 1
+    return alch, schedule, pos, box, ligand, restraint
+
+
+@needs_cuda
+@pytest.mark.parametrize("backend", ["openmm", pytest.param("cupotential", marks=needs_plugin)])
+def test_path_state_energies_match_setting_each_state(path_leg, backend):
+    """The restraint in two parts and the softened torsions, with REST2: the evaluation of all state energies
+    equals switching the Context to each state, after dynamics in a window where the dihedral part of the
+    restraint is on alone; and a ligand moved by a cell vector has the same energies."""
+    import openmm.unit as u
+
+    from cufep.sampling.states import set_state
+
+    alch, schedule, pos, box, ligand, _restraint = path_leg
+    be = get_backend(backend)
+    integ = be.make_integrator(300 * u.kelvin, 1 / u.picosecond, 2 * u.femtoseconds, seed=3)
+    ctx = be.make_context(be.prepare_system(alch.system), integ, 0)
+    ctx.setPeriodicBoxVectors(*[mm.Vec3(*r) for r in box])
+    ctx.setPositions(pos)
+    ctx.setVelocitiesToTemperature(300 * u.kelvin, 5)
+    set_state(ctx, schedule.states[3])
+    integ.step(250)
+    kt = 8.31446261815324e-3 * 300.0
+
+    def energies():
+        red = StateEnergyEvaluator(ctx, schedule.states, 300.0, None).reduced_potentials(restore=schedule.states[3])[0]
+        direct = []
+        for state in schedule.states:
+            set_state(ctx, state)
+            direct.append(ctx.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole) / kt)
+        return red, np.array(direct)
+
+    red, direct = energies()
+    assert np.all(np.isfinite(red))
+    error = (red - red[0]) - (direct - direct[0])
+    assert np.max(np.abs(error)) < 0.02, error         # kT, single-precision energies of a 3,300-atom box
+    # the ligand one cell further: the restraint is between the nearest images, the torsions are inside the molecule
+    moved = np.asarray(ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.nanometer))
+    moved[ligand] += box[0]
+    ctx.setPositions(moved)
+    red_moved, direct_moved = energies()
+    assert np.max(np.abs((red_moved - red_moved[0]) - (red - red[0]))) < 0.02
+    assert np.max(np.abs((direct_moved - direct_moved[0]) - (direct - direct[0]))) < 0.02
+
+
+@needs_plugin
+def test_path_backends_agree(path_leg):
+    """The states of a staged path with softened torsions on both backends against a tight Ewald sum."""
+    alch, schedule, pos, box, _ligand, _restraint = path_leg
+    assert_backends_give_the_energies_of_a_tight_ewald_sum(alch.system, schedule.states, pos, box, pressure=1.0)
+
+
 @needs_plugin
 def test_backends_agree_with_annihilated_electrostatics_and_the_squared_soft_core():
     """``alchemy.annihilate_electrostatics`` and ``alchemy.softcore_b: 2``, with REST2: the plugin
