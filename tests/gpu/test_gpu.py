@@ -1533,3 +1533,104 @@ def test_the_energies_of_the_states_that_confine_the_receptor_match_setting_each
     # the restraint is on where the dynamics left the peptide (the difference between the ends is its energy)
     assert (red[-1] - red[0]) * kt > 0.1
     assert np.max(np.abs((red - red[0]) - (direct - direct[0]))) < 0.02            # kT, single-precision energies
+
+
+# ---- restraints.coordinates: spherical_euler (issue #34, stage 3A). Written without a GPU: not run yet -----------
+
+@pytest.fixture(scope="module")
+def euler_leg():
+    """The two dipeptides on a synchronous path with REST2: the ligand is restrained to the other peptide in the
+    spherical coordinates and Euler angles of LDDM (``restraints.coordinates: spherical_euler``): a force of
+    twenty least-squares rotations and three components of a vector between centres of mass."""
+    import dataclasses
+
+    import openmm.unit as u
+    from conftest import build_dipeptides_in_water
+
+    from cufep.alchemy.lddm import SphericalEulerRestraint
+    from cufep.alchemy.paths import LegPath
+    from cufep.alchemy.schedule import schedule_from_windows
+
+    system, top, pos, box, ligand, other = build_dipeptides_in_water(box_nm=3.2)
+    atoms = list(top.atoms())
+    heavy = lambda molecule: tuple(i for i in molecule if atoms[i].element.symbol != "H")            # noqa: E731
+    masses = np.array([system.getParticleMass(i).value_in_unit(u.dalton) for i in range(system.getNumParticles())])
+    host, guest = heavy(other), heavy(ligand)
+    probe = SphericalEulerRestraint(host, guest, masses[list(host)], masses[list(guest)], pos[list(host)],
+                                    pos[list(guest)])
+    names = ("r0", "polar_theta0", "polar_phi0", "euler_theta0", "euler_phi0", "euler_psi0")
+    restraint = dataclasses.replace(probe, **dict(zip(names, (float(v) + 0.05 for v in probe.values(pos)),
+                                                      strict=True)))
+    path = LegPath("complex", "synchronous")
+    alch = make_alchemical_system(system, ligand, rest2=True, rest2_atoms=other[:12])
+    alch.system.addForce(restraint.create_force(parts=path.restraint_in_parts, particles=system.getNumParticles()))
+    windows = {"discharge": [0.0, 0.5, 1.0], "vanish": [0.0, 0.2, 0.5, 0.8, 1.0]}
+    schedule = schedule_from_windows(list(path.stages), windows, windows, rest2_scale=2.0, path=path)
+    assert len(schedule.states) == 7 and 0.0 < schedule.states[3].lambda_restraints < 1.0
+    return alch, schedule, pos, box, ligand, restraint
+
+
+@needs_cuda
+@pytest.mark.parametrize("backend", ["openmm", pytest.param("cupotential", marks=needs_plugin)])
+def test_the_restraint_in_spherical_coordinates_and_euler_angles_is_that_of_numpy_on_a_gpu(euler_leg, backend):
+    """The force of the six coordinates of LDDM on a GPU backend, after dynamics in a window where it is partly
+    on: the evaluation of all state energies equals switching the Context to each state; the energy of the
+    restraint and its forces are those the positions give (the force on the GPU against numpy, whose derivative
+    is checked against finite differences in the unit tests); the receptor atoms and the ligand are one molecule;
+    and a ligand written one cell further has the same energies."""
+    import openmm.unit as u
+
+    from cufep.alchemy.factory import RESTRAINT_GROUP
+    from cufep.alchemy.lddm import energy_in_cell
+    from cufep.alchemy.lrc import minimum_image
+    from cufep.sampling.states import set_state
+
+    alch, schedule, pos, box, ligand, restraint = euler_leg
+    be = get_backend(backend)
+    integ = be.make_integrator(300 * u.kelvin, 1 / u.picosecond, 2 * u.femtoseconds, seed=3)
+    ctx = be.make_context(be.prepare_system(alch.system), integ, 0)
+    ctx.setPeriodicBoxVectors(*[mm.Vec3(*r) for r in box])
+    ctx.setPositions(pos)
+    ctx.setVelocitiesToTemperature(300 * u.kelvin, 5)
+    set_state(ctx, schedule.states[3])
+    integ.step(250)
+    kt = 8.31446261815324e-3 * 300.0
+    together = [set(m) for m in ctx.getMolecules() if restraint.host_atoms[0] in m]
+    assert len(together) == 1 and set(restraint.guest_atoms) <= together[0]
+
+    def energies():
+        red = StateEnergyEvaluator(ctx, schedule.states, 300.0, None).reduced_potentials(restore=schedule.states[3])[0]
+        direct = []
+        for state in schedule.states:
+            set_state(ctx, state)
+            direct.append(ctx.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole) / kt)
+        set_state(ctx, schedule.states[3])
+        return red, np.array(direct)
+
+    red, direct = energies()
+    assert np.all(np.isfinite(red))
+    assert np.max(np.abs((red - red[0]) - (direct - direct[0]))) < 0.02         # kT, single-precision energies
+    set_state(ctx, schedule.states[-1])                # the decoupled end: the whole restraint
+    state = ctx.getState(getEnergy=True, getForces=True, getPositions=True, groups={RESTRAINT_GROUP})
+    now = np.asarray(state.getPositions(asNumpy=True).value_in_unit(u.nanometer))
+    cell = np.asarray(state.getPeriodicBoxVectors(asNumpy=True).value_in_unit(u.nanometer))
+    on_gpu = state.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
+    assert on_gpu > 0.1 and on_gpu == pytest.approx(energy_in_cell(restraint, now, cell), rel=1e-4, abs=5e-3)
+    # the forces: of the configuration with the ligand in the image next to the receptor atoms
+    whole = now.copy()
+    host, guest = list(restraint.host_atoms), list(restraint.guest_atoms)
+    apart = (np.average(whole[guest], axis=0, weights=restraint.guest_weights)
+             - np.average(whole[host], axis=0, weights=restraint.host_weights))
+    whole[guest] += minimum_image(apart[None], cell)[0] - apart
+    energy, gradient = restraint.energy_and_gradient(whole)
+    assert energy == pytest.approx(on_gpu, rel=1e-4, abs=5e-3)
+    forces = state.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer)
+    np.testing.assert_allclose(forces, -gradient, rtol=1e-3, atol=1e-3 * np.abs(gradient).max())
+    set_state(ctx, schedule.states[3])
+    # the ligand one cell further: the vector between the centres of mass is between the nearest images
+    moved = now.copy()
+    moved[ligand] += cell[0]
+    ctx.setPositions(moved)
+    red_moved, direct_moved = energies()
+    assert np.max(np.abs((red_moved - red_moved[0]) - (red - red[0]))) < 0.02
+    assert np.max(np.abs((direct_moved - direct_moved[0]) - (direct - direct[0]))) < 0.02
