@@ -473,8 +473,8 @@ EULER_CONVENTIONS = {
 }
 EULER_FORCE_NAME = "cufep_spherical_euler_restraint"
 #: how far a centre of mass is moved along an axis to measure the component of the vector between the two
-#: centres along it with periodic distances (nm; SphericalEulerRestraint.create_force)
-VECTOR_OFFSET = 0.5
+#: centres along it with periodic distances (nm; SphericalEulerRestraint.create_force, vector_room)
+VECTOR_OFFSET = 0.1
 
 
 def optimal_rotation(reference: np.ndarray, current: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -765,9 +765,10 @@ class SphericalEulerRestraint:
         * The vector between the centres of mass: three ``CustomCentroidBondForce`` between the two groups of
           atoms with their weights, one for each component, as the periodic displacement of the two centres:
           with d the periodic distance of the centres and D that of the first centre moved by ``VECTOR_OFFSET``
-          along an axis, the component along that axis is (d^2 + offset^2 - D^2) / (2 offset). The two
-          distances are of one image while the component is more than the offset inside half the cell
-          (a ligand within the receptor, which the cell holds with its padding).
+          along an axis, the component along that axis is (d^2 + offset^2 - D^2) / (2 offset), and with the
+          centre moved the other way (D^2 - d^2 - offset^2) / (2 offset). The one whose D is the shorter is
+          taken. Its two distances are of one periodic image, and the component is right, where
+          :func:`vector_room` is positive (in a rectangular cell wherever the periodic displacement is).
 
         The centroid force makes one molecule of the receptor atoms and the ligand for OpenMM (the atoms of the
         groups of a bond are tied), so that both are moved together where a platform lays molecules into the
@@ -817,11 +818,14 @@ class SphericalEulerRestraint:
         force.setName(EULER_FORCE_NAME)
         force.addGlobalParameter(LAMBDA_RESTRAINTS, 1.0)
         offset = float(VECTOR_OFFSET)
-        for axis, moved in (("x", f"x1 + {offset!r}, y1, z1"), ("y", f"x1, y1 + {offset!r}, z1"),
-                            ("z", f"x1, y1, z1 + {offset!r}")):
+        for axis, moved in (("x", "x1 {0} {1!r}, y1, z1"), ("y", "x1, y1 {0} {1!r}, z1"),
+                            ("z", "x1, y1, z1 {0} {1!r}")):
+            # (from the centre moved forwards where that is the shorter of the two distances, else backwards)
             component = mm.CustomCentroidBondForce(2, (
-                f"(distance(g1, g2)^2 + {offset * offset!r} - pointdistance({moved}, x2, y2, z2)^2)"
-                f" / {2 * offset!r}"))
+                f"select(step(back - forth), (d2 + {offset * offset!r} - forth) / {2 * offset!r}, "
+                f"(back - d2 - {offset * offset!r}) / {2 * offset!r}); d2 = distance(g1, g2)^2; "
+                f"forth = pointdistance({moved.format('+', offset)}, x2, y2, z2)^2; "
+                f"back = pointdistance({moved.format('-', offset)}, x2, y2, z2)^2"))
             component.addGroup([int(i) for i in self.host_atoms], list(self.host_weights))
             component.addGroup([int(i) for i in self.guest_atoms], list(self.guest_weights))
             component.addBond([0, 1], [])
@@ -911,7 +915,12 @@ def angles_not_unique(restraint: SphericalEulerRestraint, positions: np.ndarray,
     told (a relative gap of eigenvalues, a sine, a cosine, a length in nm), for the rounding of the numbers
     and not as a level of what is good enough: how far the frames of an MD are from these places is given as
     numbers (:func:`uniqueness_numbers`)."""
-    numbers = uniqueness_numbers(restraint, positions)
+    return not_unique_by(uniqueness_numbers(restraint, positions), tolerance)
+
+
+def not_unique_by(numbers: dict, tolerance: float = 1.0e-6) -> list:
+    """:func:`angles_not_unique` of the numbers of :func:`uniqueness_numbers` (or of
+    :func:`euler_coordinates_and_uniqueness_of_frames`)."""
     cases = (
         ("receptor_rotation_gap", list(EULER_COORDINATES[1:]),
          "the least-squares rotation of the receptor atoms onto their reference positions is not unique (the two "
@@ -945,15 +954,18 @@ def uniqueness_numbers(restraint: SphericalEulerRestraint, positions: np.ndarray
     the largest; 0 where the largest is not positive), ``r`` (nm), ``sin_polar_theta`` and ``cos_euler_theta``.
     Numbers without a verdict."""
     positions = np.asarray(positions, dtype=float)
-    g = restraint.geometry(positions[..., restraint._host, :], positions[..., restraint._guest, :])
+    return _uniqueness(restraint.geometry(positions[..., restraint._host, :], positions[..., restraint._guest, :]))
 
+
+def _uniqueness(geometry: dict) -> dict:
+    """:func:`uniqueness_numbers` of what :meth:`SphericalEulerRestraint.geometry` gives."""
     def gap(eigen):
         top = eigen[..., 0]
         with np.errstate(invalid="ignore", divide="ignore"):
             return np.where(top > 0.0, (top - eigen[..., 1]) / top, 0.0)
 
-    values = g["values"]
-    return {"receptor_rotation_gap": gap(g["eigen_host"]), "ligand_rotation_gap": gap(g["eigen_guest"]),
+    values = geometry["values"]
+    return {"receptor_rotation_gap": gap(geometry["eigen_host"]), "ligand_rotation_gap": gap(geometry["eigen_guest"]),
             "r": values[..., 0], "sin_polar_theta": np.sin(values[..., 1]), "cos_euler_theta": np.cos(values[..., 3])}
 
 
@@ -963,8 +975,27 @@ def euler_coordinates_of_frames(restraint: SphericalEulerRestraint, frames_nm, f
     written: the ligand is taken in the image whose centre of mass is the periodic displacement from that of the
     receptor atoms (:func:`cufep.alchemy.lrc.minimum_image`, as a periodic force of OpenMM measures it). The
     receptor atoms are taken as they are written: they are of one molecule (:func:`choose_reference_atoms`)."""
+    return euler_coordinates_and_uniqueness_of_frames(restraint, frames_nm, frame_atoms, frame_boxes)[0]
+
+
+def euler_coordinates_and_uniqueness_of_frames(restraint: SphericalEulerRestraint, frames_nm, frame_atoms,
+                                               frame_boxes) -> tuple[np.ndarray, dict]:
+    """:func:`euler_coordinates_of_frames` and, of the same frames, the numbers of :func:`uniqueness_numbers`."""
     host_xyz, guest_xyz = _in_one_image(restraint, frames_nm, frame_atoms, frame_boxes)
-    return restraint.geometry(host_xyz, guest_xyz)["values"]
+    geometry = restraint.geometry(host_xyz, guest_xyz)
+    return geometry["values"], _uniqueness(geometry)
+
+
+def vector_room(r, boxes_nm) -> np.ndarray:
+    """How much shorter the vector between the two centres of mass (its length ``r``, nm, one per configuration)
+    is than half the shortest of the three lengths that OpenMM rounds a periodic displacement by (the diagonal
+    of the cell in its reduced form; ``boxes_nm``: one cell for all or one each), less ``VECTOR_OFFSET`` (nm).
+    The force of the scheme ``spherical_euler`` measures the components of the vector with periodic distances
+    from a centre moved by that offset (:meth:`SphericalEulerRestraint.create_force`): where this number is
+    positive, neither the vector nor the moved one is rounded, and the components are right."""
+    boxes = np.asarray(boxes_nm, dtype=float).reshape(-1, 3, 3)
+    shortest = np.minimum(np.minimum(boxes[:, 0, 0], boxes[:, 1, 1]), boxes[:, 2, 2])
+    return 0.5 * shortest - np.asarray(r, dtype=float) - VECTOR_OFFSET
 
 
 def _in_one_image(restraint: SphericalEulerRestraint, frames_nm, frame_atoms, frame_boxes) -> tuple:

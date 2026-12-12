@@ -31,6 +31,7 @@ from cufep.alchemy.lddm import (
     restraint_atoms,
     restraint_from_dict,
     uniqueness_numbers,
+    vector_room,
 )
 from cufep.alchemy.restraints import KCAL, R_GAS, STANDARD_VOLUME_NM3, RestraintError
 
@@ -687,6 +688,38 @@ def test_the_force_of_openmm_has_the_energy_and_the_forces_of_the_coordinates(pl
         r.create_force(parts=True)
 
 
+def test_the_vector_between_the_centres_is_measured_right_where_it_has_room_in_the_cell():
+    """The three components of the vector between the centres of mass, as the force measures them with periodic
+    distances: the periodic displacement in every place of a rectangular cell, and in a skewed cell wherever
+    ``vector_room`` is positive (beyond that they can be those of another image)."""
+    from cufep.alchemy.lrc import minimum_image
+
+    rng = np.random.default_rng(28)
+    x0 = rng.normal(scale=0.2, size=(6, 3))
+    weights = (np.array([1.0, 2.0, 3.0]), np.array([3.0, 2.0, 1.0]))
+    r = SphericalEulerRestraint((0, 1, 2), (3, 4, 5), *weights, x0[:3], x0[3:])
+    force = r.create_force(particles=6)
+    skewed = np.array([[2.5, 0, 0], [-0.8, 2.2, 0], [0.9, -1.0, 2.0]])
+    for box, everywhere in ((np.eye(3) * 2.4, True), (skewed, False)):
+        assert vector_room([0.3, 1.2], box) == pytest.approx(0.5 * box.diagonal().min() - np.array([0.3, 1.2]) - 0.1)
+        with_room = wrong = 0
+        for k in range(3):
+            component = mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(force.getCollectiveVariable(k)))
+            ctx = reference_context(_system(np.ones(6), box, component), x0, box)
+            for _ in range(400):
+                x = x0.copy()
+                x[3:] += rng.uniform(-2, 2, size=3) @ box
+                ctx.setPositions(x)
+                d = weights[1] @ x[3:] / 6.0 - weights[0] @ x[:3] / 6.0
+                image = minimum_image(d[None], box)[0]
+                if everywhere or vector_room(np.linalg.norm(image), box)[0] > 0:
+                    with_room += 1
+                    assert potential(ctx) == pytest.approx(image[k], abs=1e-12)
+                else:
+                    wrong += abs(potential(ctx) - image[k]) > 1e-6
+        assert with_room > 100 and (everywhere or wrong > 0)
+
+
 def test_the_energy_of_md_with_the_force_is_conserved():
     """Two molecules of harmonic bonds, the atoms of one restrained to the other with the force of the six
     coordinates: the total energy of 4000 steps of 0.5 fs without a thermostat keeps to the size of the error of
@@ -861,3 +894,177 @@ def test_a_record_names_its_coordinates_and_one_that_names_none_is_of_the_centre
     assert restraint_from_dict(earlier) == groups
     with pytest.raises(RestraintError, match="version"):
         restraint_from_dict({**written, "version": 2})
+
+
+# ----------------------------------------------------------------------------- 3A.4: in a calculation
+def _system_xml(topology, masses=None) -> str:
+    """A System with a particle for every atom of ``topology``, as a prepared complex holds it."""
+    system = mm.System()
+    for k, atom in enumerate(topology.atoms()):
+        system.addParticle(atom.element.mass if masses is None else float(masses[k]))
+    return mm.XmlSerializer.serialize(system)
+
+
+def test_the_coordinates_of_the_restraint_are_a_setting_and_its_default_is_recorded_as_before():
+    from pydantic import ValidationError
+    from test_lddm import _config
+
+    from cufep.workflow import restraint_made_with
+
+    assert _config().restraints.coordinates == "group_centres"
+    assert _config(restraints={"type": "lddm"}).restraints.coordinates == "group_centres"
+    cfg = _config(restraints={"type": "lddm", "coordinates": "spherical_euler", "force_constants": "fitted"},
+                  alchemy={"restraint_schedule": "synchronous"})
+    assert cfg.restraints.coordinates == "spherical_euler"
+    _config(restraints={"type": "lddm", "coordinates": "spherical_euler"})               # with the first schedule too
+    for sections, said in (
+            ({"restraints": {"coordinates": "spherical_euler"}}, "names coordinates of restraints.type: lddm"),
+            ({"restraints": {"type": "lddm", "coordinates": "spherical_euler"},
+              "alchemy": {"restraint_schedule": "staged"}}, "the two parts of the staged schedule")):
+        with pytest.raises(ValidationError, match=said):
+            _config(**sections)
+    # what a restraint is recorded to be made with: the coordinates of before are not named, so that the
+    # record of a restraint made before there were others is still the one of this run
+    assert "coordinates" not in restraint_made_with(_config(restraints={"type": "lddm"}))
+    assert "coordinates" not in restraint_made_with(_config())
+    assert restraint_made_with(cfg)["coordinates"] == "spherical_euler"
+
+
+def test_the_restraint_of_a_leg_in_the_coordinates_of_the_paper_is_fitted_to_its_frames():
+    import hashlib
+    from dataclasses import replace
+
+    from test_lddm import _leg
+
+    from cufep.workflow import WorkflowError, restraint_members_problems, spherical_euler_restraint
+
+    temperature = 298.15
+    cfg, prep, eq, trajectories = _leg(coordinates="spherical_euler", force_constants="fitted")
+    masses = np.random.default_rng(26).uniform(6.0, 16.0, 72)
+    prep["system_xml"] = _system_xml(prep["topology"], masses)
+    restraint, info = spherical_euler_restraint(cfg, prep, eq, trajectories, temperature)
+    # the atoms: the 60 heavy atoms of the chain and the 9 of the ligand, with the masses of the System and the
+    # positions of the prepared complex
+    assert isinstance(restraint, SphericalEulerRestraint)
+    assert restraint.host_atoms == tuple(range(60)) and restraint.guest_atoms == tuple(range(60, 69))
+    assert restraint.guest_weights == pytest.approx(masses[60:69])
+    assert np.array(restraint.host_reference) == pytest.approx(prep["positions"][:60])
+    assert restraint_members_problems(restraint, prep) == []
+    # the springs: those of the six coordinates of the frames
+    values = euler_coordinates_of_frames(restraint, trajectories.frames, trajectories.frame_atoms, trajectories.boxes)
+    off = restraint.deviations(values)
+    sigma = off.std(axis=0)
+    assert np.all(np.abs(off.mean(axis=0)) < 0.3 * sigma)
+    assert restraint.springs() == pytest.approx(R_GAS * temperature / sigma ** 2, rel=0.25)
+    assert (info["type"], info["coordinates"], info["version"], info["selection"], info["force_constants"],
+            info["frames"]) == ("lddm", "spherical_euler", 1, "interactions", "fitted", 3000)
+    assert [fit["coordinate"] for fit in info["fits"]] == list(EULER_COORDINATES)
+    assert [t["trajectory"] for t in info["fits"][0]["trajectories"]] == [0, 1]
+    assert info["atoms"]["receptor_heavy_atoms"] == 60 and info["atoms"]["chain"] == "A"
+    reference = np.concatenate([np.array(restraint.host_reference), np.array(restraint.guest_reference)])
+    assert info["reference_sha256"] == hashlib.sha256(reference.astype("<f8").tobytes()).hexdigest()
+    assert info["observed"]["order"] == list(EULER_COORDINATES) and info["observed"]["trajectory"][:3] == [0, 1, 0]
+    assert np.array(info["observed"]["values"]) == pytest.approx(values)
+    assert info["start_values"]["r"] == pytest.approx(restraint.values(eq["positions"])[0])
+    assert info["start_values"]["euler_phi"] == pytest.approx(0.0, abs=1e-9)             # the prepared pose itself
+    assert 0 < info["uniqueness"]["sin_polar_theta"]["lowest_of_frames"] <= 1
+    assert info["uniqueness"]["cos_euler_theta"]["start"] == pytest.approx(1.0)
+    polar = min(restraint.polar_theta0, np.pi - restraint.polar_theta0)
+    assert info["poles"]["polar_theta"]["kT_at_the_nearest_pole"] == pytest.approx(
+        0.5 * restraint.k_polar_theta * polar ** 2 / (R_GAS * temperature))
+    import json
+
+    assert json.loads(json.dumps(info)) == info
+    # the two given force constants in place of the fitted ones: the same centres
+    cfg, _prep, _eq, _trajectories = _leg(coordinates="spherical_euler")
+    given, info = spherical_euler_restraint(cfg, prep, eq, trajectories, temperature)
+    assert given.springs() == pytest.approx([4184.0, *[334.72] * 5]) and info["force_constants"] == "openfe"
+    assert given.centres() == pytest.approx(restraint.centres())
+    # a stored restraint whose atoms or reference positions are not those of the prepared complex
+    other = dict(prep, protein=list(range(1, 60)))
+    assert "[0] of the restraint are not atoms of the receptor" in restraint_members_problems(restraint, other)[0]
+    shifted = dict(prep, positions=prep["positions"] + 0.01)
+    assert len(restraint_members_problems(restraint, shifted)) == 2
+    assert "reference positions of the receptor atoms" in restraint_members_problems(restraint, shifted)[0]
+    # no frame later than discard_ns: nothing to fit
+    early = replace(trajectories, time_ps=np.full(3000, 900.0))
+    with pytest.raises(WorkflowError, match="no frame of the MD for the restraint is later"):
+        spherical_euler_restraint(cfg, prep, eq, early, temperature)
+    # the ligand, where the alchemical run starts, on the polar axis of the frame: polar_phi has no value there
+    start = eq["positions"].copy()
+    host, guest = list(restraint.host_atoms), list(restraint.guest_atoms)
+    com = lambda atoms: masses[atoms] @ start[atoms] / masses[atoms].sum()                 # noqa: E731
+    start[prep["ligand"]] += com(host) + np.array([0.0, -1.5, 0.0]) - com(guest)
+    with pytest.raises(WorkflowError, match="coordinates: spherical_euler: no restraint can be fitted.*polar_phi in 1 "
+                                            "of the 3000 frames and the start: the vector .* on the polar axis"):
+        spherical_euler_restraint(cfg, prep, dict(eq, positions=start), trajectories, temperature)
+    # a cell that is not rectangular and too small for the force to measure the vector (1.6 nm long) in it
+    assert info["vector_room_nm"] == pytest.approx(7.0 - values[:, 0].max() - 0.1, abs=1e-3)
+    skewed = np.array([[14.0, 0.0, 0.0], [0.0, 14.0, 0.0], [7.0, 7.0, 3.3]])
+    with pytest.raises(WorkflowError, match="comes within 0.1 nm of half the cell .*not rectangular"):
+        spherical_euler_restraint(cfg, prep, dict(eq, box=skewed), trajectories, temperature)
+    wider = np.array([[14.0, 0.0, 0.0], [0.0, 14.0, 0.0], [7.0, 7.0, 9.9]])
+    assert spherical_euler_restraint(cfg, prep, dict(eq, box=wider), trajectories, temperature)[1]["vector_room_nm"] > 3
+
+
+@pytest.mark.needs("rdkit", "openff.toolkit")
+def test_the_restraint_stage_of_a_leg_fits_the_restraint_in_the_coordinates_of_the_paper(tmp_path, monkeypatch, repo):
+    """``restraints.coordinates: spherical_euler`` through the restraint stage of a complex leg, for TYK2 with
+    ejm_31: the trajectories are those of ``selection: interactions``, the record says what the restraint rests
+    on, and the force of the restraint in the prepared complex has the energy of its coordinates."""
+    import json
+
+    from test_interactions import BOX, leg_inputs, trajectories_by_hand
+
+    from cufep.config.schema import Config
+    from cufep.prep.ligand import load_ligands
+    from cufep.prep.protein import prepare_protein
+    from cufep.prep.solvate import combine, ligand_atom_indices
+    from cufep.workflow import restraint_choice, restraint_from_interactions, restraint_members_problems
+
+    protein = prepare_protein(repo / "benchmarks/tyk2/inputs/tyk2_protein.pdb")
+    molecule = next(m for m in load_ligands(repo / "benchmarks/tyk2/inputs/tyk2_ligands.sdf") if m.name == "ejm_31")
+    modeller = combine((protein.topology, protein.positions), molecule)
+    pos = np.asarray(modeller.positions.value_in_unit(u.nanometer))
+    ligand = list(ligand_atom_indices(modeller.topology))
+    tyk2 = (modeller.topology, pos, ligand, molecule.to_rdkit(), protein.topology)
+    cfg, job, leg_dir, prep, eq = leg_inputs(tyk2, tmp_path, length_ns=2.0)
+    data = cfg.model_dump(mode="json")
+    data["restraints"].update(type="lddm", coordinates="spherical_euler", force_constants="fitted")
+    cfg = Config.model_validate(data)
+    prep["protein"] = [i for i in range(len(pos)) if i not in set(ligand)]
+    prep["system_xml"] = _system_xml(modeller.topology)
+    made = trajectories_by_hand(monkeypatch, pos, n_frames=200)
+    lines = []
+    restraint, info, _seconds = restraint_from_interactions(cfg, job, leg_dir, prep, tyk2[3], eq, False, 7, len(pos),
+                                                            lines.append)
+    assert [task.index for task in made] == [0, 1] and isinstance(restraint, SphericalEulerRestraint)
+    assert not (leg_dir / "interactions.json").exists()
+    assert (info["type"], info["coordinates"], info["method"], info["frames"]) == \
+        ("lddm", "spherical_euler", "lddm", 380)                                         # later than 0.1 ns
+    assert info["ligand_rmsd_reference"] == "input pose" and 0.0 < info["ligand_rmsd_A"] < 1.0 and info["start"]
+    assert json.loads(json.dumps(info)) == info
+    written = json.loads(json.dumps(restraint.to_dict()))
+    assert written["coordinates"] == "spherical_euler" and restraint_from_dict(written) == restraint
+    choice = restraint_choice(info)
+    assert (choice["type"], choice["coordinates"], choice["atoms"]) == ("lddm", "spherical_euler", info["atoms"])
+    assert "groups" not in choice and choice["fits"] == info["fits"]
+    assert restraint_members_problems(restraint, prep) == []
+    assert sum("restraint (lddm, spherical coordinates and Euler angles" in line for line in lines) == 1
+    # the atoms of this complex: every heavy atom of the chain at the ligand and of the ligand
+    atoms = list(modeller.topology.atoms())
+    chain = {atoms[i].residue.chain.index for i in restraint.host_atoms}
+    assert len(chain) == 1 and len(restraint.host_atoms) > 2000
+    assert all(atoms[i].element.symbol != "H" for i in (*restraint.host_atoms, *restraint.guest_atoms))
+    assert len(restraint.host_atoms) == sum(a.element.symbol != "H" for a in atoms
+                                            if a.residue.chain.index in chain and a.index not in set(ligand))
+    assert len(restraint.guest_atoms) == sum(atoms[i].element.symbol != "H" for i in ligand)
+    # the force in a System of this size: the energy and the forces of the coordinates
+    system = mm.XmlSerializer.deserialize(prep["system_xml"])
+    system.setDefaultPeriodicBoxVectors(*[mm.Vec3(*row) for row in BOX])
+    system.addForce(restraint.create_force(particles=len(pos)))
+    moved = pos + np.random.default_rng(27).normal(scale=0.02, size=pos.shape)
+    ctx = reference_context(system, moved, BOX)
+    energy, gradient = restraint.energy_and_gradient(moved)
+    assert energy > 1.0 and potential(ctx) == pytest.approx(energy, rel=1e-8)
+    np.testing.assert_allclose(_forces(ctx), -gradient, rtol=1e-6, atol=1e-6 * np.abs(gradient).max())

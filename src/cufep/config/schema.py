@@ -179,6 +179,12 @@ class RestraintConfig(_Section):
     #: atoms, their centres (and with ``force_constants: fitted`` their springs) fitted to the unrestrained MD of
     #: the complex that ``selection: interactions`` runs (:mod:`cufep.alchemy.lddm`)
     type: Literal["boresch", "lddm"] = "boresch"
+    #: the six coordinates of ``type: lddm``. group_centres: Boresch's six between the centres of groups of
+    #: atoms (cuFEP's own). spherical_euler: those of the paper and its reference program, the spherical
+    #: coordinates of the vector between the centres of mass of receptor and ligand in the frame of the receptor
+    #: and the three Euler angles of the least-squares rotation of the ligand in that frame
+    #: (:class:`cufep.alchemy.lddm.SphericalEulerRestraint`)
+    coordinates: Literal["group_centres", "spherical_euler"] = "group_centres"
     #: interactions: anchors from the protein-ligand interactions of unrestrained MD of the complex
     #: (the section ``interactions``); auto: anchors with the smallest fluctuations in the
     #: pre-equilibration (the search of OpenFE); manual: host_atoms and guest_atoms
@@ -1196,9 +1202,17 @@ def path_problems(cfg: "Config") -> list[str]:
         if cfg.membrane.for_restraint_only:
             problems.append("restraints.type: lddm with membrane.complex_leg: water: the restraint would be fitted "
                             "in another system than the one of the leg; not available")
-    elif rc.force_constants == "fitted":
-        problems.append("restraints.force_constants: fitted is the fit of restraints.type: lddm; a Boresch "
-                        "restraint between atoms takes openfe, custom or auto")
+        if rc.coordinates == "spherical_euler" and a.restraint_schedule == "staged":
+            problems.append("restraints.coordinates: spherical_euler with alchemy.restraint_schedule: staged: the "
+                            "two parts of the staged schedule are those of Boresch's six coordinates (the distance "
+                            "with the two angles, and the three dihedral angles); use sequential or synchronous")
+    else:
+        if rc.force_constants == "fitted":
+            problems.append("restraints.force_constants: fitted is the fit of restraints.type: lddm; a Boresch "
+                            "restraint between atoms takes openfe, custom or auto")
+        if rc.coordinates != "group_centres":
+            problems.append(f"restraints.coordinates: {rc.coordinates} names coordinates of restraints.type: lddm; "
+                            "a Boresch restraint is between six atoms")
     if cfg.receptor_reorganization.mode != "off":
         # the region of the receptor is made from the unrestrained MD of the complex, which only this selection
         # runs, in the system of the leg, with the waters that are there

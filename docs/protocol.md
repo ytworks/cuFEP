@@ -212,6 +212,14 @@ them has been run on a benchmark set yet.
   frames of the coupled window alone: its drift is made from them, and every other window says
   why it has none. `spikes/m63_restraint_drift.py` prints the drift of several runs window by
   window, and the difference between a run started from the decoupled end and a normal one.
+  With `restraints.coordinates: spherical_euler` the six coordinates are those of the paper and
+  of its reference program: the distance, polar angle and azimuth of the vector between the
+  centres of mass of receptor and ligand in the frame of the receptor (its heavy atoms superposed
+  on the prepared complex by least squares), and the three Euler angles of the least-squares
+  rotation of the ligand in that frame. Their force is made of forces of stock OpenMM (twenty
+  `OrientationRestraintForce` and three `CustomCentroidBondForce` in one `CustomCVForce`), and
+  `dG(release)` is the integral over the measure r^2 sin(polar angle) cos(Euler theta)
+  (`docs/configuration.md`, `restraints.coordinates`).
 - `receptor_reorganization.mode: confine_release` (Mobley, Chodera and Dill 2007): the complex leg
   is run with the receptor confined to the region of its conformations about the binding site
   that the unrestrained complex visits, by a flat-bottomed restraint W that is the same in every

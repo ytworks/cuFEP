@@ -147,8 +147,24 @@ def restraint_members_problems(restraint, prep: dict) -> list[str]:
     ``prep``: a Boresch restraint by :func:`restraint_anchor_problems`; a restraint between the centres of
     groups (``restraints.type: lddm``) must have three groups of protein atoms and three groups of ligand
     atoms."""
-    from cufep.alchemy.lddm import GroupRestraint, restraint_atoms
+    from cufep.alchemy.lddm import GroupRestraint, SphericalEulerRestraint, restraint_atoms
 
+    if isinstance(restraint, SphericalEulerRestraint):
+        # the coordinates spherical_euler: atoms of the receptor and of the ligand, whose reference positions are
+        # those of the prepared complex
+        out = []
+        positions = np.asarray(prep["positions"], dtype=float)
+        for what, atoms, reference, members in (
+                ("receptor", restraint.host_atoms, restraint.host_reference, prep["protein"]),
+                ("ligand", restraint.guest_atoms, restraint.guest_reference, prep["ligand"])):
+            outside = [i for i in atoms if i not in set(int(m) for m in members)]
+            if outside:
+                out.append(f"the atoms {outside[:5]} of the restraint are not atoms of the {what} in the prepared "
+                           "complex")
+            elif not np.allclose(positions[list(atoms)], np.asarray(reference), rtol=0.0, atol=1.0e-6):
+                out.append(f"the reference positions of the {what} atoms of the restraint are not those of the "
+                           "prepared complex")
+        return out
     if not isinstance(restraint, GroupRestraint):
         return restraint_anchor_problems(restraint.host_atoms, restraint.guest_atoms, prep)
     out = []
@@ -1034,10 +1050,16 @@ LAMBDA_SCHEDULE_SETTINGS_ADDED = {"start_configurations": "walk", "start_from": 
                                   "decoupled_end_start": {"enabled": False, "sterics_at_most": 0.25,
                                                           "end_md_ps": "pooled"}}
 
+#: settings of ``restraints`` that were added after restraints were first recorded, with the value that gives
+#: what a restraint was before: at that value a setting is not written to the record of what a restraint was
+#: made with (:func:`restraint_made_with`)
+RESTRAINT_SETTINGS_ADDED = {"coordinates": "group_centres"}
+
 #: the settings added later, by section of the configuration: a record of a configuration that an
 #: earlier version wrote is read with these values where it lacks them (``write_run_record``)
 SETTINGS_ADDED = {"alchemy": ALCHEMY_SETTINGS_ADDED, "analysis": ANALYSIS_SETTINGS_ADDED,
                   "membrane": MEMBRANE_SETTINGS_ADDED, "lambda_schedule": LAMBDA_SCHEDULE_SETTINGS_ADDED,
+                  "restraints": RESTRAINT_SETTINGS_ADDED,
                   # no water relocation moves and no grand canonical moves of water: the sections as
                   # they are by default
                   "sampling": {"relocation_mc": {"enabled": False, "interval_ps": 4.0, "trial_poses": 16384,
@@ -1466,7 +1488,11 @@ def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: 
                                   softened_axes=None if ligand_axes is None else
                                   [(prep["ligand"][i], prep["ligand"][j]) for i, j in ligand_axes])
     if restraint is not None:
-        alch.system.addForce(restraint.create_force(parts=leg_path.restraint_in_parts))
+        from cufep.alchemy.lddm import SphericalEulerRestraint
+
+        # (the forces of a least-squares rotation hold a reference position for every particle of the System)
+        every = {"particles": alch.system.getNumParticles()} if isinstance(restraint, SphericalEulerRestraint) else {}
+        alch.system.addForce(restraint.create_force(parts=leg_path.restraint_in_parts, **every))
     if receptor is not None:
         # receptor_reorganization.mode: confine_release: the restraint on the receptor's region, the same in every
         # lambda window of the complex leg (cufep.alchemy.receptor_restraint); it is in the group of the forces
@@ -2079,6 +2105,10 @@ def restraint_made_with(cfg: Config) -> dict:
     data = cfg.restraints.model_dump(mode="json")
     if cfg.restraints.selection != "interactions":
         data.pop("interactions", None)
+    # the coordinates of type lddm were added later: those of the centres of groups, which a restraint of that
+    # type had before, are not written, so that the record of such a restraint stays the one it was
+    if data.get("coordinates") == RESTRAINT_SETTINGS_ADDED["coordinates"]:
+        data.pop("coordinates")
     return data
 
 
@@ -3179,6 +3209,108 @@ def group_restraint(cfg: Config, prep: dict, eq, trajectories, temperature_K: fl
     return restraint, info
 
 
+def spherical_euler_restraint(cfg: Config, prep: dict, eq, trajectories, temperature_K: float) -> tuple:
+    """The restraint of ``restraints.type: lddm`` in the coordinates ``restraints.coordinates: spherical_euler``,
+    from the trajectories of the leg (the unrestrained MD of the complex that ``restraints.selection:
+    interactions`` runs): ``(restraint, info)``, ``info`` what ``restraint.json`` records of it.
+
+    The atoms, their weights (the masses of the prepared System) and their reference positions (the prepared
+    complex) by :func:`cufep.alchemy.lddm.choose_reference_atoms`; the six coordinates of the frames later than
+    ``discard_ns``, the ligand in the image next to the receptor atoms; a spring fitted to each at its highest
+    peak, with the fit of every trajectory alone (:func:`cufep.alchemy.lddm.fitted_euler_restraint`; with
+    ``restraints.force_constants`` other than ``fitted`` the centres are the fitted ones and the force constants
+    the two that are given). The calculation stops where an angle is not determined in a frame or where the
+    alchemical run starts (:func:`cufep.alchemy.lddm.not_unique_by`). How near the frames come to those places is
+    recorded as numbers, without a verdict: the lowest of the numbers that are zero there, and how many kT the
+    spring of each of the two angles with poles has at its nearest pole from its reference value."""
+    import hashlib
+
+    import openmm as mm
+    import openmm.unit as unit
+
+    from cufep.alchemy.lddm import (
+        COORDINATE_VERSIONS,
+        EULER_COORDINATES,
+        SPHERICAL_EULER,
+        VECTOR_OFFSET,
+        choose_reference_atoms,
+        euler_coordinates_and_uniqueness_of_frames,
+        fitted_euler_restraint,
+        not_unique_by,
+        vector_room,
+    )
+    from cufep.alchemy.restraints import R_GAS, RestraintError
+
+    rc, ri = cfg.restraints, cfg.restraints.interactions
+    what = f"restraints.type: lddm, coordinates: {SPHERICAL_EULER}"
+    analysed = trajectories.after(ri.discard_ns)
+    n = int(analysed.frames.shape[0])
+    if n == 0:
+        raise WorkflowError(f"no frame of the MD for the restraint is later than restraints.interactions.discard_ns = "
+                            f"{ri.discard_ns:g} ns: there is nothing to fit a restraint to")
+    system = mm.XmlSerializer.deserialize(prep["system_xml"])
+    masses = [system.getParticleMass(i).value_in_unit(unit.dalton) for i in range(system.getNumParticles())]
+    fixed = None if rc.force_constants == "fitted" else (rc.k_r_kcal_per_A2 * KCAL * 100.0,
+                                                         rc.k_angle_kcal_per_rad2 * KCAL)
+    try:
+        probe, atoms = choose_reference_atoms(prep["topology"], prep["positions"], prep["ligand"], prep["protein"],
+                                              masses)
+        values, numbers = euler_coordinates_and_uniqueness_of_frames(probe, analysed.frames, analysed.frame_atoms,
+                                                                     analysed.boxes)
+        positions = np.asarray(eq["positions"], dtype=float)
+        start, at_start = euler_coordinates_and_uniqueness_of_frames(
+            probe, positions[None], np.arange(len(positions)), np.asarray(eq["box"], dtype=float)[None])
+        undefined = not_unique_by({key: np.concatenate([numbers[key], at_start[key]]) for key in numbers})
+        if undefined:
+            raise RestraintError("; ".join(f"{', '.join(case['angles'])} in {case['configurations']} of the {n} "
+                                           f"frames and the start: {case['reason']}" for case in undefined))
+        # the force measures the vector between the centres of mass with periodic distances: in a cell that is
+        # not rectangular it must be shorter than half the cell by the offset of that measurement
+        cells = np.concatenate([np.asarray(analysed.boxes, dtype=float).reshape(-1, 3, 3),
+                                np.asarray(eq["box"], dtype=float)[None]])
+        room = vector_room(np.concatenate([values[:, 0], start[:, 0]]), cells)
+        skewed = np.abs(cells[:, [1, 2, 2], [0, 0, 1]]).max(axis=1) > 0.0
+        if np.any(skewed & ~(room > 0.0)):
+            raise RestraintError(
+                f"the vector between the centres of mass of the receptor atoms and the ligand comes within "
+                f"{VECTOR_OFFSET:g} nm of half the cell ({float(room[skewed].min()) + VECTOR_OFFSET:.2f} nm from it): "
+                "in a cell that is not rectangular the force of these coordinates cannot measure it there")
+        restraint, fits = fitted_euler_restraint(probe, values, temperature_K, analysed.trajectory, fixed)
+    except RestraintError as exc:
+        raise WorkflowError(f"{what}: no restraint can be fitted to the MD of the complex: {exc}. "
+                            "Nothing was sampled") from exc
+    kt = R_GAS * temperature_K
+    poles = {}
+    for name, k, centre, places in (("polar_theta", restraint.k_polar_theta, restraint.polar_theta0, (0.0, np.pi)),
+                                    ("euler_theta", restraint.k_euler_theta, restraint.euler_theta0,
+                                     (-0.5 * np.pi, 0.5 * np.pi))):
+        poles[name] = {"kT_at_the_nearest_pole": float(0.5 * k * min(abs(centre - p) for p in places) ** 2 / kt)}
+    reference = np.concatenate([np.asarray(restraint.host_reference), np.asarray(restraint.guest_reference)])
+    in_degrees = lambda v: [float(v[0]), *[float(np.degrees(x)) for x in v[1:]]]             # noqa: E731
+    info = {"selection": "interactions", "type": "lddm", "coordinates": SPHERICAL_EULER,
+            "version": COORDINATE_VERSIONS[SPHERICAL_EULER], "method": "lddm", "force_constants": rc.force_constants,
+            "frames": n, "atoms": atoms,
+            # of the reference positions as the restraint holds them (nm, float64, receptor atoms then ligand atoms)
+            "reference_sha256": hashlib.sha256(np.ascontiguousarray(reference, dtype="<f8").tobytes()).hexdigest(),
+            "fits": fits,
+            "uniqueness": {key: {"lowest_of_frames": float(np.min(numbers[key])), "start": float(at_start[key][0])}
+                           for key in numbers},
+            "poles": poles,
+            # how much shorter than half the cell the vector between the centres of mass is, less the offset of
+            # its measurement by the force (nm): the lowest of the frames and the start
+            "vector_room_nm": float(room.min()),
+            # the six coordinates of every analysed frame, what the springs were fitted to (nm, rad)
+            "observed": {"order": list(EULER_COORDINATES), "units": {"r": "nm", "angles": "rad"},
+                         "trajectory": [int(t) for t in analysed.trajectory],
+                         "values": [[float(v) for v in row] for row in values]},
+            "start_values": dict(zip(EULER_COORDINATES, in_degrees(start[0]), strict=True)),
+            "start_values_units": {"r": "nm", "angles": "degrees"},          # the restraint itself is in nm and radians
+            "md": {"trajectories": int(ri.trajectories), "frames_analysed": n, "backends": list(trajectories.backends),
+                   "timesteps_fs": [float(x) for x in trajectories.timesteps_fs]},
+            "notes": list(trajectories.notes)}
+    return restraint, info
+
+
 def restraint_from_interactions(cfg: Config, job: "LegJob", leg_dir: Path, prep: dict, rdmol, eq, in_membrane: bool,
                                 seed: int, n_atoms: int, log=print, start=None):
     """The restraint stage of a complex leg with ``restraints.selection: interactions``:
@@ -3202,7 +3334,11 @@ def restraint_from_interactions(cfg: Config, job: "LegJob", leg_dir: Path, prep:
     t_md = time.perf_counter()
     trajectories = restraint_trajectories(cfg, job, leg_dir, prep, eq, in_membrane, seed, log)
     md_seconds = time.perf_counter() - t_md
-    if between_groups:
+    if between_groups and cfg.restraints.coordinates == "spherical_euler":
+        # restraints.type: lddm in the coordinates of its paper: the same MD, the six springs fitted to it
+        restraint, info = spherical_euler_restraint(cfg, prep, eq, trajectories, cfg.thermodynamics.temperature_K)
+        report = None
+    elif between_groups:
         # restraints.type: lddm: the same MD, the restraint between the centres of groups fitted to it
         restraint, info = group_restraint(cfg, prep, eq, trajectories, cfg.thermodynamics.temperature_K)
         report = None
@@ -3223,6 +3359,14 @@ def restraint_from_interactions(cfg: Config, job: "LegJob", leg_dir: Path, prep:
 
     info.update(ligand_rmsd_A=10 * rmsd, ligand_rmsd_reference="input pose",
                 start=start_digest(eq["positions"], eq["velocities"], eq["box"]))
+    if report is None and info.get("coordinates") == "spherical_euler":
+        springs = ", ".join(f"{fit['coordinate']} {fit['centre']:.3f} / {k:.0f}" for fit, k in zip(
+            info["fits"], restraint.springs(), strict=True))
+        log(f"restraint (lddm, spherical coordinates and Euler angles: {info['atoms']['receptor_heavy_atoms']} heavy "
+            f"atoms of chain {info['atoms']['chain']} and {info['atoms']['ligand_heavy_atoms']} of the ligand; force "
+            f"constants {info['force_constants']}) from {info['frames']} frames: centre / force constant (nm, rad; "
+            f"kJ/mol per square of them) {springs} | ligand RMSD {10 * rmsd:.2f} A")
+        return restraint, info, md_seconds
     if report is None:
         springs = ", ".join(f"{fit['coordinate']} {fit['centre']:.3f} / {k:.0f}" for fit, k in zip(
             info["fits"], restraint.between_points().parameters()[0::2], strict=True))
@@ -5208,6 +5352,12 @@ def restraint_choice(info: dict) -> dict | None:
         # the restraint between the centres of groups (restraints.type: lddm): its groups and the fit of every
         # spring, said only then
         choice.update(type="lddm", groups=info.get("groups"), fits=info.get("fits"), frames=info.get("frames"))
+        if info.get("coordinates") == "spherical_euler":
+            # the coordinates of the paper: named, with their atoms and how near the frames came to the places
+            # where an angle is not determined; said only then
+            del choice["groups"]
+            choice.update({key: info.get(key) for key in ("coordinates", "version", "atoms", "reference_sha256",
+                                                          "uniqueness", "poles")})
     return choice
 
 
