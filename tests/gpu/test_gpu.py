@@ -5,6 +5,7 @@
 import numpy as np
 import openmm as mm
 import pytest
+from conftest import PATH_CHECK_CASES
 
 from cufep.alchemy.factory import make_alchemical_system
 from cufep.alchemy.schedule import fixed_schedule
@@ -160,6 +161,42 @@ def test_state_energies_are_right_straight_after_loading_a_configuration(big_wat
     usable = (after_md - after_md[k]) < 60.0
     error = ((loaded - loaded[k]) - (after_md - after_md[k]))[usable]
     assert np.max(np.abs(error)) < 0.01, error         # kT
+
+
+@needs_cuda
+@pytest.mark.parametrize("backend", ["openmm", pytest.param("cupotential", marks=needs_plugin)])
+def test_state_energies_follow_pairs_that_cross_the_cutoff_of_the_soft_core(big_water_leg, backend):
+    """Issue #34, 1.3: the pairs of the soft-core force that are listed at a first evaluation are not those of a
+    second one. After the first evaluation the neighbour of the ligand with the largest Lennard-Jones energy
+    and a water beyond the cutoff change places, without dynamics: the configuration is the same one with other
+    atom numbers, so the energies of all states are what they were, and they are those of the Context set to
+    each state. With the pairs of the first evaluation the ligand would lack that neighbour (0.5 kT or more)."""
+    import openmm.unit as u
+    from conftest import waters_swapped_across_the_cutoff
+
+    from cufep.sampling.states import set_state
+
+    alch, schedule, pos, box, ligand = big_water_leg
+    be = get_backend(backend)
+    integ = be.make_integrator(300 * u.kelvin, 1 / u.picosecond, 2 * u.femtoseconds, seed=3)
+    ctx = be.make_context(be.prepare_system(alch.system), integ, 0)
+    ctx.setPeriodicBoxVectors(*[mm.Vec3(*r) for r in box])
+    ctx.setPositions(pos)
+    ev = StateEnergyEvaluator(ctx, schedule.states, 300.0, None)
+    before = ev.reduced_potentials()[0]                 # the pairs of this configuration are listed
+    kt = 8.31446261815324e-3 * 300.0
+    swapped, pair_energy = waters_swapped_across_the_cutoff(alch.system, pos, box, ligand, cutoff_nm=0.9)
+    assert abs(pair_energy) / kt > 0.5
+    ctx.setPositions(swapped)
+    after = ev.reduced_potentials()[0]
+    direct = []
+    for state in schedule.states:
+        set_state(ctx, state)
+        direct.append(ctx.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole) / kt)
+    direct = np.array(direct)
+    # between the states, as everywhere in this file (single-precision energies of a 3,300-atom box)
+    assert np.max(np.abs((after - after[0]) - (direct - direct[0]))) < 0.02           # kT
+    assert np.max(np.abs((after - after[0]) - (before - before[0]))) < 0.02
 
 
 @needs_cuda
@@ -503,6 +540,54 @@ def test_path_backends_agree(path_leg):
     """The states of a staged path with softened torsions on both backends against a tight Ewald sum."""
     alch, schedule, pos, box, _ligand, _restraint = path_leg
     assert_backends_give_the_energies_of_a_tight_ewald_sum(alch.system, schedule.states, pos, box, pressure=1.0)
+
+
+@pytest.fixture(scope="module")
+def big_dipeptides():
+    """The two dipeptides of the test matrix of the states of a path, in a box the plugin can run."""
+    from conftest import build_dipeptides_in_water
+
+    return build_dipeptides_in_water(box_nm=3.2)
+
+
+#: The tolerances of the test matrix of the states of a path on a GPU, in mixed precision. Between the states:
+#: the level of the tests above (0.02 kT, single-precision energies of a 3,300-atom box). An energy of the whole
+#: System, between two Contexts or two configurations: that level in kJ/mol at 300 K. A force: 0.5 kJ/mol/nm,
+#: where one torsion term or one part of the restraint that a side lacked would be tens. The levels of the
+#: energies of a System and of the forces are not from a measurement on a GPU; the absolute difference of the
+#: evaluator and the Context is recorded without a tolerance (the energy of the box in single precision)
+GPU_PATH_TOLERANCES = {"evaluator_vs_context": 0.02, "translation_evaluator": 0.02,
+                       "physical_end_energy": 0.05, "restraint_energy": 0.05, "translation_energy": 0.05,
+                       "physical_end_force": 0.5, "restraint_force": 0.5, "translation_force": 0.5}
+
+
+@needs_cuda
+@pytest.mark.parametrize("rest2, coefficients, softened", PATH_CHECK_CASES)
+@pytest.mark.parametrize("backend", ["openmm", pytest.param("cupotential", marks=needs_plugin)])
+def test_the_states_of_a_path_on_a_backend_are_those_of_a_context_set_to_each(big_dipeptides, backend, rest2,
+                                                                              coefficients, softened):
+    """The test matrix of issue #34 (work 1) on the backends a leg runs on, as on the Reference platform
+    (``tests/unit/test_paths.py``): REST2 off and on, the two coefficients of the restraint equal and different
+    between the ends, no rotatable bond, several Fourier terms of one torsion, an improper torsion about a
+    softened bond. One record of the differences per cell (``cufep.alchemy.path_check``;
+    ``spikes/m63_path_state_record.py`` writes it), every number within its tolerance."""
+    import openmm.unit as u
+    from conftest import path_check_case
+
+    from cufep.alchemy.path_check import beyond_tolerance, path_state_record
+
+    be = get_backend(backend)
+
+    def context_of(system):
+        integ = be.make_integrator(300 * u.kelvin, 1 / u.picosecond, 2 * u.femtoseconds, seed=3)
+        return be.make_context(be.prepare_system(system), integ, 0)
+
+    record = path_state_record(context_of=context_of, backend=be.name, tolerances=GPU_PATH_TOLERANCES,
+                               pressure_bar=1.0, **path_check_case(big_dipeptides, rest2, coefficients, softened))
+    assert beyond_tolerance(record) == [], record["differences"]
+    assert record["platform"] == "CUDA" and record["backend"] == backend and record["precision"] == "mixed"
+    assert record["system"]["rest2"] == rest2 and record["system"]["restraint_in_two_parts"]
+    assert all(number["value"] is not None for number in record["differences"].values())
 
 
 @needs_plugin

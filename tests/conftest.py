@@ -255,6 +255,97 @@ def potential(ctx, groups=None) -> float:
     return ctx.getState(getEnergy=True, **kwargs).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
 
 
+def waters_swapped_across_the_cutoff(system, pos, box, ligand, cutoff_nm: float):
+    """``pos`` with two waters of the environment in each other's place, for a System of 3-site waters whose
+    ligand is one of them: the water within the cutoff of the first ligand atom whose oxygen has the largest
+    Lennard-Jones energy with it, and the water whose oxygen is farthest from it (0.3 nm or more beyond the
+    cutoff). Both are the same molecule, so the configuration is the one it was with other atom numbers, and
+    every energy is what it was; but every pair of the ligand with the first water has left the cutoff and every
+    pair with the second one has entered it. Returns (the positions, the Lennard-Jones energy in kJ/mol of the
+    ligand atom with the oxygen that came next to it)."""
+    import openmm as mm
+    import openmm.unit as u
+
+    from cufep.alchemy.lrc import minimum_image
+
+    pos = np.asarray(pos, dtype=float)
+    nonbonded = next(f for f in system.getForces() if isinstance(f, mm.NonbondedForce))
+    molecules = [sorted(m) for m in mm.Context(system, mm.VerletIntegrator(0.001),
+                                               mm.Platform.getPlatformByName("Reference")).getMolecules()]
+    waters = [m for m in molecules if len(m) == 3 and not set(m) & set(ligand)]
+    oxygens = np.array([m[0] for m in waters])
+    distance = np.linalg.norm(minimum_image(pos[oxygens] - pos[ligand[0]], np.asarray(box, dtype=float)), axis=1)
+    _q, sigma, epsilon = nonbonded.getParticleParameters(int(oxygens[0]))
+    x = (sigma.value_in_unit(u.nanometer) / distance) ** 6
+    pair = 4.0 * epsilon.value_in_unit(u.kilojoule_per_mole) * (x * x - x)
+    near = int(np.argmax(np.where(distance < cutoff_nm, np.abs(pair), -1.0)))
+    far = int(np.argmax(distance))
+    assert distance[far] > cutoff_nm + 0.3, "no water far enough beyond the cutoff"
+    swapped = pos.copy()
+    swapped[waters[near]], swapped[waters[far]] = pos[waters[far]], pos[waters[near]]
+    return swapped, float(pair[near])
+
+
+#: the test matrix of the states of a path (issue #34, work 1): REST2 off and on; the two coefficients of the
+#: restraint equal in every window (the whole restraint comes on with the progress of the leg) and different
+#: (its dihedral terms first); and what is softened in the ligand
+PATH_CHECK_SOFTENED = {
+    "no_axis": "no rotatable bond: the force of the softened torsions has no term",
+    "one_axis": "the CA-C bond of the alanine: several Fourier terms of one torsion",
+    "impropers": "the N-CA and CA-C bonds of the alanine: an improper torsion of the force field has the N-CA "
+                 "bond as its two middle atoms and is not softened",
+}
+PATH_CHECK_CASES = [(rest2, coefficients, softened) for rest2 in (False, True)
+                    for coefficients in ("equal", "different") for softened in PATH_CHECK_SOFTENED]
+
+
+def path_check_case(dipeptides, rest2: bool, coefficients: str, softened: str) -> dict:
+    """One cell of the test matrix as the arguments of :func:`cufep.alchemy.path_check.path_state_record` (all
+    but the platform): the two dipeptides of :func:`build_dipeptides_in_water` (``dipeptides``), the second one
+    the ligand, restrained to the first by a Boresch restraint whose reference values are 0.05 away from the
+    configuration. Six states: the ends and the middle of discharge, and two windows inside vanish."""
+    import openmm as mm
+    import openmm.unit as u
+
+    from cufep.alchemy.factory import bonded_pairs, make_alchemical_system
+    from cufep.alchemy.paths import LegPath
+    from cufep.alchemy.restraints import BoreschRestraint
+    from cufep.alchemy.schedule import schedule_from_windows
+
+    system, top, pos, box, ligand, other = dipeptides
+    names = {(a.residue.chain.index, a.residue.name, a.name): a.index for a in top.atoms()}
+    host = tuple(names[0, "ALA", n] for n in ("CA", "N", "C"))
+    guest = tuple(names[1, "ALA", n] for n in ("CA", "N", "C"))
+    here = BoreschRestraint(host, guest, 0, 0, 0, 0, 0, 0).values(pos)
+    restraint = BoreschRestraint(host, guest, *(float(v) + 0.05 for v in here))
+    n_ca, ca_c = (names[1, "ALA", "N"], names[1, "ALA", "CA"]), (names[1, "ALA", "CA"], names[1, "ALA", "C"])
+    axes = {"no_axis": [], "one_axis": [ca_c], "impropers": [n_ca, ca_c]}[softened]
+    hot = other[:12] if rest2 else ()
+    alch = make_alchemical_system(system, ligand, rest2=rest2, rest2_atoms=hot, softened_axes=axes)
+    alch.system.addForce(restraint.create_force(parts=True))
+    first = make_alchemical_system(system, ligand, rest2=rest2, rest2_atoms=hot)
+    first.system.addForce(restraint.create_force())
+    path = LegPath("complex", {"equal": "synchronous", "different": "staged"}[coefficients], "rotatable")
+    windows = {"discharge": [0.0, 0.5, 1.0], "vanish": [0.0, 0.4, 0.8, 1.0]}
+    schedule = schedule_from_windows(list(path.stages), windows, windows, rest2_scale=2.0 if rest2 else 1.0, path=path)
+    # the impropers of the force field whose two middle atoms are a softened bond
+    bonds, wanted = bonded_pairs(system), {(min(i, j), max(i, j)) for i, j in axes}
+    impropers = 0
+    for force in system.getForces():
+        if type(force) is mm.PeriodicTorsionForce:
+            for t in range(force.getNumTorsions()):
+                i, j, k, l, _n, _phase, kval = force.getTorsionParameters(t)
+                proper = all((min(a, b), max(a, b)) in bonds for a, b in ((i, j), (j, k), (k, l)))
+                impropers += (not proper and (min(j, k), max(j, k)) in wanted
+                              and kval.value_in_unit(u.kilojoule_per_mole) != 0.0)
+    return {"system": alch.system, "first_path_system": first.system, "states": schedule.states, "positions": pos,
+            "box": box, "ligand": ligand,
+            "description": {"molecules": "two alanine dipeptides in water, the second one the ligand",
+                            "rest2": bool(rest2), "restraint_coefficients": coefficients, "softened": softened,
+                            "softened_bonds": len(axes), "what_is_softened": PATH_CHECK_SOFTENED[softened],
+                            "impropers_about_the_softened_bonds": int(impropers)}}
+
+
 def as_earlier_version(hrex_dir, counts: bool = True) -> Path:
     """Rewrite the samples of a leg as the versions before the manifest wrote them: one samples.h5 that
     holds everything, with extendable datasets (frames in compressed chunks of 8), its attributes as HDF5

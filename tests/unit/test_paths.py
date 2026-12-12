@@ -1,7 +1,9 @@
 """The path of a leg: the reference table, the states at (stage, lambda), the schedule of a path."""
 import numpy as np
 import pytest
+from conftest import PATH_CHECK_CASES, path_check_case, potential, reference_context
 
+from cufep.alchemy.path_check import UNITS, beyond_tolerance, path_state_record
 from cufep.alchemy.paths import BOUND_ROWS, FREE_ROWS, LegPath, bound_table, free_table
 from cufep.alchemy.schedule import Schedule, schedule_from_table, schedule_from_windows
 from cufep.sampling.states import AlchemicalState, stage_state, validate_states
@@ -599,6 +601,145 @@ def test_legs_that_decouple_the_ligand_to_another_end_are_not_combined(prepared_
     out = combine_ligand(_softened_ligand(tmp_path / "off", {**records, "complex": changed["complex"]},
                                           softening="off"), "lig", 1)
     assert "dg_bind" in out and "decoupled_end_compared" not in out and out["not_compared"] == []
+
+
+# ----------------------------------------------------------------------------- the states of a path on a platform
+#: the tolerances on OpenMM's Reference platform, which computes in double precision. The largest numbers of the
+#: twelve cells on it (spikes/m63_path_state_record.py Reference, 2026-12-12): 2e-11 kT, 2e-12 kJ/mol and
+#: 9e-11 kJ/mol/nm. One torsion term or one part of the restraint that a side lacks is 1e-2 or more
+REFERENCE_TOLERANCES = dict.fromkeys(UNITS, 1e-6)
+
+
+def _on_reference(case: dict, **more) -> dict:
+    return path_state_record(context_of=lambda system: reference_context(system, case["positions"], case["box"]),
+                             backend="OpenMM Reference platform", tolerances=REFERENCE_TOLERANCES, pressure_bar=1.0,
+                             **{**case, **more})
+
+
+@pytest.mark.parametrize("rest2, coefficients, softened", PATH_CHECK_CASES)
+def test_the_states_of_a_path_are_those_of_a_context_set_to_each(dipeptides_in_water, rest2, coefficients, softened):
+    """The test matrix of issue #34 (work 1) on the Reference platform: REST2 off and on, the two coefficients
+    of the restraint equal and different in the windows between the ends, with no rotatable bond, with several
+    Fourier terms of one torsion, and with an improper torsion about a softened bond. In every cell the energies
+    the replica exchange reads are those of the Context set to each window; the physical end is the System of
+    the path of the first versions in energy and forces; the restraint with two equal coefficients is the
+    restraint with one; and a ligand moved by a cell vector has the same energies and forces."""
+    record = _on_reference(path_check_case(dipeptides_in_water, rest2, coefficients, softened))
+    assert beyond_tolerance(record) == []
+    # every number is in the record, with its unit and the tolerance it was held to, and where it was made
+    assert {name: number["unit"] for name, number in record["differences"].items()} == UNITS
+    assert all(number["tolerance"] == 1e-6 and number["value"] is not None
+               for number in record["differences"].values())
+    assert record["platform"] == "Reference" and record["backend"] == "OpenMM Reference platform"
+    assert record["largest_force"]["value"] > 100.0 and record["largest_force"]["unit"] == "kJ/mol/nm"
+    # the cell is the one it is said to be
+    states = record["states"]
+    assert len(states) == 6 and record["state_in_the_middle"] == 3
+    in_parts = [s for s in states if s["lambda_restraints"] != s["lambda_restraint_dihedrals"]]
+    assert len(in_parts) == (4 if coefficients == "different" else 0)
+    assert len(record["states_with_equal_restraint_coefficients"]) == (1 if coefficients == "different" else 5)
+    assert 0.0 < states[3]["lambda_restraints"] < 1.0 and 0.0 < states[3]["lambda_torsions"] < 1.0
+    assert (max(s["rest2_scale"] for s in states) == 2.0) == rest2 == record["system"]["rest2"]
+    assert record["system"]["restraint_in_two_parts"]
+    if softened == "no_axis":
+        assert record["system"]["softened_terms"] == 0
+    else:
+        assert record["system"]["softened_terms"] > 4 and record["system"]["most_terms_of_a_torsion"] > 1
+    assert (record["input"]["impropers_about_the_softened_bonds"] > 0) == (softened == "impropers")
+
+
+def test_the_record_of_the_states_of_a_path_shows_what_differs(dipeptides_in_water):
+    """The numbers of the record are not small by construction: with one torsion term of the ligand and the
+    reference distance of the restraint changed in the System the path is compared with, the numbers of the
+    physical end and of the restraint are beyond their tolerances, and no other."""
+    import openmm as mm
+    import openmm.unit as u
+
+    case = path_check_case(dipeptides_in_water, False, "equal", "impropers")
+    other = mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(case["first_path_system"]))
+    ligand = set(case["ligand"])
+    torsions = next(f for f in other.getForces() if type(f) is mm.PeriodicTorsionForce)
+    t = next(t for t in range(torsions.getNumTorsions())
+             if set(torsions.getTorsionParameters(t)[:4]) <= ligand
+             and torsions.getTorsionParameters(t)[6].value_in_unit(u.kilojoule_per_mole) != 0.0)
+    i, j, k, l, n, phase, kval = torsions.getTorsionParameters(t)
+    torsions.setTorsionParameters(t, i, j, k, l, n, phase, 1.5 * kval)
+    restraint = next(f for f in other.getForces() if f.getName() == "cufep_boresch_restraint")
+    atoms, values = restraint.getBondParameters(0)
+    names = [restraint.getPerBondParameterName(p) for p in range(restraint.getNumPerBondParameters())]
+    values = list(values)
+    values[names.index("r0")] += 0.02
+    restraint.setBondParameters(0, atoms, values)
+    record = _on_reference(case, first_path_system=other)
+    assert sorted(line.split(":")[0] for line in beyond_tolerance(record)) == [
+        "physical_end_energy", "physical_end_force", "restraint_energy", "restraint_force"]
+    assert record["differences"]["physical_end_force"]["value"] > 1.0          # kJ/mol/nm
+    # what the record cannot be asked for
+    with pytest.raises(ValueError, match="no number of the record"):
+        path_state_record(context_of=None, backend="x", tolerances={"energy": 1.0}, **case)
+    with pytest.raises(ValueError, match="physical end"):
+        path_state_record(context_of=None, backend="x", tolerances={}, **{**case, "states": case["states"][1:]})
+
+
+def test_a_leg_on_another_path_resumes_in_the_states_of_its_path(tmp_path, dipeptides_in_water):
+    """Issue #34, work 1 (a leg that is interrupted and run again): a staged leg with softened torsions and REST2
+    is run, stopped and resumed from its checkpoint. The rows stored before are kept, the states of the samples
+    are those of the path with every coefficient, and the energies stored after the restart are those of the
+    configurations of the replicas in the states of the path, on a Context set to each."""
+    import openmm as mm
+
+    from cufep.sampling.hrex import ReplicaExchangeSampler
+    from cufep.sampling.states import BAR_NM3_TO_KJ_MOL, R_GAS, set_state
+    from cufep.sampling.storage import read_samples
+    from cufep.sampling.worker import LegSpec
+
+    case = path_check_case(dipeptides_in_water, True, "different", "impropers")
+    states = case["states"]
+    path = LegPath("complex", "staged", "rotatable")
+    spec = LegSpec(name="path", system_xml=mm.XmlSerializer.serialize(case["system"]),
+                   states=[s.to_dict() for s in states], n_atoms=case["system"].getNumParticles(), backend="openmm",
+                   platform="CPU", precision="mixed", temperature_K=300.0, pressure_bar=1.0, barostat="isotropic",
+                   barostat_frequency=5, timestep_fs=2.0, steps_per_iteration=10, seed=5, cpu_threads=1,
+                   settings={"path": path.to_dict()}, frame_atoms=list(case["ligand"]))
+    assert any("lambda_torsions" in s for s in spec.states) and any(
+        "lambda_restraint_dihedrals" in s for s in spec.states)
+    leg = tmp_path / "hrex"
+    with ReplicaExchangeSampler(spec, leg, devices=[None], inline=True, log=lambda m: None) as s:
+        s.initialize(case["positions"], case["box"])
+        s.run(3, record_stride=1, checkpoint_stride=3)
+    first = read_samples(leg)
+    assert first["u"].shape == (3, 6, 6)
+    with ReplicaExchangeSampler(spec, leg, devices=[None], inline=True, log=lambda m: None) as s:
+        assert s.restore() and s.iteration == 3
+        s.run(3, record_stride=1, checkpoint_stride=3)
+        positions, boxes, _assigned = s.current_configurations()
+    data = read_samples(leg)
+    assert data["u"].shape == (6, 6, 6)
+    for key in ("u", "states", "volume"):
+        np.testing.assert_array_equal(data[key][:3], first[key])            # the rows before are kept as they were
+    assert data["attrs"]["states"] == spec.states and data["attrs"]["conditions"]["settings"] == spec.settings
+
+    # the last row: the energies of the configuration of every replica at every state of the path
+    ctx = mm.Context(case["system"], mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("CPU"),
+                     {"Threads": "1", "DeterministicForces": "true"})
+    beta = 1.0 / (R_GAS * 300.0)
+    direct, first_path = np.zeros((6, 6)), np.zeros((6, 6))
+    for r in range(6):
+        ctx.setPeriodicBoxVectors(*[mm.Vec3(*row) for row in boxes[r]])
+        ctx.setPositions(positions[r])
+        pv = 1.0 * float(np.linalg.det(boxes[r])) * BAR_NM3_TO_KJ_MOL
+        for k, state in enumerate(states):
+            set_state(ctx, state)
+            direct[r, k] = beta * (potential(ctx) + pv)
+            # (the state of the path of the first versions with the same charges, sterics and REST2 scale)
+            set_state(ctx, AlchemicalState(state.lambda_restraints, state.lambda_electrostatics,
+                                           state.lambda_sterics, rest2_scale=state.rest2_scale))
+            first_path[r, k] = beta * (potential(ctx) + pv)
+    stored = data["u"][-1]
+    # kT. The CPU platform computes in single precision: 0.0003 and 0.0006 in two runs; the same states without
+    # the coefficients of the path are 12.8 away
+    assert np.max(np.abs(stored - direct)) < 0.01
+    assert np.max(np.abs(stored - first_path)) > 1.0
 
 
 def test_the_record_of_every_window_of_a_leg_is_made_from_the_configuration(prepared_ligand):

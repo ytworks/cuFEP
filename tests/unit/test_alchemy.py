@@ -4,7 +4,7 @@ import math
 import numpy as np
 import openmm as mm
 import pytest
-from conftest import potential, reference_context
+from conftest import potential, reference_context, waters_swapped_across_the_cutoff
 
 from cufep.alchemy.factory import (
     LAMBDA_ELECTROSTATICS,
@@ -131,6 +131,38 @@ def test_evaluator_matches_brute_force(water_ligand_system, alch):
         brute = (potential(ctx) + P * vol * 0.0602214076) / kt
         assert red[k] == pytest.approx(brute, abs=1e-4)
     assert vol == pytest.approx(abs(np.linalg.det(box)), rel=1e-6)
+
+
+@pytest.mark.parametrize("platform", ["Reference", "CPU"])
+def test_the_evaluator_follows_pairs_that_cross_the_cutoff_of_the_soft_core(water_ligand_system, alch, platform):
+    """Issue #34, 1.3. The soft-core force keeps a list of the pairs within its cutoff, and a platform can keep
+    that list from one evaluation of the force group to the next (``reduced_potentials`` says how the list is
+    made again). After a first evaluation the nearest neighbour of the ligand and a water beyond the cutoff
+    change places: the configuration is the same one, so the energies of every state are what they were, and
+    they are the energies of the Context set to each state. With the pairs of the first evaluation the ligand
+    would lack its nearest neighbour."""
+    system, pos, box, ligand = water_ligand_system
+    states = [AlchemicalState(1, 1.0, 1.0), AlchemicalState(1, 0.4, 1.0), AlchemicalState(1, 0.0, 1.0),
+              AlchemicalState(1, 0.0, 0.7), AlchemicalState(1, 0.0, 0.3), AlchemicalState(1, 0.0, 0.0)]
+    properties = {"Threads": "1", "DeterministicForces": "true"} if platform == "CPU" else {}
+    ctx = mm.Context(alch.system, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName(platform), properties)
+    ctx.setPeriodicBoxVectors(*[mm.Vec3(*row) for row in box])
+    ctx.setPositions(pos)
+    T = 298.15
+    kt = 8.31446261815324e-3 * T
+    evaluator = StateEnergyEvaluator(ctx, states, T, None)
+    before = evaluator.reduced_potentials()[0]                   # the pairs of this configuration are listed
+    swapped, pair_energy = waters_swapped_across_the_cutoff(system, pos, box, ligand, cutoff_nm=0.9)
+    assert abs(pair_energy) / kt > 0.5                           # what the pair that came into the cutoff is worth
+    ctx.setPositions(swapped)
+    after = evaluator.reduced_potentials()[0]
+    direct = []
+    for state in states:
+        set_state(ctx, state)
+        direct.append(potential(ctx) / kt)
+    tolerance = 1e-6 if platform == "Reference" else 2e-3        # kT (the CPU platform sums in single precision)
+    assert after == pytest.approx(direct, abs=tolerance)
+    assert after == pytest.approx(before, abs=tolerance)
 
 
 def test_states_need_charges_off_before_sterics():

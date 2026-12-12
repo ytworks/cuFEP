@@ -226,6 +226,19 @@ them has been run on a benchmark set yet.
   The result of a ligand gives the three terms per repeat. A complex leg that was confined gives
   no binding free energy without the two terms of the same restraint.
 
+The states of a path are compared with a Context set to each state in one record of
+differences (`cufep.alchemy.path_check`): the energies of all states that the replica exchange
+and MBAR read against the energy of the Context of each window; the physical end of the path
+against the System of the default path, in energy and forces; the restraint with two equal
+coefficients against the restraint with one coefficient, in energy and forces; and energies and
+forces after the ligand is moved by a cell vector against before. The cells of the comparison
+are REST2 off and on, the two coefficients of the restraint equal and different in the windows
+between the ends, and a ligand with no rotatable bond, with several Fourier terms of one
+torsion, and with an improper torsion about a softened bond. The unit tests make the record on
+OpenMM's Reference platform, the GPU tests on both backends; `spikes/m63_path_state_record.py`
+writes it as JSON for a platform: every number with its unit and the tolerance it was held to,
+the platform, its precision and the states.
+
 `sampling.record_torsions: true` records the torsions about the rotatable bonds of the ligand
 for every replica in both legs; `cufep.analysis.exchange_tracking` follows the replicas through
 the exchange with it (the wells of a torsion, the crossings between them and where along the
