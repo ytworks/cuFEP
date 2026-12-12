@@ -189,8 +189,10 @@ def _config(**sections):
 
 @pytest.fixture(scope="module")
 def prepared_ligand(tmp_path_factory):
-    """A prepared solvent system as a run writes it: 1-butoxybutane-like ether in water, with its ligand.json.
-    Returns (prep directory, the molecule, the box)."""
+    """A prepared solvent system as a run writes it: 1-butoxybutane-like ether in water, with its ligand.json;
+    and the same ligand in the same water as a prepared system "complex", in which it has other atom numbers
+    (after the water, as the ligand of a complex comes after the protein). Returns (prep directory, the molecule,
+    the box)."""
     import openmm as mm
     import openmm.app as app
     import openmm.unit as u
@@ -218,6 +220,13 @@ def prepared_ligand(tmp_path_factory):
     prep_dir.mkdir()
     _write_system(prep_dir, "solvent", modeller, system, list(range(ligand.offmol.n_atoms)))
     (prep_dir / "ligand.json").write_text(ligand.offmol.to_json())
+    other = app.Modeller(modeller.topology, modeller.positions)
+    other.delete([next(other.topology.residues())])
+    other.add(ligand.offmol.to_topology().to_openmm(),
+              (ligand.offmol.conformers[0].m_as("nanometer") + 1.0) * u.nanometer)
+    n = other.topology.getNumAtoms()
+    _write_system(prep_dir, "complex", other, create_system(field, other.topology, SystemSpec(cutoff_nm=0.9)),
+                  list(range(n - ligand.offmol.n_atoms, n)))
     box = np.asarray(modeller.topology.getPeriodicBoxVectors().value_in_unit(u.nanometer))
     return prep_dir, ligand.offmol, box
 
@@ -358,6 +367,238 @@ def test_the_legs_of_a_ligand_must_agree_in_the_softened_torsions():
     assert stage_boundaries(staged) == {"discharge": (0, 20), "vanish": (20, 63)}
     sequential = [s.to_dict() for s in schedule_from_table(LegPath("complex", "sequential", "rotatable")).states]
     assert stage_boundaries(sequential) == {"restrain": (0, 5), "discharge": (5, 25), "vanish": (25, 68)}
+
+
+# ----------------------------------------------------------------------------- the decoupled end of the two legs
+#: both legs with softened torsions, the windows the rows of the table (REST2 off: the complex has no protein)
+SOFT = {"alchemy": {"torsion_softening": "rotatable"}, "sampling": {"rest2": {"scale": 1.0}}, **TABLE}
+
+
+def _path_records(prepared_ligand, edit=None, **sections) -> dict:
+    """What each leg writes as ``path.json``, from the System it runs: ``{"complex": ..., "solvent": ...}``.
+    ``edit(system, prep)`` changes the prepared System of the complex leg first."""
+    import openmm as mm
+
+    from cufep.workflow import alchemical_leg, load_prepared, path_record
+
+    prep_dir, _molecule, box = prepared_ligand
+    records = {}
+    for leg in ("complex", "solvent"):
+        prep = load_prepared(prep_dir, leg)
+        system = mm.XmlSerializer.deserialize(prep["system_xml"])
+        if edit is not None and leg == "complex":
+            edit(system, prep)
+        built = alchemical_leg(_config(**(sections or SOFT)), system, prep, box, None, leg == "complex")
+        records[leg] = path_record(built, prep)
+    return records
+
+
+def _one_term_about_an_axis(system, prep, molecule, change) -> tuple[list[int], int]:
+    """Change one proper torsion term about the first rotatable bond of the ligand in a prepared System:
+    ``change(force, index)``. Returns the term as a record names it: (its four ligand atoms, its periodicity)."""
+    import openmm as mm
+    import openmm.unit as u
+
+    from cufep.alchemy.factory import bonded_pairs
+    from cufep.alchemy.torsions import rotatable_axes
+
+    local = {atom: i for i, atom in enumerate(prep["ligand"])}
+    axis = rotatable_axes(molecule.to_rdkit())[0]
+    bonds = bonded_pairs(system)
+    force = next(f for f in system.getForces() if type(f) is mm.PeriodicTorsionForce)
+    for t in range(force.getNumTorsions()):
+        i, j, k, l, n, _phase, kval = force.getTorsionParameters(t)
+        if not all(a in local for a in (i, j, k, l)) or kval.value_in_unit(u.kilojoule_per_mole) == 0.0:
+            continue
+        quad = [local[a] for a in (i, j, k, l)]
+        proper = all((min(a, b), max(a, b)) in bonds for a, b in ((i, j), (j, k), (k, l)))
+        if proper and tuple(sorted(quad[1:3])) == axis:
+            change(force, t)
+            return (quad if quad[1] < quad[2] else quad[::-1]), int(n)
+    raise AssertionError("no proper torsion about the axis")
+
+
+def test_the_record_of_a_path_holds_every_softened_term_in_the_atoms_of_the_ligand(prepared_ligand):
+    """Issue #34, 1.5 and 1.2: what a leg writes of the end it decouples the ligand to is the same record in both
+    legs, whose Systems number the ligand differently."""
+    import math
+
+    import openmm as mm
+    import openmm.unit as u
+
+    from cufep.alchemy.factory import bonded_pairs
+    from cufep.alchemy.torsions import rotatable_axes
+    from cufep.workflow import load_prepared
+
+    prep_dir, molecule, _box = prepared_ligand
+    records = _path_records(prepared_ligand)
+    c, s = records["complex"], records["solvent"]
+    preps = {leg: load_prepared(prep_dir, leg) for leg in records}
+    assert preps["complex"]["ligand"] != preps["solvent"]["ligand"]            # other atoms of another System
+    axes = rotatable_axes(molecule.to_rdkit())
+
+    # the terms: those of the force field about the axes, by hand, in the atom numbers of the ligand (the ligand
+    # of the solvent leg is the first molecule of its System, so its atoms have the numbers of the ligand)
+    system = mm.XmlSerializer.deserialize(preps["solvent"]["system_xml"])
+    bonds, n_atoms = bonded_pairs(system), molecule.n_atoms
+    by_hand = []
+    force = next(f for f in system.getForces() if type(f) is mm.PeriodicTorsionForce)
+    for t in range(force.getNumTorsions()):
+        i, j, k, l, n, phase, kval = force.getTorsionParameters(t)
+        proper = all((min(a, b), max(a, b)) in bonds for a, b in ((i, j), (j, k), (k, l)))
+        kval = kval.value_in_unit(u.kilojoule_per_mole)
+        if max(i, j, k, l) < n_atoms and proper and (min(j, k), max(j, k)) in axes and kval != 0.0:
+            quad = [i, j, k, l] if j < k else [l, k, j, i]
+            by_hand.append((*quad, n, phase.value_in_unit(u.radian) % (2 * math.pi), kval))
+    for record in (c, s):
+        terms = record["softened_torsions"]["terms"]
+        assert [(*t["ligand_atoms"], t["periodicity"], t["phase"], t["k"]) for t in terms] == sorted(by_hand)
+        assert len(terms) == record["softened_torsions"]["torsion_terms"] > 0
+        assert record["softened_torsions"]["terms_units"] == {"phase": "rad", "k": "kJ/mol"}
+        assert record["record_version"] == 2
+    # the ligand has what the record must treat: several terms of one torsion, and torsions that end in a hydrogen
+    quads = [tuple(t[:4]) for t in by_hand]
+    hydrogens = {a.molecule_atom_index for a in molecule.atoms if a.atomic_number == 1}
+    assert len(quads) > len(set(quads)) and any({q[0], q[3]} & hydrogens for q in quads)
+
+    # the bonds: the same atoms of the ligand, other atoms of the System
+    for one, other in zip(c["softened_torsions"]["bonds"], s["softened_torsions"]["bonds"], strict=True):
+        assert one["ligand_atoms"] == other["ligand_atoms"] and one["torsion_terms"] == other["torsion_terms"]
+        assert one["system_atoms"] != other["system_atoms"]
+        assert one["torsion_terms"] == sum(tuple(q[1:3]) == tuple(one["ligand_atoms"]) for q in quads)
+    # the coefficients of the decoupled end: nothing left of the charges, the Lennard-Jones interactions and the
+    # softened torsions, in both legs
+    for record in (c, s):
+        assert record["decoupled_end"]["coefficients"] == {
+            "lambda_restraints": 1.0, "lambda_restraint_dihedrals": 1.0, "lambda_electrostatics": 0.0,
+            "lambda_sterics": 0.0, "lambda_torsions": 0.0, "rest2_scale": 1.0}
+    # the atoms: the molecule the patterns are matched on, the prepared ligand, the System of the leg
+    heavy = [a.molecule_atom_index for a in molecule.atoms if a.atomic_number > 1]
+    for leg, record in records.items():
+        assert record["atom_maps"] == {"rdkit_without_hydrogens_to_rdkit": heavy,
+                                       "rdkit_to_ligand": list(range(n_atoms)),
+                                       "ligand_to_system": preps[leg]["ligand"]}
+    assert all(i in heavy and j in heavy for i, j in axes)
+    # a leg on another path that softens nothing records its end, and no term and no atom
+    staged = _path_records(prepared_ligand, alchemy={"restraint_schedule": "staged"},
+                           sampling={"rest2": {"scale": 1.0}}, **TABLE)["complex"]
+    assert staged["decoupled_end"]["coefficients"]["lambda_torsions"] == 1.0
+    assert "softened_torsions" not in staged and "atom_maps" not in staged
+
+
+def _softened_ligand(lig_dir, records, softening="rotatable", **fields):
+    """The two finished legs of a ligand, each with its ``path.json`` (None: the leg has none)."""
+    import json
+
+    for leg, dg in (("complex", 160.0), ("solvent", 80.0)):
+        d = lig_dir / "repeat_0" / leg
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "result.json").write_text(json.dumps({
+            "leg": leg, "delta_g_decouple": dg, "delta_g_mbar_error": 0.4, "restraint_release": 0.0, "lrc": 0.0,
+            "backend": "openmm", "analysis": {"stage_delta_g": {"vanish": dg}, "min_overlap": 0.2}, "n_states": 15,
+            "production_ns": 5.0, "notes": [], "units": "kJ/mol", "temperature_K": 298.15, "pressure_bar": 1.0,
+            "prepared_systems_sha256": "a", "lrc_method": "none", "annihilate_electrostatics": False,
+            "torsion_softening": softening, **fields}))
+        (d / "path.json").unlink(missing_ok=True)
+        if records.get(leg) is not None:
+            (d / "path.json").write_text(json.dumps(records[leg], indent=1))
+    return lig_dir
+
+
+def _as_version_1(record: dict) -> dict:
+    """The record of a path as the first version of the file held it: the bonds and the numbers of their terms."""
+    softened = {key: value for key, value in record["softened_torsions"].items()
+                if key not in ("terms", "terms_units")}
+    return {key: value for key, value in record.items()
+            if key not in ("record_version", "decoupled_end", "atom_maps")} | {"softened_torsions": softened}
+
+
+def test_legs_that_decouple_the_ligand_to_another_end_are_not_combined(prepared_ligand, tmp_path):
+    """Issue #34, 1.5: the two legs agreed in ``torsion_softening`` and were combined whatever each had softened
+    in its own System. With the phase of one torsion term changed in the System of the complex leg alone, the
+    ligand gets no binding free energy and the term is named."""
+    import openmm.unit as u
+
+    from cufep.run import failed_legs
+    from cufep.workflow import combine_ligand
+
+    _prep_dir, molecule, _box = prepared_ligand
+    records = _path_records(prepared_ligand)
+    out = combine_ligand(_softened_ligand(tmp_path / "same", records), "lig", 1)
+    assert out["dg_bind"] == pytest.approx((80.0 - 160.0) / 4.184) and out["inconsistent_legs"] == []
+    assert out["decoupled_end_compared"] == {
+        "by": "terms", "record_versions": {"complex leg": 2, "solvent leg": 2},
+        "compared": "every softened torsion term (the four ligand atoms, periodicity, phase, force constant) and "
+                    "the coefficients of the decoupled end (lambda_electrostatics, lambda_sterics, lambda_torsions)"}
+    assert "decoupled_end" in out["cycle_conditions"]
+
+    # the phase of one term, in the complex leg only
+    named = []
+
+    def turned(force, t):
+        i, j, k, l, n, phase, kval = force.getTorsionParameters(t)
+        force.setTorsionParameters(t, i, j, k, l, n, phase + 0.5 * u.radian, kval)
+
+    changed = _path_records(prepared_ligand, edit=lambda system, prep: named.append(
+        _one_term_about_an_axis(system, prep, molecule, turned)))
+    (atoms, periodicity), = named
+    out = combine_ligand(_softened_ligand(tmp_path / "phase", {**records, "complex": changed["complex"]}), "lig", 1)
+    assert "dg_bind" not in out and out["n_repeats"] == 0
+    term = f"softened torsion term about the ligand atoms {'-'.join(str(a) for a in atoms)} with periodicity " \
+           f"{periodicity}: complex leg (phase "
+    assert len(out["inconsistent_legs"]) == 1 and out["inconsistent_legs"][0].startswith(term)
+    assert " rad, force constant " in out["inconsistent_legs"][0] and "solvent leg (phase " in out[
+        "inconsistent_legs"][0]
+    assert out["warnings"][0].startswith("NO BINDING FREE ENERGY: the legs do not decouple the ligand to the same "
+                                         "end (" + term)
+    assert failed_legs([dict(out, selected_legs=[[0, "complex"]])]) != []          # the command ends with an error
+
+    # a term that one leg does not have
+    def removed(force, t):
+        i, j, k, l, n, phase, _kval = force.getTorsionParameters(t)
+        force.setTorsionParameters(t, i, j, k, l, n, phase, 0.0)
+
+    fewer = _path_records(prepared_ligand, edit=lambda system, prep: _one_term_about_an_axis(
+        system, prep, molecule, removed))
+    out = combine_ligand(_softened_ligand(tmp_path / "fewer", {**records, "complex": fewer["complex"]}), "lig", 1)
+    assert "dg_bind" not in out and "complex leg (no such term), solvent leg (phase " in out["inconsistent_legs"][0]
+    # the coefficients of the last window
+    other_end = {**records["complex"], "decoupled_end": {"coefficients": dict(
+        records["complex"]["decoupled_end"]["coefficients"], lambda_torsions=0.5)}}
+    out = combine_ligand(_softened_ligand(tmp_path / "end", {**records, "complex": other_end}), "lig", 1)
+    assert "dg_bind" not in out and out["inconsistent_legs"] == [
+        "coefficient lambda_torsions of the decoupled end: complex leg 0.5, solvent leg 0"]
+
+    # records of the first version of the file hold the bonds and the numbers of their terms: legs with such a
+    # record are compared by those, as far as the record of the time goes, and the result says so
+    for name, versions in (("old", {"complex": 1, "solvent": 1}), ("mixed", {"complex": 2, "solvent": 1})):
+        legs = {leg: _as_version_1(record) if versions[leg] == 1 else record
+                for leg, record in {**records, "complex": changed["complex"]}.items()}
+        out = combine_ligand(_softened_ligand(tmp_path / name, legs), "lig", 1)
+        assert out["dg_bind"] == pytest.approx((80.0 - 160.0) / 4.184) and out["inconsistent_legs"] == []
+        assert out["decoupled_end_compared"] == {
+            "by": "bonds", "compared": "the rotatable bonds and the number of softened torsion terms about each",
+            "record_versions": {f"{leg} leg": version for leg, version in versions.items()}}
+        assert sum("were compared by the rotatable bonds and the number of softened torsion terms about each "
+                   "alone: path.json of the " in w for w in out["warnings"]) == 1
+    old = {"complex": _as_version_1(fewer["complex"]), "solvent": _as_version_1(records["solvent"])}
+    out = combine_ligand(_softened_ligand(tmp_path / "old_fewer", old), "lig", 1)
+    bond = old["solvent"]["softened_torsions"]["bonds"][0]
+    assert "dg_bind" not in out and out["inconsistent_legs"] == [
+        "softened torsion terms about the rotatable bond between the ligand atoms "
+        f"{bond['ligand_atoms'][0]}-{bond['ligand_atoms'][1]}: complex leg {bond['torsion_terms'] - 1}, "
+        f"solvent leg {bond['torsion_terms']}"]
+
+    # a leg that softens torsions and has no record of them: combined, and the result says what was not compared
+    out = combine_ligand(_softened_ligand(tmp_path / "none", {**records, "complex": None}), "lig", 1)
+    assert "dg_bind" in out and out["not_compared"] == [
+        "softened torsions of the ligand at its decoupled end: not recorded for the complex leg (path.json of the "
+        "leg is not there, or is not of its samples)"]
+    # legs that soften nothing are not asked, whatever their directories hold (a leg on the path of the first
+    # versions writes no record and can keep the one of samples it had before)
+    out = combine_ligand(_softened_ligand(tmp_path / "off", {**records, "complex": changed["complex"]},
+                                          softening="off"), "lig", 1)
+    assert "dg_bind" in out and "decoupled_end_compared" not in out and out["not_compared"] == []
 
 
 def test_the_record_of_every_window_of_a_leg_is_made_from_the_configuration(prepared_ligand):

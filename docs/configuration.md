@@ -341,6 +341,34 @@ depends on `torsion_softening` alone. The two legs of a ligand must agree in
 `torsion_softening` (the decoupled ligand is then the same in both); a ligand whose legs differ
 in it gets no binding free energy.
 
+A leg on another path than the default writes `path.json` beside its samples (`record_version`
+2): the path, its stages, the number of rows of its reference table and every coefficient of
+its decoupled end (`decoupled_end.coefficients`). With softened torsions it also holds
+
+- `softened_torsions.bonds`: every rotatable bond in the atom numbers of the prepared ligand and
+  in those of the System of the leg, with the number of torsion terms about it that are scaled;
+- `softened_torsions.terms`: every such term as the System of the leg has it, written one way
+  in both legs: the four atoms in the atom numbers of the prepared ligand with the lower atom of
+  the bond second, the periodicity, the phase in radians in [0, 2 pi) and the force constant in
+  kJ/mol (`terms_units`), in ascending order of the atoms, the periodicity, the phase and the
+  force constant;
+- `atom_maps`: `rdkit_without_hydrogens_to_rdkit` (for every atom of the RDKit molecule on which
+  the patterns are matched, after its hydrogens are removed, its number before),
+  `rdkit_to_ligand` (the atoms of the RDKit molecule are those of the prepared ligand in their
+  order) and `ligand_to_system` (the atom of the System of this leg for every atom of the
+  prepared ligand; each leg writes its own).
+
+Before the legs of a ligand that soften torsions are combined, their records are compared: term
+by term (atoms, periodicity, phase, force constant) and in the coefficients of the decoupled end
+that say what is left of the ligand (`lambda_electrostatics`, `lambda_sterics`,
+`lambda_torsions`). The atom numbers of the Systems, which differ between the legs, are not
+read. Legs that differ give no binding free energy, and the result names the term or the
+coefficient with what each leg has. A `path.json` without `record_version` is of the first
+version of the file, which held the bonds and the numbers of their terms: if a leg has such a
+record, the legs are compared by those alone, and the result of the ligand says so
+(`decoupled_end_compared`: `by` is `terms` or `bonds`, with the version of the record of every
+leg). A leg that softens torsions and has no record is named under `not_compared`.
+
 ## Basis of the recommended values
 
 | settings | recommended value | basis |

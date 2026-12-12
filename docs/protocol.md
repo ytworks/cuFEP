@@ -192,7 +192,11 @@ them has been run on a benchmark set yet.
 - `alchemy.torsion_softening: rotatable`: the proper torsions about the rotatable bonds of the
   ligand are scaled to zero along both legs (the free leg of the same table). The decoupled
   ligand is then another molecule than without it, the same in both legs; legs that differ in the
-  setting are not combined.
+  setting are not combined. Each leg records in `path.json` the torsion terms it scaled in its own
+  System, in the atom numbers of the prepared ligand, and the coefficients of its last window;
+  before the legs of a ligand are combined these records are compared, and legs whose records
+  differ give no binding free energy, with the term that differs named (configuration.md,
+  "Paths").
 - `restraints.type: lddm`: the six coordinates of the Boresch restraint are taken between the
   centres of three groups of receptor atoms and three groups of ligand atoms, and every spring is
   fitted to the unrestrained MD of the complex (after LDDM, Bian et al. 2025; the coordinates are

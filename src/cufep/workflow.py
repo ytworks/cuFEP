@@ -17,6 +17,7 @@ the decoupled ligand into the standard-state volume.
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import time
 import traceback
@@ -902,50 +903,115 @@ def restraint_drift_of(leg_dir: Path, samples: dict, first: int) -> dict | None:
 #: what a leg on another path than that of the first versions writes beside its samples: the path, and the
 #: rotatable bonds of the ligand whose torsions it softens
 PATH_RECORD = "path.json"
+#: what ``path.json`` holds. 1 (a file that names no version): the path, the rotatable bonds and the number of
+#: softened torsion terms about each. 2: also every softened term, the coefficients of the decoupled end of the
+#: leg and the atoms of the ligand (:func:`path_record`)
+PATH_RECORD_VERSION = 2
+#: the units of a softened torsion term in ``path.json``
+SOFTENED_TERM_UNITS = {"phase": "rad", "k": "kJ/mol"}
+#: the coefficients of a state that say what is left of the ligand at the decoupled end of a leg: they must be
+#: the same in the complex and in the solvent leg. The coefficients of the restraint are of the complex leg
+#: alone, whose restraint is released analytically, and the REST2 scale is 1 at both ends of every leg
+DECOUPLED_END_COEFFICIENTS = ("lambda_electrostatics", "lambda_sterics", "lambda_torsions")
+
+
+def softened_term_record(atoms, periodicity: int, phase: float, k: float) -> dict:
+    """A softened torsion term as ``path.json`` holds it, written one way whatever the System gives: the four
+    atoms with the lower atom of the bond second (i-j-k-l and l-k-j-i are one torsion), the phase in radians in
+    [0, 2 pi), the force constant in kJ/mol (:data:`SOFTENED_TERM_UNITS`)."""
+    atoms = [int(a) for a in atoms]
+    if atoms[1] > atoms[2]:
+        atoms = atoms[::-1]
+    phase = math.fmod(float(phase), 2.0 * math.pi)
+    if phase < 0.0:
+        phase += 2.0 * math.pi
+    if 2.0 * math.pi - phase < 1e-12:                      # (a phase of -0 or of a whole turn)
+        phase = 0.0
+    return {"ligand_atoms": atoms, "periodicity": int(periodicity), "phase": phase, "k": float(k)}
+
+
+def _term_order(term: dict) -> tuple:
+    return (*term["ligand_atoms"], term["periodicity"], term["phase"], term["k"])
 
 
 def path_record(built, prep: dict) -> dict:
     """The path of a leg and the force-field terms it scales, as the leg writes them (``path.json``): the path
     with the version of its rule, its stages and the number of rows of its reference table, whether the restraint
-    is in two parts, and for softened torsions the two patterns, every rotatable bond in the atom numbers of the
-    prepared ligand and in those of the System of this leg, and the number of torsion terms about it that are
-    scaled (``built``: :func:`alchemical_leg`)."""
-    from cufep.alchemy.factory import SOFTENED_TORSION_FORCE_NAME
+    is in two parts, and every coefficient of the decoupled end of the leg. For softened torsions also the two
+    patterns, every rotatable bond in the atom numbers of the prepared ligand and in those of the System of this
+    leg with the number of torsion terms about it that are scaled, every such term (:func:`softened_term_record`,
+    in the atom numbers of the prepared ligand and in ascending order, so that the records of the two legs of a
+    ligand can be compared: :func:`decoupled_end_differences`), and the atoms of the ligand
+    (:func:`ligand_atom_maps`). ``built``: :func:`alchemical_leg`."""
+    from cufep.alchemy.factory import softened_terms
     from cufep.alchemy.torsions import AMIDE, ROTOR
 
     leg_path = built.path
-    record = {"path": leg_path.to_dict(), "stages": list(leg_path.stages), "reference_rows": leg_path.rows,
-              "restraint_in_parts": leg_path.restraint_in_parts}
+    record = {"record_version": PATH_RECORD_VERSION, "path": leg_path.to_dict(), "stages": list(leg_path.stages),
+              "reference_rows": leg_path.rows, "restraint_in_parts": leg_path.restraint_in_parts,
+              "decoupled_end": {"coefficients": leg_path.ends()[1].coefficients()}}
     if built.ligand_axes is not None:
-        terms: dict[tuple[int, int], int] = {}
-        for force in built.alch.system.getForces():
-            if force.getName() == SOFTENED_TORSION_FORCE_NAME:
-                for t in range(force.getNumTorsions()):
-                    _i, j, k, _l, _parameters = force.getTorsionParameters(t)
-                    terms[min(j, k), max(j, k)] = terms.get((min(j, k), max(j, k)), 0) + 1
+        maps = ligand_atom_maps(prep)
+        local = {atom: i for i, atom in enumerate(maps["ligand_to_system"])}
+        terms = sorted((softened_term_record([local[a] for a in atoms], periodicity, phase, k)
+                        for atoms, periodicity, phase, k in softened_terms(built.alch.system)), key=_term_order)
+        about: dict[tuple[int, int], int] = {}
+        for term in terms:
+            bond = tuple(term["ligand_atoms"][1:3])
+            about[bond] = about.get(bond, 0) + 1
         axes = []
         for i, j in built.ligand_axes:
             a, b = sorted((prep["ligand"][i], prep["ligand"][j]))
             axes.append({"ligand_atoms": [int(i), int(j)], "system_atoms": [int(a), int(b)],
-                         "torsion_terms": int(terms.get((a, b), 0))})
+                         "torsion_terms": int(about.get((min(i, j), max(i, j)), 0))})
         record["softened_torsions"] = {"rotor_pattern": ROTOR, "amide_pattern": AMIDE, "bonds": axes,
-                                       "torsion_terms": int(built.alch.softened_torsions)}
+                                       "torsion_terms": int(built.alch.softened_torsions),
+                                       "terms": terms, "terms_units": dict(SOFTENED_TERM_UNITS)}
+        record["atom_maps"] = maps
     return record
 
 
-def softened_axes_of(prep: dict) -> list[tuple[int, int]]:
-    """The rotatable axes of the prepared ligand (:func:`cufep.alchemy.torsions.rotatable_axes`), as pairs of
-    its own atom numbers: the order of the atoms of the prepared ligand, which is that of ``prep["ligand"]``, the
-    atoms of the ligand in the System of a leg. Chosen from the one prepared ligand of both legs."""
-    from cufep.alchemy.torsions import rotatable_axes
-
+def prepared_ligand_molecule(prep: dict):
+    """The prepared ligand of both legs (``prep/ligand.json``) as an RDKit molecule with its hydrogens. Its atoms
+    are in the order of the prepared ligand, which is that of ``prep["ligand"]``, the atoms of the ligand in the
+    System of a leg."""
     source = prep.get("ligand_json")
     if source is None or not Path(source).exists():
         raise WorkflowError("alchemy.torsion_softening: rotatable needs the prepared ligand (prep/ligand.json), "
                             "from which the rotatable bonds are chosen; it is not there")
     from openff.toolkit import Molecule
 
-    return [tuple(axis) for axis in rotatable_axes(Molecule.from_json(Path(source).read_text()).to_rdkit())]
+    return Molecule.from_json(Path(source).read_text()).to_rdkit()
+
+
+def softened_axes_of(prep: dict) -> list[tuple[int, int]]:
+    """The rotatable axes of the prepared ligand (:func:`cufep.alchemy.torsions.rotatable_axes`), as pairs of
+    its own atom numbers (:func:`prepared_ligand_molecule`). Chosen from the one prepared ligand of both legs."""
+    from cufep.alchemy.torsions import rotatable_axes
+
+    return [tuple(axis) for axis in rotatable_axes(prepared_ligand_molecule(prep))]
+
+
+def ligand_atom_maps(prep: dict) -> dict:
+    """How the atoms on which the rotatable bonds of a ligand are chosen are numbered, from the molecule the
+    patterns are matched on to the System of a leg (the part ``atom_maps`` of ``path.json``; each leg writes the
+    atoms of its own System):
+
+    * ``rdkit_without_hydrogens_to_rdkit``: for every atom of the RDKit molecule after its hydrogens are removed
+      (:func:`cufep.alchemy.torsions.without_hydrogens`), its number in the molecule before;
+    * ``rdkit_to_ligand``: for every atom of the RDKit molecule with its hydrogens, its number in the prepared
+      ligand (the same order: :func:`prepared_ligand_molecule`);
+    * ``ligand_to_system``: for every atom of the prepared ligand, its atom in the System of this leg."""
+    from cufep.alchemy.torsions import without_hydrogens
+
+    molecule = prepared_ligand_molecule(prep)
+    system_atoms = [int(a) for a in prep["ligand"]]
+    if molecule.GetNumAtoms() != len(system_atoms):
+        raise WorkflowError(f"the prepared ligand (prep/ligand.json) has {molecule.GetNumAtoms()} atoms and the "
+                            f"System of this leg {len(system_atoms)} ligand atoms: the rotatable bonds chosen on "
+                            "the one cannot be named in the other")
+    return {"rdkit_without_hydrogens_to_rdkit": [int(i) for i in without_hydrogens(molecule)[1]],
+            "rdkit_to_ligand": list(range(len(system_atoms))), "ligand_to_system": system_atoms}
 
 #: settings of ``analysis`` that were added after results were first recorded, with the value that
 #: gives the analysis those results were made with: at that value a setting is not written to the
@@ -5730,6 +5796,128 @@ def cycle_differences(legs: list[tuple[str, dict]]) -> tuple[list[str], list[str
     return differing, not_compared
 
 
+#: what the combination of a ligand compares among its legs beyond :data:`CYCLE_CONDITIONS`, by the names its
+#: result records with them (``cycle_conditions``): the end the ligand is decoupled to
+#: (:func:`decoupled_end_differences`)
+COMBINATION_CHECKS = ("decoupled_end",)
+
+
+def compared_in_a_combination() -> list[str]:
+    """What this version compares among the legs it combines, as the result of a ligand records it."""
+    return [key for key, _name in CYCLE_CONDITIONS] + list(COMBINATION_CHECKS)
+
+
+def recorded_decoupled_end(leg_dir: Path) -> dict:
+    """What a leg that softens torsions records of the end its ligand is decoupled to (``path.json``,
+    :func:`path_record`), for the comparison of the legs of a ligand: ``record`` (the version of the record;
+    None: the directory has no record of a path with softened torsions), ``terms`` (every softened torsion term;
+    None in a record of version 1), ``bonds`` ((the two ligand atoms of a rotatable bond, the number of softened
+    terms about it)) and ``coefficients`` (:data:`DECOUPLED_END_COEFFICIENTS`; None in a record of version 1)."""
+    file = Path(leg_dir) / PATH_RECORD
+    record = _read_json(file) if file.exists() else None
+    softened = record.get("softened_torsions") if isinstance(record, dict) else None
+    if not isinstance(softened, dict) or (record.get("path") or {}).get("torsion_softening") != "rotatable":
+        return {"record": None}
+    version = int(record.get("record_version", 1))
+    bonds = sorted((int(b["ligand_atoms"][0]), int(b["ligand_atoms"][1]), int(b["torsion_terms"]))
+                   for b in softened.get("bonds", []))
+    recorded = (record.get("decoupled_end") or {}).get("coefficients")
+    if version < 2 or not isinstance(recorded, dict) or "terms" not in softened:
+        return {"record": 1, "terms": None, "bonds": bonds, "coefficients": None}
+    return {"record": version, "terms": list(softened["terms"]), "bonds": bonds,
+            "coefficients": {name: float(recorded[name]) for name in DECOUPLED_END_COEFFICIENTS}}
+
+
+#: the two ways the ends of the legs of a ligand are compared, as its result names them
+#: (``decoupled_end_compared``): by a record of version 2 of every leg, or by what a record of version 1 holds
+DECOUPLED_END_COMPARED = {
+    "terms": "every softened torsion term (the four ligand atoms, periodicity, phase, force constant) and the "
+             "coefficients of the decoupled end (" + ", ".join(DECOUPLED_END_COEFFICIENTS) + ")",
+    "bonds": "the rotatable bonds and the number of softened torsion terms about each"}
+#: how many softened terms that differ a message names
+_TERMS_NAMED = 3
+
+
+def _same_term_values(one: list, other: list) -> bool:
+    """Whether two lists of (phase, force constant) are the same terms: the force constants as stored numbers
+    are compared everywhere, the phases on the circle."""
+    from cufep.sampling.storage import _same
+
+    return len(one) == len(other) and all(
+        _same(a[1], b[1]) and abs(math.remainder(a[0] - b[0], 2.0 * math.pi)) <= 1e-9
+        for a, b in zip(one, other, strict=True))
+
+
+def decoupled_end_differences(legs: list[tuple[str, Path, dict]]) -> tuple[list[str], list[str], dict | None]:
+    """Whether the legs of a ligand decouple it to the same end, by what each recorded of its own System in the
+    atom numbers of the prepared ligand (:func:`recorded_decoupled_end`; the atom numbers of a System are not read).
+
+    ``legs`` holds (name of the leg in a message, its directory, its result with its conditions). Returns what
+    differs (sentences that name the term or the coefficient, with what every leg has), what could not be
+    compared, and how the ends were compared. Legs with a record of version 2 are compared term by term and in
+    the coefficients of the end; if a leg has a record of version 1, all are compared by what that holds, the
+    rotatable bonds and the number of terms about each, and the returned record says so.
+
+    Nothing is compared, and the third value is None, unless every leg softens torsions. Legs that do not
+    agree in that are named by :data:`CYCLE_CONDITIONS`. A leg that softens none has no softened term and ends
+    where every such path ends (charges and Lennard-Jones interactions gone, every torsion kept), and its
+    directory is not asked: a leg on the path of the first versions writes no record and can keep the one of
+    samples it had before on another path."""
+    from cufep.sampling.storage import _same
+
+    softening = {result.get("torsion_softening") or CYCLE_CONDITION_DEFAULTS["torsion_softening"]
+                 for _where, _leg_dir, result in legs}
+    if softening != {"rotatable"}:
+        return [], [], None
+    ends = [(where, recorded_decoupled_end(leg_dir)) for where, leg_dir, _result in legs]
+    missing = [where for where, end in ends if end["record"] is None]
+    not_compared = ([f"softened torsions of the ligand at its decoupled end: not recorded for the "
+                     f"{', the '.join(missing)} ({PATH_RECORD} of the leg is not there, or is not of its samples)"]
+                    if missing else [])
+    known = [(where, end) for where, end in ends if end["record"] is not None]
+    by = "terms" if all(end["record"] >= 2 for _where, end in known) else "bonds"
+    compared = {"by": by, "compared": DECOUPLED_END_COMPARED[by],
+                "record_versions": {where: end["record"] for where, end in ends}}
+    differing: list[str] = []
+    if len(known) < 2:
+        return differing, not_compared, compared
+    if by == "bonds":
+        bonds = sorted({bond[:2] for _where, end in known for bond in end["bonds"]})
+        for i, j in bonds:
+            counts = [(where, next((n for a, b, n in end["bonds"] if (a, b) == (i, j)), None)) for where, end in known]
+            if len({n for _where, n in counts}) > 1:
+                differing.append(f"softened torsion terms about the rotatable bond between the ligand atoms {i}-{j}: "
+                                 + ", ".join(f"{where} {'no such bond' if n is None else n}" for where, n in counts))
+        return differing, not_compared, compared
+    for name in DECOUPLED_END_COEFFICIENTS:
+        values = [(where, end["coefficients"][name]) for where, end in known]
+        if any(not _same(value, values[0][1]) for _where, value in values[1:]):
+            differing.append(f"coefficient {name} of the decoupled end: "
+                             + ", ".join(f"{where} {value:g}" for where, value in values))
+    # the terms of every leg by the torsion and its periodicity (a torsion can have several terms of one)
+    by_term: list[dict[tuple, list]] = []
+    for _where, end in known:
+        grouped: dict[tuple, list] = {}
+        for term in end["terms"]:
+            grouped.setdefault((*term["ligand_atoms"], term["periodicity"]), []).append((term["phase"], term["k"]))
+        by_term.append({key: sorted(values) for key, values in grouped.items()})
+    unequal = [key for key in sorted({key for grouped in by_term for key in grouped})
+               if any(not _same_term_values(grouped.get(key, []), by_term[0].get(key, [])) for grouped in by_term[1:])]
+
+    def said(values: list) -> str:
+        return " and ".join(f"(phase {phase:.6g} rad, force constant {k:.6g} kJ/mol)"
+                            for phase, k in values) or "(no such term)"
+
+    for *atoms, periodicity in unequal[:_TERMS_NAMED]:
+        differing.append(
+            f"softened torsion term about the ligand atoms {'-'.join(str(a) for a in atoms)} with periodicity "
+            f"{periodicity}: " + ", ".join(f"{where} {said(grouped.get((*atoms, periodicity), []))}"
+                                           for (where, _end), grouped in zip(known, by_term, strict=True)))
+    if len(unequal) > _TERMS_NAMED:
+        differing.append(f"{len(unequal) - _TERMS_NAMED} more softened torsion terms differ between the legs")
+    return differing, not_compared, compared
+
+
 def legs_with_a_result(lig_dir: Path, repeat: int) -> tuple[str, ...]:
     """The legs of a repeat that the combination of a ligand reads: the complex and the solvent leg, and the legs
     that confine the receptor where the repeat has their directories (:mod:`cufep.receptor_cycle`)."""
@@ -5768,6 +5956,7 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
                for r in range(repeats) for leg in legs_with_a_result(lig_dir, r)}
     per_repeat = []
     complete: list[tuple[str, dict]] = []      # the legs of the complete repeats
+    complete_dirs: list[Path] = []             # ... and their directories, in the same order
     confining_legs: list[tuple[str, dict]] = []    # and the legs that confine the receptor, where a repeat has them
     warnings: list[str] = []
     # legs whose analysis does not meet a level of cufep.analysis.mbar.quality_checks; the checks and their
@@ -5830,6 +6019,7 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
         complete += [(f"{leg} leg" + (f" of repeat {r}" if repeats > 1 else ""),
                       with_cycle_conditions(lig_dir / f"repeat_{r}" / leg, states[leg][1]))
                      for leg in ("complex", "solvent")]
+        complete_dirs += [lig_dir / f"repeat_{r}" / leg for leg in ("complex", "solvent")]
         dg = s["delta_g_decouple"] - c["delta_g_decouple"] - c["restraint_release"]
         # the standard error of a leg (from time blocks since version 4 of the analysis; a result of
         # an earlier version holds MBAR's alone) and the one MBAR gives
@@ -5911,6 +6101,25 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
                         + "; ".join(inconsistent) + "). Run the legs that differ again under the conditions of "
                         "the others, in a new output.dir if their samples are to be kept")
         per_repeat = []
+    # the legs must decouple the ligand to the same end: where torsions are softened, the terms that each leg
+    # scaled in its own System and the coefficients of its last window (path.json, in the atom numbers of the
+    # prepared ligand)
+    ends_differ, ends_not_compared, ends_compared = decoupled_end_differences(
+        [(where, leg_dir, result) for (where, result), leg_dir in zip(complete, complete_dirs, strict=True)])
+    if ends_differ:
+        warnings.insert(0, "NO BINDING FREE ENERGY: the legs do not decouple the ligand to the same end ("
+                        + "; ".join(ends_differ) + "). The softened torsions of a ligand are those of its prepared "
+                        "systems, the same in every leg; run the legs that differ again, in a new output.dir if "
+                        "their samples are to be kept")
+        per_repeat = []
+    if ends_compared is not None and ends_compared["by"] == "bonds":
+        old = [where for where, version in ends_compared["record_versions"].items() if version == 1]
+        warnings.append("the ends the legs decouple the ligand to were compared by "
+                        f"{ends_compared['compared']} alone: {PATH_RECORD} of the {', the '.join(old)} is of a "
+                        "version that recorded no more (the softened terms themselves and the coefficients of the "
+                        "decoupled end are recorded since version 2 of that file)")
+    inconsistent = inconsistent + ends_differ
+    not_compared = not_compared + ends_not_compared
     warnings += [f"could not be compared between the legs: {item}" for item in not_compared]
     # legs that used files of an earlier version whose origin is not recorded
     unrecorded = [f"{where}: {', '.join(result['origin_not_recorded'])}" for where, result in complete
@@ -5955,9 +6164,13 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
         "repeats_planned": int(repeats),
         "analysis_record": run_record,
         "leg_digests": digests,
-        # the conditions of the cycle that this combination compared among its legs
-        "cycle_conditions": [key for key, _name in CYCLE_CONDITIONS],
+        # the conditions of the cycle that this combination compared among its legs, and what else it compared
+        "cycle_conditions": compared_in_a_combination(),
     }
+    if ends_compared is not None:
+        # legs that soften torsions: how the ends they decouple the ligand to were compared, with the version
+        # of the record of every leg (a result of legs that soften none has no such key)
+        out["decoupled_end_compared"] = ends_compared
     if per_repeat:
         vals = np.array([p["dg_bind"] for p in per_repeat]) / KCAL
         out["dg_bind"] = float(vals.mean())
@@ -6019,7 +6232,7 @@ def stored_ligand_result(lig_dir: Path, name: str) -> dict:
         # version compares (review of 2861b93: a ligand that a version before
         # annihilate_electrostatics had combined from legs that differ in it was shown again as it was)
         return ((result.get("analysis_record") or {}).get("version") == ANALYSIS_VERSION
-                and result.get("cycle_conditions") == [key for key, _name in CYCLE_CONDITIONS])
+                and result.get("cycle_conditions") == compared_in_a_combination())
 
     lig_dir = Path(lig_dir)
     path = lig_dir / "result.json"

@@ -26,16 +26,25 @@ _ALL_MATCHES = 10_000_000
 _INDEX = "_cufep_atom_index"
 
 
-def rotatable_axes(mol) -> tuple[tuple[int, int], ...]:
-    """The rotatable axes of ``mol`` (an RDKit molecule, with or without explicit hydrogens): pairs of
-    its atom indices, the lower one first, in ascending order."""
+def without_hydrogens(mol):
+    """``mol`` as the patterns are matched on it, and where its atoms are in ``mol``: ``(the molecule after
+    RDKit's RemoveHs, for every atom of that molecule its index in mol)``. One function for the choice of the
+    axes and for the record of the atoms a leg writes (``path.json``)."""
     from rdkit import Chem
 
     tagged = Chem.Mol(mol)
     for atom in tagged.GetAtoms():
         atom.SetIntProp(_INDEX, atom.GetIdx())
     heavy = Chem.RemoveHs(tagged)
-    index = [atom.GetIntProp(_INDEX) for atom in heavy.GetAtoms()]
+    return heavy, [atom.GetIntProp(_INDEX) for atom in heavy.GetAtoms()]
+
+
+def rotatable_axes(mol) -> tuple[tuple[int, int], ...]:
+    """The rotatable axes of ``mol`` (an RDKit molecule, with or without explicit hydrogens): pairs of
+    its atom indices, the lower one first, in ascending order."""
+    from rdkit import Chem
+
+    heavy, index = without_hydrogens(mol)
 
     def bonds(pattern: str, first: int) -> set[tuple[int, int]]:
         query = Chem.MolFromSmarts(pattern)

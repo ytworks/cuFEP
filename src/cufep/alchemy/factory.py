@@ -410,6 +410,22 @@ def _move_softened_torsions(system: mm.System, axes: set[tuple[int, int]], bonds
     return soft.getNumTorsions()
 
 
+def softened_terms(system: mm.System) -> list[tuple[tuple[int, int, int, int], int, float, float]]:
+    """The softened torsion terms of an alchemical System as it holds them (:func:`_move_softened_torsions`), in
+    the order of its force: ``(the four atoms, periodicity, phase in radians, force constant in kJ/mol)``. Empty
+    for a System without softened torsions."""
+    terms = []
+    for force in system.getForces():
+        if force.getName() == SOFTENED_TORSION_FORCE_NAME:
+            names = [force.getPerTorsionParameterName(i) for i in range(force.getNumPerTorsionParameters())]
+            for t in range(force.getNumTorsions()):
+                *atoms, values = force.getTorsionParameters(t)
+                value = dict(zip(names, values, strict=True))
+                terms.append((tuple(int(a) for a in atoms), int(round(value["periodicity"])), float(value["phase"]),
+                              float(value["k"])))
+    return terms
+
+
 def _move_hot_torsions(system: mm.System, region: set[int], bonds: set[tuple[int, int]]) -> int:
     """Move the proper torsions inside ``region`` into a force that REST2 scales by s.
 
