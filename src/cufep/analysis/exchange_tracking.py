@@ -170,18 +170,21 @@ def track(angles: np.ndarray, states: np.ndarray, wells: dict, coupled: int = 0)
                           "independent": None if most is None else _independent(at_coupled == most)}}
 
 
-def torsion_angles(frames_nm, frame_atoms, quads) -> np.ndarray:
+def torsion_angles(frames_nm, frame_atoms, quads, boxes_nm) -> np.ndarray:
     """(frames, torsions): the torsion angles (rad) of frames that hold the atoms ``frame_atoms`` of the System
-    (frames x frame atoms x 3); ``quads`` are the four atoms of the System of every torsion. The sign is that of
-    the angles a leg records (:func:`cufep.sampling.site.site_numbers`)."""
-    from cufep.alchemy.restraints import _dihedral
+    (frames x frame atoms x 3) in their cells (``boxes_nm``: frames x 3 x 3, or one cell of all frames);
+    ``quads`` are the four atoms of the System of every torsion. The angles are those a leg records, by the same
+    function (:func:`cufep.sampling.site.torsions_in_cell`): the three bonds of a torsion joined by the minimum
+    image of the cell of the frame, in whatever periodic image each atom is written, and the same sign."""
+    from cufep.sampling.site import torsions_in_cell
 
     frames = np.asarray(frames_nm, dtype=float)
     where = {int(a): i for i, a in enumerate(np.asarray(frame_atoms, dtype=int))}
-    if not len(quads):
-        return np.zeros((frames.shape[0], 0))
+    if not len(quads) or not frames.shape[0]:
+        return np.zeros((frames.shape[0], len(quads)))
     q = np.array([[where[int(a)] for a in quad] for quad in quads], dtype=int)
-    return np.stack([_dihedral(frames[:, i], frames[:, j], frames[:, k], frames[:, m]) for i, j, k, m in q], axis=1)
+    boxes = np.broadcast_to(np.asarray(boxes_nm, dtype=float), (frames.shape[0], 3, 3))
+    return np.stack([torsions_in_cell(frame, box, q) for frame, box in zip(frames, boxes, strict=True)])
 
 
 def track_torsions(site_by_state: np.ndarray, states: np.ndarray, wells: list[dict], coupled: int = 0) -> list[dict]:

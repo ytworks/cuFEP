@@ -9,7 +9,14 @@ its preliminary trajectory (the frames of the MD for the restraint of the comple
 part; the frames of the pre-equilibration of the solvent legs) and the configurations of the coupled window of
 its production, of all repeats together; they are the same for every arm. (The preliminary frames of both legs
 pooled, the first rule here, hid the wells of the ligand in water: a few frames of water beside thousands of
-the complex.) Then for every arm (NAME=RUN_DIR): per leg and torsion, summed over the repeats, the crossings
+the complex.) These wells, fixed for the comparison, are not the wells in the result of a leg, which are those of
+its own samples; the first table therefore holds, per leg and torsion, what the wells of the comparison are: the
+control they come from, the leg, the axis (the bond and the four atoms of the torsion, atoms of the prepared
+ligand), the period of the torsion (a whole turn over the number of times it turns into itself) and the source of
+the borders (the trajectories and the numbers of their frames). Every angle is taken with the bonds of its
+torsion joined across the periodic boundary (:func:`cufep.sampling.site.torsions_in_cell`).
+
+Then for every arm (NAME=RUN_DIR): per leg and torsion, summed over the repeats, the crossings
 between wells that one replica made, those made outside the coupled window and how many of them were carried to
 it; per repeat the shares of the wells in the coupled window with the number of independent iterations; and
 the spread of every torsion in the windows of the leg. Numbers without a verdict.
@@ -41,9 +48,13 @@ def record_of(leg_dir: Path) -> dict | None:
     return record if "ligand_torsions" in record else None
 
 
+#: the preliminary trajectory of each leg, from which (with the coupled window of its production) its wells come
+PRELIMINARY = {"complex": "MD for the restraint after its discarded part", "solvent": "pre-equilibration"}
+
+
 def preliminary_angles(run: Path, ligand: str) -> tuple[list, list, dict]:
     """The torsions of the ligand (atoms of the prepared ligand), their symmetry, and per leg the angles of the
-    preliminary trajectories of all repeats of ``run``."""
+    preliminary trajectories of all repeats of ``run`` (:data:`PRELIMINARY`), each in the cell of its frame."""
     lig_dir = run / ligand
     interactions = yaml.safe_load((run / "resolved_config.yaml").read_text())["restraints"]["interactions"]
     torsions = symmetry = None
@@ -59,14 +70,38 @@ def preliminary_angles(run: Path, ligand: str) -> tuple[list, list, dict]:
             if leg == "complex" and (repeat / leg / "restraint_md").exists():
                 md = read_trajectories(repeat / leg, int(interactions["trajectories"])).after(
                     float(interactions["discard_ns"]))
-                angles[leg].append(torsion_angles(md.frames, md.frame_atoms, quads))
+                angles[leg].append(torsion_angles(md.frames, md.frame_atoms, quads, md.boxes))
             elif leg == "solvent":
                 with np.load(repeat / leg / "equil.npz") as eq:
-                    angles[leg].append(torsion_angles(np.asarray(eq["frames"]), eq["frame_atoms"], quads))
+                    angles[leg].append(torsion_angles(np.asarray(eq["frames"]), eq["frame_atoms"], quads,
+                                                      eq["frame_boxes"]))
     if torsions is None:
         raise SystemExit(f"no leg of {run} recorded the torsions of {ligand} (sampling.record_torsions)")
     return torsions, symmetry, {leg: np.concatenate(a) if a else np.zeros((0, len(torsions)))
                                 for leg, a in angles.items()}
+
+
+def wells_rows(control: Path, torsions: list, symmetry: list[int], wells: dict, preliminary: dict, coupled: dict,
+               of_leg: dict) -> list[dict]:
+    """The wells the arms are compared by, a row per leg and torsion: the control they come from, the leg, the
+    axis (the bond j-k and the torsion i-j-k-l, atoms of the prepared ligand), the period of the torsion, the
+    wells and their borders, the source of the borders, and the shares of the wells among the angles they were
+    made from."""
+    rows = []
+    for leg in ("complex", "solvent"):
+        source = (f"{PRELIMINARY[leg]} ({len(preliminary[leg])} frames) and the coupled window of the production "
+                  f"({len(coupled[leg])} configurations)")
+        for t, (quad, n) in enumerate(zip(torsions, symmetry, strict=True)):
+            well = wells[leg][t]
+            shares = [float(np.mean(_shares(of_leg[leg][:, t], well) == w)) for w in range(len(well["centres"]))] \
+                if len(of_leg[leg]) else []
+            rows.append({"control": str(control), "leg": leg, "torsion": t,
+                         "axis": f"{quad[1]}-{quad[2]} ({'-'.join(map(str, quad))})",
+                         "period_deg": float(well["period"] * DEG), "symmetry": int(n),
+                         "wells_deg": [float(c * DEG) for c in well["centres"]],
+                         "borders_deg": [float(b * DEG) for b in well["borders"]], "borders_from": source,
+                         "shares": shares})
+    return rows
 
 
 def tracked(leg_dir: Path, wells: list[dict]) -> list[dict] | None:
@@ -130,19 +165,17 @@ def main() -> None:
     # coupled window of its production); the ligand in water and the bound ligand need not have the same wells
     of_leg = {leg: np.concatenate([preliminary[leg], coupled[leg]]) for leg in preliminary}
     wells = {leg: [find_wells(of_leg[leg][:, t], symmetry[t]) for t in range(len(torsions))] for leg in of_leg}
-    print(f"# {ligand}: {len(torsions)} torsions; wells of each leg from {wells_run}: its preliminary trajectory "
-          f"({len(preliminary['complex'])} frames of the complex, {len(preliminary['solvent'])} of the ligand in "
-          f"water) and the coupled window of its production ({len(coupled['complex'])} and "
-          f"{len(coupled['solvent'])} configurations)")
-    for t, (quad, n) in enumerate(zip(torsions, symmetry, strict=True)):
-        print(f"torsion {t} (atoms {'-'.join(map(str, quad))}, turns into itself {n} time(s) in a turn):")
-        for leg in ("complex", "solvent"):
-            well = wells[leg][t]
-            shares = [float(np.mean(_shares(of_leg[leg][:, t], well) == w)) for w in range(len(well["centres"]))] \
-                if len(of_leg[leg]) else []
-            print(f"  {leg}: wells at " + ", ".join(f"{c * DEG:.0f}" for c in well["centres"]) + " deg"
-                  + (", borders at " + ", ".join(f"{b * DEG:.0f}" for b in well["borders"])
-                     if well["borders"] else "") + "; shares there: " + _fractions(shares))
+    print(f"# {ligand}: {len(torsions)} torsions; the wells of the comparison, the same for every arm, are those of "
+          f"each leg of the control {wells_run}")
+    print("| control | leg | torsion | axis (bond, and the atoms of the torsion; prepared ligand) | period (deg) | "
+          "turns into itself | wells (deg) | borders (deg) | source of the borders | shares there |")
+    print("|" + "---|" * 10)
+    for row in wells_rows(wells_run, torsions, symmetry, wells, preliminary, coupled, of_leg):
+        print("| " + " | ".join([
+            row["control"], row["leg"], str(row["torsion"]), row["axis"], f"{row['period_deg']:.0f}",
+            str(row["symmetry"]), ", ".join(f"{c:.0f}" for c in row["wells_deg"]) or "-",
+            ", ".join(f"{b:.0f}" for b in row["borders_deg"]) or "-", row["borders_from"],
+            _fractions(row["shares"])]) + " |")
     for name, run in arms:
         print(f"\n## {name} ({run})")
         for leg in ("complex", "solvent"):

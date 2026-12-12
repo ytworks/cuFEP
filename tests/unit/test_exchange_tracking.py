@@ -5,6 +5,8 @@ import pytest
 from cufep.analysis.exchange_tracking import find_wells, replica_series, track, wells_of_angles
 
 DEG = np.pi / 180.0
+#: the cell of frames whose atoms are written whole (nm)
+BOX = 10.0 * np.eye(3, dtype=np.float32)
 
 
 def _two_wells():
@@ -143,7 +145,8 @@ def test_the_result_of_a_leg_that_recorded_its_torsions_holds_what_its_replicas_
     sign = 1.0 if np.allclose(np.cos(recorded - preliminary), 1.0) else -1.0
     leg = tmp_path / "lig" / "repeat_0" / "solvent"
     leg.mkdir(parents=True)
-    np.savez(leg / "equil.npz", frames=frames.astype(np.float32), frame_atoms=np.array([10, 11, 12, 13]))
+    np.savez(leg / "equil.npz", frames=frames.astype(np.float32), frame_atoms=np.array([10, 11, 12, 13]),
+             frame_boxes=np.tile(BOX, (len(frames), 1, 1)))
     (leg / SITE_RECORD).write_text(json.dumps({
         "columns": [TORSION_COLUMN + "0-1-2-3"],
         "ligand_torsions": {"atoms": [[0, 1, 2, 3]], "system_atoms": [[10, 11, 12, 13]], "symmetry": [1]}}))
@@ -213,7 +216,8 @@ def test_the_wells_of_a_leg_are_those_of_its_physical_end_not_of_a_few_prelimina
     few[:, 0], few[:, 2] = [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]
     at = rng.normal(60.0, 6.0, 25) * DEG
     few[:, 3] = np.stack([np.cos(at), np.sin(at), np.ones(25)], axis=1)
-    np.savez(leg / "equil.npz", frames=few.astype(np.float32), frame_atoms=np.arange(4))
+    np.savez(leg / "equil.npz", frames=few.astype(np.float32), frame_atoms=np.arange(4),
+             frame_boxes=np.tile(BOX, (25, 1, 1)))
     (leg / SITE_RECORD).write_text(json.dumps({
         "columns": [TORSION_COLUMN + "0-1-2-3"],
         "ligand_torsions": {"atoms": [[0, 1, 2, 3]], "system_atoms": [[0, 1, 2, 3]], "symmetry": [1]}}))
@@ -232,4 +236,76 @@ def test_the_wells_of_a_leg_are_those_of_its_physical_end_not_of_a_few_prelimina
 def exchange_tracking_angles(frames):
     from cufep.analysis.exchange_tracking import torsion_angles
 
-    return torsion_angles(frames, np.arange(4), [[0, 1, 2, 3]])[:, 0]
+    return torsion_angles(frames, np.arange(4), [[0, 1, 2, 3]], BOX)[:, 0]
+
+
+def test_exchanged_labels_a_molecule_a_lattice_vector_away_and_wrapped_atoms_are_no_crossing(tmp_path):
+    """The three inputs of issue #34, through the record of a leg (:func:`cufep.sampling.site.site_numbers`), the
+    angles of its preliminary trajectory and its analysis, in a triclinic cell. Replicas 0 and 1 stay at 60 and
+    at 180 degrees and exchange the coupled window at every iteration; replica 2 stays in the last window.
+
+    * only the assignment of the replicas is exchanged: no crossing;
+    * every molecule is written a lattice vector away, another one in every configuration: the angles and the
+      wells of the molecules written whole, no crossing;
+    * some of the four atoms are written in other periodic images than the rest: the same.
+
+    And a turn of the molecule of replica 2 is one crossing in all three. (As the atoms are written, the code
+    before had the second right too and not the third.)"""
+    import json
+
+    from test_site import CELL, four_atoms, written
+
+    from cufep.sampling.site import TORSION_COLUMN, site_numbers
+    from cufep.workflow import SITE_RECORD, exchange_tracking_of
+
+    spec = {"torsions": [[0, 1, 2, 3]], "columns": [TORSION_COLUMN + "0-1-2-3"]}
+    n, k = 40, 3
+    states = np.zeros((n, k), dtype=int)
+    states[:, 0], states[:, 1], states[:, 2] = [0, 1] * (n // 2), [1, 0] * (n // 2), 2
+
+    def tracked(how: str, turn_at: int | None = None, cells_stored: bool = True) -> tuple[dict, np.ndarray]:
+        rng = np.random.default_rng(5)                        # the same molecules in every writing
+        images = np.random.default_rng(11)
+        leg = tmp_path / f"{how}-{turn_at}-{cells_stored}" / "solvent"
+        leg.mkdir(parents=True, exist_ok=True)
+        # the preliminary trajectory: 600 frames about 60 degrees and 400 about 180, each in a cell of its own
+        preliminary = np.concatenate([rng.normal(60.0, 8.0, 600), rng.normal(180.0, 8.0, 400)]) * DEG
+        cells = CELL[None] * (1.0 + 0.02 * rng.uniform(-1.0, 1.0, len(preliminary)))[:, None, None]
+        frames = np.stack([written(four_atoms(a), how, images, cell)
+                           for a, cell in zip(preliminary, cells, strict=True)])
+        np.savez(leg / "equil.npz", frames=frames.astype(np.float32), frame_atoms=np.arange(4),
+                 **({"frame_boxes": cells.astype(np.float32)} if cells_stored else {}))
+        (leg / SITE_RECORD).write_text(json.dumps({
+            "columns": spec["columns"],
+            "ligand_torsions": {"atoms": [[0, 1, 2, 3]], "system_atoms": [[0, 1, 2, 3]], "symmetry": [1]}}))
+        angle = np.empty((n, k))                              # by replica
+        angle[:, 0], angle[:, 1], angle[:, 2] = 60.0, 180.0, 60.0
+        if turn_at is not None:
+            angle[turn_at:, 2] = 180.0
+        angle = (angle + rng.normal(0.0, 3.0, (n, k))) * DEG
+        by_state = np.zeros((n, k, 1), dtype=np.float32)
+        for t in range(n):
+            for r in range(k):
+                by_state[t, states[t, r], 0] = site_numbers(written(four_atoms(angle[t, r]), how, images), CELL,
+                                                            spec)[0]
+        return exchange_tracking_of(leg, {"site": by_state, "states": states}, 0), by_state
+
+    whole, recorded_whole = tracked("whole")
+    for how in ("whole", "moved", "wrapped"):
+        numbers, recorded = tracked(how)
+        torsion, = numbers["torsions"]
+        assert numbers["preliminary_frames"] == 1000 and torsion["wells"] == 2
+        assert (torsion["crossings"], torsion["replicas_that_crossed"], torsion["arrivals"]) == (0, 0, 0)
+        assert torsion["occupancy"]["shares"] == [0.5, 0.5]
+        # the angles and the wells of the molecules written whole
+        assert np.abs(np.angle(np.exp(1j * (recorded - recorded_whole)))).max() < 1e-5
+        assert torsion["wells_deg"] == pytest.approx(whole["torsions"][0]["wells_deg"])
+        assert torsion["borders_deg"] == pytest.approx(whole["torsions"][0]["borders_deg"])
+        turned, = tracked(how, turn_at=20)[0]["torsions"]
+        assert turned["crossings"] == 1 and turned["crossings_by_window"] == [0, 0, 1]
+        assert turned["replicas_that_crossed"] == 1 and turned["arrivals"] == 0
+    # a pre-equilibration of an earlier version holds no cells of its frames: its angles are not taken, and the
+    # wells are those of the coupled window of the production alone
+    without, _recorded = tracked("whole", cells_stored=False)
+    assert without["preliminary_frames"] == 0 and without["wells_from"] == "the coupled window of the production"
+    assert without["torsions"][0]["wells"] == 2 and without["torsions"][0]["crossings"] == 0

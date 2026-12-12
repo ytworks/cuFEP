@@ -214,7 +214,12 @@ them has been run on a benchmark set yet.
 `sampling.record_torsions: true` records the torsions about the rotatable bonds of the ligand
 for every replica in both legs; `cufep.analysis.exchange_tracking` follows the replicas through
 the exchange with it (the wells of a torsion, the crossings between them and where along the
-leg they happen, and what reaches the physical end). Numbers, without a verdict.
+leg they happen, and what reaches the physical end). Numbers, without a verdict. A torsion
+angle is that of its three bonds joined by the minimum image of the triclinic cell of the
+configuration (`cufep.sampling.site.torsions_in_cell`), by one function for the record of a
+leg, the frames of its preliminary trajectory and a re-analysis of frames: four atoms of which
+some are written in another periodic image than the others, and a molecule written a lattice
+vector away, have the angle and the well of the molecule.
 
 ## Steps of one leg
 

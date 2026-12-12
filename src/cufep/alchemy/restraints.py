@@ -196,7 +196,13 @@ def _angle(a, b, c):
 
 
 def _dihedral(a, b, c, d):
-    b0, b1, b2 = a - b, c - b, d - c
+    return _dihedral_of_bonds(a - b, c - b, d - c)
+
+
+def _dihedral_of_bonds(b0, b1, b2):
+    """The dihedral angle of four points a, b, c, d from the three vectors between them: a - b, c - b and d - c
+    (the one definition of its sign, for points as they are written and for bonds joined across a periodic
+    boundary, :func:`cufep.sampling.site.torsions_in_cell`)."""
     b1n = b1 / np.linalg.norm(b1, axis=-1, keepdims=True)
     v = b0 - np.sum(b0 * b1n, axis=-1, keepdims=True) * b1n
     w = b2 - np.sum(b2 * b1n, axis=-1, keepdims=True) * b1n

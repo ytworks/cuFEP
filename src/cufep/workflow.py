@@ -761,8 +761,10 @@ def preliminary_torsion_angles(leg_dir: Path, quads) -> tuple[np.ndarray | None,
     """The torsion angles of the ligand in the preliminary trajectory of a leg, from which the wells of its
     torsions are taken (``quads``: the four atoms of the System of every torsion), and what that trajectory is:
     the frames of the MD for the restraint of a complex leg after their discarded part, where the leg has that MD
-    (``restraints.selection: interactions``), else the frames of its pre-equilibration. (None, why) for a leg that
-    has neither."""
+    (``restraints.selection: interactions``), else the frames of its pre-equilibration. Every angle is taken in
+    the cell of its frame, as the leg records its own (:func:`cufep.sampling.site.torsions_in_cell`). (None, why)
+    for a leg that has neither, and for a pre-equilibration of an earlier version, which holds no cells of its
+    frames."""
     from cufep.analysis.exchange_tracking import torsion_angles
     from cufep.sampling.restraint_md import read_trajectories, trajectory_file
 
@@ -776,11 +778,14 @@ def preliminary_torsion_angles(leg_dir: Path, quads) -> tuple[np.ndarray | None,
         n += 1
     if n and (stored or {}).get("info", {}).get("selection") == "interactions" and "discard_ns" in interactions:
         md = read_trajectories(home, n).after(float(interactions["discard_ns"]))
-        return torsion_angles(md.frames, md.frame_atoms, quads), "MD for the restraint"
+        return torsion_angles(md.frames, md.frame_atoms, quads, md.boxes), "MD for the restraint"
     if files["equil.npz"] is not None:
         with np.load(files["equil.npz"]) as eq:
             if "frames" in eq.files and len(eq["frames"]):
-                return torsion_angles(np.asarray(eq["frames"]), eq["frame_atoms"], quads), "pre-equilibration"
+                if "frame_boxes" not in eq.files:
+                    return None, "the pre-equilibration of the leg holds no cells of its frames"
+                return (torsion_angles(np.asarray(eq["frames"]), eq["frame_atoms"], quads, eq["frame_boxes"]),
+                        "pre-equilibration")
     return None, "the leg has no preliminary trajectory"
 
 

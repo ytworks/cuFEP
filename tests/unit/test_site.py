@@ -176,3 +176,81 @@ def test_the_torsion_angles_follow_the_numbers_of_the_site():
             "protein_nm": PROTEIN_NM, "columns": ["waters", "protein_atoms"], **torsions}
     site["columns"] = ["waters", "protein_atoms", *torsions["columns"]]
     assert site_numbers(x, 3.0 * np.eye(3), site).tolist() == [1.0, 0.0, *alone.tolist()]
+
+
+# ----------------------------------------------------------------------------- torsions across the periodic boundary
+#: a reduced triclinic cell as OpenMM writes one (rows a, b, c; nm)
+CELL = np.array([[3.0, 0.0, 0.0], [0.6, 2.8, 0.0], [-0.4, 0.9, 2.5]])
+
+
+def four_atoms(angle: float, origin=(1.2, 1.1, 0.9)) -> np.ndarray:
+    """Four atoms i, j, k, l with bonds of 0.15 nm whose torsion about j-k is ``angle`` (rad)."""
+    return np.asarray(origin, dtype=float) + 0.15 * np.array(
+        [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [np.cos(angle), np.sin(angle), 1.0]])
+
+
+def written(x: np.ndarray, how: str, rng, cell=CELL) -> np.ndarray:
+    """The atoms ``x`` of one molecule as a file may hold them: ``whole`` (as they are), ``moved`` (the whole
+    molecule a lattice vector away) or ``wrapped`` (one to all but one of its atoms, each a lattice vector of its
+    own away from the others: single atoms wrapped into another periodic image)."""
+    def lattice_vectors(n: int) -> np.ndarray:
+        steps = rng.integers(-2, 3, size=(n, 3))
+        steps[~steps.any(axis=1)] = [1, -1, 1]
+        return steps @ np.asarray(cell, dtype=float)
+
+    out = np.array(x, dtype=float)
+    if how == "moved":
+        out += lattice_vectors(1)[0]
+    elif how == "wrapped":
+        some = rng.choice(len(out), size=int(rng.integers(1, len(out))), replace=False)
+        out[some] += lattice_vectors(len(some))
+    else:
+        assert how == "whole"
+    return out
+
+
+def test_a_torsion_is_that_of_its_bonds_joined_across_the_periodic_boundary():
+    """Issue #34: four atoms of which some are written in another periodic image than the others have the
+    torsion of the molecule, as a molecule written a lattice vector away has: the three bonds are joined by the
+    minimum image of the triclinic cell before the angle is taken, in the running record (the torsions of the
+    ligand and the chi1 angles) and for the frames of a trajectory. Atoms written whole give the angle of the
+    atoms as written, to the last bit."""
+    from cufep.alchemy.restraints import _dihedral
+    from cufep.analysis.exchange_tracking import torsion_angles
+    from cufep.sampling.site import torsions_in_cell
+
+    def apart(a, b) -> float:
+        """The largest difference between angles, on the circle (180 and -180 degrees are one angle)."""
+        return float(np.abs(np.angle(np.exp(1j * (np.asarray(a, dtype=float) - np.asarray(b, dtype=float))))).max())
+
+    rng = np.random.default_rng(34)
+    spec = {"torsions": [[0, 1, 2, 3]], "columns": ["ligand_torsion_rad 0-1-2-3"]}
+    for degrees in (60.0, -60.0, 180.0, 5.0, -175.0):
+        x = four_atoms(np.radians(degrees))
+        as_written = float(_dihedral(*x))
+        assert apart(as_written, np.radians(degrees)) < 1e-12
+        assert torsions_in_cell(x, CELL, [[0, 1, 2, 3]]).tolist() == [as_written]          # whole: the same bits
+        for how in ("moved", "wrapped"):
+            for _ in range(40):
+                image = written(x, how, rng)
+                assert apart(torsions_in_cell(image, CELL, [[0, 1, 2, 3]]), as_written) < 1e-9
+                assert apart(site_numbers(image, CELL, spec), as_written) < 1e-6
+    # the chi1 angle of the pocket is taken the same way (atom 0 is also the atom of the pocket at the ligand,
+    # 0.15 nm from it across the boundary, as it was counted before)
+    x = np.concatenate([four_atoms(np.radians(-60.0)), [[1.35, 1.1, 0.75]]])
+    site = {"ligand": [4], "waters": [], "protein": [0], "ca_pairs": [], "chi1": [[0, 1, 2, 3]], "water_nm": WATER_NM,
+            "protein_nm": PROTEIN_NM, "columns": ["waters", "protein_atoms", "chi1_rad A"]}
+    image = x.copy()
+    image[[0, 3]] += CELL[2] - CELL[1]
+    for positions in (x, image):
+        assert site_numbers(positions, CELL, site).tolist() == pytest.approx([0.0, 1.0, np.radians(-60.0)], abs=1e-6)
+    # frames of a trajectory, each in its own cell (a barostat changes it), the atoms 10 to 13 of the System
+    angles = np.radians(rng.uniform(-180.0, 180.0, 50))
+    cells = CELL[None] * (1.0 + 0.02 * rng.uniform(-1.0, 1.0, 50))[:, None, None]
+    whole = np.stack([four_atoms(a) for a in angles])
+    wrapped = np.stack([written(frame, "wrapped", rng, cell) for frame, cell in zip(whole, cells, strict=True)])
+    for frames in (whole, wrapped):
+        taken = torsion_angles(frames, [10, 11, 12, 13], [[10, 11, 12, 13]], cells)
+        assert taken.shape == (50, 1) and apart(taken[:, 0], angles) < 1e-9
+    assert torsion_angles(whole[:0], [10, 11, 12, 13], [[10, 11, 12, 13]], cells[:0]).shape == (0, 1)
+    assert torsion_angles(whole, [10, 11, 12, 13], [], CELL).shape == (50, 0)              # one cell for all frames
