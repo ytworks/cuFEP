@@ -178,3 +178,25 @@ kcal/mol)と逆開始の差が測ってある。
 - 既定の設定では、記録の run と同じ System と条件を作る(`spikes/m52_same_system_as_an_abfe_record.py`)。
 - run はコミットのイメージで(`spikes/run_frozen.sh`)。群の表は `spikes/m53_arms_of_a_ligand.py`、セットの表は
   `cufep benchmark report` と `spikes/m57_benchmark_repeats.py`。
+
+## 記録
+
+### 2026-12-12: 作業 1 と 2B の実装、既定の経路の照合、スモーク
+
+- 実装(PR #36): Boresch の力の 2 分割と二面角の係数、回転軸の選択と軟化の力、経路 `LegPath`(表 S1 を参照表として持つ)、
+  設定 `alchemy.restraint_schedule`・`alchemy.torsion_softening`・`lambda_schedule.mode: reference_table`、脚の `path.json`、
+  サイクルの条件 `torsion_softening`、`sampling.record_torsions`(両脚、`site` の列として記録)、交換の追跡
+  (`cufep.analysis.exchange_tracking`、群の表 `spikes/m62_exchange_tracking.py`)。
+- 計画と違うところ: 追跡の数値はまだ脚の結果に入っていない(表のスクリプトで出す)。adaptive lambda scheduling と
+  thermodynamic_length は、既定以外の経路ではまだ断る(検証 A の群は表の窓なので使わない)。Wu らの本文は無い
+  (オーナー)ので、1–4 LJ の対照は出典からは作らない。
+- 既定の経路の照合: この木に記録の設定を与えると、記録(`runs/bench3_tyk2_full_8465a80`、イメージ 8465a80)の ejm_49 の
+  6 脚と同じ System と条件を作る(`spikes/m52_same_system_as_an_abfe_record.py`: 6 脚を比較、違い 0)。
+- テスト: 変更箇所の単体テスト(alchemy、REST2、ねじれ、経路、スケジュール、設定、workflow、sampling、site、追跡)は通過。
+  GPU テストは 99283eb で 87 passed、2 skipped(1 GPU)。経路の状態の GPU テスト 3 件(分割した拘束 + 軟化 + REST2 を
+  stock OpenMM と plugin で、状態ごとの設定との一致、セルのベクトルだけ動かしたリガンド、厳しい Ewald 和との一致)は通過。
+  全体の単体テストは bc2d68a で 1 件失敗(相対計算の状態を同じ関数で設定する箇所)、52fea24 で修正。修正後の全体は実行中。
+- スモーク(イメージ dc2293b、ejm_49、1 反復、`staged` + `rotatable`、表の窓、本計算 0.1 ns。値は判定に使わない): 両脚とも
+  plugin で最後まで走り、結合自由エネルギーまで出た。複合体脚 64 窓、溶媒脚 48 窓、軟化した項は 4 結合の 16 項。軟化を
+  入れると両脚の値がそれぞれ十数 kcal/mol 下がる(溶媒脚 2.4、複合体脚 25.1)。結合自由エネルギーはその差が両脚で
+  打ち消し合うことに依る。
