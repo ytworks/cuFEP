@@ -19,12 +19,21 @@ whose other neighbours (hydrogens counted) are all of one class of graph symmetr
 360/n degrees (the ring of a phenyl: 2; a CF3 or a tert-butyl: 3): a torsion is then taken modulo 360/m, m the least
 common multiple of its two ends, as the mean of m times the angle (review of 1c2ce58: without it the frames of a ring
 flipped by 180 degrees averaged to a perpendicular ring, and the rarest frame was chosen).
+
+The frame of one well (issue #34, the control that starts from the other bound conformation;
+``lambda_schedule.start_well``): where the MD shows two wells of the torsion about one rotatable bond, the frames of
+one of them are a conformation of their own, and the representative frame of that well is the frame the same rule
+chooses among them alone (the means are those of the frames of the well). cuFEP's own: the issue asks for a
+representative frame of each well and gives no rule. The wells are those of
+:func:`cufep.analysis.exchange_tracking.find_wells`; a frame is of the well between whose borders its angle lies
+(:func:`frames_in_wells`).
 """
 from __future__ import annotations
 
 import numpy as np
 
-__all__ = ["rotatable_torsions", "torsion_symmetries", "torsion_angles", "representative_frame"]
+__all__ = ["rotatable_torsions", "torsion_symmetries", "torsion_angles", "representative_frame", "frames_in_wells",
+           "wells_of_frames", "representative_frame_among"]
 
 
 def rotatable_torsions(rdmol) -> list[tuple[int, int, int, int]]:
@@ -92,3 +101,46 @@ def representative_frame(ligand_positions: np.ndarray, torsions: list[tuple[int,
     return {"index": index, "torsions": len(torsions), "means": np.degrees(means / m).round(2).tolist(),
             "angles": np.degrees(angles[index] / m).round(2).tolist(), "symmetries": [int(x) for x in m],
             "distance_deg": float(np.degrees(np.sqrt(score[index] / len(torsions))))}
+
+
+def frames_in_wells(angles, wells: dict) -> np.ndarray:
+    """The well of every angle (rad) of frames that are no single trajectory (the frames of several MD together, or
+    of another MD than the wells were made from): the well between whose borders the angle lies, the index of
+    ``wells["centres"]`` (:func:`cufep.analysis.exchange_tracking.find_wells`). All zero for a torsion with one
+    well, -1 for one with none."""
+    from cufep.analysis.exchange_tracking import wells_of_angles
+
+    # (one time step of many trajectories: the rule of that function without its memory of the step before)
+    return wells_of_angles(np.asarray(angles, dtype=float).ravel()[None, :], wells)[0]
+
+
+def wells_of_frames(angles, symmetry: int = 1) -> dict:
+    """What the frames of an MD show of one torsion (``angles``, rad; ``symmetry``: :func:`torsion_symmetries`): the
+    number of its wells, their centres and the borders between them (degrees on the circle of the torsion, a whole
+    turn over ``symmetry``), the number of frames, the frames in each well and their shares; ``found`` is what
+    :func:`cufep.analysis.exchange_tracking.find_wells` gave and ``member`` the well of every frame
+    (:func:`frames_in_wells`). Numbers without a verdict."""
+    from cufep.analysis.exchange_tracking import find_wells
+
+    x = np.asarray(angles, dtype=float).ravel()
+    found = find_wells(x, symmetry)
+    member = frames_in_wells(x, found)
+    counts = [int((member == w).sum()) for w in range(len(found["centres"]))]
+    return {"symmetry": int(symmetry), "period_deg": float(np.degrees(found["period"])),
+            "wells": len(found["centres"]), "wells_deg": [float(np.degrees(c)) for c in found["centres"]],
+            "borders_deg": [float(np.degrees(b)) for b in found["borders"]], "frames": int(len(x)),
+            "frames_in_wells": counts, "shares": [count / len(x) for count in counts] if len(x) else [],
+            "found": found, "member": member}
+
+
+def representative_frame_among(ligand_positions: np.ndarray, torsions: list[tuple[int, int, int, int]],
+                               symmetries: list[int] | None, among) -> dict:
+    """:func:`representative_frame` among the frames ``among`` alone (their indices in ``ligand_positions``, or a
+    mask of them): the means are those of these frames, ``index`` is the index of the chosen frame in
+    ``ligand_positions``, and ``frames_compared`` says how many there were."""
+    among = np.asarray(among)
+    which = np.flatnonzero(among) if among.dtype == bool else among.astype(int)
+    if not len(which):
+        raise ValueError("no frame to choose from")
+    chosen = representative_frame(np.asarray(ligand_positions)[which], torsions, symmetries)
+    return {**chosen, "index": int(which[chosen["index"]]), "frames_compared": int(len(which))}

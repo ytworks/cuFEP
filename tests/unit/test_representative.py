@@ -90,6 +90,50 @@ def test_a_symmetric_end_is_compared_modulo_its_symmetry():
     assert folded["means"][0] == pytest.approx(30.0, abs=0.5)
 
 
+def test_the_frame_of_a_well_is_the_representative_frame_among_the_frames_of_that_well():
+    """Issue #34, the start from the other bound conformation (``lambda_schedule.start_well``): 60 frames of a
+    torsion about 60 degrees and 30 about 180 are two wells, with their centres, the border between them, the
+    frames in each and their shares; a frame is of the well between whose borders its angle lies; the
+    representative frame of a well is the one nearest the mean of the frames of that well alone (of all 90 frames
+    the mean is 87 degrees, and the frame nearest to it is of neither centre). One well: every frame is of it, and
+    there is no second one to take a frame from."""
+    from cufep.alchemy.representative import frames_in_wells, representative_frame_among, wells_of_frames
+
+    rng = np.random.default_rng(3)
+    degrees = np.concatenate([60.0 + rng.normal(0.0, 8.0, 60), 180.0 + rng.normal(0.0, 8.0, 30)])
+    frames = np.array([_with_torsion(d) for d in degrees])
+    angles = torsion_angles(frames, [(0, 1, 2, 3)])[:, 0]
+    seen = wells_of_frames(angles)
+    assert seen["wells"] == 2 and seen["frames"] == 90 and seen["frames_in_wells"] == [60, 30]
+    assert seen["wells_deg"] == pytest.approx([60.0, 180.0], abs=10.0)
+    assert seen["shares"] == pytest.approx([2 / 3, 1 / 3])
+    assert len(seen["borders_deg"]) == 2 and 90.0 < seen["borders_deg"][0] < 150.0
+    assert seen["member"].tolist() == [0] * 60 + [1] * 30
+    # an angle of another MD is of the well between whose borders it lies, however far from the centre
+    assert frames_in_wells(np.radians([70.0, 175.0, -170.0, 30.0]), seen["found"]).tolist() == [0, 1, 1, 0]
+
+    other = representative_frame_among(frames, [(0, 1, 2, 3)], None, seen["member"] == 1)
+    alone = representative_frame(frames[60:], [(0, 1, 2, 3)])
+    assert other["index"] == 60 + alone["index"] and other["frames_compared"] == 30
+    assert other["means"] == alone["means"] == pytest.approx([np.mean(degrees[60:])], abs=0.1)
+    assert other["index"] == 60 + int(np.argmin(np.abs(degrees[60:] - np.mean(degrees[60:]))))
+    # (the rule on all frames takes a frame between the two conformations, of the edge of a well)
+    whole = representative_frame(frames, [(0, 1, 2, 3)])
+    assert abs(degrees[whole["index"]] - 60.0) > 15.0 and abs(degrees[whole["index"]] - 180.0) > 15.0
+    assert representative_frame_among(frames, [(0, 1, 2, 3)], None, np.arange(60))["index"] < 60
+    with pytest.raises(ValueError, match="no frame to choose from"):
+        representative_frame_among(frames, [(0, 1, 2, 3)], None, seen["member"] == 2)
+
+    one = wells_of_frames(angles[:60])
+    assert one["wells"] == 1 and one["frames_in_wells"] == [60] and one["shares"] == [1.0] and one["borders_deg"] == []
+    assert one["member"].tolist() == [0] * 60
+    # a torsion that turns into itself twice in a turn: 30 and 210 degrees are one well of its circle of 180
+    folded = wells_of_frames(np.radians(np.concatenate([30.0 + rng.normal(0.0, 5.0, 40),
+                                                        210.0 + rng.normal(0.0, 5.0, 40)])), 2)
+    assert folded["wells"] == 1 and folded["period_deg"] == 180.0
+    assert folded["wells_deg"] == pytest.approx([30.0], abs=6.0)
+
+
 def test_the_ligand_is_put_in_place_and_the_box_minimised_on_the_processor(water_ligand_system):
     """The solvent leg of ``start_from: representative_frame``: another conformation of the ligand is superposed on
     the ligand of the box (all its atoms), the box is minimised on the processor with the ligand's interactions
