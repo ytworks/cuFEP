@@ -430,6 +430,49 @@ analysis").
 
 ## Lambda windows
 
+### State IDs and the progress of a window
+
+Every state of a lambda schedule has a persistent ID, a whole number, and in a leg of the
+absolute calculation its progress `t` on the path of the leg: 0 at the physical end, 1 at the
+decoupled end, i / (N - 1) at row i of the N rows of the reference table of the path, and linear
+between two rows (`cufep.alchemy.paths.LegPath`; the default complex leg has the six rows of
+its restrain stage before the 64 of the bound leg of Table S1 of Wu, König, Boresch and Cossins
+2025, the solvent leg the 48 of its free leg).
+
+- An ID names one state with its coefficients for as long as the leg has the schedule. A
+  schedule that is made at once (fixed windows, the rows of the reference table, windows placed
+  by thermodynamic length) has 0, 1, ... in its order. A window that is made later gets the
+  next number, one above every ID there is, and the others keep theirs: the windows with which
+  adaptive lambda scheduling starts are 0, 1, ..., and each window it adds has the next number,
+  wherever it lies, so an ID is not a position. The states of the windows that were there do
+  not change when one is added (a state is a function of its stage and its lambda alone).
+- `schedule.yaml` holds, per state and in one order: `states` (the coefficients:
+  `lambda_electrostatics`, `lambda_sterics`, `lambda_restraints`, `rest2_scale`, and
+  `lambda_restraint_dihedrals` and `lambda_torsions` where they are not `lambda_restraints` and
+  1), `stage_of_state` and `stage_lambda`, `state_ids` and `t`. One function gives a row per
+  state with all of it written out (`Schedule.state_table()`: ID, parent, t and the six
+  coefficients). `t` is written for the reader; it follows from the stage and the lambda of a
+  state and is not read back. A schedule from a file is read with the IDs it gives; a file
+  without them (every file written before they existed) has those of the positions.
+- The boosted replicas of `sampling.boosted_end_replicas` are auxiliary windows: they are not
+  in `schedule.yaml`. Each has an ID of its own, numbered on from those of the schedule, and
+  names the window it was made from as its parent (`cufep.workflow.replica_state_table` gives the
+  rows of all states of the replica exchange of a leg).
+- The samples of a leg record the IDs with the states: `state_ids` and `parent_state_ids` in the
+  order of the states, and `stage_state_ids`, the stages of the path by the IDs of their first
+  and last window (`hrex/manifest.json`). The analysis reads them: the window a boosted replica
+  is counted at is its parent, and the stages whose free energies a result lists are those the
+  samples name, not what the coefficients of the windows suggest (a path can have two windows
+  with the same lambda values, which differ in the REST2 scale alone). A leg is continued only
+  if the IDs of its schedule, and the parents of its boosted replicas, are those of its samples
+  ("Running again in the same output directory").
+- Samples written before the IDs existed record none, and are read as they always were by every
+  command: their windows by position, their stages by the coefficients, and a boosted replica at
+  the one window that has its lambda values. Where two windows have them, the window it was made
+  from cannot be restored from the samples: they are not read, and the message says why (until
+  then the first of the two was taken). Such samples stay without IDs when their leg is
+  continued.
+
 ### Fixed windows
 
 `lambda_schedule.mode: fixed` uses the windows of the configuration: per leg and stage a
@@ -804,7 +847,8 @@ the lambda of its decoupled end and as many at that of its restrained coupled st
 the restrain stage), whose hot region is scaled more the farther they are from their window, up
 to `scale` (the reduced FEP/(λ,H)-REMD of Jiang, Thirman, Jo and Roux, J. Phys. Chem. B 2018,
 122, 9435, whose replica exchange ends at the restrained bound state). They exchange with the windows; the free energy is that of the
-windows alone, as in the paper (configuration.md).
+windows alone, as in the paper (configuration.md). Each names the window it was made from by its
+ID ("State IDs and the progress of a window"), and the round trips count it there.
 
 With the pocket in the hot region (the residues within 0.4 nm of the ligand), an ALS threshold
 of 0.18 and 5 ns of production per window, one calculation of each example gave -8.94 ± 0.77
@@ -1359,7 +1403,9 @@ belong together:
   from iteration 0 with an empty storage. Where the production begins is recorded before the
   first iteration, so that an interrupted leg is not analysed with its equilibration (`cufep
   analyze` says "no production yet" for a leg that has not reached it).
-- Samples are continued only under the conditions they were made under: the lambda states,
+- Samples are continued only under the conditions they were made under: the lambda states and
+  their IDs (with boosted replicas also the window each was made from; samples written before
+  the IDs existed are held to the lambda states alone),
   temperature, pressure and barostat, friction, time step, length of an iteration, backend,
   precision, the System with its restraint and REST2 region (a checksum of its XML), the tail
   correction (its two radii, the numbers of atoms and a checksum of their parameters), and
@@ -1517,6 +1563,7 @@ version wrote without a record of what they were made from are treated as follow
 |---|---|
 | samples (`hrex/samples.h5`) without recorded conditions | read and analysed, never added to, and not written to. That version stored neither the soft-core nor pressure and friction, and it rewrote temperature, backend and states whenever it opened the file, so nothing on the disk shows what the samples were made with. They are held to what their file does hold and to what their version could do: a run with another temperature, other lambda states or another length of an iteration is refused, so is one that asks for more production than they have, and so is one that asks for a treatment that version did not have (`alchemy.annihilate_electrostatics: true`, `alchemy.softcore_b: 2`). A leg that has all its iterations is analysed as it is: the release of the restraint is computed at the temperature of the samples, and the pressure, which they do not record, is named as not compared when the legs are combined. To sample further, the leg is started anew with `--reschedule` |
 | samples in one file (`hrex/samples.h5`, without `manifest.json`) | read as that version stored them: up to its stored counts (`committed_counts`), or, for the versions before them, up to the iterations that all their row datasets hold. A run that continues them never writes to that file: it adds parts and a manifest that names the file, with those counts, as its first part |
+| a schedule and samples without the IDs of their states | read, continued and analysed as that version left them: the windows by position, the stages by the coefficients of the windows, a boosted replica at the one window with its lambda values. Samples in which two windows have the lambda values of a boosted replica are not read, and the message says that the window it was made from is not recorded ("State IDs and the progress of a window") |
 | a checkpoint without the number of its stored rows | not continued from (see "A leg and its own files" above); the run is refused before anything is written |
 | samples that record their conditions with a checksum of the System and without the settings behind it (one version) | before a run, the System is built again from the files of the leg and all recorded conditions are compared, so that a run with another soft-core, restraint or REST2 region is refused before anything is written. If a file needed for that is missing, the run is refused |
 | prepared systems, pre-equilibration, restraint without a record | refused where what the file does hold contradicts the run (bilayer or not, barostat, box shape, ligand; length of the MD, a larger time step than configured; restraint selection and force constants). Otherwise used, and the leg and the ligand result name them (`origin_not_recorded`) |

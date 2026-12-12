@@ -322,7 +322,8 @@ Every path has a reference table, rows from the physical to the decoupled end; r
 progress t = i / (N - 1). Between two rows every coefficient is linear in t, which within a stage
 is linear in the lambda of the stage: a window is still a lambda of a stage, the windows need not
 be the rows, and a window put between two rows leaves all others as they are. With
-`lambda_schedule.mode: reference_table` the windows are the rows.
+`lambda_schedule.mode: reference_table` the windows are the rows. `schedule.yaml` holds the t and
+a persistent ID of every window (`docs/protocol.md`, "State IDs and the progress of a window").
 
 ```yaml
 alchemy:
