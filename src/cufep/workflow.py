@@ -3041,15 +3041,14 @@ def backend_fallback_refusal(exc: BaseException, backend_name: str, fallback: st
     """Whether a leg whose run raised ``exc`` is repeated on stock OpenMM: None if it is, else why not.
 
     Only a failure of the backend is a reason: a worker that failed, hung or did not start
-    (:class:`cufep.sampling.hrex.WorkerError`), or an error of OpenMM in the controller. A leg
-    that already had samples before this run is not repeated from its start automatically:
-    that would set its finished samples aside.
+    (:class:`cufep.sampling.hrex.WorkerError`), or an error of OpenMM or of the plugin in the controller
+    (:func:`cufep.backends.base.raised_by_a_backend`). A leg that already had samples before this run is not
+    repeated from its start automatically: that would set its finished samples aside.
     """
-    import openmm as mm
-
+    from cufep.backends.base import raised_by_a_backend
     from cufep.sampling.hrex import WorkerError
 
-    if not isinstance(exc, (WorkerError, mm.OpenMMException)):
+    if not (isinstance(exc, WorkerError) or raised_by_a_backend(exc)):
         return "not a failure of the backend"
     if backend_name != "cupotential":
         return "the leg runs on stock OpenMM already"

@@ -25,7 +25,7 @@ import openmm as mm
 import openmm.unit as u
 
 from cufep.backends import get_backend
-from cufep.backends.base import BackendError, backend_precision
+from cufep.backends.base import BackendError, backend_precision, raised_by_a_backend
 
 
 class EquilibrationError(RuntimeError):
@@ -239,7 +239,9 @@ def unrestrained_md(system, start, frame_atoms, settings: EquilibrationSettings,
     try:
         return _production(system, md_backend, start, frame_atoms, settings, dt_fs, device, log, notes, seed,
                            barostat_seed, held_at)
-    except (mm.OpenMMException, EquilibrationError) as exc:
+    except Exception as exc:  # noqa: BLE001  classified here; everything that is not a failure of the MD is raised
+        if not (isinstance(exc, EquilibrationError) or raised_by_a_backend(exc)):
+            raise
         if md_backend is stock:
             raise
         if settings.fallback == "none":
@@ -386,7 +388,9 @@ def with_time_step_recovery(run, first_fs: float, log, what: str = "pre-equilibr
                 result.notes.append(f"time step lowered automatically to {dt:g} fs after an unstable run at "
                                     f"{attempts[0]:g} fs")
             return result
-        except (mm.OpenMMException, EquilibrationError, FloatingPointError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001  classified here, as above
+            if not (isinstance(exc, (EquilibrationError, FloatingPointError, ValueError)) or raised_by_a_backend(exc)):
+                raise
             last = exc
             log(f"{what} at {dt:g} fs failed: {str(exc)[:200]}")
     raise EquilibrationError(f"{what} failed at every time step tried ({attempts}): {last}")
