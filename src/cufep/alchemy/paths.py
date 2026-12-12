@@ -128,6 +128,10 @@ class LegPath:
         if self.torsion_softening not in TORSION_SOFTENING:
             raise ValueError(f"torsion_softening is one of {', '.join(TORSION_SOFTENING)}, "
                              f"not '{self.torsion_softening}'")
+        if self.leg == "solvent":
+            # the solvent leg has no restraint: its path is the same whatever the restraint does in the complex
+            # leg, and it is written one way
+            object.__setattr__(self, "restraint_schedule", "sequential")
 
     # -- what kind of path ---------------------------------------------------------
     @property

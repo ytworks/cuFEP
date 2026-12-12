@@ -365,6 +365,7 @@ def load_prepared(prep_dir: Path, name: str) -> dict:
     info_file = Path(prep_dir) / "prep.json"
     info = json.loads(info_file.read_text()) if info_file.exists() else {}
     return {"input_chains": info.get("input_chains"),       # None for a preparation of an earlier version
+            "ligand_json": Path(prep_dir) / "ligand.json",   # the prepared ligand, where it is (softened_axes_of)
             "system_xml": (prep_dir / f"{name}_system.xml").read_text(),
             "topology": topology_from_dict(json.loads((prep_dir / f"{name}_topology.json").read_text())),
             "positions": data["positions"], "box": data["box"], "ligand": [int(i) for i in data["ligand"]],
@@ -670,7 +671,83 @@ def leg_seed(cfg: Config, repeat: int, leg: str) -> int:
 #: analysed (recorded whole, the alchemy section would differ from theirs by a key, and every
 #: stored leg would be refused); at another value it is written, and differs from samples that
 #: do not have it.
-ALCHEMY_SETTINGS_ADDED = {"softcore_b": 1, "annihilate_electrostatics": False}
+ALCHEMY_SETTINGS_ADDED = {"softcore_b": 1, "annihilate_electrostatics": False,
+                          # the path of a leg (cufep.alchemy.paths): that of the first versions
+                          "restraint_schedule": "sequential", "torsion_softening": "off"}
+
+
+def path_of(cfg: Config, leg: str):
+    """The path of a leg of this run (:class:`cufep.alchemy.paths.LegPath`): how the coefficients of its states
+    depend on the stage and its lambda (``alchemy.restraint_schedule``, ``alchemy.torsion_softening``)."""
+    from cufep.alchemy.paths import LegPath
+
+    return LegPath(leg, cfg.alchemy.restraint_schedule, cfg.alchemy.torsion_softening)
+
+
+def configured_schedule(cfg: Config, leg: str):
+    """The lambda schedule the configuration gives a leg without a precalculation, on the path of the leg: the
+    windows of ``lambda_schedule.windows`` (mode fixed) or the rows of the reference table of the path (mode
+    reference_table); None in every other mode. The one place where it is made, for the run of a leg and for the
+    checks before a run."""
+    from cufep.alchemy.schedule import schedule_from_table, schedule_from_windows
+
+    ls, leg_path = cfg.lambda_schedule, path_of(cfg, leg)
+    rest2_scale = cfg.sampling.rest2.scale if cfg.sampling.rest2.scale > 1.0 else 1.0
+    if ls.mode_of(leg) == "reference_table":
+        return schedule_from_table(leg_path, rest2_scale)
+    if ls.mode_of(leg) == "fixed":
+        return schedule_from_windows(list(leg_path.stages), ls.windows.for_leg(leg), WindowsConfig().for_leg(leg),
+                                     rest2_scale, path=leg_path)
+    return None
+
+
+#: what a leg on another path than that of the first versions writes beside its samples: the path, and the
+#: rotatable bonds of the ligand whose torsions it softens
+PATH_RECORD = "path.json"
+
+
+def path_record(built, prep: dict) -> dict:
+    """The path of a leg and the force-field terms it scales, as the leg writes them (``path.json``): the path
+    with the version of its rule, its stages and the number of rows of its reference table, whether the restraint
+    is in two parts, and for softened torsions the two patterns, every rotatable bond in the atom numbers of the
+    prepared ligand and in those of the System of this leg, and the number of torsion terms about it that are
+    scaled (``built``: :func:`alchemical_leg`)."""
+    from cufep.alchemy.factory import SOFTENED_TORSION_FORCE_NAME
+    from cufep.alchemy.torsions import AMIDE, ROTOR
+
+    leg_path = built.path
+    record = {"path": leg_path.to_dict(), "stages": list(leg_path.stages), "reference_rows": leg_path.rows,
+              "restraint_in_parts": leg_path.restraint_in_parts}
+    if built.ligand_axes is not None:
+        terms: dict[tuple[int, int], int] = {}
+        for force in built.alch.system.getForces():
+            if force.getName() == SOFTENED_TORSION_FORCE_NAME:
+                for t in range(force.getNumTorsions()):
+                    _i, j, k, _l, _parameters = force.getTorsionParameters(t)
+                    terms[min(j, k), max(j, k)] = terms.get((min(j, k), max(j, k)), 0) + 1
+        axes = []
+        for i, j in built.ligand_axes:
+            a, b = sorted((prep["ligand"][i], prep["ligand"][j]))
+            axes.append({"ligand_atoms": [int(i), int(j)], "system_atoms": [int(a), int(b)],
+                         "torsion_terms": int(terms.get((a, b), 0))})
+        record["softened_torsions"] = {"rotor_pattern": ROTOR, "amide_pattern": AMIDE, "bonds": axes,
+                                       "torsion_terms": int(built.alch.softened_torsions)}
+    return record
+
+
+def softened_axes_of(prep: dict) -> list[tuple[int, int]]:
+    """The rotatable axes of the prepared ligand (:func:`cufep.alchemy.torsions.rotatable_axes`), as pairs of
+    its own atom numbers: the order of the atoms of the prepared ligand, which is that of ``prep["ligand"]``, the
+    atoms of the ligand in the System of a leg. Chosen from the one prepared ligand of both legs."""
+    from cufep.alchemy.torsions import rotatable_axes
+
+    source = prep.get("ligand_json")
+    if source is None or not Path(source).exists():
+        raise WorkflowError("alchemy.torsion_softening: rotatable needs the prepared ligand (prep/ligand.json), "
+                            "from which the rotatable bonds are chosen; it is not there")
+    from openff.toolkit import Molecule
+
+    return [tuple(axis) for axis in rotatable_axes(Molecule.from_json(Path(source).read_text()).to_rdkit())]
 
 #: settings of ``analysis`` that were added after results were first recorded, with the value that
 #: gives the analysis those results were made with: at that value a setting is not written to the
@@ -781,9 +858,13 @@ def leg_system(cfg: Config, prep: dict, leg: str):
     return system, spec
 
 
-def alchemy_record(cfg: Config) -> dict:
-    """The ``alchemy`` section as the conditions of samples record it (ALCHEMY_SETTINGS_ADDED)."""
+def alchemy_record(cfg: Config, leg: str | None = None) -> dict:
+    """The ``alchemy`` section as the conditions of samples record it (ALCHEMY_SETTINGS_ADDED). For the solvent
+    ``leg`` without ``restraint_schedule``: that leg has no restraint, so its System, its states and its samples
+    are the same whatever the setting is, and its record does not name it."""
     record = cfg.alchemy.model_dump(mode="json")
+    if leg == "solvent":
+        record.pop("restraint_schedule", None)
     return {key: value for key, value in record.items()
             if key not in ALCHEMY_SETTINGS_ADDED or value != ALCHEMY_SETTINGS_ADDED[key]}
 
@@ -795,6 +876,15 @@ def electrostatics_annihilated(conditions: dict | None) -> bool:
     settings = (conditions or {}).get("settings")
     alchemy = settings.get("alchemy") if isinstance(settings, dict) else None
     return bool(alchemy.get("annihilate_electrostatics", False)) if isinstance(alchemy, dict) else False
+
+
+def torsion_softening_of(conditions: dict | None) -> str:
+    """How samples with these recorded conditions treated the proper torsions about the rotatable bonds of the
+    ligand (``alchemy.torsion_softening``): ``rotatable`` if they were scaled to zero along the leg, so that the
+    ligand ends without them; samples that do not say so kept them (``off``), the only treatment there was."""
+    settings = (conditions or {}).get("settings")
+    alchemy = settings.get("alchemy") if isinstance(settings, dict) else None
+    return str(alchemy.get("torsion_softening", "off")) if isinstance(alchemy, dict) else "off"
 
 
 def alchemical_box(eq, gcmc=None, leg_dir: Path | None = None) -> np.ndarray:
@@ -867,7 +957,7 @@ def samples_settings(cfg: Config, leg: str | None = None) -> dict:
     iteration and the tail correction; and, for the ``leg`` that has them (the complex leg), the
     water relocation moves. The moves are written only where they are made, so that the samples
     of every leg without them, also those of earlier versions, have the record they had."""
-    settings = {"alchemy": alchemy_record(cfg), "rest2": cfg.sampling.rest2.model_dump(mode="json"),
+    settings = {"alchemy": alchemy_record(cfg, leg), "rest2": cfg.sampling.rest2.model_dump(mode="json"),
                 "time_per_iteration_ps": float(cfg.sampling.time_per_iteration_ps),
                 "tail": None if cfg.analysis.lrc == "none" else {"cutoff_nm": float(cfg.analysis.lrc_cutoff_nm)}}
     if leg == "complex" and cfg.sampling.relocation_mc.enabled:
@@ -876,6 +966,9 @@ def samples_settings(cfg: Config, leg: str | None = None) -> dict:
         settings["gcmc"] = gcmc_record(cfg)
     if boosted_end_replicas(cfg, leg):
         settings["boosted_end_replicas"] = boosted_end_replicas(cfg, leg)
+    if leg is not None and not path_of(cfg, leg).is_first_path:
+        # the path of the leg with the version of its rule; samples of the path of the first versions name none
+        settings["path"] = path_of(cfg, leg).to_dict()
     return settings
 
 
@@ -901,7 +994,8 @@ def boosted_windows(states: list) -> tuple[int, int]:
     the two ends of the replica exchange of the paper, whose holo end is restrained ("U(lambda_LJ=1, lambda_elec=1,
     lambda_rstr=1)"; the restraint is released in a stage of its own): a boosted replica of the unrestrained first
     window would let a heated ligand leave the site (review of 110b246)."""
-    holo = next(i for i, s in enumerate(states) if s.lambda_restraints >= 1.0 - 1e-9)
+    holo = next(i for i, s in enumerate(states)
+                if s.lambda_restraints >= 1.0 - 1e-9 and s.restraint_dihedrals >= 1.0 - 1e-9)
     return len(states) - 1, holo
 
 
@@ -933,22 +1027,22 @@ def with_boosted_starts(cfg: Config, leg: str, schedule, configs: tuple) -> tupl
     return tuple(np.concatenate([np.asarray(a), np.asarray(a)[rows]]) for a in configs)
 
 
-def windows_settings(cfg: Config) -> dict:
+def windows_settings(cfg: Config, leg: str | None = None) -> dict:
     """The settings of the System that the start configurations of the lambda windows of a leg
     were made with, and its windows too where the same precalculation chose them: the soft-core
     and the electrostatics inside the ligand, and REST2. (What else the System depends on is
     recorded and checked where it is made: the prepared systems, the pre-equilibration, the
     restraint.) The settings of ``lambda_schedule`` are not among them: a leg that has its windows
     keeps them, and its log says so every time."""
-    return {"alchemy": alchemy_record(cfg), "rest2": cfg.sampling.rest2.model_dump(mode="json")}
+    return {"alchemy": alchemy_record(cfg, leg), "rest2": cfg.sampling.rest2.model_dump(mode="json")}
 
 
-def start_record(cfg: Config, schedule, how: dict) -> dict:
+def start_record(cfg: Config, schedule, how: dict, leg: str | None = None) -> dict:
     """What is written with the start configurations of the lambda windows of a leg (``made_with``
     of ``start_configs.npz``): how they were made (``how``: the way, and whether this
     precalculation chose the windows or they were given), the settings of the System they were
     made with (:func:`windows_settings`) and the windows they are of."""
-    return {**how, "settings": windows_settings(cfg), "states": [state.to_dict() for state in schedule.states]}
+    return {**how, "settings": windows_settings(cfg, leg), "states": [state.to_dict() for state in schedule.states]}
 
 
 def start_record_of(start_file: Path) -> dict:
@@ -1032,13 +1126,18 @@ def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: 
     if rest2_on and is_complex:
         hot_atoms, hot_residues = rest2_region(rest2, prep["topology"], prep["positions"], prep["ligand"],
                                                prep["protein"], prep.get("input_chains"))
+    # the path of the leg: on that of the first versions nothing below differs from what it always was
+    leg_path = path_of(cfg, "complex" if is_complex else "solvent")
+    ligand_axes = softened_axes_of(prep) if leg_path.softened else None
     alch = make_alchemical_system(system, prep["ligand"], cfg.alchemy.softcore_alpha, rest2=rest2_on,
                                   rest2_atoms=hot_atoms,
                                   bonds=[(b[0].index, b[1].index) for b in prep["topology"].bonds()],
                                   annihilate_electrostatics=cfg.alchemy.annihilate_electrostatics,
-                                  softcore_b=cfg.alchemy.softcore_b)
+                                  softcore_b=cfg.alchemy.softcore_b,
+                                  softened_axes=None if ligand_axes is None else
+                                  [(prep["ligand"][i], prep["ligand"][j]) for i, j in ligand_axes])
     if restraint is not None:
-        alch.system.addForce(restraint.create_force())
+        alch.system.addForce(restraint.create_force(parts=leg_path.restraint_in_parts))
     xml = mm.XmlSerializer.serialize(alch.system)
     tail = None
     if cfg.analysis.lrc in ("reweight", "isotropic"):
@@ -1069,7 +1168,7 @@ def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: 
             raise WorkflowError(f"sampling.relocation_mc cannot be used with this system: {exc}") from exc
     return SimpleNamespace(alch=alch, xml=xml, tail=tail, rest2_on=rest2_on, hot_atoms=hot_atoms,
                            hot_residues=hot_residues, relocation=relocation, gcmc=gcmc,
-                           leg="complex" if is_complex else "solvent")
+                           leg="complex" if is_complex else "solvent", path=leg_path, ligand_axes=ligand_axes)
 
 
 def leg_spec(cfg: Config, built, states: list[dict], barostat: str, timestep_fs: float, backend_name: str, seed: int,
@@ -1334,7 +1433,7 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
         if start_file.exists():
             made = start_record_of(start_file)
             if starts_are_of(made, schedule):         # start configurations of other windows are made again
-                check_windows_settings(made, windows_settings(cfg), start_file, quiet)
+                check_windows_settings(made, windows_settings(cfg, leg), start_file, quiet)
         has_starts = has_starts_of(leg_dir, schedule)
     n_stored, conditions = stored_conditions(leg_dir / "hrex")
     if n_stored == 0:
@@ -2046,11 +2145,8 @@ def check_decoupled_side(cfg: Config, lig_dir: Path, leg: str, repeat: int, resc
     configurations are started so only as a precalculation starts given windows
     (:func:`refuse_a_walk_for_the_decoupled_end`). The windows a precalculation of this run starts with are held
     to the rule by the configuration."""
-    from cufep.alchemy.schedule import Schedule, schedule_from_windows
-    from cufep.config.schema import WindowsConfig
-    from cufep.sampling.states import STAGES_COMPLEX
+    from cufep.alchemy.schedule import Schedule
 
-    ls = cfg.lambda_schedule
     if decoupled_end_of(cfg, leg) is None:
         return
     leg_dir = Path(lig_dir) / f"repeat_{repeat}" / leg
@@ -2062,12 +2158,11 @@ def check_decoupled_side(cfg: Config, lig_dir: Path, leg: str, repeat: int, resc
         refuse_a_walk_for_the_decoupled_end(cfg, leg)
     elif given is not None and given.exists():
         schedule = Schedule.load(given)
-    elif ls.mode_of(leg) == "fixed":
-        rest2_scale = cfg.sampling.rest2.scale if cfg.sampling.rest2.scale > 1.0 else 1.0
-        schedule = schedule_from_windows(list(STAGES_COMPLEX), ls.windows.for_leg(leg),
-                                         WindowsConfig().for_leg(leg), rest2_scale)
     else:
-        return
+        # the windows of the configuration (mode fixed, or the rows of the reference table), on the path of the leg
+        schedule = configured_schedule(cfg, leg)
+        if schedule is None:
+            return
     decoupled_end_of(cfg, leg, schedule)
 
 
@@ -3246,7 +3341,7 @@ def run_leg(job: LegJob) -> dict:
         ligand_symmetry_number,
         with_force_constants_from_fluctuations,
     )
-    from cufep.alchemy.schedule import Schedule, schedule_from_windows
+    from cufep.alchemy.schedule import Schedule
     from cufep.engine.leg import (
         adaptive_windows,
         check_kept_windows,
@@ -3262,7 +3357,6 @@ def run_leg(job: LegJob) -> dict:
         with_fallback,
     )
     from cufep.mps import thread_percentage
-    from cufep.sampling.states import STAGES_COMPLEX, STAGES_SOLVENT, stage_state
     from cufep.sampling.storage import stored_conditions
     from cufep.sampling.worker import LegSpec
 
@@ -3428,7 +3522,14 @@ def run_leg(job: LegJob) -> dict:
         )
     # samples of two backends are never mixed: a leg that has samples goes on with their backend
     backend_name = chosen_backend(run, alch.system)
-    stages = list(STAGES_COMPLEX if is_complex else STAGES_SOLVENT)
+    leg_path = built.path
+    stages = list(leg_path.stages)
+    if not leg_path.is_first_path:
+        publish_text(leg_dir / PATH_RECORD, json.dumps(path_record(built, prep), indent=1))
+        log(f"path of the leg: restraint_schedule {leg_path.restraint_schedule}, torsion_softening "
+            f"{leg_path.torsion_softening}; stages {', '.join(stages)}"
+            + (f"; {alch.softened_torsions} torsion terms about {len(alch.softened_axes)} rotatable bonds of the "
+               "ligand are scaled by lambda_torsions" if leg_path.softened else ""))
     pressure = cfg.thermodynamics.pressure_bar
     iteration_ps = cfg.sampling.time_per_iteration_ps
     plan = planned_iterations(iteration_ps, timestep_fs, cfg.sampling.equilibration(job.leg), job.production_ns)
@@ -3476,8 +3577,8 @@ def run_leg(job: LegJob) -> dict:
             src = given_schedule_file(cfg, ligand_dir_name(job.ligand), job.leg, job.repeat)
             if not src.exists():
                 raise WorkflowError(f"lambda_schedule.file is set but there is no schedule at {src}")
-            given = given_schedule(src, job.leg, stages, rest2.scale if rest2_on else 1.0)
-        stored = stored_windows(leg_dir, job.leg, stages, windows_settings(cfg), log)
+            given = given_schedule(src, job.leg, stages, rest2.scale if rest2_on else 1.0, leg_path=leg_path)
+        stored = stored_windows(leg_dir, job.leg, stages, windows_settings(cfg, job.leg), log, leg_path=built.path)
         if stored is not None:
             schedule, configs, made = stored
             # windows without a record of their settings and without samples are sampled by this run
@@ -3485,7 +3586,7 @@ def run_leg(job: LegJob) -> dict:
             # samples the leg goes on in the states its samples were made in, under the settings
             # they record, which this run was held to (check_leg_reuse)
             if "settings" not in made and not stored_conditions(hrex_dir)[0]:
-                made = adopt_windows(leg_dir, schedule, configs, cfg, made)
+                made = adopt_windows(leg_dir, schedule, configs, cfg, made, job.leg)
             windows_origin = made.get("origin_not_recorded")
             # said every time: a change of lambda_schedule in the YAML does not reach a leg that has its windows
             log(f"lambda schedule ({schedule.mode}): the {len(schedule.states)} windows this leg already has "
@@ -3498,7 +3599,7 @@ def run_leg(job: LegJob) -> dict:
             pool_spec = LegSpec(
                 name=job.tag,
                 system_xml=alch_xml,
-                states=[stage_state(stages[0], 0.0).to_dict(), stage_state(stages[-1], 1.0).to_dict()],
+                states=[end.to_dict() for end in leg_path.ends()],
                 n_atoms=alch.system.getNumParticles(),
                 backend=backend_name,
                 precision=_precision(cfg, backend_name),
@@ -3563,14 +3664,14 @@ def run_leg(job: LegJob) -> dict:
             if given is None and not sched_file.exists():
                 refuse_samples_without_windows(leg_dir)
             keeps = False                               # the leg keeps windows of samples it may have
-            if given is not None or sched_file.exists() or ls.mode_of(job.leg) == "fixed":
+            if given is not None or sched_file.exists() or ls.mode_of(job.leg) in ("fixed", "reference_table"):
                 # the windows are given: only make a start configuration for each of them
                 if given is not None:
                     schedule = given
                     check_kept_windows(leg_dir, schedule, production_conditions(schedule), refuse_unrecorded=False)
                     keeps = True
                 elif sched_file.exists():
-                    kept = _schedule_of_this_leg(sched_file, job.leg, stages)
+                    kept = _schedule_of_this_leg(sched_file, job.leg, stages, leg_path=leg_path)
                     check_scale(kept)
                     check_kept_windows(leg_dir, kept, production_conditions(kept), refuse_unrecorded=False)
                     # lambda_schedule.decoupled_end_start: refused before own_schedule writes the file again
@@ -3578,12 +3679,12 @@ def run_leg(job: LegJob) -> dict:
                     refuse_a_walk_for_the_decoupled_end(cfg, job.leg)
                     if ls.start_configurations == "precalculation":
                         decoupled_end_of(cfg, job.leg, kept)
-                    schedule = own_schedule(leg_dir, job.leg, stages, ligand=job.ligand, repeat=job.repeat,
-                                            seed=seed, backend=backend_name)
+                    schedule = own_schedule(leg_dir, job.leg, stages, leg_path=leg_path, ligand=job.ligand,
+                                            repeat=job.repeat, seed=seed, backend=backend_name)
                     keeps = True
                 else:
-                    schedule = schedule_from_windows(stages, ls.windows.for_leg(job.leg),
-                                                     WindowsConfig().for_leg(job.leg), rest2.scale)
+                    # the windows of the configuration, or the rows of the reference table of the path
+                    schedule = configured_schedule(cfg, job.leg)
                 check_scale(schedule)                      # before anything is written for these windows
                 if ls.start_configurations == "precalculation":
                     # as a precalculation starts the windows of its first iteration (the walk, then the MD of
@@ -3615,7 +3716,7 @@ def run_leg(job: LegJob) -> dict:
                 if keeps:
                     # samples taken up as they were made keep their start (unknown without a record of these
                     # windows); how the file was made now is said apart (reviews of PR #18)
-                    made_with = kept_start_record(leg_dir, schedule, windows_settings(cfg), made_with, log)
+                    made_with = kept_start_record(leg_dir, schedule, windows_settings(cfg, job.leg), made_with, log)
             elif ls.mode_of(job.leg) == "thermodynamic_length":
                 # the windows of the configuration, as many per stage, placed at equal steps of the thermodynamic
                 # length that a first placement at their given values measures (cufep.alchemy.thermodynamic_length)
@@ -3648,8 +3749,9 @@ def run_leg(job: LegJob) -> dict:
                                 {"decoupled_end_start": dict(schedule.provenance["decoupled_end_start"])}),
                              "windows": "chosen by this precalculation"}
             del ctx, integ
-            configs = publish_windows(leg_dir, schedule, cfgs, start_record(cfg, schedule, made_with), leg=job.leg,
-                                      ligand=job.ligand, repeat=job.repeat, seed=seed, backend=backend_name)
+            configs = publish_windows(leg_dir, schedule, cfgs, start_record(cfg, schedule, made_with, job.leg),
+                                      leg=job.leg, ligand=job.ligand, repeat=job.repeat, seed=seed,
+                                      backend=backend_name)
             windows_origin = made_with.get("origin_not_recorded")
             # how the file was made now (fifth review of PR #18: KeyError for samples whose start is not known)
             made_now = made_with.get("start_configurations_made_again") or made_with
@@ -3809,13 +3911,13 @@ def als_settings(cfg, leg: str, rest2_scale: float = 1.0):
                        max_windows=int(getattr(a.max_windows, leg)), rest2_scale=float(rest2_scale))
 
 
-def _schedule_of_this_leg(path: Path, leg: str, stages: list[str]):
+def _schedule_of_this_leg(path: Path, leg: str, stages: list[str], leg_path=None):
     """Load a lambda schedule and make sure it is one of this leg (see ``Schedule.check_leg``)."""
     from cufep.alchemy.schedule import Schedule
 
     try:
         schedule = Schedule.load(path)
-        schedule.check_leg(leg, stages)
+        schedule.check_leg(leg, stages, leg_path)
     except ValueError as exc:
         raise WorkflowError(f"the lambda schedule {path} cannot be used for the {leg} leg: {exc}") from exc
     return schedule
@@ -3859,7 +3961,6 @@ def check_given_schedule(cfg: Config, lig_dir: Path, leg: str, repeat: int, resc
     without ``--reschedule`` only, the leg not at all; a leg started anew with a schedule it could
     not take had its samples set aside and then failed). Raises WorkflowError;
     :func:`given_schedule` checks again when the leg takes the schedule."""
-    from cufep.sampling.states import STAGES_COMPLEX, STAGES_SOLVENT
 
     given = given_schedule_file(cfg, Path(lig_dir).name, leg, repeat)
     leg_dir = Path(lig_dir) / f"repeat_{repeat}" / leg
@@ -3881,11 +3982,12 @@ def check_given_schedule(cfg: Config, lig_dir: Path, leg: str, repeat: int, resc
                             "(previous_<n>/).")
     if not given.exists():
         raise WorkflowError(f"lambda_schedule.file is set but there is no schedule at {given}")
-    _schedule_of_this_leg(given, leg, list(STAGES_COMPLEX if leg == "complex" else STAGES_SOLVENT))
+    leg_path = path_of(cfg, leg)
+    _schedule_of_this_leg(given, leg, list(leg_path.stages), leg_path)
     check_given_schedule_scale(given, cfg.sampling.rest2.scale if cfg.sampling.rest2.scale > 1.0 else 1.0)
 
 
-def given_schedule(src: Path, leg: str, stages: list[str], rest2_scale: float):
+def given_schedule(src: Path, leg: str, stages: list[str], rest2_scale: float, leg_path=None):
     """The lambda schedule in ``src`` (``lambda_schedule.file``) for a leg that has no windows, if
     it is one of this leg and of the REST2 scale the leg runs with; raises WorkflowError if not.
 
@@ -3898,7 +4000,7 @@ def given_schedule(src: Path, leg: str, stages: list[str], rest2_scale: float):
     a run stopped during the walk left windows that a later run could not tell from those of an
     earlier version; and one stopped between the two writes kept the record of the leg the file
     came from.)"""
-    schedule = _schedule_of_this_leg(src, leg, stages)
+    schedule = _schedule_of_this_leg(src, leg, stages, leg_path)
     check_given_schedule_scale(src, rest2_scale)
     return schedule
 
@@ -3910,7 +4012,7 @@ def given_schedule(src: Path, leg: str, stages: list[str], rest2_scale: float):
 WINDOWS_ORIGINS = ("the lambda windows and their start configurations", "the lambda windows")
 
 
-def own_schedule(leg_dir: Path, leg: str, stages: list[str], **origin):
+def own_schedule(leg_dir: Path, leg: str, stages: list[str], leg_path=None, **origin):
     """The schedule a leg has without start configurations, with the record of this leg written
     to it before the walk through its windows (``origin``: ligand, repeat, seed, backend).
 
@@ -3919,7 +4021,7 @@ def own_schedule(leg_dir: Path, leg: str, stages: list[str], **origin):
     configurations are published, so that the leg cannot end with start configurations of its
     own under a schedule that names another ligand (review of 93d42ee: a run stopped between the
     two writes of :func:`publish_windows` left that, and the next run took both files)."""
-    schedule = _schedule_of_this_leg(Path(leg_dir) / "schedule.yaml", leg, stages)
+    schedule = _schedule_of_this_leg(Path(leg_dir) / "schedule.yaml", leg, stages, leg_path)
     schedule.save(Path(leg_dir) / "schedule.yaml", leg=leg, **origin)
     return schedule
 
@@ -3958,7 +4060,7 @@ def windows_origin_of(leg_dir: Path) -> str | None:
     return origin if origin in WINDOWS_ORIGINS else None
 
 
-def adopt_windows(leg_dir: Path, schedule, configs: tuple, cfg: Config, made: dict) -> dict:
+def adopt_windows(leg_dir: Path, schedule, configs: tuple, cfg: Config, made: dict, leg: str | None = None) -> dict:
     """Give start configurations that an earlier version wrote without a record of their settings
     the record of the run that samples them first: its settings, the windows, what the file said
     of how they were made, and that their origin is not recorded. Returns the record.
@@ -3967,13 +4069,13 @@ def adopt_windows(leg_dir: Path, schedule, configs: tuple, cfg: Config, made: di
     was said until the first checkpoint, after which the leg had samples and went on without the
     note), and a run with other settings is refused as for any leg that has its windows."""
     how = {key: made[key] for key in ("start_configurations", "walk_ps") if key in made}
-    record = dict(start_record(cfg, schedule, how), origin_not_recorded=WINDOWS_ORIGINS[0])
+    record = dict(start_record(cfg, schedule, how, leg), origin_not_recorded=WINDOWS_ORIGINS[0])
     publish_npz(Path(leg_dir) / "start_configs.npz", positions=configs[0], boxes=configs[1], velocities=configs[2],
                 made_with=json.dumps(record), **({"water_on": configs[3]} if len(configs) > 3 else {}))
     return record
 
 
-def stored_windows(leg_dir: Path, leg: str, stages: list[str], settings: dict, log=print):
+def stored_windows(leg_dir: Path, leg: str, stages: list[str], settings: dict, log=print, leg_path=None):
     """The lambda windows a leg has with the start configurations of their replicas, if this run
     can go on from them: ``(schedule, (positions, boxes, velocities), the record written with the
     start configurations)``, the record empty for files of a version that wrote none. None if the
@@ -3984,7 +4086,7 @@ def stored_windows(leg_dir: Path, leg: str, stages: list[str], settings: dict, l
     sched_file, start_file = Path(leg_dir) / "schedule.yaml", Path(leg_dir) / "start_configs.npz"
     if not (sched_file.exists() and start_file.exists()):
         return None
-    schedule = _schedule_of_this_leg(sched_file, leg, stages)
+    schedule = _schedule_of_this_leg(sched_file, leg, stages, leg_path)
     made = start_record_of(start_file)
     with np.load(start_file) as start:
         configs = (start["positions"], start["boxes"], start["velocities"],
@@ -4344,6 +4446,12 @@ def restraint_release_of(leg_dir: Path, attrs: dict, temperature_K: float) -> tu
         return 0.0, 0.0
     if not restrained and states:
         return 0.0, 0.0
+    if states:
+        # the release is that of the whole restraint: both of its parts must be on at the decoupled end
+        whole = float(states[-1].get("lambda_restraints", 1.0))
+        if min(whole, float(states[-1].get("lambda_restraint_dihedrals", whole))) < 1.0 - 1e-9:
+            raise WorkflowError(f"the last lambda window of the samples in {leg_dir} does not have the whole "
+                                "restraint on: the release of the restraint cannot be computed")
     stored = _read_json(found) or {}
     # a restraint chosen from interactions belongs to the pre-equilibration its MD started from: the run of a
     # leg refuses another one, and so does every reading of its samples
@@ -4476,6 +4584,8 @@ def leg_result_from_samples(leg_dir: Path, analysis, run: dict, samples: dict | 
                 "restraint_release": release, "restraint_release_analytical": release_analytical,
                 # the end the ligand is decoupled to: with the electrostatics inside it kept, or annihilated
                 "annihilate_electrostatics": electrostatics_annihilated(of["conditions"]),
+                # ... and with the proper torsions about its rotatable bonds kept (off), or scaled to zero
+                "torsion_softening": torsion_softening_of(of["conditions"]),
                 "ligand_symmetry_number": run.get("ligand_symmetry_number", 1)})
         elif key == "start_configurations":
             # the water relocation moves and the grand canonical moves of water of the production that is
@@ -4642,12 +4752,14 @@ CYCLE_CONDITIONS = (("temperature_K", "temperature (K)"), ("pressure_bar", "pres
                     ("prepared_systems_sha256", "prepared systems (input, force field, solvation)"),
                     ("lrc_method", "correction for the dispersion tail"),
                     ("lrc_long_cutoff_nm", "outer radius of the tail correction (nm)"),
-                    ("annihilate_electrostatics", "electrostatics inside the ligand annihilated"))
+                    ("annihilate_electrostatics", "electrostatics inside the ligand annihilated"),
+                    ("torsion_softening", "proper torsions about the rotatable bonds of the ligand at its "
+                                          "decoupled end (off: kept, rotatable: scaled to zero)"))
 #: what a result that does not record a condition was made with: the only treatment there was
 #: before the condition existed. Such a result is compared by it, not left uncompared (a leg
 #: with annihilated electrostatics and an earlier result of the other leg would else be combined
 #: with a warning)
-CYCLE_CONDITION_DEFAULTS = {"annihilate_electrostatics": False}
+CYCLE_CONDITION_DEFAULTS = {"annihilate_electrostatics": False, "torsion_softening": "off"}
 #: conditions that count only for some legs: the outer radius enters the correction by
 #: reweighting alone (the isotropic correction and no correction do not depend on it)
 CYCLE_CONDITION_APPLIES = {"lrc_long_cutoff_nm": lambda result: result.get("lrc_method") == "reweight"}
@@ -4754,7 +4866,7 @@ def with_cycle_conditions(leg_dir: Path, data: dict) -> dict:
     no conditions, was made with the electrostatics kept (:data:`CYCLE_CONDITION_DEFAULTS`)."""
     from cufep.sampling.storage import StorageError, stored_conditions
 
-    if data.get("annihilate_electrostatics") is not None:
+    if data.get("annihilate_electrostatics") is not None and data.get("torsion_softening") is not None:
         return data
     try:
         n_stored, conditions = stored_conditions(Path(leg_dir) / "hrex")
@@ -4762,7 +4874,10 @@ def with_cycle_conditions(leg_dir: Path, data: dict) -> dict:
         return data
     if n_stored == 0 or conditions is None:
         return data
-    return dict(data, annihilate_electrostatics=electrostatics_annihilated(conditions))
+    # (the same for the torsions about the rotatable bonds of the ligand, a condition since they can be softened)
+    lacking = {"annihilate_electrostatics": electrostatics_annihilated(conditions),
+               "torsion_softening": torsion_softening_of(conditions)}
+    return dict(data, **{key: value for key, value in lacking.items() if data.get(key) is None})
 
 
 def combined_record(leg_dir: Path, data: dict, cfg: Config) -> tuple[dict, list[str]]:
@@ -4780,7 +4895,8 @@ def combined_record(leg_dir: Path, data: dict, cfg: Config) -> tuple[dict, list[
     record = {key: data.get(key) for key, _name in CYCLE_CONDITIONS}
     record.update(temperature_K=attrs.get("temperature_K"), pressure_bar=pressure_of_samples(conditions),
                   lrc_method=cfg.analysis.lrc, lrc_long_cutoff_nm=recorded_tail_radius(attrs),
-                  annihilate_electrostatics=electrostatics_annihilated(conditions))
+                  annihilate_electrostatics=electrostatics_annihilated(conditions),
+                  torsion_softening=torsion_softening_of(conditions))
     return record, samples_analysis_problems(leg_dir, cfg)
 
 
@@ -4804,6 +4920,7 @@ def check_partner_legs(lig_dir: Path, ligand_name: str, selected: set, repeats: 
         "lrc_method": cfg.analysis.lrc,
         "lrc_long_cutoff_nm": float(cfg.analysis.lrc_cutoff_nm),
         "annihilate_electrostatics": bool(cfg.alchemy.annihilate_electrostatics),
+        "torsion_softening": str(cfg.alchemy.torsion_softening),
     }
     legs, differing = [("the legs this run samples", own)], []
     for r in range(repeats):

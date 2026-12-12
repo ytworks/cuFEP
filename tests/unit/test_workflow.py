@@ -2486,7 +2486,7 @@ def test_legs_with_and_without_annihilated_electrostatics_are_not_combined(tmp_p
     # a ligand that such a version combined from these two legs is not shown again as it was by a
     # run of another ligand: its result does not say that this condition was compared
     stale = dict(combine_ligand(tmp_path / "kept", "lig", 1, default.analysis), dg_bind=-99.0)
-    assert stale["cycle_conditions"][-1] == "annihilate_electrostatics"
+    assert "annihilate_electrostatics" in stale["cycle_conditions"]
     (tmp_path / "kept" / "result.json").write_text(json.dumps(stale))
     assert stored_ligand_result(tmp_path / "kept", "lig")["dg_bind"] == -99.0          # combined by this version
     del stale["cycle_conditions"]

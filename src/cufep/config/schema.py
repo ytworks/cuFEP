@@ -225,6 +225,22 @@ class AlchemyConfig(_Section):
     #: or kept at every lambda (decoupled), as cuFEP always did. The Lennard-Jones interactions
     #: inside the ligand are kept either way. Both legs of a ligand must use the same
     annihilate_electrostatics: bool = False
+    #: how the Boresch restraint comes on along the complex leg (:mod:`cufep.alchemy.paths`). sequential: first,
+    #: in a stage of its own (restrain), as cuFEP always did. staged: in two parts while the ligand goes, by the
+    #: bound leg of Table S1 of Wu et al. 2025: the three dihedral terms with the charges and the first part of
+    #: the Lennard-Jones interactions, the distance and the two angles with the rest of them. synchronous: the
+    #: whole restraint linearly with the progress of the leg
+    restraint_schedule: Literal["sequential", "staged", "synchronous"] = "sequential"
+    #: the proper torsions about the rotatable bonds of the ligand (:mod:`cufep.alchemy.torsions`). off: the
+    #: force field's in every lambda window. rotatable: scaled to zero linearly with the progress of the leg, in
+    #: both legs (the same decoupled ligand at the end of both)
+    torsion_softening: Literal["off", "rotatable"] = "off"
+
+    @field_validator("torsion_softening", mode="before")
+    @classmethod
+    def _off_as_yaml_reads_it(cls, value):
+        # YAML reads a bare `off` as false
+        return "off" if value is False else value
 
 
 class ComplexWindows(_Section):
@@ -335,8 +351,8 @@ class LegCandidates(_Section):
 class LegModes(_Section):
     """How the lambda windows are chosen, for each leg."""
 
-    complex: Literal["adaptive", "fixed", "thermodynamic_length"]
-    solvent: Literal["adaptive", "fixed", "thermodynamic_length"]
+    complex: Literal["adaptive", "fixed", "thermodynamic_length", "reference_table"]
+    solvent: Literal["adaptive", "fixed", "thermodynamic_length", "reference_table"]
 
 
 def _of_leg(value, leg: str):
@@ -497,7 +513,7 @@ class LambdaScheduleConfig(_Section):
     #: placed at equal steps of the thermodynamic length that a first placement at the values below measures
     #: (:mod:`cufep.alchemy.thermodynamic_length`). One value for both legs, or one per leg
     #: (``{complex: adaptive, solvent: fixed}``)
-    mode: Literal["adaptive", "fixed", "thermodynamic_length"] | LegModes = "adaptive"
+    mode: Literal["adaptive", "fixed", "thermodynamic_length", "reference_table"] | LegModes = "adaptive"
     windows: WindowsConfig = Field(default_factory=WindowsConfig)
     adaptive: AdaptiveConfig = Field(default_factory=AdaptiveConfig)
     #: what the replicas of windows start from that the precalculation of a run does not choose: the windows of
@@ -1024,6 +1040,7 @@ def configuration_problems(cfg: "Config") -> list[str]:
             problems.append(f"{where}; with sampling.gcmc the leg keeps the cell of its pre-equilibration, which "
                             "is not the cell of that configuration")
     problems += placement_problems(cfg)
+    problems += path_problems(cfg)
     end = schedule.decoupled_end_start
     if end.enabled:
         # the start is one beside the walk of a precalculation: of the windows a precalculation of this run starts
@@ -1084,6 +1101,33 @@ def decoupled_side_of_a_precalculation_problems(cfg: "Config", what: str) -> lis
             "(lambda_schedule.adaptive.initial_windows.complex) have the electrostatics off and lambda_sterics at "
             f"most {end.sterics_at_most:g}; at least two are needed (the last window and one that starts from the "
             "walk back). Give a larger sterics_at_most, or a start with more windows there"]
+
+
+def path_problems(cfg: "Config") -> list[str]:
+    """What a leg on another path than that of the first versions (``alchemy.restraint_schedule``,
+    ``alchemy.torsion_softening``; :mod:`cufep.alchemy.paths`) cannot be run with."""
+    from cufep.alchemy.paths import LegPath
+
+    a, ls, problems = cfg.alchemy, cfg.lambda_schedule, []
+    for leg in ("complex", "solvent"):
+        path = LegPath(leg, a.restraint_schedule, a.torsion_softening)
+        if path.is_first_path or ls.file is not None or ls.mode_of(leg) in ("fixed", "reference_table"):
+            continue
+        setting = f"alchemy.torsion_softening: {a.torsion_softening}" if path.softened else \
+            f"alchemy.restraint_schedule: {a.restraint_schedule}"
+        # (the precalculations of these two modes place windows on the path of the first versions only, so far)
+        problems.append(f"lambda_schedule.mode: {ls.mode_of(leg)} of the {leg} leg cannot choose the windows of a leg "
+                        f"with {setting} in this version. Give the windows: lambda_schedule.mode: reference_table "
+                        "(the rows of the reference table of the path) or fixed (lambda_schedule.windows), for this "
+                        "leg or for both")
+    if a.restraint_schedule != "sequential" and cfg.sampling.boosted_end_replicas:
+        # the boosted replicas of the coupled end are attached to the first window with the whole restraint on, the
+        # end of the restrain stage; on these paths the restraint is whole only at the decoupled end
+        problems.append(f"sampling.boosted_end_replicas: {cfg.sampling.boosted_end_replicas} replicas are attached "
+                        "to the restrained coupled state of the complex leg, which a leg with "
+                        f"alchemy.restraint_schedule: {a.restraint_schedule} does not pass through. Use "
+                        "restraint_schedule: sequential, or boosted_end_replicas 0")
+    return problems
 
 
 def placement_problems(cfg: "Config") -> list[str]:

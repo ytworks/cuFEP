@@ -7,6 +7,8 @@ from cufep.alchemy.schedule import Schedule, schedule_from_table, schedule_from_
 from cufep.sampling.states import AlchemicalState, stage_state, validate_states
 
 STAGED = LegPath("complex", "staged")
+#: the windows of a leg given as the rows of the reference table of its path
+TABLE = {"lambda_schedule": {"mode": "reference_table"}}
 
 
 def _vector(state) -> np.ndarray:
@@ -175,3 +177,187 @@ def test_names_that_are_no_path_are_refused():
     with pytest.raises(ValueError, match="not those of the path"):
         schedule_from_windows(["restrain", "discharge", "vanish"], {"restrain": 3, "discharge": 3, "vanish": 3},
                               {"restrain": 6, "discharge": 11, "vanish": 15}, path=STAGED)
+
+
+# ----------------------------------------------------------------------------- from the configuration to a leg
+def _config(**sections):
+    from cufep.config.schema import Config
+
+    return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "resources": {"gpus": []},
+                                  **sections})
+
+
+@pytest.fixture(scope="module")
+def prepared_ligand(tmp_path_factory):
+    """A prepared solvent system as a run writes it: 1-butoxybutane-like ether in water, with its ligand.json.
+    Returns (prep directory, the molecule, the box)."""
+    import openmm as mm
+    import openmm.app as app
+    import openmm.unit as u
+    from openff.toolkit import Molecule
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from cufep.prep.forcefield import ForceFieldSpec, SystemSpec, create_system, make_forcefield
+    from cufep.workflow import _write_system
+
+    class Ligand:
+        pass
+
+    mol = Chem.AddHs(Chem.MolFromSmiles("CCOCCc1ccccc1"))
+    AllChem.EmbedMolecule(mol, randomSeed=5)
+    ligand = Ligand()
+    ligand.offmol = Molecule.from_rdkit(mol, allow_undefined_stereo=True)
+    ligand.offmol.assign_partial_charges("gasteiger")
+    field = make_forcefield(ForceFieldSpec(), [ligand])
+    modeller = app.Modeller(ligand.offmol.to_topology().to_openmm(),
+                            (ligand.offmol.conformers[0].m_as("nanometer") + 1.0) * u.nanometer)
+    modeller.addSolvent(field, boxSize=mm.Vec3(2.4, 2.4, 2.4) * u.nanometer)
+    system = create_system(field, modeller.topology, SystemSpec(cutoff_nm=0.9))
+    prep_dir = tmp_path_factory.mktemp("prepared") / "prep"
+    prep_dir.mkdir()
+    _write_system(prep_dir, "solvent", modeller, system, list(range(ligand.offmol.n_atoms)))
+    (prep_dir / "ligand.json").write_text(ligand.offmol.to_json())
+    box = np.asarray(modeller.topology.getPeriodicBoxVectors().value_in_unit(u.nanometer))
+    return prep_dir, ligand.offmol, box
+
+
+def test_the_settings_of_the_path_reach_the_system_of_a_leg(prepared_ligand):
+    """From a Config to what runs: without this the record of the samples would name a path the System did not have."""
+    import openmm as mm
+
+    from cufep.alchemy.factory import SOFTENED_TORSION_FORCE_NAME
+    from cufep.alchemy.restraints import BoreschRestraint
+    from cufep.alchemy.torsions import rotatable_axes
+    from cufep.workflow import alchemical_leg, load_prepared, path_record, samples_settings
+
+    prep_dir, molecule, box = prepared_ligand
+    prep = load_prepared(prep_dir, "solvent")
+    axes = rotatable_axes(molecule.to_rdkit())
+    assert len(axes) == 4                                  # C-O, O-C, C-C and C-C(aromatic) of the chain
+
+    def built(cfg, restraint=None, is_complex=False):
+        return alchemical_leg(cfg, mm.XmlSerializer.deserialize(prep["system_xml"]), prep, box, restraint, is_complex)
+
+    def names(system):
+        return [force.getName() for force in system.getForces()]
+
+    plain, soft = built(_config()), built(_config(alchemy={"torsion_softening": "rotatable"}, **TABLE))
+    assert plain.path.is_first_path and SOFTENED_TORSION_FORCE_NAME not in names(plain.alch.system)
+    assert soft.path.softened and SOFTENED_TORSION_FORCE_NAME in names(soft.alch.system) and soft.xml != plain.xml
+    # the bonds are those of the prepared ligand, in the atoms of the System of the leg
+    assert soft.ligand_axes == list(axes)
+    assert soft.alch.softened_axes == tuple(sorted((prep["ligand"][i], prep["ligand"][j]) for i, j in axes))
+    record = path_record(soft, prep)
+    assert record["path"] == {"leg": "solvent", "restraint_schedule": "sequential", "torsion_softening": "rotatable",
+                              "version": 1}
+    assert record["stages"] == ["discharge", "vanish"] and record["reference_rows"] == 48
+    bonds = record["softened_torsions"]["bonds"]
+    assert [tuple(b["ligand_atoms"]) for b in bonds] == list(axes) and all(b["torsion_terms"] > 0 for b in bonds)
+    assert sum(b["torsion_terms"] for b in bonds) == soft.alch.softened_torsions > 0
+    # the conditions of the samples name the path; those of the path of the first versions are as they were
+    assert samples_settings(_config(), "solvent") == {key: value for key, value in samples_settings(
+        _config(alchemy={"torsion_softening": "rotatable"}, **TABLE), "solvent").items() if key != "path"} | {
+        "alchemy": {"softcore_alpha": 0.5}}
+    assert samples_settings(_config(alchemy={"torsion_softening": "rotatable"}, **TABLE), "solvent")["path"] == record[
+        "path"]
+    # without the prepared ligand the bonds cannot be chosen
+    from cufep.workflow import WorkflowError
+
+    with pytest.raises(WorkflowError, match="prepared ligand"):
+        alchemical_leg(_config(alchemy={"torsion_softening": "rotatable"}, **TABLE),
+                       mm.XmlSerializer.deserialize(prep["system_xml"]), {**prep, "ligand_json": None}, box, None,
+                       False)
+
+    # the restraint: in two parts on a staged complex leg, in one on every other
+    waters = [a.index for a in prep["topology"].atoms() if a.name == "O" and a.residue.name == "HOH"][:3]
+    restraint = BoreschRestraint(tuple(waters), tuple(prep["ligand"][:3]), 0.5, 1.5, 1.5, 0.0, 0.0, 0.0)
+    no_rest2 = {"rest2": {"scale": 1.0}}
+
+    def restraint_parameters(**alchemy):
+        leg = built(_config(sampling=no_rest2, alchemy=alchemy, **TABLE), restraint, True)     # holds the System
+        force = next(f for f in leg.alch.system.getForces() if f.getName() == "cufep_boresch_restraint")
+        return [force.getGlobalParameterName(i) for i in range(force.getNumGlobalParameters())]
+
+    assert restraint_parameters() == ["lambda_restraints"]
+    assert restraint_parameters(restraint_schedule="synchronous") == ["lambda_restraints"]
+    assert restraint_parameters(restraint_schedule="staged") == ["lambda_restraints", "lambda_restraint_dihedrals"]
+
+
+def test_the_windows_of_the_configuration_are_on_the_path_of_the_leg():
+    from cufep.workflow import alchemy_record, configured_schedule, path_of, samples_settings, windows_settings
+
+    table = {"lambda_schedule": {"mode": "reference_table"}}
+    assert configured_schedule(_config(), "complex") is None                    # adaptive: a precalculation decides
+    assert len(configured_schedule(_config(**table), "complex").states) == 69
+    assert len(configured_schedule(_config(**table), "solvent").states) == 48
+    staged = _config(alchemy={"restraint_schedule": "staged", "torsion_softening": "rotatable"}, **table)
+    schedule = configured_schedule(staged, "complex")
+    assert len(schedule.states) == 64 and schedule.path == path_of(staged, "complex").to_dict()
+    assert schedule.states == schedule_from_table(LegPath("complex", "staged", "rotatable"), 1.5).states
+    # mode fixed: the windows of lambda_schedule.windows, the states of the path (no restrain stage on this one)
+    fixed = _config(alchemy={"restraint_schedule": "staged"}, lambda_schedule={
+        "mode": "fixed", "windows": {"complex": {"discharge": 3, "vanish": [0.0, 0.2923, 0.6, 1.0]}}})
+    states = configured_schedule(fixed, "complex").states
+    assert len(states) == 6 and states[3].lambda_restraint_dihedrals == 1.0 and states[3].lambda_restraints == 0.0
+    # the solvent leg has no restraint: its path, its windows and its record do not depend on the restraint schedule
+    assert path_of(staged, "solvent") == LegPath("solvent", "sequential", "rotatable")
+    only_staged = _config(alchemy={"restraint_schedule": "staged"}, **table)
+    assert configured_schedule(only_staged, "solvent").to_dict() == configured_schedule(_config(**table),
+                                                                                         "solvent").to_dict()
+    assert alchemy_record(only_staged, "solvent") == alchemy_record(_config(), "solvent") == {"softcore_alpha": 0.5}
+    assert alchemy_record(only_staged, "complex") == {"softcore_alpha": 0.5, "restraint_schedule": "staged"}
+    assert windows_settings(only_staged, "solvent") == windows_settings(_config(), "solvent")
+    assert samples_settings(only_staged, "solvent") == samples_settings(_config(), "solvent")
+    assert samples_settings(only_staged, "complex")["path"]["restraint_schedule"] == "staged"
+
+
+def test_settings_a_path_cannot_be_run_with_are_refused(tmp_path):
+    from pydantic import ValidationError
+
+    from cufep.config.schema import load_config
+
+    # YAML reads a bare off as false: it is the setting "off"
+    file = tmp_path / "config.yaml"
+    file.write_text("system: {protein: p.pdb, ligand: l.sdf}\nalchemy: {torsion_softening: off}\n")
+    assert load_config(file).alchemy.torsion_softening == "off"
+    file.write_text("system: {protein: p.pdb, ligand: l.sdf}\nalchemy: {torsion_softening: on}\n")
+    with pytest.raises(ValidationError):
+        load_config(file)
+    with pytest.raises(ValidationError, match="restraint_schedule"):
+        _config(alchemy={"restraint_schedule": "parallel"})
+    # a precalculation chooses windows on the path of the first versions only
+    with pytest.raises(ValidationError, match="lambda_schedule.mode: adaptive of the complex leg cannot choose"):
+        _config(alchemy={"restraint_schedule": "staged"})
+    with pytest.raises(ValidationError, match="thermodynamic_length of the solvent leg cannot choose"):
+        _config(alchemy={"torsion_softening": "rotatable"},
+                lambda_schedule={"mode": {"complex": "fixed", "solvent": "thermodynamic_length"}})
+    # the solvent leg of a staged complex leg is on the path of the first versions: its precalculation runs
+    mixed = _config(alchemy={"restraint_schedule": "staged"},
+                    lambda_schedule={"mode": {"complex": "reference_table", "solvent": "adaptive"}})
+    assert mixed.lambda_schedule.mode_of("solvent") == "adaptive"
+    with pytest.raises(ValidationError, match="boosted_end_replicas"):
+        _config(alchemy={"restraint_schedule": "staged"}, lambda_schedule={"mode": "reference_table"},
+                sampling={"boosted_end_replicas": 2})
+
+
+def test_the_legs_of_a_ligand_must_agree_in_the_softened_torsions():
+    from cufep.analysis.mbar import stage_boundaries
+    from cufep.workflow import cycle_differences, torsion_softening_of
+
+    common = {"temperature_K": 298.15, "pressure_bar": 1.0, "prepared_systems_sha256": "a", "lrc_method": "none"}
+    soft, kept = dict(common, torsion_softening="rotatable"), dict(common, torsion_softening="off")
+    earlier = dict(common)                              # a result of a version before torsions could be softened
+    differing, not_compared = cycle_differences([("complex leg", soft), ("solvent leg", kept)])
+    assert len(differing) == 1 and "rotatable" in differing[0] and "off" in differing[0] and not not_compared
+    assert cycle_differences([("complex leg", soft), ("solvent leg", earlier)])[0] == differing
+    assert cycle_differences([("complex leg", kept), ("solvent leg", earlier)]) == ([], [])
+    assert cycle_differences([("complex leg", soft), ("solvent leg", dict(soft))]) == ([], [])
+    assert torsion_softening_of({"settings": {"alchemy": {"torsion_softening": "rotatable"}}}) == "rotatable"
+    assert torsion_softening_of({"settings": {"alchemy": {"softcore_alpha": 0.5}}}) == "off"
+    assert torsion_softening_of(None) == "off"
+    # the stages of a leg on another path are still told by its charges and its Lennard-Jones interactions
+    staged = [s.to_dict() for s in schedule_from_table(LegPath("complex", "staged", "rotatable")).states]
+    assert stage_boundaries(staged) == {"discharge": (0, 20), "vanish": (20, 63)}
+    sequential = [s.to_dict() for s in schedule_from_table(LegPath("complex", "sequential", "rotatable")).states]
+    assert stage_boundaries(sequential) == {"restrain": (0, 5), "discharge": (5, 25), "vanish": (25, 68)}

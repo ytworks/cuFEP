@@ -455,11 +455,19 @@ def path_samples(samples: dict) -> dict:
     if path < 2 or boosted % 2:
         raise StorageError(f"{boosted} boosted states of {k}: the samples are damaged")
     every = list(attrs.get("states") or [])
-    keys = ("lambda_restraints", "lambda_electrostatics", "lambda_sterics")
+
+    def lambdas(state: dict) -> tuple[float, ...]:
+        # every lambda value of a state, those it does not name too (a state written before the two parts of the
+        # restraint and the softened torsions existed names neither): two windows of a path differ in one of them
+        restraints = float(state.get("lambda_restraints", 1.0))
+        return (restraints, float(state.get("lambda_restraint_dihedrals", restraints)),
+                float(state.get("lambda_electrostatics", 1.0)), float(state.get("lambda_sterics", 1.0)),
+                float(state.get("lambda_torsions", 1.0)))
+
     attached = []
     for state in every[path:]:
         same = [i for i, window in enumerate(every[:path])
-                if all(abs(float(window.get(key, 1.0)) - float(state.get(key, 1.0))) < 1e-9 for key in keys)]
+                if all(abs(a - b) < 1e-9 for a, b in zip(lambdas(window), lambdas(state), strict=True))]
         if not same:
             raise StorageError(f"a boosted state of the samples has the lambda values of no window: {state}")
         attached.append(same[0])
@@ -478,6 +486,8 @@ def path_samples(samples: dict) -> dict:
     out["replica_states"] = np.where(states < path, states, np.asarray([0] * path + attached)[states])
     attrs = copy.deepcopy(attrs)
     attrs["boosted_states_dicts"] = list(attrs.get("states") or [])[path:]
+    #: the window of the path each boosted state is attached to
+    attrs["boosted_parents"] = [int(i) for i in attached]
     attrs["states"] = list(attrs.get("states") or [])[:path]
     out["attrs"] = attrs
     return out
