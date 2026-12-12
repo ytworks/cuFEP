@@ -111,7 +111,7 @@ def test_a_spring_fitted_to_a_harmonic_distribution_is_that_spring(temperature):
         sigma = np.sqrt(R_GAS * temperature / k)
         fit = fit_spring(rng.normal(q0, sigma, 40000), temperature)
         assert fit["k"] == pytest.approx(k, rel=0.08) and fit["centre"] == pytest.approx(q0, abs=0.1 * sigma)
-        assert fit["low"] < q0 < fit["high"] and fit["high"] - fit["low"] == pytest.approx(2.5 * sigma, rel=0.05)
+        assert fit["low"] < q0 < fit["high"] and fit["high"] - fit["low"] == pytest.approx(4.5 * sigma, rel=0.05)
         assert fit["bin"] == pytest.approx(0.5 * sigma, rel=0.02) and 20000 < fit["samples"] <= 40000
     # the same samples read at another temperature are another spring: k is RT over the variance
     samples = rng.normal(0.0, 0.1, 40000)
@@ -129,7 +129,7 @@ def test_a_dihedral_angle_is_fitted_on_the_circle():
     fit = fit_spring(around_pi, temperature, periodic=True)
     assert fit["k"] == pytest.approx(k, rel=0.08) and abs(abs(fit["centre"]) - np.pi) < 0.1 * sigma
     # read as a coordinate on a line, the two halves are at the two ends of it: no spring
-    with pytest.raises(RestraintError, match="three bins"):
+    with pytest.raises(RestraintError, match="no minimum of its free energy"):
         fit_spring(around_pi, temperature)
     with pytest.raises(RestraintError, match="spread"):
         fit_spring(np.full(100, 1.0), temperature)
@@ -455,3 +455,19 @@ def test_the_restraint_stage_of_a_leg_fits_the_restraint_between_groups(tmp_path
     assert not collinear_frames(POINTS, restraint.centres(pos))[0]
     theta = np.degrees(restraint.values(pos)[1:3])
     assert np.all(theta > 30.0) and np.all(theta < 150.0), theta
+
+
+def test_a_spring_is_fitted_to_the_few_independent_frames_a_trajectory_has():
+    """A smoke run stopped with "the distribution has no minimum of its free energy about its fullest bin": 40
+    frames, and the parabola through the fullest bin and two bins on each side, each bin weighted alike, bent the
+    wrong way. The frames of a trajectory are correlated: its 800 frames need not be many more independent
+    samples than that. Of 300 sets of 100 samples of one harmonic distribution that rule gave no spring for 2,
+    less than 0.4 of the spring for 14 and more than twice the spring for 39 (median 1.21 of it). With the bins
+    of two standard deviations each side, each weighted by its samples, every set gives a spring within those
+    bounds (median 0.95 of it)."""
+    temperature, k = 298.15, 500.0
+    sigma = np.sqrt(R_GAS * temperature / k)
+    fitted = np.array([fit_spring(np.random.default_rng(seed).normal(1.0, sigma, 100), temperature)["k"]
+                       for seed in range(300)])
+    assert np.all(fitted > 0.4 * k) and np.all(fitted < 2.0 * k)
+    assert np.median(fitted) == pytest.approx(k, rel=0.1)

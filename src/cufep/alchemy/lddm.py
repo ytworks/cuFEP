@@ -30,9 +30,11 @@ What is cuFEP's own, and why
 
     The fit of a spring (:func:`fit_spring`): the paper gives no numbers, and its reference program fits a
     parabola through three bins of a histogram. Here -RT ln p(q) = c + k (q - q0)^2 / 2 is fitted by least
-    squares to the bins within two bins of the fullest one, with bins of half the standard deviation of
-    the samples, so that for a harmonic distribution the fit spans about one standard deviation each way
-    and gives k = RT / sigma^2.
+    squares to the fullest bin and the four bins on each side of it, with bins of half the standard deviation
+    of the samples (two standard deviations each way) and every bin weighted by the number of its samples
+    (the variance of the logarithm of a count n is 1 / n). For a harmonic distribution it gives
+    k = RT / sigma^2. Five bins weighted alike, the first rule here, gave no spring or a spring wrong
+    by a factor of two for a fifth of sets of 100 independent samples (tests/unit/test_lddm.py).
 """
 from __future__ import annotations
 
@@ -56,8 +58,8 @@ from cufep.alchemy.restraints import (
 GROUP_FORCE_NAME = "cufep_group_restraint"
 #: the bins of the fit of a spring are this share of the standard deviation of the samples wide
 FIT_BIN = 0.5
-#: the fit takes the fullest bin and this many bins on each side of it
-FIT_REACH = 2
+#: the fit takes the fullest bin and this many bins on each side of it (two standard deviations)
+FIT_REACH = 4
 
 
 @dataclass
@@ -178,8 +180,9 @@ def fit_spring(samples, temperature_K: float, periodic: bool = False) -> dict:
         raise RestraintError("fewer than three bins about the fullest one hold samples: no spring can be fitted")
     centres = 0.5 * (edges[:-1] + edges[1:])[taken]
     energy = -R_GAS * float(temperature_K) * np.log(counts[taken])
-    # (about the fullest bin, so that the squares of the coordinate stay small)
-    a, b, _c = np.polyfit(centres - centres.mean(), energy, 2)
+    # (about the middle of the bins, so that the squares of the coordinate stay small; each bin with the weight of
+    # its samples: the variance of the logarithm of a count n is 1 / n)
+    a, b, _c = np.polyfit(centres - centres.mean(), energy, 2, w=np.sqrt(counts[taken]))
     if not a > 0.0:
         raise RestraintError("the distribution has no minimum of its free energy about its fullest bin")
     centre = float(centres.mean() - b / (2.0 * a))

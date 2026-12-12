@@ -1396,3 +1396,46 @@ def test_the_receptor_restraint_of_the_context_is_the_one_of_the_positions(backe
     ctx2.setPositions(now)
     state = ctx2.getState(getEnergy=True, groups={RECEPTOR_GROUP})
     assert state.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole) == 0.0
+
+
+@needs_cuda
+@pytest.mark.parametrize("backend", ["openmm", pytest.param("cupotential", marks=needs_plugin)])
+def test_the_energies_of_the_states_that_confine_the_receptor_match_setting_each_state(backend):
+    """The protocol of the legs that switch the restraint on the receptor on (``cufep.sampling.confine``), on both
+    backends: after dynamics in a window in which the restraint is half on, the evaluation of all state energies
+    equals switching the Context to each state, and the state it was in is the one it is left in."""
+    import openmm.unit as u
+    from conftest import build_dipeptides_in_water
+
+    from cufep.alchemy.receptor_restraint import LAMBDA_RECEPTOR, RECEPTOR_GROUP, ReceptorRestraint
+    from cufep.engine.protocol import make_state_evaluator, stage_state
+    from cufep.sampling.states import set_state
+
+    system, top, pos, box, _ligand, other = build_dipeptides_in_water(box_nm=3.2)
+    atoms = list(top.atoms())
+    heavy = [i for i in other if atoms[i].element.symbol != "H"]
+    pairs = tuple((heavy[i], heavy[j]) for i in range(len(heavy)) for j in range(i + 2, len(heavy), 3))
+    probe = ReceptorRestraint(pairs, (0.0,) * len(pairs), (), (), (), boundary=0.0, k=0.0)
+    d, _a = probe.features(pos, box)
+    restraint = ReceptorRestraint(pairs, tuple(float(v) + 0.04 for v in d[0]), (), (), (), boundary=0.05, k=60.0)
+    system.addForce(restraint.create_force(group=RECEPTOR_GROUP))
+    states = [stage_state("confine", lam) for lam in (0.0, 0.25, 0.5, 0.75, 1.0)]
+    be = get_backend(backend)
+    integ = be.make_integrator(300 * u.kelvin, 1 / u.picosecond, 2 * u.femtoseconds, seed=3)
+    ctx = be.make_context(be.prepare_system(system), integ, 0)
+    ctx.setPeriodicBoxVectors(*[mm.Vec3(*r) for r in box])
+    ctx.setPositions(pos)
+    ctx.setVelocitiesToTemperature(300 * u.kelvin, 5)
+    set_state(ctx, states[2])
+    integ.step(250)
+    kt = 8.31446261815324e-3 * 300.0
+    red = make_state_evaluator(ctx, states, 300.0, None).reduced_potentials(restore=states[2])[0]
+    assert ctx.getParameter(LAMBDA_RECEPTOR) == 0.5 and np.all(np.isfinite(red))
+    direct = []
+    for state in states:
+        set_state(ctx, state)
+        direct.append(ctx.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole) / kt)
+    direct = np.array(direct)
+    # the restraint is on where the dynamics left the peptide (the difference between the ends is its energy)
+    assert (red[-1] - red[0]) * kt > 0.1
+    assert np.max(np.abs((red - red[0]) - (direct - direct[0]))) < 0.02            # kT, single-precision energies

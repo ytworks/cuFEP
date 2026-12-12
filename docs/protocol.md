@@ -176,6 +176,46 @@ decoupled ligand keeps its internal hydrogen bonds at every lambda window, in bo
 them annihilated it does not. A complex leg and a solvent leg are combined only if both were
 run the same way.
 
+### Other paths, another restraint, the receptor (all off by default)
+
+Four settings change the cycle above; with their defaults a calculation is the one this document
+describes, System and records unchanged. `docs/configuration.md` ("Paths" and "Basis of the
+recommended values") gives the rule and the source of each, and says what is cuFEP's own. None of
+them has been run on a benchmark set yet.
+
+- `alchemy.restraint_schedule: staged | synchronous`: the complex leg has no restrain stage. The
+  restraint comes on while the ligand is decoupled: with `staged` its three dihedral terms first
+  and its distance and two angles later (the bound leg of Table S1 of Wu, König, Boresch and
+  Cossins 2025), with `synchronous` all of it linearly with the progress of the leg. The first
+  window is the complex without a restraint, the last the decoupled ligand with the whole
+  restraint, and `dG(release)` is what it always is.
+- `alchemy.torsion_softening: rotatable`: the proper torsions about the rotatable bonds of the
+  ligand are scaled to zero along both legs (the free leg of the same table). The decoupled
+  ligand is then another molecule than without it, the same in both legs; legs that differ in the
+  setting are not combined.
+- `restraints.type: lddm`: the six coordinates of the Boresch restraint are taken between the
+  centres of three groups of receptor atoms and three groups of ligand atoms, and every spring is
+  fitted to the unrestrained MD of the complex (after LDDM, Bian et al. 2025; the coordinates are
+  cuFEP's own, the paper's Euler angles of an optimal rotation having no force in OpenMM).
+- `receptor_reorganization.mode: confine_release` (Mobley, Chodera and Dill 2007): the complex leg
+  is run with the receptor confined to the region of its conformations about the binding site
+  that the unrestrained complex visits, by a flat-bottomed restraint W that is the same in every
+  lambda window. Two more legs of every repeat switch W on, in lambda windows of its coefficient,
+  in the complex with the ligand fully interacting (`receptor_holo`) and in the receptor prepared
+  without the ligand (`receptor_apo`):
+
+  ```
+  dG_bind = dG_bind(confined) + C_apo - C_holo,      C = F(W) - F(0)
+  ```
+
+  The result of a ligand gives the three terms per repeat. A complex leg that was confined gives
+  no binding free energy without the two terms of the same restraint.
+
+`sampling.record_torsions: true` records the torsions about the rotatable bonds of the ligand
+for every replica in both legs; `cufep.analysis.exchange_tracking` follows the replicas through
+the exchange with it (the wells of a torsion, the crossings between them and where along the
+leg they happen, and what reaches the physical end). Numbers, without a verdict.
+
 ## Steps of one leg
 
 The steps that do not depend on what a leg transforms (pre-equilibration, backend, lambda windows and the start
