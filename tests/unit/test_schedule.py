@@ -86,6 +86,123 @@ def test_schedule_file_round_trip_and_old_stage_names(tmp_path):
     assert fixed_schedule(["electrostatics", "sterics"], {"electrostatics": 3, "sterics": 5}).states == s.states
 
 
+# ---------------------------------------------------------------- the identity of a state
+def test_every_state_of_a_schedule_has_a_persistent_id_and_its_progress_on_the_path(tmp_path):
+    """Issue #34, 1.4. A schedule that is made at once numbers its states in their order, and its file holds the
+    IDs and the progress t of every state in the order of the states: t is 0 at the physical end, 1 at the decoupled
+    end and i / (N - 1) at row i of the N rows of the reference table of the path (the default complex leg: six rows
+    of the restrain stage, then the 64 of the bound leg of Table S1). The IDs of a file are read as they are (they
+    are not positions); a file written before they existed has those of the positions and the same states, and is
+    written with them from then on. IDs that do not name the states one by one are refused with the file."""
+    rec = WindowsConfig()
+    stages = ["restrain", "discharge", "vanish"]
+    cx = schedule_from_windows(stages, rec.for_leg("complex"), rec.for_leg("complex"), rest2_scale=1.5)
+    assert cx.state_ids == list(range(30))
+    t = cx.t
+    assert t[0] == 0.0 and t[-1] == 1.0 and all(a < b for a, b in zip(t, t[1:]))
+    # the ends of the stages are rows 5 and 25 of the 69 rows; the windows of the restrain stage are its rows
+    assert t[:6] == pytest.approx([i / 68 for i in range(6)], abs=1e-12) and t[15] == pytest.approx(25 / 68)
+    assert cx.stage_state_ids() == {"restrain": [0, 5], "discharge": [5, 15], "vanish": [15, 29]}
+    table = cx.state_table()
+    assert [row["state_id"] for row in table] == cx.state_ids and [row["t"] for row in table] == t
+    assert all(row["parent_state_id"] is None for row in table)
+    # every coefficient of a state is in its row, those its dictionary leaves out too
+    assert not {"lambda_torsions", "lambda_restraint_dihedrals"} & set(cx.states[3].to_dict())
+    assert [table[3][key] for key in ("lambda_restraints", "lambda_restraint_dihedrals", "lambda_electrostatics",
+                                      "lambda_sterics", "lambda_torsions")] == pytest.approx([0.6, 0.6, 1.0, 1.0, 1.0])
+    assert table[3]["rest2_scale"] == cx.states[3].rest2_scale > 1.0
+
+    cx.save(tmp_path / "schedule.yaml", leg="complex")
+    data = yaml.safe_load((tmp_path / "schedule.yaml").read_text())
+    assert data["state_ids"] == list(range(30)) and data["t"] == t and len(data["states"]) == 30
+    again = Schedule.load(tmp_path / "schedule.yaml")
+    assert again.state_ids == cx.state_ids and again.t == t and again.states == cx.states
+
+    # IDs are names, not positions: a file is read with the ones it gives, and written with them
+    named = [7, 3, *range(40, 68)]
+    (tmp_path / "named.yaml").write_text(yaml.safe_dump({**data, "state_ids": named}))
+    of_file = Schedule.load(tmp_path / "named.yaml")
+    assert of_file.state_ids == named and of_file.states == cx.states and of_file.t == t
+    assert of_file.stage_state_ids() == {"restrain": [7, 43], "discharge": [43, 53], "vanish": [53, 67]}
+    assert of_file.to_dict()["state_ids"] == named
+    # a file may list the window at the end of a stage at lambda 0 of the next one: the same state, the same stages
+    lists = {key: list(data[key]) for key in ("states", "stage_of_state", "stage_lambda", "state_ids")}
+    (tmp_path / "listed.yaml").write_text(yaml.safe_dump({
+        **data, "stage_of_state": [*lists["stage_of_state"][:5], 1, *lists["stage_of_state"][6:]],
+        "stage_lambda": [*lists["stage_lambda"][:5], 0.0, *lists["stage_lambda"][6:]]}))
+    listed = Schedule.load(tmp_path / "listed.yaml")
+    assert listed.t == pytest.approx(t) and listed.stage_state_ids() == cx.stage_state_ids()
+    # a schedule without a window where a stage ends names no stages by IDs (they are told as before the IDs)
+    (tmp_path / "open.yaml").write_text(yaml.safe_dump({
+        **data, **{key: [*values[:5], *values[6:]] for key, values in lists.items()}}))
+    without = Schedule.load(tmp_path / "open.yaml")
+    assert without.state_ids == [0, 1, 2, 3, 4, *range(6, 30)] and len(without.t) == 29
+    assert without.stage_state_ids() is None
+    # a file written before the states had IDs: the same windows, the IDs of their positions
+    before = {key: value for key, value in data.items() if key not in ("state_ids", "t")}
+    (tmp_path / "before.yaml").write_text(yaml.safe_dump(before))
+    old = Schedule.load(tmp_path / "before.yaml")
+    assert old.state_ids == list(range(30)) and old.states == cx.states and old.windows() == cx.windows()
+    assert old.t == t and old.to_dict() == again.to_dict()
+    for bad, n in (([0] * 30, 30), (list(range(29)), 30), ([-1, *range(1, 30)], 30), ([0.5, *range(1, 30)], 30)):
+        (tmp_path / "bad.yaml").write_text(yaml.safe_dump({**data, "state_ids": bad}))
+        with pytest.raises(ValueError, match=f"bad.yaml: the state IDs .* are not {n} different whole numbers"):
+            Schedule.load(tmp_path / "bad.yaml")
+
+    # a file that does not say where its states are (read with every state at lambda 0 of the first stage): the
+    # progress and the stages by IDs are not known, and nothing is written of them
+    bare = {key: value for key, value in before.items() if key not in ("stage_of_state", "stage_lambda", "windows")}
+    (tmp_path / "bare.yaml").write_text(yaml.safe_dump(bare))
+    unplaced = Schedule.load(tmp_path / "bare.yaml")
+    assert unplaced.states == cx.states and unplaced.state_ids == list(range(30))
+    assert unplaced.t is None and unplaced.stage_state_ids() is None and "t" not in unplaced.to_dict()
+    assert [row["t"] for row in unplaced.state_table()] == [None] * 30
+    # the solvent leg: the 48 rows of the free leg of the table are its reference
+    sv = schedule_from_windows(["discharge", "vanish"], rec.for_leg("solvent"), rec.for_leg("solvent"))
+    assert sv.state_ids == list(range(14)) and sv.t[0] == 0.0 and sv.t[4] == pytest.approx(23 / 47) and sv.t[-1] == 1.0
+    # a leg of another protocol has the IDs; the progress is that of a path of the ABFE
+    morph = schedule_from_windows(["morph"], {"morph": 4}, {"morph": 4})
+    assert morph.state_ids == [0, 1, 2, 3] and morph.t is None and "t" not in morph.to_dict()
+    assert morph.to_dict()["state_ids"] == [0, 1, 2, 3]
+
+
+def test_a_window_that_a_precalculation_adds_gets_a_new_id_and_the_others_keep_theirs(water_ligand_system):
+    """Issue #34, 1.4. The windows adaptive lambda scheduling starts with are 0, 1, ... in their order. Every window
+    an iteration adds has the next number, in the order in which they were made, wherever it lies among the others;
+    a window of the start that is still in the schedule has the ID and the state it started with. (The windows are
+    unit-width harmonic windows, as in the tests above: 21 at the start, 1.5 widths apart, and a threshold that
+    adds windows.)"""
+    from cufep.sampling.states import stage_state
+
+    system, pos, box, ligand = water_ligand_system
+    alch = make_alchemical_system(system, ligand)
+    integ = mm.LangevinMiddleIntegrator(300.0, 1.0, 0.002)
+    integ.setRandomNumberSeed(31)
+    ctx = mm.Context(alch.system, integ, mm.Platform.getPlatformByName("CPU"))
+    ctx.setPeriodicBoxVectors(*[mm.Vec3(*r) for r in box])
+    ctx.setPositions(pos)
+    ctx.setVelocitiesToTemperature(300.0, 5)
+
+    schedule = precalculation_of_harmonic_windows(ctx, integ, "pair", max_windows=100)
+    start = schedule.provenance["initial_lambda"]["vanish"]
+    values, ids = schedule.windows()["vanish"], schedule.state_ids
+    assert len(start) == 21 and len(values) == len(ids) > 21 and len(set(ids)) == len(ids)
+    # the IDs as they were given out: the start in its order, then every window in the order it was made
+    made = {lam: i for i, lam in enumerate(start)}
+    for record in schedule.provenance["iterations"]:
+        for lam in record.get("new_lambda", []):
+            made.setdefault(lam, len(made))
+    assert ids == [made[lam] for lam in values]
+    assert len(made) == schedule.provenance["windows_simulated"] > max(ids)
+    kept = [lam for lam in values if lam in start]
+    added = [lam for lam in values if lam not in start]
+    assert kept and added and all(made[lam] == start.index(lam) for lam in kept)
+    assert all(made[lam] >= 21 for lam in added) and ids != sorted(ids)            # an ID is not a position
+    # a window that was there before the others were added is the state it was
+    assert all(schedule.states[values.index(lam)] == stage_state("vanish", lam) for lam in kept)
+    assert schedule.to_dict()["state_ids"] == ids
+
+
 # ---------------------------------------------------------------- the adaptive rule
 def test_nine_initial_windows_on_101_candidates():
     assert initial_indices(9, 101) == [0, 12, 25, 38, 50, 62, 75, 88, 100]        # 0.12 is the value in the paper
@@ -957,6 +1074,8 @@ def test_windows_are_placed_by_thermodynamic_length_with_their_number_and_their_
     placed = equal_length_values(first["vanish"], sds, 5)
     assert schedule.windows() == {"vanish": placed} and (placed[0], placed[-1]) == (0.0, 1.0)
     assert schedule.mode == "thermodynamic_length"
+    # no window is added: the windows of the schedule are numbered as they are placed
+    assert schedule.state_ids == list(range(5))
     made = schedule.provenance
     assert made["first_lambda"] == {"vanish": first["vanish"]} and made["samples_of_the_first_placement"] == 5
     assert made["gradient_sd_kT"]["vanish"] == pytest.approx(sds, abs=1e-4)
@@ -1010,7 +1129,7 @@ def test_a_schedule_is_accepted_only_for_its_own_leg(tmp_path):
     )
     with pytest.raises(ValueError, match="its first state .lambda_restraints 1,.* is not the first end of the complex"):
         restrained_from_the_start.check_leg("complex", complex_stages)
-    cut_short = replace(of_complex, states=of_complex.states[:-1])
+    cut_short = replace(of_complex, states=of_complex.states[:-1], state_ids=of_complex.state_ids[:-1])
     with pytest.raises(ValueError, match="its last state .* is not the last end"):
         cut_short.check_leg("complex", complex_stages)
 

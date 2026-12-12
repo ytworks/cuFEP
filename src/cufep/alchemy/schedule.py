@@ -48,10 +48,25 @@ Adaptive mode: adaptive lambda scheduling (ALS)
     start with many windows, or a threshold above what that element can reach, makes the rule
     add windows where none are needed until ``max_windows``. The overlap of a pair alone rises
     to 0.5 as its windows meet. The rule itself (steps 3 and 4) is the same.
+
+The identity of a state (issue #34)
+    Every state of a schedule has a persistent ID (``state_ids``, whole numbers in the order of the
+    states) and, in a leg of the ABFE, its progress ``t`` on the path of the leg
+    (:meth:`cufep.alchemy.paths.LegPath.progress`: i / (N - 1) at row i of the N rows of the reference
+    table). An ID names one state, with its coefficients, for as long as the leg has the schedule: in
+    ``schedule.yaml``, with the samples of the leg and in every check of the two. A schedule that is
+    made at once (fixed windows, the rows of the reference table, windows placed by thermodynamic
+    length) has the IDs 0, 1, ... in its order. A window that is made later gets the next number, one
+    above every ID there is (:func:`new_state_id`), and the others keep theirs, so an ID is not a
+    position: the windows a precalculation of adaptive lambda scheduling starts with are 0, 1, ... and
+    each window it adds has the next number, wherever it lies; a window put into a schedule
+    (:meth:`Schedule.with_window`) likewise. A file written before the IDs existed, and a file from a
+    user that gives none, has the IDs of the positions.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from numbers import Integral
 from pathlib import Path
 
 import numpy as np
@@ -72,12 +87,41 @@ from cufep.engine.protocol import (
 from cufep.sampling.states import R_GAS, set_state
 
 __all__ = ["Schedule", "AlsSettings", "stage_values", "schedule_from_windows", "schedule_from_table", "fixed_schedule",
-           "initial_indices",
+           "initial_indices", "new_state_id",
            "initial_window_indices", "bad_sections", "choose_section", "redistribute", "als_step", "stage_overlap",
            "pair_overlap", "adaptive_schedule", "run_window", "STAGE_ALIASES"]
 
 
 # ============================================================================ the schedule
+def new_state_id(issued) -> int:
+    """The ID of a state that is made after the states with the IDs ``issued``: one above the largest of them,
+    so that no ID names two states. The one rule for a window a precalculation adds (:func:`adaptive_schedule`),
+    a window put into a schedule (:meth:`Schedule.with_window`) and the auxiliary windows of a replica exchange
+    (:func:`cufep.workflow.replica_state_table`)."""
+    return max((int(i) for i in issued), default=-1) + 1
+
+
+def _leg_path(stages, path: dict | None):
+    """The path (:class:`cufep.alchemy.paths.LegPath`) of the leg of the ABFE that has these stages: the one
+    ``path`` names (``LegPath.to_dict()``), without one the path of the first versions of the leg whose stages
+    they are. None for stages that are those of no leg (another protocol, a part of a leg) and for a path this
+    code does not have (another version of its rule)."""
+    from cufep.alchemy.paths import LegPath
+    from cufep.sampling.states import STAGES_COMPLEX, STAGES_SOLVENT
+
+    try:
+        if path is not None:
+            leg_path = LegPath.from_dict(path)
+        else:
+            leg = {STAGES_COMPLEX: "complex", STAGES_SOLVENT: "solvent"}.get(tuple(stages))
+            if leg is None:
+                return None
+            leg_path = LegPath(leg)
+    except (ValueError, KeyError, TypeError):
+        return None
+    return leg_path if list(leg_path.stages) == list(stages) else None
+
+
 @dataclass
 class Schedule:
     stages: list[str]
@@ -94,8 +138,108 @@ class Schedule:
     #: the leg the schedule was written for, if the file says so
     leg: str | None = None
     #: the path of the leg (cufep.alchemy.paths.LegPath.to_dict()) if it is not the path of every run
-    #: before paths existed; a schedule of that path does not name one, and its file is as it was
+    #: before paths existed; a schedule of that path does not name one
     path: dict | None = None
+    #: the persistent ID of every state, in the order of the states (module docstring): whole numbers, no two
+    #: alike. Not given (a schedule made at once; a file that has none): those of the positions
+    state_ids: list[int] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        n = len(self.states)
+        ids = list(self.state_ids) if len(self.state_ids) else list(range(n))
+        if len(ids) != n or len(set(ids)) != n or any(
+                isinstance(i, bool) or not isinstance(i, Integral) or i < 0 for i in ids):
+            raise ValueError(f"the state IDs ({', '.join(map(str, ids))}) are not {n} different whole numbers, one "
+                             "for every state")
+        self.state_ids = [int(i) for i in ids]
+
+    @property
+    def t(self) -> list[float] | None:
+        """The progress of every state on the path of the leg (:meth:`cufep.alchemy.paths.LegPath.progress`:
+        0 at the physical end, 1 at the decoupled end, i / (N - 1) at row i of the N rows of the reference
+        table), from the stage and the lambda the schedule lists the state at.
+
+        None where that is not the place of the state: stages that are not those of a leg of the ABFE, or a
+        state whose lambda values are not those of the path at its stage and lambda (a file that does not say
+        where its states are, which is read with every state at lambda 0 of the first stage). The REST2 scale
+        is not compared: it is not a function of t (a file may hold windows that differ in it alone)."""
+        leg_path, n = _leg_path(self.stages, self.path), len(self.states)
+        if leg_path is None or len(self.stage_of_state) != n or len(self.stage_lambda) != n:
+            return None
+        out = []
+        for state, k, lam in zip(self.states, self.stage_of_state, self.stage_lambda):
+            if not 0 <= int(k) < len(self.stages) or not hasattr(state, "coefficients"):
+                return None
+            name = self.stages[int(k)]
+            have, want = state.coefficients(), leg_path.state(name, lam).coefficients()
+            if any(abs(have[c] - want[c]) > 1e-9 for c in want if c != "rest2_scale"):
+                return None
+            out.append(float(leg_path.progress(name, lam)))
+        return out
+
+    def state_table(self) -> list[dict]:
+        """One row per state, in the order of the states, with what says which state it is: ``state_id``,
+        ``parent_state_id`` (None: no state of a schedule is made from another; the auxiliary windows of a
+        replica exchange are, :func:`cufep.workflow.replica_state_table`), ``t`` (None where it is not known)
+        and every coefficient of the state by its name, those its dictionary leaves out too (for the ABFE
+        ``AlchemicalState.coefficients``: lambda_electrostatics, the q of a path, lambda_sterics, its v,
+        lambda_restraints and lambda_restraint_dihedrals, the two parts of the restraint, lambda_torsions, its
+        a, and rest2_scale)."""
+        t = self.t
+        return [{"state_id": i, "parent_state_id": None, "t": None if t is None else t[n],
+                 **getattr(state, "coefficients", state.to_dict)()}
+                for n, (i, state) in enumerate(zip(self.state_ids, self.states, strict=True))]
+
+    def stage_state_ids(self) -> dict[str, list[int]] | None:
+        """Per stage the IDs of its first and of its last state (the state at the end of a stage is the first
+        of the next one): the stages as the samples of a leg record them, by the IDs of their states and not
+        by where a coefficient changes (:func:`cufep.analysis.mbar.stage_boundaries`).
+
+        The state at the end of a stage is the last one the schedule lists at lambda 1 of the stage, as every
+        schedule cuFEP makes lists it; a file may list it at lambda 0 of the next stage instead. None where the
+        schedule does not say where its states are on the path of a leg (``t`` is None), or has no window
+        where a stage ends: the stages of such samples are told as they were before the IDs existed."""
+        stage_of, lam = [int(k) for k in self.stage_of_state], [float(v) for v in self.stage_lambda]
+        if self.t is None or not lam or any(b < a for a, b in zip(stage_of, stage_of[1:])) \
+                or stage_of[0] != 0 or abs(lam[0]) > 1e-9:
+            return None
+        out, first = {}, 0
+        for k, name in enumerate(self.stages):
+            listed = [i for i, stage in enumerate(stage_of) if stage == k]
+            following = [i for i, stage in enumerate(stage_of) if stage == k + 1]
+            if listed and abs(lam[listed[-1]] - 1.0) < 1e-9:
+                last = listed[-1]
+            elif following and abs(lam[following[0]]) < 1e-9:
+                last = following[0]
+            else:
+                return None
+            if last <= first:
+                return None                                # (a stage without a window of its own)
+            out[name] = [self.state_ids[first], self.state_ids[last]]
+            first = last
+        return out if first == len(self.states) - 1 else None
+
+    def with_window(self, stage: str, lam: float) -> "Schedule":
+        """This schedule with one more window, at lambda ``lam`` inside ``stage`` (the two ends of a stage are
+        windows already): the state of the leg there (:func:`state_at`, on the path of the schedule and with
+        its REST2 scale). The new window gets an ID no state of the schedule has (:func:`new_state_id`); every
+        other window keeps its ID and its state, so what is stored of them is still theirs."""
+        name = canonical_stage(stage)
+        if name not in self.stages:
+            raise ValueError(f"'{name}' is not a stage of this schedule ({', '.join(self.stages)})")
+        k, lam = self.stages.index(name), float(lam)
+        places = list(zip((int(s) for s in self.stage_of_state), (float(v) for v in self.stage_lambda)))
+        later = [i for i, place in enumerate(places) if place > (k, lam)]
+        if not 0.0 < lam < 1.0 or not later or any(s == k and abs(v - lam) < 1e-9 for s, v in places):
+            raise ValueError(f"a window is added inside a stage, where it has none: not at lambda {lam:g} of the "
+                             f"{name} stage of this schedule")
+        at = later[0]
+        state = state_at(name, lam, self.stages, self.rest2_scale, self.path)
+        return replace(self, states=[*self.states[:at], state, *self.states[at:]],
+                       stage_of_state=[*self.stage_of_state[:at], k, *self.stage_of_state[at:]],
+                       stage_lambda=[*self.stage_lambda[:at], lam, *self.stage_lambda[at:]],
+                       state_ids=[*self.state_ids[:at], new_state_id(self.state_ids), *self.state_ids[at:]],
+                       provenance=dict(self.provenance), notes=list(self.notes))
 
     def check_leg(self, leg: str, stages: list[str], path=None) -> None:
         """Raise ValueError unless this is a schedule of the given leg, and of the given path
@@ -147,9 +291,16 @@ class Schedule:
         return out
 
     def to_dict(self) -> dict:
+        """The schedule as its file holds it. Per state, in one order: ``states`` (the coefficients; a state
+        leaves out lambda_restraint_dihedrals where it is lambda_restraints and lambda_torsions where it is 1,
+        :meth:`state_table` gives all of them), ``stage_of_state`` and ``stage_lambda``, ``state_ids`` and,
+        where it is known, ``t``. ``t`` is written for the reader of the file: it follows from the stage and
+        the lambda of a state and is not read back."""
+        t = self.t
         d = {"mode": self.mode, "stages": self.stages, "windows": self.windows(),
              "states": [s.to_dict() for s in self.states], "stage_of_state": self.stage_of_state,
-             "stage_lambda": [float(v) for v in self.stage_lambda], "rest2_scale": float(self.rest2_scale),
+             "stage_lambda": [float(v) for v in self.stage_lambda], "state_ids": list(self.state_ids),
+             **({} if t is None else {"t": t}), "rest2_scale": float(self.rest2_scale),
              "provenance": self.provenance, "notes": self.notes}
         if self.path is not None:
             d["path"] = dict(self.path)
@@ -182,12 +333,17 @@ class Schedule:
         states = [state_from_dict(s, name) for s in d["states"]]
         validate_states(states)
         n = len(states)
-        return cls(stages=[canonical_stage(s) for s in d["stages"]], states=states,
-                   stage_of_state=list(d.get("stage_of_state", [0] * n)),
-                   stage_lambda=list(d.get("stage_lambda", d.get("progress", [0.0] * n))),
-                   mode=str(d.get("mode", "fixed")), provenance=dict(d.get("provenance", {})),
-                   notes=list(d.get("notes", [])), rest2_scale=float(d.get("rest2_scale", 1.0)),
-                   leg=d.get("leg"), path=None if d.get("path") is None else dict(d["path"]))
+        try:
+            # (a file written before the states had IDs, or one of a user that gives none: those of the positions)
+            return cls(stages=[canonical_stage(s) for s in d["stages"]], states=states,
+                       stage_of_state=list(d.get("stage_of_state", [0] * n)),
+                       stage_lambda=list(d.get("stage_lambda", d.get("progress", [0.0] * n))),
+                       mode=str(d.get("mode", "fixed")), provenance=dict(d.get("provenance", {})),
+                       notes=list(d.get("notes", [])), rest2_scale=float(d.get("rest2_scale", 1.0)),
+                       leg=d.get("leg"), path=None if d.get("path") is None else dict(d["path"]),
+                       state_ids=list(d.get("state_ids") or []))
+        except ValueError as exc:
+            raise ValueError(f"{path}: {exc}") from exc
 
 
 def stage_values(spec, recommended) -> list[float]:
@@ -216,7 +372,9 @@ def stage_values(spec, recommended) -> list[float]:
 def _assemble(stages: list[str], values: dict[str, list[float]], mode: str, rest2_scale: float = 1.0,
               path=None, **extra) -> Schedule:
     """The schedule of the lambda ``values`` per stage. ``path`` (cufep.alchemy.paths.LegPath) gives the
-    states of a leg that is not on the path of the first versions; its stages are then the leg's."""
+    states of a leg that is not on the path of the first versions; its stages are then the leg's. The states
+    have the IDs of their positions unless ``state_ids`` gives them (a precalculation that made its windows one
+    after another)."""
     if path is not None and list(path.stages) != list(stages):
         raise ValueError(f"the stages {', '.join(stages)} are not those of the path ({', '.join(path.stages)})")
     states, stage_of, lam = [], [], []
@@ -840,10 +998,16 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
         return len({node(k, i) for k in windows for i in windows[k]})
 
     records, status = [], {k: "running" for k in windows}
+    #: the persistent ID of every window the precalculation has made: those of its start 0, 1, ... in their
+    #: order, each window an iteration adds the next number (a window that is taken up again has the one it had)
+    ids: dict[tuple[int, int], int] = {}
     iteration = 0
     while True:
         iteration += 1
-        run_all(sorted({node(k, i) for k in windows for i in windows[k]} - set(runs), key=path))
+        todo = sorted({node(k, i) for k in windows for i in windows[k]} - set(runs), key=path)
+        for nd in todo:
+            ids[nd] = new_state_id(ids.values())
+        run_all(todo)
         changed = False
         for k, name in enumerate(stages):
             if status[k] != "running":
@@ -886,7 +1050,10 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
             notes.append(f"adaptive lambda scheduling stopped in the {name} stage at the limit of "
                          f"{s.max_windows} windows with neighbouring windows still below the overlap threshold")
     values = {name: [i / top for i in windows[k]] for k, name in enumerate(stages)}
+    # the windows of the schedule in its order (the window at the end of a stage is the first of the next)
+    final = [node(k, i) for k in range(len(stages)) for j, i in enumerate(windows[k]) if not (k > 0 and j == 0)]
     schedule = _assemble(stages, values, "adaptive", s.rest2_scale, path=_path_of(s), notes=notes,
+                         state_ids=[ids[nd] for nd in final],
                          provenance={"method": "adaptive lambda scheduling", "overlap_threshold": s.overlap_threshold,
                                      # the matrix the threshold was compared with (a schedule written
                                      # before this key existed: that of the stage)
@@ -913,12 +1080,7 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
                                      "initial_lambda": {n: [round(i / top, 6) for i in first[k]]
                                                         for k, n in enumerate(stages)},
                                      "windows_simulated": len(runs), "iterations": records})
-    configs = []
-    for k, _name in enumerate(stages):
-        for j, i in enumerate(windows[k]):
-            if k > 0 and j == 0:
-                continue
-            configs.append(runs[node(k, i)]["config"])
+    configs = [runs[nd]["config"] for nd in final]
     log(f"lambda schedule: {len(schedule.states)} windows ("
         + ", ".join(f"{name} {len(windows[k])}" for k, name in enumerate(stages))
         + f"), {len(runs)} window runs of {s.window_ps:g} ps in {iteration} iteration(s)")
