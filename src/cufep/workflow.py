@@ -836,6 +836,69 @@ def exchange_tracking_of(leg_dir: Path, samples: dict, first: int) -> dict | Non
                                                            strict=True)]}
 
 
+def recorded_restraint(restraint) -> dict | None:
+    """What the workers of a complex leg are given to record the six coordinates of its restraint in every lambda
+    window: the restraint between the centres of groups (``restraints.type: lddm``) as its file holds it; None
+    for a restraint between six atoms and for a leg without one, which record none."""
+    from cufep.alchemy.lddm import GroupRestraint
+
+    return restraint.to_dict() if isinstance(restraint, GroupRestraint) else None
+
+
+def restraint_drift_of(leg_dir: Path, samples: dict, first: int) -> dict | None:
+    """How far the six coordinates of the restraint between groups of a complex leg (``restraints.type: lddm``)
+    are from the centres of its springs, lambda window by lambda window over the production (from iteration
+    ``first``): the record of :func:`cufep.analysis.restraint_drift.drift`, numbers without a verdict. None for a
+    leg without such a restraint.
+
+    The coordinates are those every replica recorded (the row ``restraint`` of the samples). Samples written
+    before they were recorded hold configurations of the coupled window alone, the frames stored of it: the
+    coordinates of that window are made from them, by the function that measured the frames the restraint was
+    fitted to (:func:`cufep.alchemy.lddm.coordinates_of_frames`), where the frames hold the atoms of the groups;
+    which atoms of the System the frames hold is not in the samples, they are those of the pre-equilibration of
+    the leg (``equil.npz``). Every lambda window without numbers says why."""
+    from cufep.alchemy.lddm import coordinates_of_frames, restraint_from_dict
+    from cufep.alchemy.restraints import RestraintError
+    from cufep.analysis.restraint_drift import NOT_STORED, drift
+
+    files = leg_files(Path(leg_dir))
+    stored = _read_json(files["restraint.json"]) if files["restraint.json"] is not None else None
+    if ((stored or {}).get("restraint") or {}).get("type") != "lddm":
+        return None
+    restraint = restraint_from_dict(stored["restraint"])
+    centres = restraint.between_points().parameters()[1::2]
+    if "restraint" in samples:
+        return drift(np.asarray(samples["restraint"], dtype=float)[first:], centres,
+                     "the record of every lambda window")
+    n_windows = int(np.asarray(samples["states"]).shape[1])
+    missing = dict.fromkeys(range(n_windows), NOT_STORED)
+    values, why = None, None
+    if any(name not in samples for name in ("frames", "frame_box", "frame_iter")) or not len(samples["frames"]):
+        why = "these samples hold no frames of it"
+    else:
+        frames, atoms = np.asarray(samples["frames"], dtype=float), None
+        if files["equil.npz"] is not None:
+            with np.load(files["equil.npz"]) as eq:
+                if "frame_atoms" in eq.files and len(eq["frame_atoms"]) == frames.shape[1]:
+                    atoms = np.asarray(eq["frame_atoms"], dtype=int)
+        if atoms is None:
+            why = ("the atoms of the frames stored of the coupled window are not known: they are those of the "
+                   "pre-equilibration of the leg (equil.npz), which is not there or holds other atoms")
+        else:
+            try:
+                values = coordinates_of_frames(restraint.host_groups, restraint.guest_groups, frames, atoms,
+                                               samples["frame_box"])
+            except RestraintError as exc:
+                why = str(exc)
+    by_window = np.full((0 if values is None else len(values), n_windows, 6), np.nan)
+    if values is None:
+        missing[0] = f"{NOT_STORED}; {why}"
+        return drift(by_window, centres, "nothing", missing)
+    by_window[:, 0] = values
+    return drift(by_window[np.asarray(samples["frame_iter"]) >= first], centres,
+                 "the frames stored of the coupled window", missing)
+
+
 #: what a leg on another path than that of the first versions writes beside its samples: the path, and the
 #: rotatable bonds of the ligand whose torsions it softens
 PATH_RECORD = "path.json"
@@ -4058,7 +4121,8 @@ def run_leg(job: LegJob) -> dict:
         # ---- 5. replica exchange -----------------------------------------------------------------
         spec = leg_spec(cfg, built, replica_states(cfg, job.leg, schedule), barostat, timestep_fs, backend_name,
                         seed + 17, name=job.tag, frame_atoms=frame_atoms, frame_ligand=frame_ligand, frame_ca=frame_ca,
-                        mps_thread_percentage=thread_percentage(job.oversubscription), site=site)
+                        mps_thread_percentage=thread_percentage(job.oversubscription), site=site,
+                        group_restraint=recorded_restraint(restraint))
 
         def unrecorded(sampler) -> None:
             # samples of an earlier version, whose conditions are not recorded: a leg that has
@@ -4908,6 +4972,12 @@ def leg_result_from_samples(leg_dir: Path, analysis, run: dict, samples: dict | 
         # a leg that recorded the torsions of the ligand (sampling.record_torsions): what its replicas did with
         # them, as numbers (cufep.analysis.exchange_tracking); every other result has no such key
         result["exchange_tracking"] = tracking
+    drifted = restraint_drift_of(leg_dir, of["samples"], of["first"])
+    if drifted is not None:
+        # a complex leg with a restraint between groups (restraints.type: lddm): how far its six coordinates
+        # are from the centres of the springs in every lambda window, as numbers
+        # (cufep.analysis.restraint_drift); every other result has no such key
+        result["restraint_drift"] = drifted
     return result
 
 

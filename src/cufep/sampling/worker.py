@@ -72,6 +72,11 @@ class LegSpec:
     #: (``sampling.record_every_window``; :func:`cufep.sampling.site.site_spec`), or None. A record of the
     #: configurations, not a condition of the samples
     site: dict | None = None
+    #: the restraint between the centres of groups (``restraints.type: lddm``;
+    #: :meth:`cufep.alchemy.lddm.GroupRestraint.to_dict`) whose six coordinates every replica records in the state
+    #: it is simulated in, or None. A record of the configurations, not a condition of the samples (the System,
+    #: which is one, holds the restraint itself)
+    group_restraint: dict | None = None
     #: how many of the last ``states`` are those of boosted replicas at the end states (reduced FEP/(lambda,H)-REMD,
     #: ``sampling.boosted_end_replicas``): they exchange with the others and are not of the alchemical path
     boosted_states: int = 0
@@ -431,6 +436,12 @@ class ReplicaWorker:
                                                                                      worker_id)
         # and its terminal flip moves (flip_mover)
         self.flip, self.flip_steps = flip_mover(spec, self.context, start, worker_id)
+        # the restraint between groups whose six coordinates are recorded for every configuration
+        self.group_restraint = None
+        if spec.group_restraint is not None:
+            from cufep.alchemy.lddm import GroupRestraint
+
+            self.group_restraint = GroupRestraint.from_dict(spec.group_restraint)
 
     def window_mover(self) -> tuple:
         """(mover, MD steps between its moves) for a window of the precalculation in this Context."""
@@ -518,6 +529,13 @@ class ReplicaWorker:
 
                 out.setdefault("site", []).append(
                     (int(state_index), site_numbers(np.asarray(pos), np.asarray(new_box), self.spec.site, off)))
+            if self.group_restraint is not None:
+                # the six coordinates of the restraint in this configuration, of the same groups and in the same
+                # cell as its force measures them, by the state it was simulated in
+                from cufep.alchemy.lddm import coordinates_in_cell
+
+                out.setdefault("restraint", []).append(
+                    (int(state_index), coordinates_in_cell(self.group_restraint, np.asarray(pos), np.asarray(new_box))))
             if record and state_index == 0:
                 rec = {"replica": replica}
                 if self.lrc is not None:

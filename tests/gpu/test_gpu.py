@@ -441,7 +441,8 @@ def test_path_state_energies_match_setting_each_state(request, leg, backend):
     between the centres of groups that comes on with the progress of the leg (``group_leg``): the evaluation of
     all state energies equals switching the Context to each state, after dynamics in a window where the
     restraint is partly on; and a ligand moved by a cell vector has the same energies. On the second leg the
-    restraint of the Context is also the one the positions give (the force on the GPU against numpy)."""
+    restraint of the Context is also the one the positions give (the force on the GPU against numpy), and the
+    one of the six coordinates a worker records of the configuration."""
     import openmm.unit as u
 
     from cufep.sampling.states import set_state
@@ -479,6 +480,14 @@ def test_path_state_energies_match_setting_each_state(request, leg, backend):
         cell = np.asarray(state.getPeriodicBoxVectors(asNumpy=True).value_in_unit(u.nanometer))
         on_gpu = state.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
         assert on_gpu > 0.1 and on_gpu == pytest.approx(energy_in_cell(restraint, now, cell), rel=1e-4, abs=5e-3)
+        # ... and the six coordinates a worker records of this configuration are those the force acts on: the
+        # energy of their differences from the centres of the springs is the one of the Context
+        from cufep.alchemy.lddm import coordinates_in_cell
+        from cufep.analysis.restraint_drift import differences
+
+        springs = np.array(restraint.between_points().parameters())
+        from_the_centres = differences(coordinates_in_cell(restraint, now, cell), springs[1::2])
+        assert on_gpu == pytest.approx(float(0.5 * np.sum(springs[0::2] * from_the_centres ** 2)), rel=1e-4, abs=5e-3)
         set_state(ctx, schedule.states[3])
     # the ligand one cell further: the restraint is between the nearest images, the torsions are inside the molecule
     moved = np.asarray(ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.nanometer))

@@ -344,6 +344,8 @@ def centres_of_frames(host_groups, guest_groups, frames_nm, frame_atoms, frame_b
 
 #: the coordinates in the order of the restraint, and whether each is an angle on the whole circle
 SPRINGS = (("r", False), ("theta_a", False), ("theta_b", False), ("phi_a", True), ("phi_b", True), ("phi_c", True))
+#: the units of the six coordinates, in that order
+UNITS = ("nm", "rad", "rad", "rad", "rad", "rad")
 
 
 def fitted_restraint(host_groups, guest_groups, values: np.ndarray, temperature_K: float,
@@ -379,14 +381,29 @@ def restraint_atoms(restraint) -> tuple[list[int], list[int]]:
     return [int(i) for i in restraint.host_atoms], [int(i) for i in restraint.guest_atoms]
 
 
+def _centres_in_cell(restraint: GroupRestraint, positions, box) -> np.ndarray:
+    """The six centres of a group restraint in one configuration of the whole System (6 x 3, nm), laid out as
+    its force sees them across the periodic boundary (:func:`cufep.alchemy.restraints.as_the_force_measures`)."""
+    from cufep.alchemy.restraints import as_the_force_measures
+
+    return as_the_force_measures(restraint.centres(np.asarray(positions, dtype=float))[None],
+                                 np.asarray(box, dtype=float)[None])[0]
+
+
+def coordinates_in_cell(restraint: GroupRestraint, positions, box) -> np.ndarray:
+    """The six coordinates of a group restraint (:data:`SPRINGS`, :data:`UNITS`: nm and rad) in one configuration
+    of the whole System (``positions`` and its cell ``box``, nm), between the centres of its six groups as the
+    periodic force measures them, in whatever images the molecules are written: what every replica of a leg with
+    such a restraint records of the configuration it samples (:mod:`cufep.analysis.restraint_drift`)."""
+    return POINTS.values(_centres_in_cell(restraint, positions, box))
+
+
 def energy_in_cell(restraint, positions, box) -> float:
     """The energy of a restraint of either type (kJ/mol, at its full strength) in one configuration of the whole
     System (``positions`` and its cell ``box``, nm), of the six coordinates as the periodic force measures them
     in whatever images the molecules are written."""
-    from cufep.alchemy.restraints import as_the_force_measures, energy_as_the_force_measures
+    from cufep.alchemy.restraints import energy_as_the_force_measures
 
     if not isinstance(restraint, GroupRestraint):
         return energy_as_the_force_measures(restraint, positions, box)
-    laid_out = as_the_force_measures(restraint.centres(np.asarray(positions, dtype=float))[None],
-                                     np.asarray(box, dtype=float)[None])[0]
-    return float(restraint.between_points().energy(laid_out))
+    return float(restraint.between_points().energy(_centres_in_cell(restraint, positions, box)))

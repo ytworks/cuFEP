@@ -73,7 +73,7 @@ def test_the_record_is_of_the_pocket_of_the_prepared_complex():
     assert abs(np.degrees(numbers[3])) == pytest.approx(0.0, abs=1e-4)
 
 
-def _water_leg(water_ligand_system):
+def water_leg(water_ligand_system):
     """A small leg (one water as the ligand, stock OpenMM on the CPU platform) of a few lambda windows, without a
     record and with the record of its site: ``(spec without, spec with, site)``."""
     from dataclasses import replace
@@ -107,7 +107,7 @@ def test_every_replica_records_the_site_in_the_state_it_is_simulated_in(water_li
     from cufep.sampling.storage import read_samples
 
     _system, pos, box, _ligand = water_ligand_system
-    plain, spec, site = _water_leg(water_ligand_system)
+    plain, spec, site = water_leg(water_ligand_system)
     k = len(spec.states)
     assert spec.conditions() == plain.conditions()
 
@@ -153,7 +153,7 @@ def test_every_row_of_the_record_says_which_structure_it_is_of(water_ligand_syst
 
     monkeypatch.setattr(hrex, "mix_replicas", lambda u, states, rng, neighbour_counts=None: (np.roll(states, 1), 1, 1))
     _system, pos, box, _ligand = water_ligand_system
-    _plain, spec, _site = _water_leg(water_ligand_system)
+    _plain, spec, _site = water_leg(water_ligand_system)
     k = len(spec.states)
     leg = tmp_path / "hrex"
 
@@ -195,7 +195,8 @@ def test_every_row_of_the_record_says_which_structure_it_is_of(water_ligand_syst
     assert cells[np.arange(7), coupled].tolist() == samples["frame_box"].tolist()
     # ... and the numbers of one replica along the rows are those of its configurations, whatever state it is in
     by_replica = replica_series(samples["site"], states)
-    assert by_replica.shape == (7, k, 2) and by_replica[np.arange(7), coupled].tolist() == samples["site"][:, 0].tolist()
+    assert by_replica.shape == (7, k, 2)
+    assert by_replica[np.arange(7), coupled].tolist() == samples["site"][:, 0].tolist()
 
 
 def test_rows_written_before_the_record_are_read_as_not_recorded(tmp_path):

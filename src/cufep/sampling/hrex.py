@@ -440,6 +440,12 @@ class ReplicaExchangeSampler:
         if getattr(spec, "boosted_states", 0):
             # the samples of the alchemical path are read without them (cufep.sampling.storage.path_samples)
             self.storage.set_meta(boosted_states=int(spec.boosted_states))
+        if spec.group_restraint is not None:
+            # the order and the units of the six coordinates of the row ``restraint``
+            from cufep.alchemy.lddm import SPRINGS, UNITS
+
+            self.storage.set_meta(restraint_coordinates={"coordinates": [name for name, _periodic in SPRINGS],
+                                                         "units": list(UNITS)})
         if spec.lrc is not None:
             from cufep.alchemy.lrc import TailEnergy
             tail = TailEnergy.from_dict(spec.lrc)
@@ -573,9 +579,10 @@ class ReplicaExchangeSampler:
         return np.array([[self.start_number, self.workers[r % n].worker_id] for r in range(self.k)], dtype="i4")
 
     def _records_what_replicas_sample(self) -> bool:
-        """Whether the replicas of this leg record numbers of the configurations they sample: then every row also
-        says which structure they are of (:data:`cufep.sampling.storage.RECORD_ROWS`)."""
-        return self.spec.site is not None
+        """Whether the replicas of this leg record numbers of the configurations they sample (those of the binding
+        site and the torsions of the ligand, the six coordinates of a restraint between groups): then every row
+        also says which structure they are of (:data:`cufep.sampling.storage.RECORD_ROWS`)."""
+        return self.spec.site is not None or self.spec.group_restraint is not None
 
     def _restart_worker(self, w: int) -> None:
         old = self.workers[w]
@@ -696,6 +703,14 @@ class ReplicaExchangeSampler:
                     for res in results:
                         for state_index, numbers in (res or {}).get("site", ()):
                             site[state_index] = numbers
+                # the six coordinates of the restraint between groups in every configuration of this iteration, by
+                # the state it was simulated in (restraints.type: lddm; cufep.analysis.restraint_drift)
+                restraint = None
+                if self.spec.group_restraint is not None:
+                    restraint = np.full((len(sampled_states), 6), np.nan)
+                    for res in results:
+                        for state_index, coordinates in (res or {}).get("restraint", ()):
+                            restraint[state_index] = coordinates
                 # which structure the records of this iteration are of, by replica: the cell of its configuration
                 # (the buffer the workers have just written), the worker that ran it (the one that gave the
                 # result: a worker restarted in this iteration has its new number), and its state after the
@@ -705,7 +720,8 @@ class ReplicaExchangeSampler:
                     followed = {"box": self.arrays.box[self.cur].copy(), "workers": self._workers_of_replicas(),
                                 "states_after": new}
                 row = self.storage.append(u, sampled_states, self.arrays.vol.copy(), swaps=swaps,
-                                          relocations=relocations, gcmc=gcmc, flips=flips, site=site, **followed)
+                                          relocations=relocations, gcmc=gcmc, flips=flips, site=site,
+                                          restraint=restraint, **followed)
                 for res in results:
                     if res.get("recorded"):
                         self.storage.append_record(row, res["recorded"])

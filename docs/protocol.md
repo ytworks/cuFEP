@@ -197,6 +197,17 @@ them has been run on a benchmark set yet.
   centres of three groups of receptor atoms and three groups of ligand atoms, and every spring is
   fitted to the unrestrained MD of the complex (after LDDM, Bian et al. 2025; the coordinates are
   cuFEP's own, the paper's Euler angles of an optimal rotation having no force in OpenMM).
+  Every replica of such a complex leg records, in every iteration and by the lambda window it
+  is simulated in, the six coordinates of the restraint, from the same six groups and in the
+  same cell as the force measures them (the row `restraint` of the samples: iterations x lambda
+  windows x 6, r in nm and the angles in rad; the samples name the order and the units). The
+  result of the leg holds, as `restraint_drift`, per lambda window the mean and the spread
+  (standard deviation) over the production of the difference of each coordinate from the centre
+  q0 of its spring: of the distance and the two angles the plain difference, of a dihedral angle
+  atan2(sin d, cos d). Numbers without a verdict. Samples written before the record hold the
+  frames of the coupled window alone: its drift is made from them, and every other window says
+  why it has none. `spikes/m63_restraint_drift.py` prints the drift of several runs window by
+  window, and the difference between a run started from the decoupled end and a normal one.
 - `receptor_reorganization.mode: confine_release` (Mobley, Chodera and Dill 2007): the complex leg
   is run with the receptor confined to the region of its conformations about the binding site
   that the unrestrained complex visits, by a flat-bottomed restraint W that is the same in every

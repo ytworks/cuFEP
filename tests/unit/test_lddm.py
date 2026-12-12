@@ -487,3 +487,307 @@ def test_the_record_of_a_fit_says_how_many_maxima_the_distribution_has():
     assert maxima_of(across, periodic=True) == 1 and fit_spring(across, 298.15, periodic=True)["maxima"] == 1
     both = np.concatenate([rng.normal(-2.0, 0.2, 3000), rng.normal(1.0, 0.2, 2000)])
     assert maxima_of(both, periodic=True) == 2
+
+
+# ---- the six coordinates of every lambda window, and how far they are from their centres (issue #34, work 3B) ---
+
+#: a reduced triclinic cell as OpenMM writes one (rows a, b, c; nm), of the size of ``BOX``
+TRICLINIC = np.array([[30.0, 0.0, 0.0], [6.0, 28.0, 0.0], [-4.0, 9.0, 25.0]])
+NAMES = ["r", "theta_a", "theta_b", "phi_a", "phi_b", "phi_c"]
+UNITS = ["nm", "rad", "rad", "rad", "rad", "rad"]
+SPRING_CONSTANTS = dict(k_r=3000.0, k_theta_a=300.0, k_theta_b=250.0, k_phi_a=200.0, k_phi_b=150.0, k_phi_c=100.0)
+
+
+def _six(points: np.ndarray) -> np.ndarray:
+    """The six coordinates of six points P2, P1, P0, L0, L1, L2 by formulae of their own, not those of the
+    restraint: the distance, two angles by the law of cosines, three dihedral angles from the normals of their
+    planes."""
+    p2, p1, p0, l0, l1, l2 = np.asarray(points, dtype=float)
+
+    def angle(a, b, c) -> float:                              # at b
+        ab, cb, ac = np.linalg.norm(a - b), np.linalg.norm(c - b), np.linalg.norm(a - c)
+        return float(np.arccos((ab ** 2 + cb ** 2 - ac ** 2) / (2.0 * ab * cb)))
+
+    def dihedral(a, b, c, d) -> float:
+        n1, n2 = np.cross(b - a, c - b), np.cross(c - b, d - c)
+        cosine = float(n1 @ n2) / float(np.linalg.norm(n1) * np.linalg.norm(n2))
+        return float(np.sign(np.cross(n1, n2) @ (c - b)) * np.arccos(np.clip(cosine, -1.0, 1.0)))
+
+    return np.array([np.linalg.norm(l0 - p0), angle(p1, p0, l0), angle(p0, l0, l1), dihedral(p2, p1, p0, l0),
+                     dihedral(p1, p0, l0, l1), dihedral(p0, l0, l1, l2)])
+
+
+def _apart(a, b) -> float:
+    """The largest difference between two sets of six coordinates, the dihedral angles on the circle."""
+    d = np.asarray(a, dtype=float) - np.asarray(b, dtype=float)
+    d[..., 3:] = (d[..., 3:] + np.pi) % (2.0 * np.pi) - np.pi
+    return float(np.abs(d).max())
+
+
+def test_the_recorded_coordinates_are_those_of_the_groups_as_the_force_measures_them():
+    """What a worker records of a configuration (:func:`cufep.alchemy.lddm.coordinates_in_cell`): the six
+    coordinates between the centres of the six groups, here computed directly by other formulae, in the order and
+    the units the record names. In a triclinic cell they are the same in whatever periodic images the receptor and
+    the ligand are written, and they are the coordinates the periodic force acts on: its energy is that of their
+    differences from the centres of the springs."""
+    from cufep.alchemy.lddm import SPRINGS, coordinates_in_cell, energy_in_cell
+    from cufep.alchemy.lddm import UNITS as units_of_the_record
+    from cufep.analysis.restraint_drift import differences
+
+    assert [name for name, _periodic in SPRINGS] == NAMES and list(units_of_the_record) == UNITS
+    r = _restraint(**SPRING_CONSTANTS)
+    system = _system(r.create_force())
+    q0, k = np.array(list(REFERENCE.values())), np.array(list(SPRING_CONSTANTS.values()))
+    rng = np.random.default_rng(8)
+    for seed in range(6):
+        pos = _positions(seed)
+        direct = _six([pos[list(group)].mean(axis=0) for group in r.chain()])
+        whole = coordinates_in_cell(r, pos, TRICLINIC)
+        assert whole.shape == (6,) and _apart(whole, direct) < 1e-9
+        for _ in range(5):
+            moved = pos.copy()
+            moved[:9] += rng.integers(-2, 3, size=3) @ TRICLINIC          # the receptor (the atoms of its groups)
+            moved[9:] += rng.integers(-2, 3, size=3) @ TRICLINIC          # the ligand, in an image of its own
+            q = coordinates_in_cell(r, moved, TRICLINIC)
+            assert _apart(q, direct) < 1e-9
+            energy = float(0.5 * np.sum(k * differences(q, q0) ** 2))
+            assert energy_in_cell(r, moved, TRICLINIC) == pytest.approx(energy, rel=1e-12)
+            assert potential(reference_context(system, moved, TRICLINIC)) == pytest.approx(energy, rel=1e-6)
+
+
+def test_the_difference_from_a_centre_is_plain_for_a_distance_and_an_angle_and_on_the_circle_for_a_dihedral():
+    """q - q0: the distance and the two angles as they are, a dihedral angle by atan2(sin d, cos d); the mean and
+    the spread of a lambda window over the iterations that record it; and the mean of a run started from the
+    decoupled end minus that of a run started as always."""
+    from cufep.analysis.restraint_drift import difference_of_runs, differences, drift, window_numbers
+
+    q0 = np.array([0.9, 1.5, 0.1, 3.1, -3.1, 0.0])
+    q = np.array([1.0, 1.4, 3.0, -3.1, 3.1, 3.0])
+    turn = 2.0 * np.pi
+    assert differences(q, q0) == pytest.approx([0.1, -0.1, 2.9, turn - 6.2, 6.2 - turn, 3.0])
+    assert differences(np.array([q, q0]), q0).shape == (2, 6) and differences(q0, q0).tolist() == [0.0] * 6
+    # a lambda window: three iterations that record it and one that does not
+    rows = np.array([q, q + [0.02, 0.0, 0.0, 0.0, 0.0, 0.0], np.full(6, np.nan), q + [0.04, 0.0, 0.0, 0.3, 0.0, 0.0]])
+    numbers = window_numbers(rows, q0)
+    assert numbers["iterations"] == 3
+    assert numbers["mean"] == pytest.approx([0.12, -0.1, 2.9, turn - 6.2 + 0.1, 6.2 - turn, 3.0])
+    assert numbers["spread"] == pytest.approx([np.std([0.1, 0.12, 0.14]), 0.0, 0.0, np.std([0.0, 0.0, 0.3]), 0.0, 0.0],
+                                              abs=1e-12)
+    assert window_numbers(np.full((2, 6), np.nan), q0) == {"iterations": 0, "mean": None, "spread": None}
+    # a leg of two lambda windows of which the second is not recorded, with the reason it is given
+    normal = drift(np.stack([rows, np.full((4, 6), np.nan)], axis=1), q0, "the record", {1: "why"})
+    assert normal["coordinates"] == NAMES and normal["units"] == UNITS and normal["centres"] == q0.tolist()
+    assert normal["from"] == "the record" and [w["window"] for w in normal["windows"]] == [0, 1]
+    assert normal["windows"][0]["mean"] == numbers["mean"] and "missing" not in normal["windows"][0]
+    assert normal["windows"][1] == {"window": 1, "iterations": 0, "mean": None, "spread": None, "missing": "why"}
+    # the reverse start: its mean minus that of the normal start, a dihedral angle on the circle again (phi_C of
+    # the reverse start is 3.4 - 2 pi from its centre where that of the normal start is 3.0: 0.4 further round)
+    other = rows + [0.05, 0.0, -0.2, 0.0, -0.3, 0.4]
+    reverse = drift(np.stack([other, other], axis=1), q0, "the record")
+    assert reverse["windows"][0]["mean"][5] == pytest.approx(3.4 - turn)
+    compared = difference_of_runs(normal, reverse)
+    assert compared["same_centres"] is True and compared["coordinates"] == NAMES and compared["units"] == UNITS
+    assert compared["windows"][0]["difference"] == pytest.approx([0.05, 0.0, -0.2, 0.0, -0.3, 0.4])
+    assert compared["windows"][1] == {"window": 1, "difference": None, "missing": "why"}
+    assert difference_of_runs(normal, drift(other[:, None], q0 + 0.1, "the record")) == {
+        "missing": "the two runs have other numbers of lambda windows (2 and 1)"}
+    assert difference_of_runs(reverse, drift(np.stack([other, other], axis=1), q0 + 0.1, "x"))["same_centres"] is False
+
+
+def test_every_replica_records_the_six_coordinates_and_an_interrupted_leg_goes_on_in_the_same_order(
+        water_ligand_system, tmp_path):
+    """Replica exchange of a small leg (one water as the ligand, another water as the receptor; stock OpenMM on
+    the CPU platform) with a restraint between groups to record: the samples hold, per iteration and lambda
+    window, the six coordinates of the configuration sampled there, and say their order and units. They are the
+    coordinates of the replica that was in the window, computed here directly; those of the coupled window are
+    those of the frame the leg stores of it. A leg that is interrupted (rows stored after its last checkpoint)
+    and resumed goes on in the same order; the record is no condition of the samples, and a leg without it has
+    no such rows."""
+    from dataclasses import replace
+
+    from test_site import water_leg
+
+    from cufep.sampling.hrex import ReplicaExchangeSampler
+    from cufep.sampling.storage import read_samples, stored_attributes
+
+    _system, pos, box, ligand = water_ligand_system
+    plain, _with_site, _site = water_leg(water_ligand_system)
+    k = len(plain.states)
+    oxygen, first, second = ligand                           # a water: the oxygen and its two hydrogens
+    host = oxygen + 3 if oxygen + 3 < plain.n_atoms else oxygen - 3
+    restraint = GroupRestraint(((host, host + 1, host + 2), (host + 1,), (host + 2,)),
+                               ((oxygen, first, second), (first,), (second,)), **REFERENCE)
+    spec = replace(plain, group_restraint=restraint.to_dict())
+    assert spec.conditions() == plain.conditions()
+
+    def direct(positions, cell) -> np.ndarray:
+        """The six coordinates in a rectangular cell, the ligand in the image nearest to the receptor."""
+        x = np.asarray(positions, dtype=float)
+        p2, p1, p0, l0, l1, l2 = (x[list(group)].mean(axis=0) for group in restraint.chain())
+        edges = np.diag(np.asarray(cell, dtype=float))
+        shift = -edges * np.round((l0 - p0) / edges)
+        return _six([p2, p1, p0, l0 + shift, l1 + shift, l2 + shift])
+
+    leg = tmp_path / "hrex"
+
+    def sampler(leg_spec=spec, directory=leg):
+        return ReplicaExchangeSampler(leg_spec, directory, devices=[None], inline=True, log=lambda m: None)
+
+    with sampler() as s:
+        s.initialize(pos, box)
+        s.run(4, record_stride=1, checkpoint_stride=4)
+        at_four = (leg / "checkpoint.npz").read_bytes()
+        s.run(2, record_stride=1, checkpoint_stride=0)
+    abandoned = read_samples(leg)
+    assert abandoned["restraint"].shape == (6, k, 6)
+    (leg / "checkpoint.npz").write_bytes(at_four)             # the leg as an interruption after these rows leaves it
+    with sampler() as s:
+        assert s.restore()
+        s.run(3, record_stride=1, checkpoint_stride=3)
+        at_the_end, cells, _states = s.current_configurations()
+    samples = read_samples(leg)
+    recorded, states = samples["restraint"], samples["states"]
+    assert recorded.shape == (7, k, 6) and recorded.dtype == np.float64 and np.isfinite(recorded).all()
+    assert stored_attributes(leg)[1]["restraint_coordinates"] == {"coordinates": NAMES, "units": UNITS}
+    # the rows before the interruption are those the leg had, and the rows after it follow them
+    assert recorded[:4].tolist() == abandoned["restraint"][:4].tolist()
+    assert samples["states_after"][:-1].tolist() == states[1:].tolist() and samples["workers"][:, :, 0].tolist() == \
+        [[0] * k] * 4 + [[1] * k] * 3
+    # the last row: of every replica, the coordinates of its configuration, in the column of the state it was in
+    for replica in range(k):
+        assert _apart(recorded[-1, states[-1, replica]], direct(at_the_end[replica], cells[replica])) < 1e-9
+        assert samples["box"][-1, replica].tolist() == cells[replica].astype(np.float32).tolist()
+    # the coupled window: the coordinates of the frame that is stored of it, iteration by iteration
+    assert samples["frame_iter"].tolist() == list(range(7))
+    for row, frame, cell in zip(samples["frame_iter"], samples["frames"], samples["frame_box"], strict=True):
+        assert _apart(recorded[row, 0], direct(frame, cell)) < 1e-4
+    assert len({round(float(x), 6) for x in recorded[:, :, 0].ravel()}) > 1   # (not one number everywhere)
+
+    with sampler(plain, tmp_path / "plain") as s:
+        s.initialize(pos, box)
+        s.run(2, record_stride=1, checkpoint_stride=2)
+    assert not {"restraint", "box", "workers", "states_after"} & set(read_samples(tmp_path / "plain"))
+    assert "restraint_coordinates" not in stored_attributes(tmp_path / "plain")[1]
+
+
+def test_the_result_of_a_leg_holds_the_drift_of_every_lambda_window(tmp_path):
+    """Through the result of a complex leg whose samples record the six coordinates of its restraint between
+    groups: per lambda window the mean and the spread of q - q0 over the production, q0 the centres stored with
+    the restraint. The coordinates of window k are drawn about centres shifted by k times a step; phi_B, whose
+    centre is next to the end of the circle, is shifted across it. A leg with a restraint between atoms has no
+    such key."""
+    import json
+
+    from test_sampling import harmonic_samples
+
+    from cufep.config.schema import AnalysisConfig
+    from cufep.sampling.storage import LegStorage, read_samples
+    from cufep.workflow import leg_result_from_samples, restraint_drift_of
+
+    restraint = _restraint(**SPRING_CONSTANTS)
+    q0 = np.array(list(REFERENCE.values()))
+    n, k, first = 300, 4, 100
+    rng = np.random.default_rng(21)
+    step = np.array([0.02, 0.05, -0.04, 0.3, -0.2, 0.1])
+    width = np.array([0.01, 0.03, 0.03, 0.1, 0.1, 0.1])
+    values = q0 + np.arange(k)[None, :, None] * step + rng.normal(size=(n, k, 6)) * width
+    values[..., 3:] = (values[..., 3:] + np.pi) % (2.0 * np.pi) - np.pi          # as a dihedral angle is written
+    assert (values[first:, 3, 4] > 0.0).all() and q0[4] < 0.0                       # phi_B went across the end
+    u, states, _x = harmonic_samples(n, np.array([1.0, 1.6, 2.6, 4.2]), np.linspace(0.0, 0.6, 4),
+                                     np.random.default_rng(12), exchange=False)
+    leg = tmp_path / "lig" / "repeat_0" / "complex"
+    storage = LegStorage(leg / "hrex", k, k)
+    for it in range(n):
+        storage.append(u[it], states[it], np.ones(k), restraint=values[it])
+    storage.set_meta(temperature_K=300.0, iteration_ps=2.5, backend="openmm", leg="complex",
+                     restraint_coordinates={"coordinates": NAMES, "units": UNITS})
+    storage.set_plan(first, n)
+    storage.close()
+    (leg / "restraint.json").write_text(json.dumps({"restraint": restraint.to_dict(), "info": {}}))
+    run = {"ligand": "lig", "leg": "complex", "repeat": 0, "backend": "openmm", "notes": []}
+    result = leg_result_from_samples(leg, AnalysisConfig(lrc="none"), run)
+    drift = result["restraint_drift"]
+    assert json.loads(json.dumps(drift)) == drift
+    assert drift["coordinates"] == NAMES and drift["units"] == UNITS and drift["centres"] == pytest.approx(q0)
+    assert drift["from"] == "the record of every lambda window" and len(drift["windows"]) == k
+    for window in drift["windows"]:
+        d = values[first:, window["window"]] - q0
+        d[:, 3:] = (d[:, 3:] + np.pi) % (2.0 * np.pi) - np.pi
+        assert window["iterations"] == n - first and "missing" not in window
+        assert window["mean"] == pytest.approx(d.mean(axis=0), abs=1e-12)
+        assert window["spread"] == pytest.approx(d.std(axis=0), abs=1e-12)
+        # (the numbers that were drawn: 200 independent iterations, five standard errors of their mean)
+        assert np.all(np.abs(window["mean"] - window["window"] * step) < 5.0 * width / np.sqrt(n - first))
+        assert window["spread"] == pytest.approx(width, rel=0.25)
+    # rows of a part of the samples written before the record are not counted
+    samples = read_samples(leg / "hrex")
+    early = samples["restraint"].copy()
+    early[:150] = np.nan
+    counted = restraint_drift_of(leg, dict(samples, restraint=early), first)
+    assert [w["iterations"] for w in counted["windows"]] == [150] * k
+    # a restraint between six atoms, or no restraint: no drift is recorded
+    atoms = BoreschRestraint((2, 1, 0), (9, 10, 11), **REFERENCE)
+    (leg / "restraint.json").write_text(json.dumps({"restraint": atoms.to_dict(), "info": {}}))
+    assert restraint_drift_of(leg, samples, first) is None
+    assert "restraint_drift" not in leg_result_from_samples(leg, AnalysisConfig(lrc="none"), run)
+    (leg / "restraint.json").unlink()
+    assert restraint_drift_of(leg, samples, first) is None
+
+
+def test_samples_written_before_the_record_give_the_drift_of_the_coupled_window_or_say_why_not(tmp_path):
+    """A leg sampled before the coordinates of every lambda window were recorded: its samples hold the frames of
+    the coupled window alone, and the atoms of those frames are those of its pre-equilibration. The drift of the
+    coupled window is made from them, the ligand in whatever image it is written; every other window says why it
+    has none; and a leg whose frames cannot give the coordinates says why for every window."""
+    import json
+
+    from cufep.analysis.restraint_drift import NOT_STORED
+    from cufep.sampling.storage import LegStorage, read_samples
+    from cufep.workflow import restraint_drift_of
+
+    restraint = _restraint(**SPRING_CONSTANTS)
+    q0 = np.array(list(REFERENCE.values()))
+    n, k, first = 40, 3, 8
+    order = np.arange(13)[::-1].copy()                        # the frames hold the atoms of the System in this order
+    leg = tmp_path / "complex"
+    storage = LegStorage(leg / "hrex", k, k, n_frame_atoms=13)
+    of_frames = {}
+    for it in range(n):
+        storage.append(np.zeros((k, k)), np.arange(k), np.ones(k))
+        if it % 4 == 0:
+            pos = _positions(100 + it)
+            of_frames[it] = _six([pos[list(group)].mean(axis=0) for group in restraint.chain()])
+            pos[9:] += (it % 3 - 1) * BOX[0]                  # the ligand a cell away in two of three frames
+            storage.append_record(it, {"frame": pos[order].astype(np.float32), "box": BOX.astype(np.float32)})
+    storage.set_meta(temperature_K=300.0, iteration_ps=2.5, backend="openmm", leg="complex")
+    storage.close()
+    (leg / "restraint.json").write_text(json.dumps({"restraint": restraint.to_dict(), "info": {}}))
+    np.savez(leg / "equil.npz", frame_atoms=order)
+    samples = read_samples(leg / "hrex")
+    assert "restraint" not in samples
+    drift = restraint_drift_of(leg, samples, first)
+    assert drift["from"] == "the frames stored of the coupled window" and len(drift["windows"]) == k
+    d = np.array([of_frames[it] - q0 for it in of_frames if it >= first])
+    d[:, 3:] = (d[:, 3:] + np.pi) % (2.0 * np.pi) - np.pi
+    coupled = drift["windows"][0]
+    assert coupled["iterations"] == len(d) == 8
+    assert coupled["mean"] == pytest.approx(d.mean(axis=0), abs=1e-4)
+    assert coupled["spread"] == pytest.approx(d.std(axis=0), abs=1e-4)
+    for window in drift["windows"][1:]:
+        assert window == {"window": window["window"], "iterations": 0, "mean": None, "spread": None,
+                          "missing": NOT_STORED}
+    # the pre-equilibration is not there, or holds other atoms than the frames: nothing says which atoms the
+    # frames hold
+    np.savez(leg / "equil.npz", frame_atoms=np.arange(5))
+    unknown = restraint_drift_of(leg, samples, first)
+    assert unknown["from"] == "nothing" and all(w["mean"] is None and not w["iterations"] for w in unknown["windows"])
+    assert "the atoms of the frames stored of the coupled window are not known" in unknown["windows"][0]["missing"]
+    assert [w["missing"] for w in unknown["windows"][1:]] == [NOT_STORED] * (k - 1)
+    (leg / "equil.npz").unlink()
+    assert "are not known" in restraint_drift_of(leg, samples, first)["windows"][0]["missing"]
+    # frames that do not hold the atoms of the groups
+    np.savez(leg / "equil.npz", frame_atoms=np.arange(100, 113))
+    assert "hold no positions of the atoms" in restraint_drift_of(leg, samples, first)["windows"][0]["missing"]
+    # samples without frames
+    bare = {key: value for key, value in samples.items() if key not in ("frames", "frame_box", "frame_iter")}
+    assert "hold no frames" in restraint_drift_of(leg, bare, first)["windows"][0]["missing"]
