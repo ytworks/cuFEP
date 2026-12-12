@@ -5,7 +5,8 @@ REST2 the effective temperature of the hot region relative to that of the run. W
 is built in two parts (a path that switches it on in two steps), a state also has
 lambda_restraint_dihedrals, the coefficient of the three dihedral terms; lambda_restraints is then
 that of the distance and the two angles, and lambda_restraints * G2 below is the two parts with a
-coefficient each.
+coefficient each. Where proper torsions inside the ligand are softened, a state has lambda_torsions,
+what is left of them, and the energy has the term lambda_torsions * s * G7 (s = 1 without REST2).
 The path for the complex leg is
 
     A  restraints on      (0,1,1) -> (1,1,1)
@@ -50,6 +51,7 @@ from cufep.alchemy.factory import (
     LAMBDA_RESTRAINT_DIHEDRALS,
     LAMBDA_RESTRAINTS,
     LAMBDA_STERICS,
+    LAMBDA_TORSIONS,
     MAIN_GROUP,
     REST2_DQ,
     REST2_DS,
@@ -57,6 +59,7 @@ from cufep.alchemy.factory import (
     RESTRAINT_GROUP,
     SOFTCORE_FORCE_NAME,
     SOFTCORE_GROUP,
+    SOFTENED_GROUP,
 )
 from cufep.engine.protocol import ABFE, canonical_stage, rest2_scale_along_leg
 
@@ -80,6 +83,9 @@ class AlchemicalState:
     #: the coefficient of the distance and the two angles). None: the dihedrals have `lambda_restraints`,
     #: as in every state written before the two parts existed
     lambda_restraint_dihedrals: float | None = None
+    #: what is left of the softened proper torsions inside the ligand (1: the force field's, as in
+    #: every state written before torsions could be softened)
+    lambda_torsions: float = 1.0
 
     def __post_init__(self) -> None:
         # one way of writing a state: dihedrals with the coefficient of the rest are not named
@@ -101,6 +107,7 @@ class AlchemicalState:
         a = math.sqrt(s)
         return {LAMBDA_RESTRAINTS: self.lambda_restraints,
                 LAMBDA_RESTRAINT_DIHEDRALS: self.restraint_dihedrals,
+                LAMBDA_TORSIONS: self.lambda_torsions,
                 # the ligand is hot: its charges carry sqrt(s) on top of lambda
                 LAMBDA_ELECTROSTATICS: self.lambda_electrostatics * a,
                 LAMBDA_STERICS: self.lambda_sterics,
@@ -112,6 +119,8 @@ class AlchemicalState:
         d = asdict(self)
         if d["lambda_restraint_dihedrals"] is None:
             del d["lambda_restraint_dihedrals"]
+        if d["lambda_torsions"] == 1.0:
+            del d["lambda_torsions"]
         return d
 
 
@@ -153,7 +162,8 @@ def validate_states(states: list[AlchemicalState]) -> None:
     if len(states) < 2:
         raise ValueError("at least two thermodynamic states are needed")
     for s in states:
-        for v in (s.lambda_restraints, s.restraint_dihedrals, s.lambda_electrostatics, s.lambda_sterics):
+        for v in (s.lambda_restraints, s.restraint_dihedrals, s.lambda_electrostatics, s.lambda_sterics,
+                  s.lambda_torsions):
             if not 0.0 <= v <= 1.0:
                 raise ValueError(f"lambda outside [0, 1] in {s}")
         if s.lambda_sterics < 1.0 and s.lambda_electrostatics > 0.0:
@@ -173,6 +183,8 @@ def set_state(context: mm.Context, state: AlchemicalState) -> None:
     if state.lambda_restraint_dihedrals is not None and LAMBDA_RESTRAINT_DIHEDRALS not in known:
         raise ValueError("the state has a coefficient of its own for the dihedrals of the restraint but the "
                          "System has no restraint built in two parts")
+    if state.lambda_torsions != 1.0 and LAMBDA_TORSIONS not in known:
+        raise ValueError("the state softens torsions of the ligand but the System was built without softened torsions")
     for name, value in state.as_parameters().items():
         if name in known:
             context.setParameter(name, float(value))
@@ -213,7 +225,12 @@ class StateEnergyEvaluator:
         if not self.has_restraint_parts and any(s.lambda_restraint_dihedrals is not None for s in self.states):
             raise ValueError("states with a coefficient of their own for the dihedrals of the restraint need a "
                              "System whose restraint is built in two parts")
-        self._s =np.array([s.rest2_energy_scale for s in self.states])
+        #: the softened proper torsions inside the ligand: what is left of them in each state
+        self.has_softened = LAMBDA_TORSIONS in params
+        self._lt = np.array([s.lambda_torsions for s in self.states])
+        if not self.has_softened and np.any(self._lt != 1.0):
+            raise ValueError("states that soften torsions of the ligand need a System built with softened torsions")
+        self._s = np.array([s.rest2_energy_scale for s in self.states])
         self._a = np.sqrt(self._s)
         self._le_unique = np.unique(self._le)
         self._ls_unique = np.unique(self._ls)
@@ -304,6 +321,16 @@ class StateEnergyEvaluator:
         self._set_rest2(1.0)
         return self._s * self._group(REST2_GROUP)
 
+    def softened_group(self) -> np.ndarray:
+        """lambda_torsions * s * (energy of the softened torsions of the ligand) at every state; s is
+        1 without REST2, and the ligand is in the hot region with it."""
+        if not self.has_softened:
+            return np.zeros(len(self.states))
+        if self.has_rest2:
+            self._set_rest2(1.0)
+        self.context.setParameter(LAMBDA_TORSIONS, 1.0)
+        return self._lt * self._s * self._group(SOFTENED_GROUP)
+
     def restraint_energy(self) -> float:
         if not self.has_restraint:
             return 0.0
@@ -335,6 +362,8 @@ class StateEnergyEvaluator:
             # up to date for the current positions; the per-group evaluations below then agree.
             self.context.getState(getEnergy=True)
         energy = self.main_group() + self.softcore_group() + self.rest2_group()
+        if self.has_softened:
+            energy = energy + self.softened_group()
         if self.has_restraint_parts:
             distance_angles, dihedrals = self.restraint_parts()
             energy = energy + self._lr * distance_angles + self._lp * dihedrals
