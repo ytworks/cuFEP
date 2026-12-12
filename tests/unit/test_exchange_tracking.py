@@ -174,7 +174,8 @@ def test_the_result_of_a_leg_that_recorded_its_torsions_holds_what_its_replicas_
     run = {"ligand": "lig", "leg": "solvent", "repeat": 0, "backend": "openmm", "notes": []}
     result = leg_result_from_samples(leg, AnalysisConfig(lrc="none"), run)
     tracking = result["exchange_tracking"]
-    assert tracking["wells_from"] == "pre-equilibration" and tracking["preliminary_frames"] == 1000
+    assert tracking["wells_from"] == "pre-equilibration and the coupled window of the production"
+    assert tracking["preliminary_frames"] == 1000
     torsion, = tracking["torsions"]
     assert torsion["ligand_atoms"] == [0, 1, 2, 3] and torsion["wells"] == 2
     assert sorted(np.round(np.abs(torsion["wells_deg"]), -1) % 360) == pytest.approx([60.0, 180.0], abs=10.0)
@@ -193,3 +194,42 @@ def test_the_result_of_a_leg_that_recorded_its_torsions_holds_what_its_replicas_
     assert exchange_tracking_of(leg, samples, 0) is None
     (leg / SITE_RECORD).unlink()
     assert "exchange_tracking" not in leg_result_from_samples(leg, AnalysisConfig(lrc="none"), run)
+
+
+def test_the_wells_of_a_leg_are_those_of_its_physical_end_not_of_a_few_preliminary_frames(tmp_path):
+    """ejm_49 in water (stage A of issue #34): a torsion with two wells, each with half of the coupled window,
+    had one well by the 25 frames of the pre-equilibration of its solvent leg, which sat in one of them: no
+    crossing could be counted. The wells are those of the preliminary frames and of the coupled window of the
+    production together."""
+    import json
+
+    from cufep.sampling.site import TORSION_COLUMN
+    from cufep.workflow import SITE_RECORD, exchange_tracking_of
+
+    rng = np.random.default_rng(7)
+    leg = tmp_path / "solvent"
+    leg.mkdir()
+    few = np.zeros((25, 4, 3))                             # 25 frames, all in the well at 60 degrees
+    few[:, 0], few[:, 2] = [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]
+    at = rng.normal(60.0, 6.0, 25) * DEG
+    few[:, 3] = np.stack([np.cos(at), np.sin(at), np.ones(25)], axis=1)
+    np.savez(leg / "equil.npz", frames=few.astype(np.float32), frame_atoms=np.arange(4))
+    (leg / SITE_RECORD).write_text(json.dumps({
+        "columns": [TORSION_COLUMN + "0-1-2-3"],
+        "ligand_torsions": {"atoms": [[0, 1, 2, 3]], "system_atoms": [[0, 1, 2, 3]], "symmetry": [1]}}))
+    # two replicas that stay in their windows; the one in the coupled window turns every 100 iterations
+    n = 800
+    states = np.tile(np.arange(2), (n, 1))
+    sign = np.sign(exchange_tracking_angles(few)[0])
+    turning = np.where((np.arange(n) // 100) % 2 == 0, 60.0, 180.0)
+    by_state = np.stack([turning, np.full(n, 60.0)], axis=1)[:, :, None] + rng.normal(0.0, 4.0, (n, 2, 1))
+    tracking = exchange_tracking_of(leg, {"site": sign * by_state * DEG, "states": states}, 0)
+    torsion, = tracking["torsions"]
+    assert tracking["preliminary_frames"] == 25 and torsion["wells"] == 2 and torsion["crossings"] == 7
+    assert sorted(torsion["occupancy"]["shares"]) == pytest.approx([0.5, 0.5], abs=0.02)
+
+
+def exchange_tracking_angles(frames):
+    from cufep.analysis.exchange_tracking import torsion_angles
+
+    return torsion_angles(frames, np.arange(4), [[0, 1, 2, 3]])[:, 0]

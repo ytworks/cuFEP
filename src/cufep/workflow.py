@@ -789,8 +789,12 @@ def exchange_tracking_of(leg_dir: Path, samples: dict, first: int) -> dict | Non
     torsion the numbers of :mod:`cufep.analysis.exchange_tracking` over the production (from iteration
     ``first``): the wells, the crossings between them that one replica made, those made outside the coupled
     window and how many of them were carried to it, and the shares of the wells in the coupled window with the
-    number of independent iterations. The wells of a torsion are taken once, from the preliminary trajectory of
-    the leg itself (:func:`preliminary_torsion_angles`). Numbers without a verdict.
+    number of independent iterations. Numbers without a verdict.
+
+    The wells of a torsion are those of the physical end of the leg itself: of its preliminary trajectory
+    (:func:`preliminary_torsion_angles`) and of the configurations of the coupled window of its production. (The
+    preliminary trajectory alone is too little for a solvent leg, a few tens of frames of its pre-equilibration:
+    the two wells of a torsion of ejm_49 in water, each with half of the coupled window, were one well by them.)
 
     None for a leg that did not record the torsions, for one with boosted replicas (their windows are not of the
     path), and for a record that does not name the atoms of the System (the first version of the setting)."""
@@ -805,12 +809,14 @@ def exchange_tracking_of(leg_dir: Path, samples: dict, first: int) -> dict | Non
     site = np.asarray(samples["site"], dtype=float)
     if not columns or site.ndim != 3 or site.shape[2] != len(record["columns"]):
         return None
-    angles, source = preliminary_torsion_angles(leg_dir, torsions["system_atoms"])
-    if angles is None:
-        return {"wells_from": None, "note": source, "torsions": []}
+    production = site[first:][:, :, columns]
+    preliminary, source = preliminary_torsion_angles(leg_dir, torsions["system_atoms"])
+    coupled = production[:, 0, :]                          # the configurations of the coupled window
+    angles = coupled if preliminary is None else np.concatenate([preliminary, coupled])
     wells = [find_wells(angles[:, t], n) for t, n in enumerate(torsions["symmetry"])]
-    numbers = track_torsions(site[first:][:, :, columns], np.asarray(samples["states"])[first:], wells)
-    return {"wells_from": source, "preliminary_frames": int(angles.shape[0]),
+    numbers = track_torsions(production, np.asarray(samples["states"])[first:], wells)
+    return {"wells_from": ("" if preliminary is None else f"{source} and ") + "the coupled window of the production",
+            "preliminary_frames": 0 if preliminary is None else int(preliminary.shape[0]),
             "torsions": [{"ligand_atoms": [int(i) for i in quad], "symmetry": int(n),
                           "wells_deg": [float(np.degrees(c)) for c in well["centres"]],
                           "borders_deg": [float(np.degrees(b)) for b in well["borders"]], **tracked}
