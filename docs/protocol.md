@@ -250,7 +250,8 @@ some are written in another periodic image than the others, and a molecule writt
 vector away, have the angle and the well of the molecule. The key that follows a structure
 through the exchange is the replica (the column of `states` in the samples): an exchange swaps
 the states of two replicas, never their coordinates. A leg that records its lambda windows
-(`sampling.record_torsions`, `sampling.record_every_window`) holds in every row of its samples,
+(`sampling.record_torsions`, `sampling.record_every_window`, or the six coordinates of a
+restraint of `restraints.type: lddm`) holds in every row of its samples,
 by replica, the state before the exchange (`states`) and after it (`states_after`), the cell of
 the configuration (`box`) and the worker that ran it (`workers`: the start of the leg and the
 number of the worker in it), so that replicas given to other workers (a change of the workers, a
