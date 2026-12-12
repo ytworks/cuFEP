@@ -453,11 +453,12 @@ class ReplicaExchangeSampler:
             # the samples of the alchemical path are read without them (cufep.sampling.storage.path_samples)
             self.storage.set_meta(boosted_states=int(spec.boosted_states))
         if spec.group_restraint is not None:
-            # the order and the units of the six coordinates of the row ``restraint``
-            from cufep.alchemy.lddm import SPRINGS, UNITS
+            # the order and the units of the six coordinates of the row ``restraint``, of the scheme of the restraint
+            from cufep.alchemy.lddm import coordinate_record, restraint_from_dict
 
-            self.storage.set_meta(restraint_coordinates={"coordinates": [name for name, _periodic in SPRINGS],
-                                                         "units": list(UNITS)})
+            named = coordinate_record(restraint_from_dict(spec.group_restraint))
+            self.storage.set_meta(restraint_coordinates={key: named[key] for key in ("coordinates", "units")}
+                                  | ({} if named["scheme"] == "group_centres" else {"scheme": named["scheme"]}))
         if spec.lrc is not None:
             from cufep.alchemy.lrc import TailEnergy
             tail = TailEnergy.from_dict(spec.lrc)

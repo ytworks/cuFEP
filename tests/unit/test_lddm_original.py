@@ -1110,3 +1110,45 @@ def test_the_restraint_stage_of_a_leg_fits_the_restraint_in_the_coordinates_of_t
     energy, gradient = restraint.energy_and_gradient(moved)
     assert energy > 1.0 and potential(ctx) == pytest.approx(energy, rel=1e-8)
     np.testing.assert_allclose(_forces(ctx), -gradient, rtol=1e-6, atol=1e-6 * np.abs(gradient).max())
+
+
+# ------------------------------------------------------------------ the record of every lambda window and its drift
+def test_the_coordinates_a_replica_records_are_those_of_the_paper_and_their_drift_wraps_its_three_circles():
+    """What every replica of a leg records of a configuration (issue #34, 3A.4: the drift per lambda window) is the
+    six coordinates of the scheme of its restraint, whatever image the ligand is written in; the drift takes the
+    polar azimuth and the two Euler angles about x and z on the circle, and the Euler angle theta as it is."""
+    from cufep.alchemy.lddm import coordinate_record, coordinates_in_cell
+    from cufep.analysis.restraint_drift import difference_of_runs, drift
+
+    x_ref, masses, probe = _reference()
+    restraint = _restraint(probe, x_ref)
+    rng = np.random.default_rng(31)
+    x = _placed(x_ref, masses, _any_turn(rng)) + rng.normal(scale=0.05, size=x_ref.shape)
+    values = restraint.values(x)
+    box = np.array([[7.0, 0, 0], [0, 7.0, 0], [3.5, 3.5, 4.95]])
+    for shift in ((0, 0, 0), (1, 0, 0), (-2, 1, 1)):
+        written = x.copy()
+        written[list(GUEST)] += np.array(shift) @ box
+        assert coordinates_in_cell(restraint, written, box) == pytest.approx(values, abs=1e-9)
+    # the restraint the workers are given is read again as one of this scheme, and gives the same coordinates
+    again = restraint_from_dict(restraint.to_dict())
+    assert isinstance(again, SphericalEulerRestraint)
+    assert coordinates_in_cell(again, x, box) == pytest.approx(values, abs=1e-9)
+
+    named = coordinate_record(restraint)
+    assert named["scheme"] == SPHERICAL_EULER and named["coordinates"] == list(EULER_COORDINATES)
+    assert named["periodic"] == list(EULER_PERIODIC) and named["centres"] == pytest.approx(restraint.centres())
+
+    # one lambda window, two iterations a whole turn apart in every angle: only the three circles see no difference
+    centres = np.array(named["centres"])
+    rows = np.array([[centres + 0.01], [centres + 0.01 + np.array([0, 0, 1, 1, 1, 1]) * 2 * np.pi]])
+    record = drift(rows, centres, "the record of every lambda window", named=named)
+    assert record["coordinates"] == list(EULER_COORDINATES) and record["periodic"] == list(EULER_PERIODIC)
+    mean, spread = record["windows"][0]["mean"], record["windows"][0]["spread"]
+    assert [mean[i] for i in (0, 1, 2, 4, 5)] == pytest.approx([0.01] * 5, abs=1e-12)
+    assert [spread[i] for i in (0, 1, 2, 4, 5)] == pytest.approx([0.0] * 5, abs=1e-12)
+    assert mean[3] == pytest.approx(0.01 + np.pi) and spread[3] == pytest.approx(np.pi)   # theta is no circle
+    # the difference of two runs is taken on the same circles
+    other = drift(rows[:1] + np.array([0, 0, 2 * np.pi - 0.02, 0.5, 0, 0]), centres, "the record", named=named)
+    d = difference_of_runs(drift(rows[:1], centres, "the record", named=named), other)["windows"][0]["difference"]
+    assert d == pytest.approx([0, 0, -0.02, 0.5, 0, 0], abs=1e-12)

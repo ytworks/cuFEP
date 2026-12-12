@@ -461,9 +461,9 @@ class ReplicaWorker:
         # the restraint between groups whose six coordinates are recorded for every configuration
         self.group_restraint = None
         if spec.group_restraint is not None:
-            from cufep.alchemy.lddm import GroupRestraint
+            from cufep.alchemy.lddm import restraint_from_dict
 
-            self.group_restraint = GroupRestraint.from_dict(spec.group_restraint)
+            self.group_restraint = restraint_from_dict(spec.group_restraint)
 
     def window_mover(self) -> tuple:
         """(mover, MD steps between its moves) for a window of the precalculation in this Context."""

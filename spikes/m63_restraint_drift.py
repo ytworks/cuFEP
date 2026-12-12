@@ -28,7 +28,14 @@ from cufep.workflow import restraint_drift_of
 
 #: nm to A and rad to degrees, for the six coordinates in their order
 SCALE = np.array([10.0, *[180.0 / np.pi] * 5])
-HEAD = "r (A) | theta_A (deg) | theta_B (deg) | phi_A (deg) | phi_B (deg) | phi_C (deg)"
+
+
+def head(record: dict) -> str:
+    """The six column heads of a table, from the coordinates the record names (distances in A, angles in degrees)."""
+    return " | ".join(f"{name} ({'A' if unit == 'nm' else 'deg'})"
+                      for name, unit in zip(record["coordinates"], record["units"], strict=True))
+
+
 REVERSE = "_reverse"
 
 
@@ -64,12 +71,12 @@ def print_arm(name: str, run: Path, drifts: dict[int, dict]) -> None:
         return
     for repeat, record in drifts.items():
         print(f"repeat {repeat}: centres q0 " + cells(record["centres"]).replace("+", "").replace(" | ", ", ")
-              + f" ({HEAD.replace(' | ', ', ')}); coordinates from {record['from']}")
+              + f" ({head(record).replace(' | ', ', ')}); coordinates from {record['from']}")
         for reason in sorted({w["missing"] for w in record["windows"] if w.get("missing")}):
             at = [str(w["window"]) for w in record["windows"] if w.get("missing") == reason]
             print(f"repeat {repeat}: no numbers of the lambda windows {', '.join(at)}: {reason}")
     print("mean (spread) of q - q0 over the iterations of the production that record the lambda window:")
-    print(f"| lambda window | repeat | iterations | {HEAD} |")
+    print(f"| lambda window | repeat | iterations | {head(next(iter(drifts.values())))} |")
     print("|" + "---|" * 9)
     n_windows = max(len(record["windows"]) for record in drifts.values())
     for k in range(n_windows):
@@ -99,7 +106,7 @@ def print_reverse(name: str, normal: dict[int, dict], reverse: dict[int, dict]) 
     compared = {repeat: record for repeat, record in compared.items() if "missing" not in record}
     if not compared:
         return
-    print(f"| lambda window | repeat | {HEAD} |")
+    print(f"| lambda window | repeat | {head(next(iter(compared.values())))} |")
     print("|" + "---|" * 8)
     for k in range(max(len(record["windows"]) for record in compared.values())):
         rows = []

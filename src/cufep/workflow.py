@@ -855,11 +855,11 @@ def exchange_tracking_of(leg_dir: Path, samples: dict, first: int) -> dict | Non
 
 def recorded_restraint(restraint) -> dict | None:
     """What the workers of a complex leg are given to record the six coordinates of its restraint in every lambda
-    window: the restraint between the centres of groups (``restraints.type: lddm``) as its file holds it; None
-    for a restraint between six atoms and for a leg without one, which record none."""
-    from cufep.alchemy.lddm import GroupRestraint
+    window: the restraint of ``restraints.type: lddm`` (of either scheme of its coordinates) as its file holds it;
+    None for a restraint between six atoms and for a leg without one, which record none."""
+    from cufep.alchemy.lddm import GroupRestraint, SphericalEulerRestraint
 
-    return restraint.to_dict() if isinstance(restraint, GroupRestraint) else None
+    return restraint.to_dict() if isinstance(restraint, (GroupRestraint, SphericalEulerRestraint)) else None
 
 
 def restraint_drift_of(leg_dir: Path, samples: dict, first: int) -> dict | None:
@@ -873,8 +873,9 @@ def restraint_drift_of(leg_dir: Path, samples: dict, first: int) -> dict | None:
     coordinates of that window are made from them, by the function that measured the frames the restraint was
     fitted to (:func:`cufep.alchemy.lddm.coordinates_of_frames`), where the frames hold the atoms of the groups;
     which atoms of the System the frames hold is not in the samples, they are those of the pre-equilibration of
-    the leg (``equil.npz``). Every lambda window without numbers says why."""
-    from cufep.alchemy.lddm import coordinates_of_frames, restraint_from_dict
+    the leg (``equil.npz``). Every lambda window without numbers says why. The coordinates of the scheme
+    ``spherical_euler`` were recorded from the first leg that had them: of such a leg only the record is read."""
+    from cufep.alchemy.lddm import GroupRestraint, coordinate_record, coordinates_of_frames, restraint_from_dict
     from cufep.alchemy.restraints import RestraintError
     from cufep.analysis.restraint_drift import NOT_STORED, drift
 
@@ -883,14 +884,18 @@ def restraint_drift_of(leg_dir: Path, samples: dict, first: int) -> dict | None:
     if ((stored or {}).get("restraint") or {}).get("type") != "lddm":
         return None
     restraint = restraint_from_dict(stored["restraint"])
-    centres = restraint.between_points().parameters()[1::2]
+    record = coordinate_record(restraint)
+    centres = record["centres"]
+    named = None if isinstance(restraint, GroupRestraint) else record
     if "restraint" in samples:
         return drift(np.asarray(samples["restraint"], dtype=float)[first:], centres,
-                     "the record of every lambda window")
+                     "the record of every lambda window", named=named)
     n_windows = int(np.asarray(samples["states"]).shape[1])
     missing = dict.fromkeys(range(n_windows), NOT_STORED)
     values, why = None, None
-    if any(name not in samples for name in ("frames", "frame_box", "frame_iter")) or not len(samples["frames"]):
+    if named is not None:
+        why = "these samples hold no record of the coordinates of the lambda windows"
+    elif any(name not in samples for name in ("frames", "frame_box", "frame_iter")) or not len(samples["frames"]):
         why = "these samples hold no frames of it"
     else:
         frames, atoms = np.asarray(samples["frames"], dtype=float), None
@@ -910,7 +915,7 @@ def restraint_drift_of(leg_dir: Path, samples: dict, first: int) -> dict | None:
     by_window = np.full((0 if values is None else len(values), n_windows, 6), np.nan)
     if values is None:
         missing[0] = f"{NOT_STORED}; {why}"
-        return drift(by_window, centres, "nothing", missing)
+        return drift(by_window, centres, "nothing", missing, named=named)
     by_window[:, 0] = values
     return drift(by_window[np.asarray(samples["frame_iter"]) >= first], centres,
                  "the frames stored of the coupled window", missing)

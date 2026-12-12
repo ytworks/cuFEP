@@ -406,12 +406,30 @@ def _centres_in_cell(restraint: GroupRestraint, positions, box) -> np.ndarray:
                                  np.asarray(box, dtype=float)[None])[0]
 
 
-def coordinates_in_cell(restraint: GroupRestraint, positions, box) -> np.ndarray:
-    """The six coordinates of a group restraint (:data:`SPRINGS`, :data:`UNITS`: nm and rad) in one configuration
-    of the whole System (``positions`` and its cell ``box``, nm), between the centres of its six groups as the
+def coordinates_in_cell(restraint, positions, box) -> np.ndarray:
+    """The six coordinates of a restraint of ``restraints.type: lddm`` (:func:`coordinate_record`: their order and
+    units, nm and rad) in one configuration of the whole System (``positions`` and its cell ``box``, nm), as its
     periodic force measures them, in whatever images the molecules are written: what every replica of a leg with
-    such a restraint records of the configuration it samples (:mod:`cufep.analysis.restraint_drift`)."""
+    such a restraint records of the configuration it samples (:mod:`cufep.analysis.restraint_drift`). Of the
+    scheme ``group_centres`` between the centres of its six groups; of ``spherical_euler`` the coordinates of
+    the paper, the ligand brought to the image of the receptor it is restrained in."""
+    if isinstance(restraint, SphericalEulerRestraint):
+        x = np.asarray(positions, dtype=float)
+        host_xyz, guest_xyz = _in_one_image(restraint, x[None], np.arange(len(x)), np.asarray(box, dtype=float)[None])
+        return np.asarray(restraint.geometry(host_xyz[0], guest_xyz[0])["values"], dtype=float)
     return POINTS.values(_centres_in_cell(restraint, positions, box))
+
+
+def coordinate_record(restraint) -> dict:
+    """What names the six coordinates of a restraint of ``restraints.type: lddm`` wherever they are recorded: the
+    scheme, the ``coordinates`` in their order, their ``units``, which are angles on the whole circle
+    (``periodic``) and the ``centres`` of the springs."""
+    if isinstance(restraint, SphericalEulerRestraint):
+        return {"scheme": SPHERICAL_EULER, "coordinates": list(EULER_COORDINATES), "units": list(UNITS),
+                "periodic": [bool(p) for p in EULER_PERIODIC], "centres": [float(x) for x in restraint.centres()]}
+    return {"scheme": GROUP_CENTRES, "coordinates": [name for name, _periodic in SPRINGS], "units": list(UNITS),
+            "periodic": [bool(periodic) for _name, periodic in SPRINGS],
+            "centres": [float(x) for x in restraint.between_points().parameters()[1::2]]}
 
 
 def energy_in_cell(restraint, positions, box) -> float:
