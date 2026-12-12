@@ -324,9 +324,11 @@ lambda_schedule:
   mode: reference_table            # or fixed, with lambda_schedule.windows (discharge and vanish)
 ```
 
-A leg on another path than the default is given its windows (`reference_table`, `fixed` or
-`lambda_schedule.file`); the precalculations of `adaptive` and `thermodynamic_length` choose
-windows on the default path only, in this version. The solvent leg has no restraint: its path
+The windows of a leg on another path than the default are chosen as on the default one:
+given (`reference_table`, `fixed`, `lambda_schedule.file`), or by the precalculation of
+`adaptive` or `thermodynamic_length`, whose windows and candidates are then states of the path
+(a leg without a restrain stage starts from `adaptive.initial_windows` of its discharge and
+vanish stages). The solvent leg has no restraint: its path
 depends on `torsion_softening` alone. The two legs of a ligand must agree in
 `torsion_softening` (the decoupled ligand is then the same in both); a ligand whose legs differ
 in it gets no binding free energy.

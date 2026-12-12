@@ -326,16 +326,13 @@ def test_settings_a_path_cannot_be_run_with_are_refused(tmp_path):
         load_config(file)
     with pytest.raises(ValidationError, match="restraint_schedule"):
         _config(alchemy={"restraint_schedule": "parallel"})
-    # a precalculation chooses windows on the path of the first versions only
-    with pytest.raises(ValidationError, match="lambda_schedule.mode: adaptive of the complex leg cannot choose"):
-        _config(alchemy={"restraint_schedule": "staged"})
-    with pytest.raises(ValidationError, match="thermodynamic_length of the solvent leg cannot choose"):
-        _config(alchemy={"torsion_softening": "rotatable"},
-                lambda_schedule={"mode": {"complex": "fixed", "solvent": "thermodynamic_length"}})
-    # the solvent leg of a staged complex leg is on the path of the first versions: its precalculation runs
-    mixed = _config(alchemy={"restraint_schedule": "staged"},
-                    lambda_schedule={"mode": {"complex": "reference_table", "solvent": "adaptive"}})
-    assert mixed.lambda_schedule.mode_of("solvent") == "adaptive"
+    # every mode of the windows goes with every path (a precalculation chooses its windows on the path of the leg)
+    for mode in ("adaptive", "fixed", "thermodynamic_length", "reference_table",
+                 {"complex": "reference_table", "solvent": "adaptive"}):
+        cfg = _config(alchemy={"restraint_schedule": "staged", "torsion_softening": "rotatable"},
+                      lambda_schedule={"mode": mode})
+        assert cfg.alchemy.restraint_schedule == "staged"
+    # boosted replicas are attached to the restrained coupled state, which only a sequential leg passes through
     with pytest.raises(ValidationError, match="boosted_end_replicas"):
         _config(alchemy={"restraint_schedule": "staged"}, lambda_schedule={"mode": "reference_table"},
                 sampling={"boosted_end_replicas": 2})
@@ -382,3 +379,77 @@ def test_the_record_of_every_window_of_a_leg_is_made_from_the_configuration(prep
     assert len(record["ligand_torsions"]["symmetry"]) == 4
     with pytest.raises(WorkflowError, match="prepared ligand"):
         window_record(_config(sampling={"record_torsions": True}), {**prep, "ligand_json": None}, False)
+
+
+def test_a_precalculation_chooses_windows_on_the_path_of_the_leg(dipeptides_in_water):
+    """Adaptive lambda scheduling on a staged leg with softened torsions: its windows and the candidates whose
+    energies it records are states of the path, and the schedule it gives is of that path."""
+    import openmm as mm
+
+    from cufep.alchemy.factory import make_alchemical_system
+    from cufep.alchemy.restraints import BoreschRestraint
+    from cufep.alchemy.schedule import (
+        AlsSettings,
+        adaptive_schedule,
+        candidate_energies,
+        first_iteration_states,
+        state_at,
+    )
+    from cufep.sampling.states import R_GAS, StateEnergyEvaluator
+
+    system, top, pos, box, ligand, other = dipeptides_in_water
+    names = {(a.residue.chain.index, a.residue.name, a.name): a.index for a in top.atoms()}
+    host = tuple(names[0, "ALA", n] for n in ("CA", "N", "C"))
+    guest = tuple(names[1, "ALA", n] for n in ("CA", "N", "C"))
+    restraint = BoreschRestraint(host, guest, *(float(v) + 0.05 for v in BoreschRestraint(
+        host, guest, 0, 0, 0, 0, 0, 0).values(pos)))
+    alch = make_alchemical_system(system, ligand, softened_axes=[(names[1, "ALA", "N"], names[1, "ALA", "CA"])])
+    alch.system.addForce(restraint.create_force(parts=True))
+    path = LegPath("complex", "staged", "rotatable")
+    integ = mm.LangevinMiddleIntegrator(300.0, 1.0, 0.002)
+    integ.setRandomNumberSeed(3)
+    ctx = mm.Context(alch.system, integ, mm.Platform.getPlatformByName("CPU"))
+    ctx.setPeriodicBoxVectors(*[mm.Vec3(*r) for r in box])
+    ctx.setPositions(pos)
+    ctx.setVelocitiesToTemperature(300.0, 2)
+
+    # the candidates of a stage are states of the path: their energies are those of the path's states
+    grid = np.linspace(0.0, 1.0, 5)
+    beta = 1.0 / (R_GAS * 300.0)
+    recorded = candidate_energies(ctx, "vanish", grid, beta, list(path.stages), 1.0, path.to_dict())
+    direct = StateEnergyEvaluator(ctx, [path.state("vanish", lam) for lam in grid], 300.0, None).reduced_potentials()[0]
+    assert recorded == pytest.approx(direct, abs=1e-9)
+    first_path = candidate_energies(ctx, "vanish", grid, beta, list(path.stages), 1.0)
+    assert np.max(np.abs((recorded - recorded[0]) - (first_path - first_path[0]))) > 0.1       # kT
+    assert state_at("vanish", 0.5, list(path.stages), 1.0, path.to_dict()) == path.state("vanish", 0.5)
+    assert state_at("vanish", 0.5, ["discharge", "vanish"]) == stage_state("vanish", 0.5)
+    start = {"restrain": 3, "discharge": 3, "vanish": 3}
+    assert first_iteration_states(list(path.stages), start, 11, path=path.to_dict()) == [
+        path.state(stage, lam) for stage, lam in (("discharge", 0.0), ("discharge", 0.5), ("vanish", 0.0),
+                                                   ("vanish", 0.5), ("vanish", 1.0))]
+
+    settings = AlsSettings(overlap_threshold=0.04, candidates=11, initial_windows=start, window_ps=0.2,
+                           sample_interval_ps=0.02, walk_ps=0.02, max_windows=7, path=path.to_dict())
+    schedule, configs = adaptive_schedule(ctx, integ, list(path.stages), 300.0, 2.0, settings, lambda m: None)
+    assert schedule.mode == "adaptive" and schedule.path == path.to_dict() and len(configs) == len(schedule.states)
+    assert schedule.stages == ["discharge", "vanish"] and 5 <= len(schedule.states) <= 7
+    for state, lam, k in zip(schedule.states, schedule.stage_lambda, schedule.stage_of_state, strict=True):
+        assert state == path.state(schedule.stages[k], lam)
+    schedule.check_leg("complex", list(path.stages), path)
+    assert schedule.states[0] == AlchemicalState(0.0, 1.0, 1.0) and schedule.states[-1] == AlchemicalState(
+        1.0, 0.0, 0.0, lambda_torsions=0.0)
+
+
+def test_the_precalculation_of_a_run_is_given_the_path_of_the_leg():
+    from cufep.workflow import als_settings
+
+    assert als_settings(_config(), "complex").path is None
+    staged = _config(alchemy={"restraint_schedule": "staged"})          # adaptive windows, the default mode
+    assert als_settings(staged, "complex").path == LegPath("complex", "staged").to_dict()
+    assert als_settings(staged, "solvent").path is None                  # no restraint: the path of the first versions
+    soft = _config(alchemy={"torsion_softening": "rotatable"}, lambda_schedule={"mode": "thermodynamic_length"})
+    assert als_settings(soft, "solvent").path == LegPath("solvent", "sequential", "rotatable").to_dict()
+    # the decoupled side of the first windows of a staged leg is counted on its own stages
+    end = {"decoupled_end_start": {"enabled": True}}
+    from_the_end = _config(alchemy={"restraint_schedule": "staged"}, lambda_schedule=end)
+    assert from_the_end.lambda_schedule.decoupled_end_start.enabled

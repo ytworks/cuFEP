@@ -1096,9 +1096,14 @@ def decoupled_side_of_a_precalculation_problems(cfg: "Config", what: str) -> lis
         return [f"{what} beside the walk that gives the first windows of the precalculation their start "
                 f"(lambda_schedule.adaptive.start_configurations: walk); with {a.start_configurations} there is no "
                 "such walk"]
+    from cufep.alchemy.paths import LegPath
+
+    path = LegPath("complex", cfg.alchemy.restraint_schedule, cfg.alchemy.torsion_softening)
     try:
-        states = first_iteration_states(["restrain", "discharge", "vanish"], a.initial_windows.for_leg("complex"),
-                                        a.candidates_of("complex"))
+        # the windows of the path of the leg (a leg whose restraint is not sequential has no restrain stage)
+        states = first_iteration_states(list(path.stages), a.initial_windows.for_leg("complex"),
+                                        a.candidates_of("complex"),
+                                        path=None if path.is_first_path else path.to_dict())
     except ValueError:
         return []                                # a start that initial_window_problems refuses
     n = decoupled_side(states, end.sterics_at_most)
@@ -1113,20 +1118,7 @@ def decoupled_side_of_a_precalculation_problems(cfg: "Config", what: str) -> lis
 def path_problems(cfg: "Config") -> list[str]:
     """What a leg on another path than that of the first versions (``alchemy.restraint_schedule``,
     ``alchemy.torsion_softening``; :mod:`cufep.alchemy.paths`) cannot be run with."""
-    from cufep.alchemy.paths import LegPath
-
-    a, ls, problems = cfg.alchemy, cfg.lambda_schedule, []
-    for leg in ("complex", "solvent"):
-        path = LegPath(leg, a.restraint_schedule, a.torsion_softening)
-        if path.is_first_path or ls.file is not None or ls.mode_of(leg) in ("fixed", "reference_table"):
-            continue
-        setting = f"alchemy.torsion_softening: {a.torsion_softening}" if path.softened else \
-            f"alchemy.restraint_schedule: {a.restraint_schedule}"
-        # (the precalculations of these two modes place windows on the path of the first versions only, so far)
-        problems.append(f"lambda_schedule.mode: {ls.mode_of(leg)} of the {leg} leg cannot choose the windows of a leg "
-                        f"with {setting} in this version. Give the windows: lambda_schedule.mode: reference_table "
-                        "(the rows of the reference table of the path) or fixed (lambda_schedule.windows), for this "
-                        "leg or for both")
+    a, problems = cfg.alchemy, []
     if a.restraint_schedule != "sequential" and cfg.sampling.boosted_end_replicas:
         # the boosted replicas of the coupled end are attached to the first window with the whole restraint on, the
         # end of the restrain stage; on these paths the restraint is whole only at the decoupled end

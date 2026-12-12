@@ -365,16 +365,40 @@ class AlsSettings:
     #: windows of the precalculation carry the scale of their place along the leg, and so do
     #: the candidates whose energies are recorded.
     rest2_scale: float = 1.0
+    #: the path of the leg (``cufep.alchemy.paths.LegPath.to_dict()``) if it is not the path of the first
+    #: versions (None): the windows of the precalculation and the candidates whose energies are recorded are
+    #: states of that path
+    path: dict | None = None
+
+
+def state_at(stage: str, lam: float, stages=None, rest2_scale: float = 1.0, path: dict | None = None):
+    """The state at lambda ``lam`` of ``stage`` of a leg: on the path of the leg (``path``:
+    ``LegPath.to_dict()``), or without one that of the protocol of the stage (the path of the first versions,
+    and every leg of another protocol). The one place where a precalculation makes a state."""
+    if path is None:
+        return stage_state(stage, lam, stages, rest2_scale)
+    from cufep.alchemy.paths import LegPath
+
+    return LegPath.from_dict(path).state(stage, lam, rest2_scale)
+
+
+def _path_of(settings: AlsSettings):
+    """The path of the leg of these settings as a ``LegPath``, None for the path of the first versions."""
+    if settings.path is None:
+        return None
+    from cufep.alchemy.paths import LegPath
+
+    return LegPath.from_dict(settings.path)
 
 
 def candidate_energies(context, stage: str, grid: np.ndarray, beta: float, leg_stages=None,
-                       rest2_scale: float = 1.0) -> np.ndarray:
+                       rest2_scale: float = 1.0, path: dict | None = None) -> np.ndarray:
     """Reduced energy of the current configuration at every candidate lambda of ``stage``.
 
     The Context is left at the last state that was evaluated; the caller sets its own state
     again. With REST2 the stages of the leg are needed (``leg_stages``).
     """
-    states = [stage_state(stage, lam, leg_stages, rest2_scale) for lam in grid]
+    states = [state_at(stage, lam, leg_stages, rest2_scale, path) for lam in grid]
     return make_state_evaluator(context, states, 1.0 / (R_GAS * beta), None).reduced_potentials()[0]
 
 
@@ -450,7 +474,8 @@ def run_window(context, integrator, task: dict, mover=None, interval_steps: int 
     state = state_from_dict(task["state"], task.get("protocol"))
     leg_stages, peak = task.get("leg_stages"), float(task.get("rest2_scale", 1.0))
     # one evaluator per stage over its candidates; terms common to all candidates cancel in the overlap
-    evaluators = {name: make_state_evaluator(context, [stage_state(name, lam, leg_stages, peak) for lam in grid],
+    evaluators = {name: make_state_evaluator(context, [state_at(name, lam, leg_stages, peak, task.get("path"))
+                                                       for lam in grid],
                                              task["temperature_K"], None) for name in task["stages"]}
     _load(context, task["config"], mover)
     set_state(context, state)
@@ -529,7 +554,7 @@ def decoupled_side(states: list, sterics_at_most: float) -> int:
 
 
 def first_iteration_states(stages: list[str], initial_windows: dict, candidates: int,
-                           rest2_scale: float = 1.0) -> list:
+                           rest2_scale: float = 1.0, path: dict | None = None) -> list:
     """The states of the windows with which a precalculation of adaptive lambda scheduling starts, in the order of
     the leg, as :func:`adaptive_schedule` makes them (the window at the end of a stage is the one at the start of
     the next; the REST2 scale of each window from its place along the leg): what a check before a run reads of them,
@@ -541,7 +566,7 @@ def first_iteration_states(stages: list[str], initial_windows: dict, candidates:
     for k, name in enumerate(stages):
         for i in initial_window_indices(initial_windows.get(name, 3), candidates):
             nodes.add((k + 1, 0) if (i == top and k + 1 < len(stages)) else (k, i))
-    return [stage_state(stages[k], i / top, stages, rest2_scale)
+    return [state_at(stages[k], i / top, stages, rest2_scale, path)
             for k, i in sorted(nodes, key=lambda n: n[0] + n[1] / top)]
 
 
@@ -741,7 +766,7 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
         return nd[0] + nd[1] / top
 
     def state_of(nd: tuple[int, int]):
-        return stage_state(stages[nd[0]], nd[1] / top, stages, s.rest2_scale)
+        return state_at(stages[nd[0]], nd[1] / top, stages, s.rest2_scale, s.path)
 
     windows = {k: initial_window_indices(s.initial_windows.get(name, 3), s.candidates)
                for k, name in enumerate(stages)}
@@ -754,6 +779,7 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
         return {"state": state_of(nd).to_dict(), "config": config, "stages": member, "candidates": s.candidates,
                 "temperature_K": temperature_K, "equilibration_steps": equilibration_steps, "n_samples": n_samples,
                 "steps_per_sample": steps_per_sample, "leg_stages": list(stages), "rest2_scale": s.rest2_scale,
+                "path": s.path,
                 "protocol": protocol_of_stages(stages)}
 
     def nearest(nd: tuple[int, int]):
@@ -860,7 +886,7 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
             notes.append(f"adaptive lambda scheduling stopped in the {name} stage at the limit of "
                          f"{s.max_windows} windows with neighbouring windows still below the overlap threshold")
     values = {name: [i / top for i in windows[k]] for k, name in enumerate(stages)}
-    schedule = _assemble(stages, values, "adaptive", s.rest2_scale, notes=notes,
+    schedule = _assemble(stages, values, "adaptive", s.rest2_scale, path=_path_of(s), notes=notes,
                          provenance={"method": "adaptive lambda scheduling", "overlap_threshold": s.overlap_threshold,
                                      # the matrix the threshold was compared with (a schedule written
                                      # before this key existed: that of the stage)
@@ -962,11 +988,11 @@ def length_schedule(context, integrator, stages: list[str], temperature_K: float
                 "candidates": s.candidates, "temperature_K": temperature_K,
                 "equilibration_steps": equilibration_steps + (0 if samples else n_samples * steps_per_sample),
                 "n_samples": samples, "steps_per_sample": steps_per_sample if samples else 1,
-                "leg_stages": list(stages), "rest2_scale": s.rest2_scale}
+                "leg_stages": list(stages), "rest2_scale": s.rest2_scale, "path": s.path}
 
     # ---- the first placement: the windows that were given, with the energies at the candidates
     nodes = sorted({node(k, i) for k in indices for i in indices[k]}, key=path)
-    states = [stage_state(stages[nd[0]], nd[1] / top, stages, s.rest2_scale) for nd in nodes]
+    states = [state_at(stages[nd[0]], nd[1] / top, stages, s.rest2_scale, s.path) for nd in nodes]
     start = _snapshot(context, mover)
     starts = walk_starts(context, integrator, states, md_steps(s.walk_ps, timestep_fs), start, mover)
     members = [[stages[k] for k in range(len(stages)) if nd in (node(k, 0), node(k, top)) or nd[0] == k]
@@ -995,12 +1021,12 @@ def length_schedule(context, integrator, stages: list[str], temperature_K: float
             if k > 0 and j == 0:
                 continue                                  # shared with the end of the stage before
             nearest = min(indices[k], key=lambda i, value=value: (abs(i / top - value), i))
-            placed.append(stage_state(name, value, stages, s.rest2_scale))
+            placed.append(state_at(name, value, stages, s.rest2_scale, s.path))
             sources.append(runs[node(k, nearest)]["config"])
     again = run([task(state, config, [], 0) for state, config in zip(placed, sources)])
     ps = float(timestep_fs) / 1000.0
     stretch = (equilibration_steps + n_samples * steps_per_sample) * ps
-    schedule = _assemble(stages, values, "thermodynamic_length", s.rest2_scale, provenance={
+    schedule = _assemble(stages, values, "thermodynamic_length", s.rest2_scale, path=_path_of(s), provenance={
         "method": "thermodynamic length, the number of lambda windows fixed", "candidates": s.candidates,
         "window_ps": s.window_ps, "equilibration_ps": s.equilibration_ps,
         "sample_interval_ps": s.sample_interval_ps, "walk_ps": s.walk_ps,

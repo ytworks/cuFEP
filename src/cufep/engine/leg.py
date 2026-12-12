@@ -149,7 +149,7 @@ def adaptive_windows(run: LegRun, pool_spec, ctx, integ, stages, als, n_atoms: i
     n_first = sum(len(initial_window_indices(als.initial_windows[st], als.candidates)) for st in stages) \
         - (len(stages) - 1)
     first = None if decoupled_end is None else \
-        first_iteration_states(stages, als.initial_windows, als.candidates, als.rest2_scale)
+        first_iteration_states(stages, als.initial_windows, als.candidates, als.rest2_scale, als.path)
     made, moves = from_both_ends(run, pool_spec, ctx, integ, first, als, decoupled_end)
     with window_workers(run, pool_spec, ctx, n_first, als.window_ps + als.equilibration_ps, n_atoms,
                         f"the precalculation of the lambda schedule ({n_first} lambda windows)", moves) as workers:

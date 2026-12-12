@@ -3946,7 +3946,9 @@ def als_settings(cfg, leg: str, rest2_scale: float = 1.0):
                        window_ps=a.window(leg), equilibration_ps=a.equilibration(leg),
                        sample_interval_ps=a.sample_interval_ps,
                        start_configurations=a.start_configurations, walk_ps=a.walk_ps,
-                       max_windows=int(getattr(a.max_windows, leg)), rest2_scale=float(rest2_scale))
+                       max_windows=int(getattr(a.max_windows, leg)), rest2_scale=float(rest2_scale),
+                       # the windows and the candidates of a precalculation are states of the path of the leg
+                       path=None if path_of(cfg, leg).is_first_path else path_of(cfg, leg).to_dict())
 
 
 def _schedule_of_this_leg(path: Path, leg: str, stages: list[str], leg_path=None):
