@@ -107,10 +107,12 @@ def whole_system_after_ps(path: Path | str) -> float | None:
 
 def whole_system_frames(path: Path | str, atoms) -> dict:
     """The frames of the whole system in the trajectory file ``path`` (:func:`whole_system_after_ps`), for choosing
-    one of them: their times (``time_ps``) and the positions of ``atoms`` in every frame (``positions``)."""
+    one of them: their times (``time_ps``), the positions of ``atoms`` in every frame (``positions``) and the cell
+    of every frame (``boxes``)."""
     with np.load(Path(path)) as data:
         return {"time_ps": np.asarray(data["whole_time_ps"], dtype=float),
-                "positions": np.asarray(data["whole_positions"])[:, np.asarray(atoms, dtype=int)]}
+                "positions": np.asarray(data["whole_positions"])[:, np.asarray(atoms, dtype=int)],
+                "boxes": np.asarray(data["whole_boxes"], dtype=float)}
 
 
 def whole_system_frame(path: Path | str, frame: int) -> dict:

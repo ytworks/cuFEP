@@ -2285,7 +2285,7 @@ def restraint_md_torsions(leg_dir: Path, quads, trajectories: int, discard_ns: f
     from cufep.sampling.restraint_md import read_trajectories
 
     md = read_trajectories(leg_dir, int(trajectories)).after(float(discard_ns))
-    return torsion_angles(md.frames, md.frame_atoms, quads), md
+    return torsion_angles(md.frames, md.frame_atoms, quads, md.boxes), md
 
 
 def wells_of_restraint_md(leg_dir: Path, rdmol, ligand: list[int], trajectories: int, discard_ns: float) -> list[dict]:
@@ -2477,14 +2477,16 @@ def frame_of_the_well(rdmol, ligand: list[int], well: dict, sources: dict, tempe
     from cufep.analysis.exchange_tracking import torsion_angles
     from cufep.sampling.restraint_md import start_digest, whole_system_frame, whole_system_frames
 
-    of_ligand, where = [], []                  # the ligand in every frame; (trajectory, frame, time) of every frame
+    of_ligand, cells, where = [], [], []       # the ligand and the cell in every frame; (trajectory, frame, time)
     for k in sorted(sources):
         frames = whole_system_frames(sources[k], ligand)
         of_ligand.append(frames["positions"])
+        cells.append(frames["boxes"])
         where += [(k, i, float(t)) for i, t in enumerate(frames["time_ps"])]
-    of_ligand = np.concatenate(of_ligand)
-    # the atoms of the ligand are in the order of the prepared ligand, by which the torsion is named
-    angles = torsion_angles(of_ligand, np.arange(len(ligand)), [well["ligand_atoms"]])[:, 0]
+    of_ligand, cells = np.concatenate(of_ligand), np.concatenate(cells)
+    # the atoms of the ligand are in the order of the prepared ligand, by which the torsion is named; the angle is
+    # taken in the cell of its frame, as a leg records it
+    angles = torsion_angles(of_ligand, np.arange(len(ligand)), [well["ligand_atoms"]], cells)[:, 0]
     member = frames_in_wells(angles, well["found"])
     counts = [int((member == w).sum()) for w in range(len(well["wells_deg"]))]
     bond, centre = "-".join(map(str, well["axis"])), well["wells_deg"][well["well"]]
