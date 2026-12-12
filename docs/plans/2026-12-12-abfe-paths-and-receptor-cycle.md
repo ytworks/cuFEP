@@ -105,7 +105,9 @@ kcal/mol)と逆開始の差が測ってある。
 - 別の開始配座(A と D): 拘束用の MD で、結合状態の回転軸に井戸が 2 つ見えた化合物があるときだけ(+1.9)。
 - 経路と受容体サイクルの併用: 両方が残ったときだけ(複合体脚 1 本、+0.9)。機能ごとの群を検証 B・C に足すかは、検証 A の報告の
   ときにオーナーが決める。
-- 1–4 LJ の消去の対照: 軟化が残り、Wu らの本文が手に入ったとき。本文は未入手で、規則が本文にしか無い。
+- 1–4 LJ の消去の対照: Wu らの本文は無い(オーナー、2026-12-12)。規則が本文にしか無いので、出典の規則としては作れない。
+  軟化が検証 A で残ったときに、cuFEP 独自の規則(軟化した軸をまたぐ 1–4 の LJ を a で弱める)で測るかどうかを、検証 A の
+  報告のときにオーナーが決める。それまでは作らない。
 - 水(TIP3P / OPC × 水の移動 off / on): 反復や開始で埋没部位の水の数が合わない化合物が出たら数値を報告し、指示があれば実行する
   (設定は既存: `forcefield.water`、`sampling.relocation_mc`)。
 - LDDM の座標: 論文の座標(受容体を重ねたあとの重心間ベクトルの球座標と、リガンドの最適回転の Euler 角)の力を OpenMM と plugin の
@@ -121,7 +123,8 @@ kcal/mol)と逆開始の差が測ってある。
 - Wu, König, Boresch, Cossins, J. Chem. Theory Comput. 2025, 21, 8330: 補足情報を読んだ(オーナーが置いた PDF)。表 S1 の複合体の列は
   coul、vdw、angle/bond、dihedral の 64 行: 行 0〜20 で coul が 0.05 刻みで 1 に、行 21〜63 で vdw が 1 に、dihedral は行 1 の 0.01 から
   行 31 の 1 へ等比、angle/bond は行 32 の 0.01 から行 63 の 1 へ等比。溶媒の列は coul(行 0〜23)、vdw(行 23〜47)、Torsion(48 行で
-  線形)。表の coul・vdw は消去率で、cuFEP の残りは 1 − 表の値。窓あたりの長さと拘束の選び方は補足情報に無い。本文は未入手。
+  線形)。表の coul・vdw は消去率で、cuFEP の残りは 1 − 表の値。窓あたりの長さと拘束の選び方は補足情報に無い。本文は無い
+  (オーナー、2026-12-12)。回転軸の 2 つの SMARTS は issue #34 が Wu らの規則として引くもので、本文とは照合できない。
 - LDDM: Bian, Shao, Chipot, Cai, Fu, Nat. Comput. Sci. 2025, 5, 621(投稿版の本文と Methods)。"The translational components are
   described using spherical coordinates, calculated from the vector connecting the centers of mass of the protein and ligand. The
   orientational components are represented by Euler angles, based on the optimal rotation of the ligand relative to its reference
