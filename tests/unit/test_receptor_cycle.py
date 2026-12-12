@@ -465,3 +465,22 @@ def test_the_restraint_on_the_receptor_is_a_force_of_the_alchemical_system_that_
     # the System is the one the workers read: the force survives the XML
     read = mm.XmlSerializer.deserialize(confined.xml)
     assert sum(f.getName() == RECEPTOR_FORCE_NAME for f in read.getForces()) == 1
+
+
+def test_the_example_configurations_of_the_methods_that_are_off_by_default_are_read(repo):
+    """The three configurations beside the TYK2 example each switch on what they say, and nothing else differs
+    from the example."""
+    from cufep.config.schema import load_config
+
+    tyk2 = repo / "examples" / "kinase_tyk2"
+    default = load_config(tyk2 / "config.yaml")
+    paths, lddm, receptor = (load_config(tyk2 / f"config_{name}.yaml") for name in ("paths", "lddm", "receptor"))
+    assert (default.alchemy.restraint_schedule, default.alchemy.torsion_softening, default.restraints.type,
+            default.receptor_reorganization.mode) == ("sequential", "off", "boresch", "off")
+    assert (paths.alchemy.restraint_schedule, paths.alchemy.torsion_softening, paths.lambda_schedule.mode,
+            paths.sampling.record_torsions) == ("staged", "rotatable", "reference_table", True)
+    assert (lddm.restraints.type, lddm.restraints.force_constants, lddm.alchemy.restraint_schedule) == \
+        ("lddm", "fitted", "synchronous")
+    assert receptor.receptor_reorganization.mode == "confine_release"
+    for cfg in (paths, lddm, receptor):
+        assert cfg.system == default.system and cfg.forcefield == default.forcefield

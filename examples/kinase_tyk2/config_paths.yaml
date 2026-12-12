@@ -1,0 +1,18 @@
+# TYK2 with ejm_31 as in config.yaml, on another path of the legs (both settings are off by default;
+# docs/configuration.md, "Paths"): the Boresch restraint comes on while the ligand is decoupled, its dihedral
+# terms first and its distance and angles later, and the proper torsions about the rotatable bonds of the
+# ligand are scaled to zero along both legs. The lambda windows are the rows of the reference table of the path
+# (64 in the complex leg, 48 in the solvent leg). Not yet run on a benchmark set.
+system:
+  protein: protein.pdb
+  ligand: ligand.sdf
+alchemy:
+  restraint_schedule: staged       # sequential (default) | staged | synchronous
+  torsion_softening: rotatable     # "off" (default) | rotatable
+lambda_schedule:
+  mode: reference_table            # or adaptive, fixed, thermodynamic_length: windows on the same path
+sampling:
+  production_ns: 2.5               # per lambda window: about the MD of config.yaml in twice as many windows
+  record_torsions: true            # every replica records the torsions of the ligand (exchange tracking)
+output:
+  dir: runs/tyk2_ejm_31_paths

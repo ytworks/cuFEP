@@ -38,3 +38,10 @@ look above.
 The A2A configuration switches the membrane on with `membrane: {enabled: true}`. cuFEP then
 orients the complex, builds a POPC bilayer around it and hydrates the pocket. Without that
 line a system is always simulated in water.
+
+`kinase_tyk2/` also holds three configurations of methods that are off by default and have not been
+run on a benchmark set yet (`docs/protocol.md`, "Other paths, another restraint, the receptor"):
+`config_paths.yaml` (the restraint switched on in two parts while the ligand is decoupled, and softened
+torsions of the ligand), `config_lddm.yaml` (a restraint between the centres of groups of atoms, fitted to
+the unrestrained complex) and `config_receptor.yaml` (the reorganization of the receptor by confine and
+release, with two more legs per repeat).
