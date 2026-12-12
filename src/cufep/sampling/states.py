@@ -187,10 +187,11 @@ def set_state(context: mm.Context, state: AlchemicalState) -> None:
     known = context.getParameters()
     if state.rest2_scale != 1.0 and REST2_DS not in known:
         raise ValueError("the state has a REST2 scale but the System was built without REST2")
-    if state.lambda_restraint_dihedrals is not None and LAMBDA_RESTRAINT_DIHEDRALS not in known:
+    # (a state of another protocol, which is set here too, has neither of the two coefficients below)
+    if getattr(state, "lambda_restraint_dihedrals", None) is not None and LAMBDA_RESTRAINT_DIHEDRALS not in known:
         raise ValueError("the state has a coefficient of its own for the dihedrals of the restraint but the "
                          "System has no restraint built in two parts")
-    if state.lambda_torsions != 1.0 and LAMBDA_TORSIONS not in known:
+    if getattr(state, "lambda_torsions", 1.0) != 1.0 and LAMBDA_TORSIONS not in known:
         raise ValueError("the state softens torsions of the ligand but the System was built without softened torsions")
     for name, value in state.as_parameters().items():
         if name in known:
