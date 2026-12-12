@@ -26,6 +26,12 @@ def test_wells_are_the_maxima_of_the_preliminary_angles_and_their_borders_the_mi
     # a maximum below a tenth of the highest one is no well
     rare = np.concatenate([np.full(1000, 60.0), np.full(30, 180.0)]) * DEG
     assert len(find_wells(rare)["centres"]) == 1
+    # two maxima without a valley between them are one well (a histogram of few frames has many small maxima)
+    rng = np.random.default_rng(2)
+    ragged = np.concatenate([rng.normal(150.0, 6.0, 30), rng.normal(170.0, 6.0, 30)]) * DEG
+    assert len(find_wells(ragged)["centres"]) == 1
+    apart = np.concatenate([rng.normal(100.0, 6.0, 300), rng.normal(170.0, 6.0, 300)]) * DEG
+    assert len(find_wells(apart)["centres"]) == 2
     # a torsion that turns into itself after half a turn: 30 and 210 degrees are one well
     ring = find_wells(np.array([30.0, 210.0] * 500) * DEG, symmetry=2)
     assert ring["period"] == pytest.approx(np.pi) and len(ring["centres"]) == 1

@@ -21,8 +21,10 @@ Wells: cuFEP's own rules of construction
     the angles are taken on the circle of the torsion (a whole turn divided by the number of times the
     torsion turns into itself, :func:`cufep.alchemy.representative.torsion_symmetries`); their histogram of
     ``BINS`` bins is smoothed around the circle by a running mean of three bins (weights ``SMOOTH``); a well
-    is a maximum of it that reaches ``FLOOR`` of the highest one; the border between two neighbouring wells
-    is the lowest bin between them. A torsion with one maximum has one well and no crossing.
+    is a maximum of it that reaches ``FLOOR`` of the highest one, with a valley on both sides: two maxima
+    between which the histogram does not fall below ``VALLEY`` of the lower one are one well. The border
+    between two neighbouring wells is the lowest bin between them. A torsion with one maximum has one well
+    and no crossing.
 
     A configuration belongs to a well once it is in its core, the middle half of the well between its centre
     and each border, and stays there until it is in the core of another well: an angle that wanders over a
@@ -38,6 +40,9 @@ BINS = 36
 SMOOTH = (0.25, 0.5, 0.25)
 #: a maximum is a well if it reaches this share of the highest one
 FLOOR = 0.1
+#: two neighbouring maxima are two wells if the lowest bin between them (both ways round the circle) is below
+#: this share of the lower maximum; else they are one well
+VALLEY = 0.5
 #: the core of a well: within this share of the way from its centre to a border
 CORE = 0.5
 
@@ -71,14 +76,25 @@ def find_wells(angles, symmetry: int = 1) -> dict:
     peaks = [int(i) for i in np.flatnonzero((smooth > left) & (smooth >= right) & (smooth >= FLOOR * smooth.max()))]
     if not peaks:                                         # a flat histogram: one well, the whole circle
         peaks = [int(np.argmax(smooth))]
+
+    def lowest_between(a: int, b: int) -> int:
+        between = np.arange(a + 1, b if b > a else b + BINS) % BINS
+        return int(between[np.argmin(smooth[between])])
+
+    # two maxima with no valley between them are one well: the lower of the two goes, the shallowest pair first
+    while len(peaks) > 1:
+        pairs = list(zip(peaks, peaks[1:] + peaks[:1], strict=True))
+        depth = [smooth[lowest_between(a, b)] / min(smooth[a], smooth[b]) for a, b in pairs]
+        shallowest = int(np.argmax(depth))
+        if depth[shallowest] < VALLEY:
+            break
+        a, b = pairs[shallowest]
+        peaks.remove(a if smooth[a] < smooth[b] else b)
     width = period / BINS
     wells["centres"] = [(i + 0.5) * width for i in peaks]
     if len(peaks) > 1:
-        borders = []
-        for a, b in zip(peaks, peaks[1:] + [peaks[0] + BINS], strict=True):
-            between = np.arange(a + 1, b) % BINS
-            borders.append((int(between[np.argmin(smooth[between])]) + 0.5) * width)
-        wells["borders"] = sorted(borders)
+        wells["borders"] = sorted((lowest_between(a, b) + 0.5) * width
+                                  for a, b in zip(peaks, peaks[1:] + peaks[:1], strict=True))
     return wells
 
 
