@@ -189,6 +189,16 @@ def test_the_result_of_a_leg_that_recorded_its_torsions_holds_what_its_replicas_
     # the coupled window: the well at 60 degrees until replica 0 arrives with the other one (iteration 120)
     assert sorted(torsion["occupancy"]["shares"]) == pytest.approx([0.4, 0.6], abs=0.02)
     assert json.loads(json.dumps(tracking)) == tracking
+    # samples written before every row said which structure it is of (its cell, its worker, its state after the
+    # exchange): the result says that they do not; with them it says how many rows do and where workers changed
+    assert tracking["record_of_replicas"] is None
+    workers = np.zeros((n, k, 2), dtype=int)
+    workers[150:, :, 0] = 1                               # the leg was resumed at iteration 150
+    recorded = {"site": by_state, "states": states, "states_after": np.roll(states, -1, axis=0), "workers": workers,
+                "box": np.tile(np.eye(3), (n, k, 1, 1))}
+    assert exchange_tracking_of(leg, recorded, 0)["record_of_replicas"] == {
+        "key": "replica", "rows": n, "rows_recorded": n,
+        "worker_changes": [{"row": 150, "replicas": k, "start": 1, "resumed": True}]}
     # a leg that did not record the torsions, or whose record does not name the atoms of the System
     samples = {"site": by_state, "states": states}
     assert exchange_tracking_of(leg, samples, 0)["torsions"][0]["crossings"] == 8

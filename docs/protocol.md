@@ -219,7 +219,15 @@ angle is that of its three bonds joined by the minimum image of the triclinic ce
 configuration (`cufep.sampling.site.torsions_in_cell`), by one function for the record of a
 leg, the frames of its preliminary trajectory and a re-analysis of frames: four atoms of which
 some are written in another periodic image than the others, and a molecule written a lattice
-vector away, have the angle and the well of the molecule.
+vector away, have the angle and the well of the molecule. The key that follows a structure
+through the exchange is the replica (the column of `states` in the samples): an exchange swaps
+the states of two replicas, never their coordinates. A leg that records its lambda windows
+(`sampling.record_torsions`, `sampling.record_every_window`) holds in every row of its samples,
+by replica, the state before the exchange (`states`) and after it (`states_after`), the cell of
+the configuration (`box`) and the worker that ran it (`workers`: the start of the leg and the
+number of the worker in it), so that replicas given to other workers (a change of the workers, a
+restarted worker, a resumed leg) are told from the record; the rows of a resumed leg follow those
+it had, in their order. Rows written before this was recorded are read as not recorded.
 
 ## Steps of one leg
 

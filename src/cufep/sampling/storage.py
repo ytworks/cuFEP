@@ -87,7 +87,27 @@ ROW_DATASETS = ("u", "states", "volume")
 #: of a leg with terminal flip moves (``flips``): states x [attempted, accepted]
 #: of a leg that records the numbers of its binding site (``site``, ``sampling.record_every_window``): states x
 #: the columns of :func:`cufep.sampling.site.site_spec`, of the configuration sampled in each state
-OPTIONAL_ROW_DATASETS = ("swaps", "relocations", "gcmc", "flips", "site")
+#:
+#: Of a leg whose replicas record what they sample (``site``; ``restraint``), the rows that say which structure a
+#: record is of, with the dtype of each and the value that says "not recorded" (:data:`RECORD_ROWS`). By replica,
+#: as ``states`` is: the replica is what follows a structure, since an exchange swaps the states of two replicas
+#: and never their coordinates.
+#:   ``box``           replicas x 3 x 3: the cell of the configuration of every replica at the end of the
+#:                     iteration (nm), in which the numbers of its record were taken
+#:   ``workers``       replicas x [start of the leg, number of the worker in that start]: the worker process that
+#:                     ran the replica in the iteration, by the pair that names its random streams
+#:                     (:func:`cufep.sampling.worker.stream_seed`). A replica whose pair differs between two rows
+#:                     was given to another worker (the workers changed, one was restarted, the leg was resumed)
+#:   ``states_after``  replicas: the state of every replica after the exchange of the iteration (``states`` is the
+#:                     one before it, in which the replica was simulated)
+#: and by state, as ``site`` is:
+#:   ``restraint``     states x 6: the six coordinates of the restraint between the centres of groups
+#:                     (``restraints.type: lddm``) in the configuration sampled in each state, in the order and the
+#:                     units of the attribute ``restraint_coordinates``
+#: The rows of a part of the samples that lacks one of these (a part written before it was recorded) are read
+#: with the value that says so; samples of which no part has it are read without it.
+RECORD_ROWS = {"box": ("f4", np.nan), "workers": ("i4", -1), "states_after": ("i4", -1), "restraint": ("f8", np.nan)}
+OPTIONAL_ROW_DATASETS = ("swaps", "relocations", "gcmc", "flips", "site", *RECORD_ROWS)
 TAIL_DATASETS = ("lrc_iter", "lrc_du")
 FRAME_DATASETS = ("frame_iter", "frames", "frame_box")
 #: the dataset in which samples of the previous version say how much of every dataset is stored
@@ -319,7 +339,9 @@ def _manifest_text(directory: str | Path) -> str | None:
 def _read(directory: str | Path, names: tuple[str, ...]) -> dict:
     """The datasets ``names`` of the samples in ``directory``: each part to its count, concatenated.
     A dataset that a part holds fewer of than its count, or that a part with records lacks, is a
-    damaged leg (StorageError); one that no part has is left out.
+    damaged leg (StorageError); one that no part has is left out. A row dataset of later versions
+    that some parts lack is left out, or, for the rows of :data:`RECORD_ROWS`, read with the rows
+    of those parts as not recorded.
 
     A writer that opens the leg removes the parts that its manifest no longer names; a reader that
     read the manifest before and finds a part gone reads the new manifest and starts again."""
@@ -348,6 +370,8 @@ def _read_once(directory: str | Path, names: tuple[str, ...]) -> dict:
                 need = part[count_of[name]]
                 if name not in h5:
                     lacking[name] += need
+                    if name in RECORD_ROWS:
+                        pieces[name].append(int(need))  # that many rows that were not recorded (below)
                     continue
                 if h5[name].shape[0] < need:
                     raise StorageError(f"{path}: {name} holds {h5[name].shape[0]} entries, fewer than the {need} "
@@ -355,6 +379,14 @@ def _read_once(directory: str | Path, names: tuple[str, ...]) -> dict:
                 pieces[name].append(h5[name][:need])
     out = {}
     for name in names:
+        if name in RECORD_ROWS:
+            # the rows of the parts that lack it are read as not recorded; none if no part has it
+            held = [piece for piece in pieces[name] if not isinstance(piece, int)]
+            if held:
+                dtype, missing = RECORD_ROWS[name]
+                out[name] = np.concatenate([np.full((piece, *held[0].shape[1:]), missing, dtype=dtype)
+                                            if isinstance(piece, int) else piece for piece in pieces[name]])
+            continue
         if name in OPTIONAL_ROW_DATASETS and lacking[name]:
             continue                                    # some parts are of an earlier version: none
         if pieces[name] and lacking[name]:
@@ -429,8 +461,9 @@ def read_samples(directory: str | Path) -> dict:
 
 
 #: the rows whose second axis is the state (one entry per lambda window), and the one whose second axis is the pair
-#: of neighbouring states
-STATE_ROWS = ("relocations", "gcmc", "flips", "site")
+#: of neighbouring states. (The rows that say what every replica did, ``box``, ``workers`` and ``states_after``,
+#: are by the replicas of the whole exchange and are given as they are stored, as ``replica_states`` is.)
+STATE_ROWS = ("relocations", "gcmc", "flips", "site", "restraint")
 
 
 def path_samples(samples: dict) -> dict:
@@ -522,6 +555,9 @@ class LegStorage:
         volume   (n_iter, n_replicas)            box volume, nm^3
         lrc_iter, lrc_du                         coupled-state tail energies (kJ/mol), by row
         frame_iter, frames, frame_box            coupled-state coordinates of selected atoms, by row
+        swaps, relocations, gcmc, flips, site    rows of legs that have them (:data:`OPTIONAL_ROW_DATASETS`)
+        box, workers, states_after, restraint    rows of legs whose replicas record what they sample
+                                                 (:data:`RECORD_ROWS`)
     ``manifest.json``
         the parts that are stored, in order, each with its numbers of iterations, tail records and
         frame records, and the attributes of the samples (conditions, states, plan ...)
@@ -722,14 +758,21 @@ class LegStorage:
     # -- appending ------------------------------------------------------------------
     def append(self, u: np.ndarray, states: np.ndarray, volume: np.ndarray, swaps: np.ndarray | None = None,
                relocations: np.ndarray | None = None, gcmc: np.ndarray | None = None,
-               flips: np.ndarray | None = None, site: np.ndarray | None = None) -> int:
+               flips: np.ndarray | None = None, site: np.ndarray | None = None, box: np.ndarray | None = None,
+               workers: np.ndarray | None = None, states_after: np.ndarray | None = None,
+               restraint: np.ndarray | None = None) -> int:
+        """Add the row of one iteration; returns its number. ``box``, ``workers``, ``states_after`` and
+        ``restraint``: the rows of :data:`RECORD_ROWS`, of a leg that records them."""
+        records = {"box": box, "workers": workers, "states_after": states_after, "restraint": restraint}
         n = self.n_iterations
         self._mem.rows.append((np.array(u, dtype="f8"), np.array(states, dtype="i4"), np.array(volume, dtype="f8"),
                                None if swaps is None else np.array(swaps, dtype="i8"),
                                None if relocations is None else np.array(relocations, dtype="i8"),
                                None if gcmc is None else np.array(gcmc, dtype="i8"),
                                None if flips is None else np.array(flips, dtype="i8"),
-                               None if site is None else np.array(site, dtype="f4")))
+                               None if site is None else np.array(site, dtype="f4"),
+                               {name: np.array(value, dtype=RECORD_ROWS[name][0])
+                                for name, value in records.items() if value is not None}))
         return n
 
     def append_record(self, iteration: int, record: dict) -> None:
@@ -785,6 +828,9 @@ class LegStorage:
                 h5.create_dataset("flips", data=np.stack([row[6] for row in self._rows]))
             if m and all(len(row) > 7 and row[7] is not None for row in self._rows):
                 h5.create_dataset("site", data=np.stack([row[7] for row in self._rows]))
+            for name in RECORD_ROWS:
+                if m and all(len(row) > 8 and name in row[8] for row in self._rows):
+                    h5.create_dataset(name, data=np.stack([row[8][name] for row in self._rows]))
             h5.create_dataset("lrc_iter", data=np.array([it for it, _ in tail], dtype="i8"))
             h5.create_dataset("lrc_du", data=np.array([du for _, du in tail], dtype="f8"))
             h5.create_dataset("frame_iter", data=np.array([it for it, _ in frames], dtype="i8"))

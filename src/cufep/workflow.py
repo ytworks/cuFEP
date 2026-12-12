@@ -801,9 +801,15 @@ def exchange_tracking_of(leg_dir: Path, samples: dict, first: int) -> dict | Non
     preliminary trajectory alone is too little for a solvent leg, a few tens of frames of its pre-equilibration:
     the two wells of a torsion of ejm_49 in water, each with half of the coupled window, were one well by them.)
 
+    A structure is followed by its replica, the column of ``states``. ``record_of_replicas`` says what the rows of
+    the samples hold of every replica besides its angles (its cell, its worker, its states before and after the
+    exchange) and where replicas were given to other workers
+    (:func:`cufep.analysis.exchange_tracking.record_of_replicas`); None for samples written before that was
+    recorded.
+
     None for a leg that did not record the torsions, for one with boosted replicas (their windows are not of the
     path), and for a record that does not name the atoms of the System (the first version of the setting)."""
-    from cufep.analysis.exchange_tracking import find_wells, track_torsions
+    from cufep.analysis.exchange_tracking import find_wells, record_of_replicas, track_torsions
     from cufep.sampling.site import TORSION_COLUMN
 
     record = _read_json(Path(leg_dir) / SITE_RECORD) if (Path(leg_dir) / SITE_RECORD).exists() else None
@@ -822,6 +828,7 @@ def exchange_tracking_of(leg_dir: Path, samples: dict, first: int) -> dict | Non
     numbers = track_torsions(production, np.asarray(samples["states"])[first:], wells)
     return {"wells_from": ("" if preliminary is None else f"{source} and ") + "the coupled window of the production",
             "preliminary_frames": 0 if preliminary is None else int(preliminary.shape[0]),
+            "record_of_replicas": record_of_replicas(samples),
             "torsions": [{"ligand_atoms": [int(i) for i in quad], "symmetry": int(n),
                           "wells_deg": [float(np.degrees(c)) for c in well["centres"]],
                           "borders_deg": [float(np.degrees(b)) for b in well["borders"]], **tracked}

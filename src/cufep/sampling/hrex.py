@@ -565,6 +565,18 @@ class ReplicaExchangeSampler:
         n = len(self.workers)
         return [(r, int(self.state_of_replica[r])) for r in range(self.k) if r % n == w]
 
+    def _workers_of_replicas(self) -> np.ndarray:
+        """(replicas x 2): the worker that runs each replica, as :meth:`_assignments` spreads them, by the pair
+        that names a worker process and its random streams: the start of the leg and the number of the worker
+        within that start (:func:`cufep.sampling.worker.stream_seed`)."""
+        n = len(self.workers)
+        return np.array([[self.start_number, self.workers[r % n].worker_id] for r in range(self.k)], dtype="i4")
+
+    def _records_what_replicas_sample(self) -> bool:
+        """Whether the replicas of this leg record numbers of the configurations they sample: then every row also
+        says which structure they are of (:data:`cufep.sampling.storage.RECORD_ROWS`)."""
+        return self.spec.site is not None
+
     def _restart_worker(self, w: int) -> None:
         old = self.workers[w]
         try:
@@ -684,8 +696,16 @@ class ReplicaExchangeSampler:
                     for res in results:
                         for state_index, numbers in (res or {}).get("site", ()):
                             site[state_index] = numbers
+                # which structure the records of this iteration are of, by replica: the cell of its configuration
+                # (the buffer the workers have just written), the worker that ran it (the one that gave the
+                # result: a worker restarted in this iteration has its new number), and its state after the
+                # exchange; its state before it is ``sampled_states``
+                followed = {}
+                if self._records_what_replicas_sample():
+                    followed = {"box": self.arrays.box[self.cur].copy(), "workers": self._workers_of_replicas(),
+                                "states_after": new}
                 row = self.storage.append(u, sampled_states, self.arrays.vol.copy(), swaps=swaps,
-                                          relocations=relocations, gcmc=gcmc, flips=flips, site=site)
+                                          relocations=relocations, gcmc=gcmc, flips=flips, site=site, **followed)
                 for res in results:
                     if res.get("recorded"):
                         self.storage.append_record(row, res["recorded"])

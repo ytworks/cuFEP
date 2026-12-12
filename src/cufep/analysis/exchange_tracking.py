@@ -7,6 +7,14 @@ coordinates. The angles of one replica, taken along the iterations, are therefor
 seen there is a turn of the molecule; a change of the angle in a window between two iterations may only be
 another replica that came into the window, and is not counted here.
 
+The key that follows a structure is the replica: the column of ``states`` in the samples, the same in every
+row of a leg, whatever worker runs it and however often the leg is resumed. Every row of such a leg holds, by
+replica, the state before the exchange (``states``, in which the configuration was sampled) and after it
+(``states_after``), the cell of the configuration (``box``) and the worker that ran it (``workers``), and by
+state the angles (``site``; :data:`cufep.sampling.storage.RECORD_ROWS`). The workers are no key of a structure:
+which replicas a worker runs changes when the workers of a leg change, when one is restarted and when the leg
+is resumed (:func:`worker_changes` tells where).
+
 The numbers (per torsion; none of them is a verdict):
 
 * ``crossings``: how often a replica went from one well of the torsion to another, in all and by the lambda
@@ -52,6 +60,37 @@ def replica_series(by_state: np.ndarray, states: np.ndarray) -> np.ndarray:
     window (iterations, windows, ...) and the window every replica was in (iterations, replicas)."""
     by_state, states = np.asarray(by_state), np.asarray(states, dtype=int)
     return by_state[np.arange(by_state.shape[0])[:, None], states]
+
+
+def worker_changes(workers) -> list[dict]:
+    """Where the replicas of a leg were given to other workers, from the worker of every replica in every row
+    (``workers`` of the samples: rows x replicas x [start of the leg, number of the worker in that start]; -1: a
+    row that does not record it). One entry per row in which a replica has another worker than in the row
+    before it: the ``row``, the number of ``replicas`` that changed, and the ``start`` of the leg the row is of
+    (a larger one than before: the leg was resumed there). A row next to one that is not recorded tells
+    nothing and gives no entry."""
+    w = np.asarray(workers, dtype=int)
+    if w.ndim != 3 or w.shape[0] < 2:
+        return []
+    known = (w >= 0).all(axis=(1, 2))
+    moved = (w[1:] != w[:-1]).any(axis=2) & (known[1:] & known[:-1])[:, None]
+    return [{"row": int(t) + 1, "replicas": int(moved[t].sum()), "start": int(w[t + 1, 0, 0]),
+             "resumed": bool(w[t + 1, 0, 0] != w[t, 0, 0])} for t in np.flatnonzero(moved.any(axis=1))]
+
+
+def record_of_replicas(samples: dict) -> dict | None:
+    """What the rows of the samples of a leg hold of every replica besides its angles (module docstring), in
+    numbers: the ``rows`` of the samples, how many of them record the cell, the worker and the states before and
+    after the exchange of every replica (``rows_recorded``; the rows of a part of the samples written before
+    these were recorded do not), and where replicas were given to other workers (:func:`worker_changes`; rows
+    of the samples). None for samples of which no row records them."""
+    if any(name not in samples for name in ("box", "workers", "states_after")):
+        return None
+    workers = np.asarray(samples["workers"], dtype=int)
+    recorded = ((workers >= 0).all(axis=(1, 2)) & (np.asarray(samples["states_after"]) >= 0).all(axis=1)
+                & np.isfinite(np.asarray(samples["box"], dtype=float)).all(axis=(1, 2, 3)))
+    return {"key": "replica", "rows": int(len(workers)), "rows_recorded": int(recorded.sum()),
+            "worker_changes": worker_changes(workers)}
 
 
 def _period(symmetry: int) -> float:
