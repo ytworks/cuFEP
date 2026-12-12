@@ -1,0 +1,39 @@
+--- a/arm34.py
++++ b/arm34.py
+@@ -17,7 +17,7 @@
+ m.add_argument("tag")
+ m.add_argument("target")
+ m.add_argument("ligand")
+-m.add_argument("arm", choices=["default", "A", "B", "C", "D", "Lsyn", "Lseq", "Lfixed"])
++m.add_argument("arm", choices=["default", "A", "B", "C", "D", "Lsyn", "Lseq", "Lfixed", "Osyn", "Oseq", "Ofixed"])
+ m.add_argument("--control-summary", type=Path)
+ m.add_argument("--repeats", type=int, default=3)
+ m.add_argument("--water", choices=["tip3p", "opc"])
+@@ -81,11 +81,13 @@
+     rr = ref[0]["repeats"]
+     if len(rr) != ref[0].get("n_repeats_planned",len(rr)) or ref[0].get("failed_legs"):
+         p.error("control is incomplete")
+-    schedule = {"B":"staged","D":"staged","Lsyn":"synchronous","Lfixed":"synchronous"}.get(args.arm,"sequential")
++    schedule = {"B":"staged","D":"staged","Lsyn":"synchronous","Lfixed":"synchronous","Osyn":"synchronous","Ofixed":"synchronous"}.get(args.arm,"sequential")
+     al.update(restraint_schedule=schedule, torsion_softening="rotatable" if args.arm in ("C","D") else "off")
+     ls.update(mode="reference_table", file=None)
+-    if args.arm.startswith("L"):
+-        data["restraints"].update(type="lddm", force_constants="openfe" if args.arm=="Lfixed" else "fitted")
++    if args.arm[0] in "LO":
++        data["restraints"].update(type="lddm", force_constants="openfe" if args.arm.endswith("fixed") else "fitted")
++        if args.arm.startswith("O"):
++            data["restraints"]["coordinates"] = "spherical_euler"
+     eq = s["equilibration_ns"]
+     prod_out, eq_out = {}, {}
+     for leg, n in (("complex",69 if schedule=="sequential" else 64),("solvent",48)):
+--- a/run34.sh
++++ b/run34.sh
+@@ -17,7 +17,7 @@
+   if [[ "$tag" == control || ( "$stage" != A && "$stage" != C ) ]]; then return 0; fi
+   unit=${cfg%/*}
+   anchor=shared
+-  if [[ "$arm" == L* ]]; then anchor=refit; fi
++  if [[ "$arm" == L* || "$arm" == O* ]]; then anchor=refit; fi
+   source="$root/control/$target/units/${unit##*/}/run"
+   "$frozen" python "$kit/seed34.py" "$source" "$unit/run" "$lig" "$k" --anchor "$anchor"
+ }

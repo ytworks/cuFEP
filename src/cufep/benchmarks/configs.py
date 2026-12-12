@@ -669,7 +669,7 @@ def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str]
     if index["protocol"] == "abfe":
         from cufep.config.schema import load_config
         from cufep.run import write_summary
-        from cufep.workflow import combine_ligand, ligand_directories, ligands_of_run
+        from cufep.workflow import combine_ligand, legs_with_a_result, ligand_directories, ligands_of_run
 
         cfg = load_config(config_dir(out_dir) / index["set"])
         cfg.output.dir = out_dir
@@ -690,7 +690,8 @@ def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str]
                 s = {"ligand": n, "n_repeats": 0, "warnings": [],
                      "failed_legs": reasons or ["no directory: the ligand was not run"]}
             s["failed_in_this_run"] = reasons
-            s["selected_legs"] = sorted([r, leg] for r in range(repeats) for leg in ("complex", "solvent"))
+            # (the legs that confine the receptor too, where a repeat has them: cufep.receptor_cycle)
+            s["selected_legs"] = sorted([r, leg] for r in range(repeats) for leg in legs_with_a_result(dirs[n], r))
             s["n_repeats_planned"] = repeats
             summary.append(s)
         write_summary(out_dir, summary, ligands)

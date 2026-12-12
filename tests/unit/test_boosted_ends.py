@@ -12,7 +12,7 @@ from test_sampling import harmonic_samples
 from cufep.alchemy.schedule import schedule_from_windows
 from cufep.analysis.mbar import analyze_leg, count_round_trips, solve_mbar
 from cufep.config.schema import Config
-from cufep.sampling.storage import LegStorage, path_samples, read_samples
+from cufep.sampling.storage import LegStorage, StorageError, path_samples, read_samples
 from cufep.workflow import boosted_scales, replica_states, samples_settings, with_boosted_starts
 
 BASE = {"system": {"protein": "p.pdb", "ligand": "l.sdf"}}
@@ -106,3 +106,98 @@ def test_the_free_energy_is_that_of_the_windows_alone(tmp_path):
     assert res.n_states == 4 and res.round_trips == count_round_trips(mapped) > 0
     # samples without boosted replicas are read as they are
     assert path_samples({"u": u, "states": states, "attrs": {}})["u"] is u
+
+
+#: a complex leg as a file can give it (``lambda_schedule.file``): the last two windows have the lambda values of
+#: the decoupled end and differ in the REST2 scale alone
+def _schedule_with_two_windows_at_the_decoupled_end():
+    from cufep.alchemy.schedule import Schedule
+    from cufep.sampling.states import AlchemicalState
+
+    states = [AlchemicalState(0.0, 1.0, 1.0), AlchemicalState(1.0, 1.0, 1.0, 4 / 3),
+              AlchemicalState(1.0, 0.0, 1.0, 1.5), AlchemicalState(1.0, 0.0, 0.0, 1.25), AlchemicalState(1.0, 0.0, 0.0)]
+    return Schedule(stages=["restrain", "discharge", "vanish"], states=states, stage_of_state=[0, 0, 1, 2, 2],
+                    stage_lambda=[0.0, 1.0, 1.0, 1.0, 1.0], rest2_scale=1.5, state_ids=[0, 1, 2, 7, 3])
+
+
+def test_a_boosted_replica_names_the_window_it_was_made_from():
+    """Issue #34, 1.4. Every state of the replica exchange has an ID: the windows those of the schedule, a boosted
+    replica a new one, with the ID of the window it is a copy of as its parent. The IDs are not positions (here the
+    window before the last was added later and has the ID 7), and the parent is the window the replica was made
+    from, also where another window has the same lambda values."""
+    from cufep.workflow import replica_state_ids, replica_state_table
+
+    on = Config.model_validate({**BASE, "sampling": {"boosted_end_replicas": 2}})
+    schedule = _schedule_with_two_windows_at_the_decoupled_end()
+    states = replica_states(on, "complex", schedule)
+    table = replica_state_table(on, "complex", schedule)
+    assert [row["state_id"] for row in table] == [0, 1, 2, 7, 3, 8, 9, 10, 11]
+    # the decoupled end is the last window (ID 3), not the one before it with the same lambda values (ID 7); the
+    # restrained coupled state is the window with the ID 1
+    assert [row["parent_state_id"] for row in table] == [None] * 5 + [3, 3, 1, 1]
+    for row, state in zip(table, states, strict=True):
+        assert all(row[name] == value for name, value in state.items())
+        assert row["lambda_torsions"] == 1.0 and row["lambda_restraint_dihedrals"] == row["lambda_restraints"]
+    # a boosted replica is at the place of its window on the path
+    assert [row["t"] for row in table[5:]] == [1.0, 1.0, table[1]["t"], table[1]["t"]] and table[1]["t"] == 5 / 68
+    assert replica_state_ids(on, "complex", schedule) == {
+        "state_ids": [0, 1, 2, 7, 3, 8, 9, 10, 11], "parent_state_ids": [None] * 5 + [3, 3, 1, 1],
+        "stage_state_ids": {"restrain": [0, 1], "discharge": [1, 2], "vanish": [2, 3]}}
+    # without boosted replicas: the windows of the schedule, none with a parent
+    assert replica_state_ids(on, "solvent", schedule)["state_ids"] == [0, 1, 2, 7, 3]
+    assert replica_state_ids(Config.model_validate(BASE), "complex", schedule)["parent_state_ids"] == [None] * 5
+    assert replica_state_table(Config.model_validate(BASE), "complex", schedule) == schedule.state_table()
+
+
+def test_a_boosted_replica_is_counted_at_its_parent_not_at_another_window_with_its_lambda_values(tmp_path):
+    """Issue #34, 1.4. Two windows of the path have the lambda values of the decoupled end (they differ in the REST2
+    scale), and the boosted replica of that end was made from the last one. The samples record the IDs of their
+    states and the parent of the boosted one, and the replica is counted at that window. (Until then the parent was
+    taken to be the first window with the lambda values of the boosted state: the one before the last, so a replica
+    that went from the boosted state to the last window had moved by a window that it never left.) Samples that
+    name a parent no window has are damaged, and are not read."""
+    on = Config.model_validate({**BASE, "sampling": {"boosted_end_replicas": 1}})
+    schedule = _schedule_with_two_windows_at_the_decoupled_end()
+    from cufep.workflow import replica_state_ids
+
+    every, identity = replica_states(on, "complex", schedule), replica_state_ids(on, "complex", schedule)
+    assert identity["state_ids"] == [0, 1, 2, 7, 3, 8, 9] and identity["parent_state_ids"] == [None] * 5 + [3, 1]
+    rng = np.random.default_rng(5)
+    k_spring = np.array([1.0, 1.4, 2.0, 2.8, 4.0, 3.0, 1.0])
+    centres = np.array([0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 0.25])
+    u, states, _ = harmonic_samples(600, k_spring, centres, rng)
+    k, n = len(k_spring), len(u)
+
+    def stored(where, **identity_of_the_states):
+        storage = LegStorage(tmp_path / where, k, k)
+        storage.set_meta(states=every, temperature_K=298.15, iteration_ps=2.5, n_equilibration_iterations=0,
+                         n_planned_iterations=n, boosted_states=2, **identity_of_the_states)
+        for it in range(n):
+            storage.append(u[it], states[it], np.full(k, 27.0))
+        storage.close()
+        return tmp_path / where
+
+    samples = read_samples(stored("hrex", **identity))
+    # states 5 and 6 are the boosted ones: counted at windows 4 (the last) and 1 (the restrained coupled state)
+    assert np.array_equal(samples["replica_states"], np.where(states < 5, states, np.where(states == 5, 4, 1)))
+    assert (samples["attrs"]["boosted_parents"], samples["attrs"]["boosted_state_ids"]) == ([4, 1], [8, 9])
+    assert samples["attrs"]["state_ids"] == [0, 1, 2, 7, 3] and len(samples["attrs"]["states"]) == 5
+    assert samples["u"].shape == (n, 5, 5)
+    # the stages of the path are those the samples name by the IDs of their windows
+    res = analyze_leg(samples, 298.15, n_equilibration=0)
+    f = res.f_k
+    assert res.stage_delta_g == pytest.approx(
+        {"restrain": f[1] - f[0], "discharge": f[2] - f[1], "vanish": f[4] - f[2]})
+    assert res.round_trips == count_round_trips(samples["replica_states"])
+    # samples whose boosted state names a state that is no window of the path
+    wrong = {**identity, "parent_state_ids": [None] * 5 + [8, 1]}
+    with pytest.raises(StorageError, match="names the state 8 as the window it was made from.*damaged"):
+        read_samples(stored("wrong", **wrong))
+
+    # samples written before the states had IDs record no parent. Where one window alone has the lambda values of a
+    # boosted state it is that window, as such samples were always read (the test of the free energy above, whose
+    # samples name no IDs); here two have them, and the samples are not read as if it were the first
+    with pytest.raises(StorageError, match="has the lambda values of 2 windows of the path .windows 3, 4.*written "
+                                           "before a boosted state recorded the window it was made from.*cannot be "
+                                           "restored"):
+        read_samples(stored("before"))

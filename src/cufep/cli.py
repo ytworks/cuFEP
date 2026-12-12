@@ -300,7 +300,10 @@ def analyze(directory: str, config, equilibration_ns, equilibration_iterations) 
     # the radii of the tail correction that were really used: the outer one the samples recorded
     # their tail energies to, the inner one their interactions were cut off at
     out.update(lrc_long_cutoff_nm=result.get("lrc_long_cutoff_nm"), lrc_cutoff_nm=attrs.get("lrc_cutoff_nm"))
-    out.update(delta_g_decouple=result["delta_g_decouple"], lrc=result["lrc"], lrc_method=result["lrc_method"],
+    # (the free energy along the path of the leg: of decoupling in a leg of the ABFE, of switching the restraint on
+    # the receptor on in a leg that confines it)
+    free_energy = "delta_g_decouple" if "delta_g_decouple" in result else "delta_g"
+    out.update({free_energy: result[free_energy]}, lrc=result["lrc"], lrc_method=result["lrc_method"],
                quality=result["quality"], notes=result["notes"], analysis_record=result["analysis_record"],
                analysis_settings_from=source)
     if result.get("restraint_choice") is not None:

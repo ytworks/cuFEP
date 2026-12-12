@@ -19,6 +19,25 @@ class BackendError(RuntimeError):
     """Raised when a backend cannot run the requested configuration."""
 
 
+#: the module of the cuPotential plugin, as the file names of its Python frames hold it
+PLUGIN_MODULE = "nv_openmm_plugin"
+
+
+def raised_by_a_backend(exc: BaseException) -> bool:
+    """Whether an exception is an error of the engine that runs the MD: an ``OpenMMException`` (OpenMM's own
+    wrapper raises it), or any exception raised from the module of the cuPotential plugin, whose wrapper raises
+    a plain ``Exception`` for an error of its kernels (``Exception: Error invoking kernel:
+    CUDA_ERROR_LAUNCH_FAILED`` from the step of its integrator). One rule for every place that decides whether
+    a failed calculation is repeated on stock OpenMM: a leg whose plugin died in the process of the leg itself
+    was a failed leg, where one whose plugin died in a worker was repeated (stage A of issue #34)."""
+    if isinstance(exc, mm.OpenMMException):
+        return True
+    tb, last = exc.__traceback__, None
+    while tb is not None:
+        tb, last = tb.tb_next, tb
+    return last is not None and PLUGIN_MODULE in str(last.tb_frame.f_code.co_filename)
+
+
 def clone_system(system: mm.System) -> mm.System:
     """Deep copy of a System through XML serialization."""
     return mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(system))

@@ -166,11 +166,72 @@ def _one_start_short(leg_dir) -> None:
                                                for key, value in kept.items()})
 
 
+def _a_leg_is_held_to_the_ids_of_its_states(cfg, job, leg_dir, first: dict) -> None:
+    """Issue #34, 1.4, on a leg that has just run (``first``: its result). Its schedule and its samples name its
+    states by the same IDs, in the order of the states. With other IDs in its schedule the leg is not taken up: the
+    check before a run and the leg itself refuse it, and nothing of it is written. The same leg as a version before
+    the IDs wrote it (none in the schedule, none with the samples) is taken up and analysed as it always was, to the
+    same numbers, and its samples are left without IDs. The files are those of ``first`` again afterwards."""
+    import json
+
+    import yaml
+
+    from cufep.alchemy.schedule import Schedule
+    from cufep.sampling.storage import stored_layout
+    from cufep.workflow import WorkflowError, check_leg_reuse, run_leg_safe
+
+    lig_dir = leg_dir.parent.parent
+    prep_info = json.loads((lig_dir / "prep" / "prep.json").read_text())
+    production = cfg.sampling.production("solvent")
+    sched_file, manifest_file = leg_dir / "schedule.yaml", leg_dir / "hrex" / "manifest.json"
+    own, manifest = sched_file.read_text(), manifest_file.read_text()
+    data, schedule = yaml.safe_load(own), Schedule.load(sched_file)
+    ids, n = schedule.state_ids, len(schedule.states)
+    assert data["state_ids"] == ids and len(set(ids)) == n and data["t"] == schedule.t
+    attrs = stored_layout(leg_dir / "hrex")[1]
+    assert attrs["state_ids"] == attrs["conditions"]["state_ids"] == ids and len(attrs["states"]) == n
+    assert attrs["parent_state_ids"] == [None] * n and "parent_state_ids" not in attrs["conditions"]
+    assert attrs["stage_state_ids"] == schedule.stage_state_ids() and set(attrs["stage_state_ids"]) == {
+        "discharge", "vanish"}
+    check_leg_reuse(cfg, lig_dir, "solvent", 0, prep_info, production)
+
+    # the same windows under other IDs are not the states of the samples
+    sched_file.write_text(yaml.safe_dump({**data, "state_ids": [i + 100 for i in ids]}, sort_keys=False))
+    kept = {path: path.read_bytes() for path in (sched_file, manifest_file, leg_dir / "start_configs.npz")}
+    with pytest.raises(WorkflowError, match="the IDs of the lambda windows .* are not those of its samples"):
+        check_leg_reuse(cfg, lig_dir, "solvent", 0, prep_info, production)
+    refused = run_leg_safe(job(cfg))
+    assert "other conditions" in refused["error"] and "the IDs of the lambda states" in refused["error"], refused
+    assert all(path.read_bytes() == content for path, content in kept.items())
+
+    # the leg of a version before the IDs
+    sched_file.write_text(yaml.safe_dump({key: value for key, value in data.items() if key not in ("state_ids", "t")},
+                                         sort_keys=False))
+    before = json.loads(manifest)
+    for key in ("state_ids", "parent_state_ids", "stage_state_ids"):
+        del before["attrs"][key]
+    del before["attrs"]["conditions"]["state_ids"]
+    manifest_file.write_text(json.dumps(before))
+    check_leg_reuse(cfg, lig_dir, "solvent", 0, prep_info, production)
+    again = run_leg_safe(job(cfg))
+    assert "error" not in again, again
+    assert str(again["delta_g_decouple"]) == str(first["delta_g_decouple"])
+    assert again["analysis"]["stage_delta_g"] == first["analysis"]["stage_delta_g"]
+    assert again["analysis"]["round_trips"] == first["analysis"]["round_trips"]
+    left = stored_layout(leg_dir / "hrex")[1]
+    assert "state_ids" not in left and "stage_state_ids" not in left and "state_ids" not in left["conditions"]
+    assert "state_ids" not in yaml.safe_load(sched_file.read_text())
+
+    sched_file.write_text(own)
+    manifest_file.write_text(manifest)
+
+
 def test_an_abfe_leg_keeps_its_windows_by_the_checks_of_the_engine(tmp_path, monkeypatch):
     """The class of the reviews of PR #18 in the ABFE: a leg whose start configurations are one window short and whose
     replica exchange goes on from its samples (or the checkpoint of their start) is checked before anything is
     written (another way of exchange: refused, files unchanged), keeps the start its samples were made from (the
-    walk), and samples without a schedule are refused before new windows are written."""
+    walk), and samples without a schedule are refused before new windows are written. And the leg is held to the
+    IDs of its states (:func:`_a_leg_is_held_to_the_ids_of_its_states`)."""
     import openmm as mm
 
     from cufep.workflow import run_leg_safe
@@ -183,6 +244,7 @@ def test_an_abfe_leg_keeps_its_windows_by_the_checks_of_the_engine(tmp_path, mon
         first = run_leg_safe(job(cfg))
         assert "error" not in first, first
         assert first["start_configurations"].startswith("walk,")
+        _a_leg_is_held_to_the_ids_of_its_states(cfg, job, leg_dir, first)
 
         _one_start_short(leg_dir)
         unchanged = {name: (leg_dir / name).read_bytes() for name in ("schedule.yaml", "start_configs.npz")}
@@ -456,6 +518,14 @@ def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026
         assert stored["states"][7]["lambda_sterics"] == 0.0
         assert (stored["states"][8]["lambda_restraints"], stored["states"][8]["lambda_sterics"]) == (1.0, 1.0)
         assert stored["conditions"]["boosted_states"] == 2
+        # issue #34, 1.4: every state has its ID, and a boosted replica names the window it was made from: the
+        # decoupled end (the last window) and the restrained coupled state (the end of the restrain stage)
+        assert stored["state_ids"] == stored["conditions"]["state_ids"] == list(range(9))
+        assert stored["parent_state_ids"] == stored["conditions"]["parent_state_ids"] == [None] * 7 + [6, 1]
+        assert stored["stage_state_ids"] == {"restrain": [0, 1], "discharge": [1, 2], "vanish": [2, 6]}
+        of_the_path = read_samples(leg_dir / "hrex")["attrs"]
+        assert (of_the_path["state_ids"], of_the_path["boosted_state_ids"], of_the_path["boosted_parents"]) == (
+            list(range(7)), [7, 8], [6, 1])
         assert read_samples(leg_dir / "hrex")["u"].shape[1:] == (7, 7)
         again = run_leg_safe(complex_job(boosted))
         assert "error" not in again and str(again["delta_g_decouple"]) == str(of_boosted["delta_g_decouple"])

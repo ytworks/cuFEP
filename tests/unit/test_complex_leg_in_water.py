@@ -13,6 +13,8 @@ from test_interactions import BOX, trajectories_by_hand
 tyk2 = test_interactions.tyk2
 
 STAGE = {"name": "complex_bilayer", "barostat": "membrane", "membrane_info": {}}
+#: the states of a leg with a restrain stage, as its samples record them: the whole restraint is on at the end
+RESTRAINED = {"states": [{"lambda_restraints": 0.0}, {"lambda_restraints": 1.0}]}
 
 
 def turned(positions: np.ndarray) -> np.ndarray:
@@ -287,9 +289,9 @@ def test_the_restraint_of_a_leg_in_water_is_chosen_in_the_bilayer_and_names_the_
         workflow.check_restraint_of_leg(stored, rfile, leg_dir)
     (leg_dir / workflow.RESTRAINT_EQUIL).unlink()
     with pytest.raises(workflow.WorkflowError, match="restraint_equil.npz is not there.*cannot be checked"):
-        workflow.restraint_release_of(leg_dir, {"states": [{"lambda_restraints": 0.0}]}, 298.15)
+        workflow.restraint_release_of(leg_dir, RESTRAINED, 298.15)
     (leg_dir / workflow.RESTRAINT_EQUIL).write_bytes(kept)
-    assert workflow.restraint_release_of(leg_dir, {"states": [{"lambda_restraints": 0.0}]}, 298.15)[0] != 0.0
+    assert workflow.restraint_release_of(leg_dir, RESTRAINED, 298.15)[0] != 0.0
 
     # the stage again: nothing is made a second time, and the restraint is the same
     again = workflow.restraint_from_the_bilayer(cfg, job, leg_dir, water, eq, STAGE, rdmol, seed, None,

@@ -261,3 +261,63 @@ def test_a_pre_equilibration_can_hold_the_solute_where_it_was_given(monkeypatch)
                                 settings(md_backend="openmm", restrained_atoms=held_atoms), None, lambda line: None)
     assert made[-1] == (True, False, False)                                   # the free MD of the other selections
 
+
+
+def _raised_in_the_plugin(message: str) -> Exception:
+    """An exception as the Python wrapper of the cuPotential plugin raises one for an error of its kernels: a plain
+    ``Exception`` from a frame of the plugin's module."""
+    scope: dict = {}
+    exec(compile(f"def step():\n    raise Exception({message!r})\n",
+                 "/opt/conda/envs/cufep/lib/python3.12/site-packages/nv_openmm_plugin/nvplugin.py", "exec"), scope)
+    try:
+        scope["step"]()
+    except Exception as exc:  # noqa: BLE001
+        return exc
+    raise AssertionError("no exception")
+
+
+def test_an_error_of_the_plugins_kernels_is_a_failure_of_the_backend_wherever_it_is_raised(other_backend, monkeypatch):
+    """Stage A of issue #34: a kernel of the plugin died (``Exception: Error invoking kernel:
+    CUDA_ERROR_LAUNCH_FAILED (719)``, raised by the step of the plugin's integrator). In a worker it was a failure
+    of the backend and the leg was repeated on stock OpenMM; in the process of the leg itself it was a plain
+    exception, "not a failure of the backend", and the leg failed. One rule now, for the leg and for its plain MD."""
+    import openmm as mm
+
+    from cufep.backends.base import raised_by_a_backend
+    from cufep.sampling.hrex import WorkerError
+    from cufep.workflow import backend_fallback_refusal
+
+    died = _raised_in_the_plugin("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+    assert type(died) is Exception and raised_by_a_backend(died) and raised_by_a_backend(mm.OpenMMException("x"))
+    assert not raised_by_a_backend(Exception("Error invoking kernel")) and not raised_by_a_backend(OSError("disk"))
+    assert not raised_by_a_backend(ValueError("a mistake of cuFEP"))
+    # the leg: repeated on stock OpenMM, as for a worker that failed; not with samples, not without a fallback
+    assert backend_fallback_refusal(died, "cupotential", "openmm", False) is None
+    assert backend_fallback_refusal(WorkerError("worker 3 died"), "cupotential", "openmm", False) is None
+    assert backend_fallback_refusal(Exception("Error invoking kernel"), "cupotential", "openmm", False) == \
+        "not a failure of the backend"
+    assert backend_fallback_refusal(died, "cupotential", "openmm", True) == "the leg had samples from an earlier run"
+    assert backend_fallback_refusal(died, "cupotential", "none", False) == "backend.fallback is none"
+    assert backend_fallback_refusal(died, "openmm", "openmm", False) == "the leg runs on stock OpenMM already"
+    # the plain MD of a leg: the same error in the MD on the plugin is repeated on stock OpenMM
+    system, positions, box = lj_particles()
+    run = equilibrate._production
+
+    def production(system, backend, *args, **kwargs):
+        if backend.name == "cupotential":
+            raise _raised_in_the_plugin("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+        return run(system, backend, *args, **kwargs)
+
+    monkeypatch.setattr(equilibrate, "_production", production)
+    lines = []
+    result = equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(), None, lines.append)
+    assert result.notes == ["the pre-equilibration MD failed on cupotential and was repeated on stock OpenMM"]
+    assert "CUDA_ERROR_LAUNCH_FAILED" in lines[0]
+    # an exception that is neither of the engine nor of the MD is raised as it is
+
+    def mistaken(system, backend, *args, **kwargs):
+        raise KeyError("a mistake of cuFEP")
+
+    monkeypatch.setattr(equilibrate, "_production", mistaken)
+    with pytest.raises(KeyError, match="a mistake of cuFEP"):
+        equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(), None, lines.append)

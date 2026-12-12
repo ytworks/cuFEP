@@ -176,6 +176,96 @@ decoupled ligand keeps its internal hydrogen bonds at every lambda window, in bo
 them annihilated it does not. A complex leg and a solvent leg are combined only if both were
 run the same way.
 
+### Other paths, another restraint, the receptor (all off by default)
+
+Four settings change the cycle above; with their defaults a calculation is the one this document
+describes, System and records unchanged. `docs/configuration.md` ("Paths" and "Basis of the
+recommended values") gives the rule and the source of each, and says what is cuFEP's own. None of
+them has been run on a benchmark set yet.
+
+- `alchemy.restraint_schedule: staged | synchronous`: the complex leg has no restrain stage. The
+  restraint comes on while the ligand is decoupled: with `staged` its three dihedral terms first
+  and its distance and two angles later (the bound leg of Table S1 of Wu, König, Boresch and
+  Cossins 2025), with `synchronous` all of it linearly with the progress of the leg. The first
+  window is the complex without a restraint, the last the decoupled ligand with the whole
+  restraint, and `dG(release)` is what it always is.
+- `alchemy.torsion_softening: rotatable`: the proper torsions about the rotatable bonds of the
+  ligand are scaled to zero along both legs (the free leg of the same table). The decoupled
+  ligand is then another molecule than without it, the same in both legs; legs that differ in the
+  setting are not combined. Each leg records in `path.json` the torsion terms it scaled in its own
+  System, in the atom numbers of the prepared ligand, and the coefficients of its last window;
+  before the legs of a ligand are combined these records are compared, and legs whose records
+  differ give no binding free energy, with the term that differs named (configuration.md,
+  "Paths").
+- `restraints.type: lddm`: the six coordinates of the Boresch restraint are taken between the
+  centres of three groups of receptor atoms and three groups of ligand atoms, and every spring is
+  fitted to the unrestrained MD of the complex (after LDDM, Bian et al. 2025; the coordinates are
+  cuFEP's own, the paper's Euler angles of an optimal rotation having no force in OpenMM).
+  Every replica of such a complex leg records, in every iteration and by the lambda window it
+  is simulated in, the six coordinates of the restraint, from the same six groups and in the
+  same cell as the force measures them (the row `restraint` of the samples: iterations x lambda
+  windows x 6, r in nm and the angles in rad; the samples name the order and the units). The
+  result of the leg holds, as `restraint_drift`, per lambda window the mean and the spread
+  (standard deviation) over the production of the difference of each coordinate from the centre
+  q0 of its spring: of the distance and the two angles the plain difference, of a dihedral angle
+  atan2(sin d, cos d). Numbers without a verdict. Samples written before the record hold the
+  frames of the coupled window alone: its drift is made from them, and every other window says
+  why it has none. `spikes/m63_restraint_drift.py` prints the drift of several runs window by
+  window, and the difference between a run started from the decoupled end and a normal one.
+  With `restraints.coordinates: spherical_euler` the six coordinates are those of the paper and
+  of its reference program: the distance, polar angle and azimuth of the vector between the
+  centres of mass of receptor and ligand in the frame of the receptor (its heavy atoms superposed
+  on the prepared complex by least squares), and the three Euler angles of the least-squares
+  rotation of the ligand in that frame. Their force is made of forces of stock OpenMM (twenty
+  `OrientationRestraintForce` and three `CustomCentroidBondForce` in one `CustomCVForce`), and
+  `dG(release)` is the integral over the measure r^2 sin(polar angle) cos(Euler theta)
+  (`docs/configuration.md`, `restraints.coordinates`).
+- `receptor_reorganization.mode: confine_release` (Mobley, Chodera and Dill 2007): the complex leg
+  is run with the receptor confined to the region of its conformations about the binding site
+  that the unrestrained complex visits, by a flat-bottomed restraint W that is the same in every
+  lambda window. Two more legs of every repeat switch W on, in lambda windows of its coefficient,
+  in the complex with the ligand fully interacting (`receptor_holo`) and in the receptor prepared
+  without the ligand (`receptor_apo`):
+
+  ```
+  dG_bind = dG_bind(confined) + C_apo - C_holo,      C = F(W) - F(0)
+  ```
+
+  The result of a ligand gives the three terms per repeat. A complex leg that was confined gives
+  no binding free energy without the two terms of the same restraint.
+
+The states of a path are compared with a Context set to each state in one record of
+differences (`cufep.alchemy.path_check`): the energies of all states that the replica exchange
+and MBAR read against the energy of the Context of each window; the physical end of the path
+against the System of the default path, in energy and forces; the restraint with two equal
+coefficients against the restraint with one coefficient, in energy and forces; and energies and
+forces after the ligand is moved by a cell vector against before. The cells of the comparison
+are REST2 off and on, the two coefficients of the restraint equal and different in the windows
+between the ends, and a ligand with no rotatable bond, with several Fourier terms of one
+torsion, and with an improper torsion about a softened bond. The unit tests make the record on
+OpenMM's Reference platform, the GPU tests on both backends; `spikes/m63_path_state_record.py`
+writes it as JSON for a platform: every number with its unit and the tolerance it was held to,
+the platform, its precision and the states.
+
+`sampling.record_torsions: true` records the torsions about the rotatable bonds of the ligand
+for every replica in both legs; `cufep.analysis.exchange_tracking` follows the replicas through
+the exchange with it (the wells of a torsion, the crossings between them and where along the
+leg they happen, and what reaches the physical end). Numbers, without a verdict. A torsion
+angle is that of its three bonds joined by the minimum image of the triclinic cell of the
+configuration (`cufep.sampling.site.torsions_in_cell`), by one function for the record of a
+leg, the frames of its preliminary trajectory and a re-analysis of frames: four atoms of which
+some are written in another periodic image than the others, and a molecule written a lattice
+vector away, have the angle and the well of the molecule. The key that follows a structure
+through the exchange is the replica (the column of `states` in the samples): an exchange swaps
+the states of two replicas, never their coordinates. A leg that records its lambda windows
+(`sampling.record_torsions`, `sampling.record_every_window`, or the six coordinates of a
+restraint of `restraints.type: lddm`) holds in every row of its samples,
+by replica, the state before the exchange (`states`) and after it (`states_after`), the cell of
+the configuration (`box`) and the worker that ran it (`workers`: the start of the leg and the
+number of the worker in it), so that replicas given to other workers (a change of the workers, a
+restarted worker, a resumed leg) are told from the record; the rows of a resumed leg follow those
+it had, in their order. Rows written before this was recorded are read as not recorded.
+
 ## Steps of one leg
 
 The steps that do not depend on what a leg transforms (pre-equilibration, backend, lambda windows and the start
@@ -311,6 +401,20 @@ and the correction for releasing it are the ABFE's.
      minimised. The open points of the rule are cuFEP's own (`docs/configuration.md`). The
      solvent leg reads the MD of the complex leg of its repeat: it is refused before a run
      until that MD is there.
+   - With `lambda_schedule.start_well` (`{axis: [j, k], angle_deg: a}`; null by default) that
+     start is the representative frame of one well of the torsion about a rotatable bond of
+     the ligand: for a ligand whose MD of the bound state shows two wells of one torsion, the
+     calculation started from the other bound conformation. The wells are those of the
+     frames of all trajectories of the MD for the restraint; the frame is the one of the
+     frames between the borders of the named well whose ligand torsions are nearest their
+     means there. A trajectory that holds the frames of the solute alone is run again with
+     the whole system stored (the same start, seeds and settings), to a file of its own
+     beside the trajectory, which is left as it is with the restraint chosen from it; the
+     frame is then one of the trajectories run again. A frame stored without velocities gets
+     them drawn at the temperature of the run with the seed of the leg. The record of the
+     start configurations and the result of the leg name the file, the trajectory and the
+     frame, the bond and the well. A torsion with one well in that MD is refused, before a
+     run where the MD is there. The solvent leg starts from its pre-equilibration.
 3. Lambda windows: adaptive lambda scheduling, or the windows given in the configuration.
 4. Hamiltonian replica exchange, one replica per lambda window, 2.5 ps per iteration: 1 ns
    equilibration and 10 ns production per window. The samples hold the solute of the coupled
@@ -334,6 +438,49 @@ the overlap of its lambda windows first, and the result says what it found ("Che
 analysis").
 
 ## Lambda windows
+
+### State IDs and the progress of a window
+
+Every state of a lambda schedule has a persistent ID, a whole number, and in a leg of the
+absolute calculation its progress `t` on the path of the leg: 0 at the physical end, 1 at the
+decoupled end, i / (N - 1) at row i of the N rows of the reference table of the path, and linear
+between two rows (`cufep.alchemy.paths.LegPath`; the default complex leg has the six rows of
+its restrain stage before the 64 of the bound leg of Table S1 of Wu, König, Boresch and Cossins
+2025, the solvent leg the 48 of its free leg).
+
+- An ID names one state with its coefficients for as long as the leg has the schedule. A
+  schedule that is made at once (fixed windows, the rows of the reference table, windows placed
+  by thermodynamic length) has 0, 1, ... in its order. A window that is made later gets the
+  next number, one above every ID there is, and the others keep theirs: the windows with which
+  adaptive lambda scheduling starts are 0, 1, ..., and each window it adds has the next number,
+  wherever it lies, so an ID is not a position. The states of the windows that were there do
+  not change when one is added (a state is a function of its stage and its lambda alone).
+- `schedule.yaml` holds, per state and in one order: `states` (the coefficients:
+  `lambda_electrostatics`, `lambda_sterics`, `lambda_restraints`, `rest2_scale`, and
+  `lambda_restraint_dihedrals` and `lambda_torsions` where they are not `lambda_restraints` and
+  1), `stage_of_state` and `stage_lambda`, `state_ids` and `t`. One function gives a row per
+  state with all of it written out (`Schedule.state_table()`: ID, parent, t and the six
+  coefficients). `t` is written for the reader; it follows from the stage and the lambda of a
+  state and is not read back. A schedule from a file is read with the IDs it gives; a file
+  without them (every file written before they existed) has those of the positions.
+- The boosted replicas of `sampling.boosted_end_replicas` are auxiliary windows: they are not
+  in `schedule.yaml`. Each has an ID of its own, numbered on from those of the schedule, and
+  names the window it was made from as its parent (`cufep.workflow.replica_state_table` gives the
+  rows of all states of the replica exchange of a leg).
+- The samples of a leg record the IDs with the states: `state_ids` and `parent_state_ids` in the
+  order of the states, and `stage_state_ids`, the stages of the path by the IDs of their first
+  and last window (`hrex/manifest.json`). The analysis reads them: the window a boosted replica
+  is counted at is its parent, and the stages whose free energies a result lists are those the
+  samples name, not what the coefficients of the windows suggest (a path can have two windows
+  with the same lambda values, which differ in the REST2 scale alone). A leg is continued only
+  if the IDs of its schedule, and the parents of its boosted replicas, are those of its samples
+  ("Running again in the same output directory").
+- Samples written before the IDs existed record none, and are read as they always were by every
+  command: their windows by position, their stages by the coefficients, and a boosted replica at
+  the one window that has its lambda values. Where two windows have them, the window it was made
+  from cannot be restored from the samples: they are not read, and the message says why (until
+  then the first of the two was taken). Such samples stay without IDs when their leg is
+  continued.
 
 ### Fixed windows
 
@@ -709,7 +856,8 @@ the lambda of its decoupled end and as many at that of its restrained coupled st
 the restrain stage), whose hot region is scaled more the farther they are from their window, up
 to `scale` (the reduced FEP/(λ,H)-REMD of Jiang, Thirman, Jo and Roux, J. Phys. Chem. B 2018,
 122, 9435, whose replica exchange ends at the restrained bound state). They exchange with the windows; the free energy is that of the
-windows alone, as in the paper (configuration.md).
+windows alone, as in the paper (configuration.md). Each names the window it was made from by its
+ID ("State IDs and the progress of a window"), and the round trips count it there.
 
 With the pocket in the hot region (the residues within 0.4 nm of the ligand), an ALS threshold
 of 0.18 and 5 ns of production per window, one calculation of each example gave -8.94 ± 0.77
@@ -1264,7 +1412,9 @@ belong together:
   from iteration 0 with an empty storage. Where the production begins is recorded before the
   first iteration, so that an interrupted leg is not analysed with its equilibration (`cufep
   analyze` says "no production yet" for a leg that has not reached it).
-- Samples are continued only under the conditions they were made under: the lambda states,
+- Samples are continued only under the conditions they were made under: the lambda states and
+  their IDs (with boosted replicas also the window each was made from; samples written before
+  the IDs existed are held to the lambda states alone),
   temperature, pressure and barostat, friction, time step, length of an iteration, backend,
   precision, the System with its restraint and REST2 region (a checksum of its XML), the tail
   correction (its two radii, the numbers of atoms and a checksum of their parameters), and
@@ -1376,6 +1526,20 @@ belong together:
   correction for samples made without its data, or a correction by reweighting for a leg with
   no tail energies in its production. What an analysis needs from samples is checked in one
   place for the run, for the legs it does not sample and for `cufep analyze`.
+- The result of a leg gives its free energies in kJ/mol and says so (`units`); the result of a
+  ligand is in kcal/mol. Before legs are combined, the unit of every result that enters is
+  read: those of the complex and the solvent leg of every complete repeat and, with
+  `receptor_reorganization.mode: confine_release`, those of the two legs that confine the
+  receptor. If a result names no unit, or another one than kJ/mol, the ligand gets no binding
+  free energy, the result names every leg with the unit its result gives, and the command ends
+  with an error.
+- Legs that soften torsions (`alchemy.torsion_softening: rotatable`) are combined only if they
+  decouple the ligand to the same end: the softened torsion terms and the coefficients of the
+  decoupled end that each leg recorded of its own System (`path.json`; configuration.md,
+  "Paths") are compared, and the result names the term or the coefficient that differs. The
+  result of the ligand says how the ends were compared (`decoupled_end_compared`); for legs
+  whose `path.json` is of the first version of that file, by the rotatable bonds and the
+  number of terms about each alone.
 - A leg that a run does not sample (`--leg`, `--ligand`) keeps the result of an earlier run.
   If that result is of another analysis (another version of the method, other settings of
   the `analysis` section, or other levels for the notes on bilayer and pose), it is made again
@@ -1408,6 +1572,7 @@ version wrote without a record of what they were made from are treated as follow
 |---|---|
 | samples (`hrex/samples.h5`) without recorded conditions | read and analysed, never added to, and not written to. That version stored neither the soft-core nor pressure and friction, and it rewrote temperature, backend and states whenever it opened the file, so nothing on the disk shows what the samples were made with. They are held to what their file does hold and to what their version could do: a run with another temperature, other lambda states or another length of an iteration is refused, so is one that asks for more production than they have, and so is one that asks for a treatment that version did not have (`alchemy.annihilate_electrostatics: true`, `alchemy.softcore_b: 2`). A leg that has all its iterations is analysed as it is: the release of the restraint is computed at the temperature of the samples, and the pressure, which they do not record, is named as not compared when the legs are combined. To sample further, the leg is started anew with `--reschedule` |
 | samples in one file (`hrex/samples.h5`, without `manifest.json`) | read as that version stored them: up to its stored counts (`committed_counts`), or, for the versions before them, up to the iterations that all their row datasets hold. A run that continues them never writes to that file: it adds parts and a manifest that names the file, with those counts, as its first part |
+| a schedule and samples without the IDs of their states | read, continued and analysed as that version left them: the windows by position, the stages by the coefficients of the windows, a boosted replica at the one window with its lambda values. Samples in which two windows have the lambda values of a boosted replica are not read, and the message says that the window it was made from is not recorded ("State IDs and the progress of a window") |
 | a checkpoint without the number of its stored rows | not continued from (see "A leg and its own files" above); the run is refused before anything is written |
 | samples that record their conditions with a checksum of the System and without the settings behind it (one version) | before a run, the System is built again from the files of the leg and all recorded conditions are compared, so that a run with another soft-core, restraint or REST2 region is refused before anything is written. If a file needed for that is missing, the run is refused |
 | prepared systems, pre-equilibration, restraint without a record | refused where what the file does hold contradicts the run (bilayer or not, barostat, box shape, ligand; length of the MD, a larger time step than configured; restraint selection and force constants). Otherwise used, and the leg and the ligand result name them (`origin_not_recorded`) |

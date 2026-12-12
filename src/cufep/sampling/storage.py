@@ -87,7 +87,27 @@ ROW_DATASETS = ("u", "states", "volume")
 #: of a leg with terminal flip moves (``flips``): states x [attempted, accepted]
 #: of a leg that records the numbers of its binding site (``site``, ``sampling.record_every_window``): states x
 #: the columns of :func:`cufep.sampling.site.site_spec`, of the configuration sampled in each state
-OPTIONAL_ROW_DATASETS = ("swaps", "relocations", "gcmc", "flips", "site")
+#:
+#: Of a leg whose replicas record what they sample (``site``; ``restraint``), the rows that say which structure a
+#: record is of, with the dtype of each and the value that says "not recorded" (:data:`RECORD_ROWS`). By replica,
+#: as ``states`` is: the replica is what follows a structure, since an exchange swaps the states of two replicas
+#: and never their coordinates.
+#:   ``box``           replicas x 3 x 3: the cell of the configuration of every replica at the end of the
+#:                     iteration (nm), in which the numbers of its record were taken
+#:   ``workers``       replicas x [start of the leg, number of the worker in that start]: the worker process that
+#:                     ran the replica in the iteration, by the pair that names its random streams
+#:                     (:func:`cufep.sampling.worker.stream_seed`). A replica whose pair differs between two rows
+#:                     was given to another worker (the workers changed, one was restarted, the leg was resumed)
+#:   ``states_after``  replicas: the state of every replica after the exchange of the iteration (``states`` is the
+#:                     one before it, in which the replica was simulated)
+#: and by state, as ``site`` is:
+#:   ``restraint``     states x 6: the six coordinates of the restraint between the centres of groups
+#:                     (``restraints.type: lddm``) in the configuration sampled in each state, in the order and the
+#:                     units of the attribute ``restraint_coordinates``
+#: The rows of a part of the samples that lacks one of these (a part written before it was recorded) are read
+#: with the value that says so; samples of which no part has it are read without it.
+RECORD_ROWS = {"box": ("f4", np.nan), "workers": ("i4", -1), "states_after": ("i4", -1), "restraint": ("f8", np.nan)}
+OPTIONAL_ROW_DATASETS = ("swaps", "relocations", "gcmc", "flips", "site", *RECORD_ROWS)
 TAIL_DATASETS = ("lrc_iter", "lrc_du")
 FRAME_DATASETS = ("frame_iter", "frames", "frame_box")
 #: the dataset in which samples of the previous version say how much of every dataset is stored
@@ -165,6 +185,11 @@ def conditions_differences(stored: dict, current: dict) -> list[str]:
             continue
         if key == "states":
             differing.append("the lambda states")
+        elif key == "state_ids":
+            # (samples written before the states had IDs record none, and are held to their lambda states alone)
+            differing.append(f"the IDs of the lambda states: {old} -> {new}")
+        elif key == "parent_state_ids":
+            differing.append(f"the windows the boosted replicas were made from: {old} -> {new}")
         elif key == "system_sha256":
             differing.append("the System (force field, soft-core, restraint or REST2 region)")
         elif key == "lrc" and isinstance(old, dict) and isinstance(new, dict):
@@ -319,7 +344,9 @@ def _manifest_text(directory: str | Path) -> str | None:
 def _read(directory: str | Path, names: tuple[str, ...]) -> dict:
     """The datasets ``names`` of the samples in ``directory``: each part to its count, concatenated.
     A dataset that a part holds fewer of than its count, or that a part with records lacks, is a
-    damaged leg (StorageError); one that no part has is left out.
+    damaged leg (StorageError); one that no part has is left out. A row dataset of later versions
+    that some parts lack is left out, or, for the rows of :data:`RECORD_ROWS`, read with the rows
+    of those parts as not recorded.
 
     A writer that opens the leg removes the parts that its manifest no longer names; a reader that
     read the manifest before and finds a part gone reads the new manifest and starts again."""
@@ -348,6 +375,8 @@ def _read_once(directory: str | Path, names: tuple[str, ...]) -> dict:
                 need = part[count_of[name]]
                 if name not in h5:
                     lacking[name] += need
+                    if name in RECORD_ROWS:
+                        pieces[name].append(int(need))  # that many rows that were not recorded (below)
                     continue
                 if h5[name].shape[0] < need:
                     raise StorageError(f"{path}: {name} holds {h5[name].shape[0]} entries, fewer than the {need} "
@@ -355,6 +384,14 @@ def _read_once(directory: str | Path, names: tuple[str, ...]) -> dict:
                 pieces[name].append(h5[name][:need])
     out = {}
     for name in names:
+        if name in RECORD_ROWS:
+            # the rows of the parts that lack it are read as not recorded; none if no part has it
+            held = [piece for piece in pieces[name] if not isinstance(piece, int)]
+            if held:
+                dtype, missing = RECORD_ROWS[name]
+                out[name] = np.concatenate([np.full((piece, *held[0].shape[1:]), missing, dtype=dtype)
+                                            if isinstance(piece, int) else piece for piece in pieces[name]])
+            continue
         if name in OPTIONAL_ROW_DATASETS and lacking[name]:
             continue                                    # some parts are of an earlier version: none
         if pieces[name] and lacking[name]:
@@ -429,8 +466,9 @@ def read_samples(directory: str | Path) -> dict:
 
 
 #: the rows whose second axis is the state (one entry per lambda window), and the one whose second axis is the pair
-#: of neighbouring states
-STATE_ROWS = ("relocations", "gcmc", "flips", "site")
+#: of neighbouring states. (The rows that say what every replica did, ``box``, ``workers`` and ``states_after``,
+#: are by the replicas of the whole exchange and are given as they are stored, as ``replica_states`` is.)
+STATE_ROWS = ("relocations", "gcmc", "flips", "site", "restraint")
 
 
 def path_samples(samples: dict) -> dict:
@@ -441,8 +479,8 @@ def path_samples(samples: dict) -> dict:
     replicas that were in them, in the order of the states, and the rows kept per state or per pair of neighbouring
     states for the path alone. What the replicas did is kept in ``replica_states``: the state of each replica in
     every iteration, a boosted state counted as the end it is attached to, for the round trips and the moves between
-    neighbouring windows. The window a boosted state is attached to is the one with its lambda values. Samples
-    without boosted states are returned as they are."""
+    neighbouring windows. The window a boosted state is attached to is the one it was made from
+    (:func:`boosted_parents`). Samples without boosted states are returned as they are."""
     attrs = samples.get("attrs", {})
     boosted = int(attrs.get("boosted_states", 0) or 0)
     if not boosted or "u" not in samples:
@@ -454,15 +492,7 @@ def path_samples(samples: dict) -> dict:
     path = k - boosted
     if path < 2 or boosted % 2:
         raise StorageError(f"{boosted} boosted states of {k}: the samples are damaged")
-    every = list(attrs.get("states") or [])
-    keys = ("lambda_restraints", "lambda_electrostatics", "lambda_sterics")
-    attached = []
-    for state in every[path:]:
-        same = [i for i, window in enumerate(every[:path])
-                if all(abs(float(window.get(key, 1.0)) - float(state.get(key, 1.0))) < 1e-9 for key in keys)]
-        if not same:
-            raise StorageError(f"a boosted state of the samples has the lambda values of no window: {state}")
-        attached.append(same[0])
+    attached = boosted_parents(attrs, path)
     order = np.argsort(states, axis=1)[:, :path]                    # the replica in each state of the path
     rows = np.arange(u.shape[0])[:, None]
     out = dict(samples)
@@ -478,9 +508,67 @@ def path_samples(samples: dict) -> dict:
     out["replica_states"] = np.where(states < path, states, np.asarray([0] * path + attached)[states])
     attrs = copy.deepcopy(attrs)
     attrs["boosted_states_dicts"] = list(attrs.get("states") or [])[path:]
+    #: the window of the path each boosted state is attached to
+    attrs["boosted_parents"] = [int(i) for i in attached]
     attrs["states"] = list(attrs.get("states") or [])[:path]
+    for key in ("state_ids", "parent_state_ids"):
+        if attrs.get(key) is not None:
+            # the IDs as the states: those of the path, and those of the boosted states (with their parents) apart
+            attrs["boosted_" + key] = list(attrs[key])[path:]
+            attrs[key] = list(attrs[key])[:path]
     out["attrs"] = attrs
     return out
+
+
+def boosted_parents(attrs: dict, path: int) -> list[int]:
+    """For every boosted state of samples with these attributes (the states after the first ``path``, the windows
+    of the alchemical path), the window it was made from, as its place among the windows.
+
+    Samples that record the IDs of their states (``state_ids`` and ``parent_state_ids``, in the order of the states;
+    :func:`cufep.workflow.replica_state_table`): the window whose ID the boosted state names as its parent. The
+    lambda values are not asked: a path can have two windows with the same ones (windows that differ in the REST2
+    scale alone), and a boosted state has those of both.
+
+    Samples written before the states had IDs record no parent. It is restored where one window alone has the lambda
+    values of the boosted state, which is how those samples were always read. With two or more such windows it
+    cannot be restored: StorageError, which says so (until issue #34 the first of them was taken, whichever window
+    the replica had been made from)."""
+    every = list(attrs.get("states") or [])
+    ids, parents = attrs.get("state_ids"), attrs.get("parent_state_ids")
+    if ids is not None and parents is not None:
+        if len(ids) != len(every) or len(parents) != len(every) or len(set(ids)) != len(ids):
+            raise StorageError(f"the samples record {len(every)} states, {len(ids)} state IDs "
+                               f"({len(set(ids))} different) and {len(parents)} parents: they are damaged")
+        place = {i: n for n, i in enumerate(ids[:path])}
+        unknown = [p for p in parents[path:] if p not in place]
+        if unknown:
+            raise StorageError(f"a boosted state of the samples names the state {unknown[0]} as the window it was "
+                               f"made from, and no window of the path has that ID ({', '.join(map(str, place))}): "
+                               "the samples are damaged")
+        return [place[p] for p in parents[path:]]
+
+    def lambdas(state: dict) -> tuple[float, ...]:
+        # every lambda value of a state, those it does not name too (a state written before the two parts of the
+        # restraint and the softened torsions existed names neither)
+        restraints = float(state.get("lambda_restraints", 1.0))
+        return (restraints, float(state.get("lambda_restraint_dihedrals", restraints)),
+                float(state.get("lambda_electrostatics", 1.0)), float(state.get("lambda_sterics", 1.0)),
+                float(state.get("lambda_torsions", 1.0)))
+
+    attached = []
+    for state in every[path:]:
+        same = [i for i, window in enumerate(every[:path])
+                if all(abs(a - b) < 1e-9 for a, b in zip(lambdas(window), lambdas(state), strict=True))]
+        if not same:
+            raise StorageError(f"a boosted state of the samples has the lambda values of no window: {state}")
+        if len(same) > 1:
+            raise StorageError(
+                f"a boosted state of the samples ({state}) has the lambda values of {len(same)} windows of the path "
+                f"(windows {', '.join(map(str, same))}), and these samples were written before a boosted state "
+                "recorded the window it was made from: which of them that was cannot be restored from the samples, "
+                "so they are not read as if it were the first")
+        attached.append(same[0])
+    return attached
 
 
 class _Memory(NamedTuple):
@@ -512,6 +600,9 @@ class LegStorage:
         volume   (n_iter, n_replicas)            box volume, nm^3
         lrc_iter, lrc_du                         coupled-state tail energies (kJ/mol), by row
         frame_iter, frames, frame_box            coupled-state coordinates of selected atoms, by row
+        swaps, relocations, gcmc, flips, site    rows of legs that have them (:data:`OPTIONAL_ROW_DATASETS`)
+        box, workers, states_after, restraint    rows of legs whose replicas record what they sample
+                                                 (:data:`RECORD_ROWS`)
     ``manifest.json``
         the parts that are stored, in order, each with its numbers of iterations, tail records and
         frame records, and the attributes of the samples (conditions, states, plan ...)
@@ -712,14 +803,21 @@ class LegStorage:
     # -- appending ------------------------------------------------------------------
     def append(self, u: np.ndarray, states: np.ndarray, volume: np.ndarray, swaps: np.ndarray | None = None,
                relocations: np.ndarray | None = None, gcmc: np.ndarray | None = None,
-               flips: np.ndarray | None = None, site: np.ndarray | None = None) -> int:
+               flips: np.ndarray | None = None, site: np.ndarray | None = None, box: np.ndarray | None = None,
+               workers: np.ndarray | None = None, states_after: np.ndarray | None = None,
+               restraint: np.ndarray | None = None) -> int:
+        """Add the row of one iteration; returns its number. ``box``, ``workers``, ``states_after`` and
+        ``restraint``: the rows of :data:`RECORD_ROWS`, of a leg that records them."""
+        records = {"box": box, "workers": workers, "states_after": states_after, "restraint": restraint}
         n = self.n_iterations
         self._mem.rows.append((np.array(u, dtype="f8"), np.array(states, dtype="i4"), np.array(volume, dtype="f8"),
                                None if swaps is None else np.array(swaps, dtype="i8"),
                                None if relocations is None else np.array(relocations, dtype="i8"),
                                None if gcmc is None else np.array(gcmc, dtype="i8"),
                                None if flips is None else np.array(flips, dtype="i8"),
-                               None if site is None else np.array(site, dtype="f4")))
+                               None if site is None else np.array(site, dtype="f4"),
+                               {name: np.array(value, dtype=RECORD_ROWS[name][0])
+                                for name, value in records.items() if value is not None}))
         return n
 
     def append_record(self, iteration: int, record: dict) -> None:
@@ -775,6 +873,9 @@ class LegStorage:
                 h5.create_dataset("flips", data=np.stack([row[6] for row in self._rows]))
             if m and all(len(row) > 7 and row[7] is not None for row in self._rows):
                 h5.create_dataset("site", data=np.stack([row[7] for row in self._rows]))
+            for name in RECORD_ROWS:
+                if m and all(len(row) > 8 and name in row[8] for row in self._rows):
+                    h5.create_dataset(name, data=np.stack([row[8][name] for row in self._rows]))
             h5.create_dataset("lrc_iter", data=np.array([it for it, _ in tail], dtype="i8"))
             h5.create_dataset("lrc_du", data=np.array([du for _, du in tail], dtype="f8"))
             h5.create_dataset("frame_iter", data=np.array([it for it, _ in frames], dtype="i8"))

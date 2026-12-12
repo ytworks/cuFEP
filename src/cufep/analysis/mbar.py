@@ -1159,8 +1159,23 @@ def neighbour_swap_fraction(states: np.ndarray) -> list[float]:
     return moved.tolist()
 
 
-def stage_boundaries(state_dicts: list[dict]) -> dict[str, tuple[int, int]]:
-    """Index ranges (first, last window) of the restrain, discharge and vanish stages."""
+def stage_boundaries(state_dicts: list[dict], state_ids=None, stage_state_ids=None) -> dict[str, tuple[int, int]]:
+    """Index ranges (first, last window) of the restrain, discharge and vanish stages.
+
+    Samples that record the stages of their path (``stage_state_ids``: per stage the IDs of its first and of its
+    last window, with ``state_ids``, the IDs of the windows in their order;
+    :meth:`cufep.alchemy.schedule.Schedule.stage_state_ids`) have those ranges, whatever the coefficients of the
+    windows are. Samples that record none (written before the states had IDs) have the ranges their coefficients
+    give, as they always had: the restrain stage up to the last window with the ligand fully interacting, the
+    discharge stage up to the last one with all its Lennard-Jones interactions."""
+    if state_ids is not None and stage_state_ids:
+        place = {i: n for n, i in enumerate(state_ids)}
+        ends = [i for pair in stage_state_ids.values() for i in pair]
+        if len(place) != len(state_dicts) or any(i not in place for i in ends):
+            raise ValueError("the samples name the stages of their path by the IDs of states they do not have "
+                             f"(stages {dict(stage_state_ids)}, state IDs {list(state_ids)}): they are damaged")
+        ranges = {name: (place[a], place[b]) for name, (a, b) in stage_state_ids.items()}
+        return dict(sorted(ranges.items(), key=lambda item: item[1]))
     lr = [s.get("lambda_restraints", 1.0) for s in state_dicts]
     le = [s.get("lambda_electrostatics", 1.0) for s in state_dicts]
     ls = [s.get("lambda_sterics", 1.0) for s in state_dicts]
@@ -1325,7 +1340,9 @@ def analyze_leg(samples: dict, temperature_K: float, n_equilibration: int | None
     stages = {}
     state_dicts = attrs.get("states", [])
     if isinstance(state_dicts, list) and len(state_dicts) == n_states and not not_determined:
-        for name, (a, b) in stage_boundaries(state_dicts).items():
+        # (by the IDs of the windows where the samples record the stages of their path)
+        for name, (a, b) in stage_boundaries(state_dicts, attrs.get("state_ids"),
+                                             attrs.get("stage_state_ids")).items():
             stages[name] = float((f_k[b] - f_k[a]) * kt)
 
     def whole_correction(method: str) -> float | None:

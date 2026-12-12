@@ -17,6 +17,8 @@ import sys
 from pathlib import Path
 
 KCAL = 4.184
+#: the terms of a repeat whose complex leg was run with the receptor confined (receptor_reorganization)
+RECEPTOR = ("dg_bind_confined", "c_apo", "c_apo_error", "c_holo", "c_holo_error")
 
 
 def number(value, digits: int = 2) -> str:
@@ -35,7 +37,9 @@ def repeats_of(run: Path, ligand: str) -> list[dict]:
         rows.append({
             "repeat": k, "dg_bind": entry.get("dg_bind"), "error": entry.get("error"),
             "complex": entry.get("dg_complex"), "solvent": entry.get("dg_solvent"),
-            "release": entry.get("restraint_release"), **{f"stage_{name}": value for name, value in
+            "release": entry.get("restraint_release"),
+            **{key: entry.get(key) for key in RECEPTOR if key in entry},
+            **{f"stage_{name}": value for name, value in
                                                          (entry.get("stage_complex") or {}).items()},
             "first_half": a["first_half"][0] / KCAL if a.get("first_half") else None,
             "second_half": a["second_half"][0] / KCAL if a.get("second_half") else None,
@@ -83,6 +87,17 @@ def main(argv: list[str]) -> int:
             if len(values) > 1:
                 print(f"{label}: mean {statistics.mean(values):.2f}, standard deviation {statistics.stdev(values):.2f}"
                       f", range {max(values) - min(values):.2f} ({len(values)} repeats)")
+        if any("c_apo" in row for row in rows):
+            print("with the receptor confined (dG bind = confined + C_apo - C_holo), per repeat: " + "; ".join(
+                f"confined {number(row.get('dg_bind_confined'))}, C_apo {number(row.get('c_apo'))} +- "
+                f"{number(row.get('c_apo_error'))}, C_holo {number(row.get('c_holo'))} +- "
+                f"{number(row.get('c_holo_error'))}" for row in rows))
+            for key, label in (("dg_bind_confined", "dG bind of the confined receptor"),
+                               ("c_apo", "C_apo"), ("c_holo", "C_holo")):
+                values = [row[key] for row in rows if row.get(key) is not None]
+                if len(values) > 1:
+                    print(f"{label}: mean {statistics.mean(values):.2f}, standard deviation "
+                          f"{statistics.stdev(values):.2f} ({len(values)} repeats)")
         halves = [row["second_half"] - row["first_half"] for row in rows
                   if row["first_half"] is not None and row["second_half"] is not None]
         if halves:

@@ -130,9 +130,9 @@ def test_every_setting_has_a_default():
     """Only the two input files are required; nothing else is left undefined."""
     dumped = Config.model_validate(BASE).model_dump(mode="json")
     # null where a setting names nothing of its own: all ligands, anchors that are chosen, no file of windows,
-    # and the water model of the bilayer, which is then forcefield.water
+    # no well of the representative frame, and the water model of the bilayer, which is then forcefield.water
     optional = {("system", "ligand_names"), ("restraints", "host_atoms"), ("restraints", "guest_atoms"),
-                ("lambda_schedule", "file"), ("membrane", "water")}
+                ("lambda_schedule", "file"), ("lambda_schedule", "start_well"), ("membrane", "water")}
 
     def walk(node, path=()):
         for key, value in node.items():
@@ -219,6 +219,32 @@ def test_the_complex_leg_can_start_from_the_md_for_its_restraint_only_where_that
         load_config(write(tmp_path, {**BASE, **more}))                      # the other setting alone is one
         with pytest.raises(Exception, match=f"start_from: restraint_md .*{why}"):
             load_config(write(tmp_path, {**BASE, **on, **more}))
+
+
+def test_a_well_is_named_only_for_the_representative_frame_and_by_a_bond_and_an_angle(tmp_path):
+    """``lambda_schedule.start_well`` (issue #34, the start from the other bound conformation): no well is named by
+    default, and a record of a configuration without the setting is read as one without a well; a well is a
+    rotatable bond of the ligand (two different atoms) and an angle of its torsion; with another start than the
+    representative frame it would be named and read by nothing, which is refused when the configuration is read."""
+    from cufep.workflow import SETTINGS_ADDED
+
+    assert load_config(write(tmp_path, BASE)).lambda_schedule.start_well is None
+    assert SETTINGS_ADDED["lambda_schedule"]["start_well"] is None
+    frame = {"start_from": "representative_frame", "start_well": {"axis": [3, 12], "angle_deg": 175.0}}
+    well = load_config(write(tmp_path, {**BASE, "lambda_schedule": frame,
+                                        "sampling": {"record_whole_system_frames": True}})).lambda_schedule.start_well
+    assert (well.axis, well.angle_deg) == ((3, 12), 175.0)
+    for start in ("pre_equilibration", "restraint_md"):
+        with pytest.raises(Exception, match="start_well names the well whose representative frame"):
+            load_config(write(tmp_path, {**BASE, "lambda_schedule": {**frame, "start_from": start}}))
+    # the frames of the whole system are a record of the run, as for the representative frame of MD 0
+    with pytest.raises(Exception, match="only sampling.record_whole_system_frames: true stores the whole"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": frame}))
+    for wrong in ({"axis": [3, 3], "angle_deg": 0.0}, {"axis": [-1, 3], "angle_deg": 0.0}, {"axis": [3, 12]},
+                  {"axis": [3, 12, 4], "angle_deg": 0.0}, {"axis": [3, 12], "angle_deg": float("nan")}):
+        with pytest.raises(ValidationError):
+            Config.model_validate({**BASE, "lambda_schedule": {**frame, "start_well": wrong},
+                                   "sampling": {"record_whole_system_frames": True}})
 
 
 def test_the_start_from_the_decoupled_end_is_made_beside_the_walk_of_a_precalculation(tmp_path):

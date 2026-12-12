@@ -174,15 +174,27 @@ class InteractionsConfig(_Section):
 
 
 class RestraintConfig(_Section):
-    type: Literal["boresch"] = "boresch"
+    #: boresch: six harmonic terms between three atoms of the protein and three atoms of the ligand. lddm: the
+    #: same six coordinates between the centres of three groups of receptor atoms and three groups of ligand
+    #: atoms, their centres (and with ``force_constants: fitted`` their springs) fitted to the unrestrained MD of
+    #: the complex that ``selection: interactions`` runs (:mod:`cufep.alchemy.lddm`)
+    type: Literal["boresch", "lddm"] = "boresch"
+    #: the six coordinates of ``type: lddm``. group_centres: Boresch's six between the centres of groups of
+    #: atoms (cuFEP's own). spherical_euler: those of the paper and its reference program, the spherical
+    #: coordinates of the vector between the centres of mass of receptor and ligand in the frame of the receptor
+    #: and the three Euler angles of the least-squares rotation of the ligand in that frame
+    #: (:class:`cufep.alchemy.lddm.SphericalEulerRestraint`)
+    coordinates: Literal["group_centres", "spherical_euler"] = "group_centres"
     #: interactions: anchors from the protein-ligand interactions of unrestrained MD of the complex
     #: (the section ``interactions``); auto: anchors with the smallest fluctuations in the
     #: pre-equilibration (the search of OpenFE); manual: host_atoms and guest_atoms
     selection: Literal["interactions", "auto", "manual"] = "interactions"
     #: openfe or custom: the two values below; auto: kT / sigma^2 of each restrained coordinate over
     #: the frames the restraint is made from (the pre-equilibration; with selection interactions the
-    #: analysed frames of the MD for the restraint), kept within 0.25-4 times the two values' defaults
-    force_constants: Literal["openfe", "auto", "custom"] = "openfe"
+    #: analysed frames of the MD for the restraint), kept within 0.25-4 times the two values' defaults;
+    #: fitted (``type: lddm``): each spring from a parabola fitted to the free energy of its coordinate in the
+    #: unrestrained MD of the complex
+    force_constants: Literal["openfe", "auto", "custom", "fitted"] = "openfe"
     k_r_kcal_per_A2: float = 10.0
     k_angle_kcal_per_rad2: float = 80.0
     #: manual selection: atom indices in the prepared complex (H0,H1,H2 / G0,G1,G2)
@@ -225,6 +237,49 @@ class AlchemyConfig(_Section):
     #: or kept at every lambda (decoupled), as cuFEP always did. The Lennard-Jones interactions
     #: inside the ligand are kept either way. Both legs of a ligand must use the same
     annihilate_electrostatics: bool = False
+    #: how the Boresch restraint comes on along the complex leg (:mod:`cufep.alchemy.paths`). sequential: first,
+    #: in a stage of its own (restrain), as cuFEP always did. staged: in two parts while the ligand goes, by the
+    #: bound leg of Table S1 of Wu et al. 2025: the three dihedral terms with the charges and the first part of
+    #: the Lennard-Jones interactions, the distance and the two angles with the rest of them. synchronous: the
+    #: whole restraint linearly with the progress of the leg
+    restraint_schedule: Literal["sequential", "staged", "synchronous"] = "sequential"
+    #: the proper torsions about the rotatable bonds of the ligand (:mod:`cufep.alchemy.torsions`). off: the
+    #: force field's in every lambda window. rotatable: scaled to zero linearly with the progress of the leg, in
+    #: both legs (the same decoupled ligand at the end of both)
+    torsion_softening: Literal["off", "rotatable"] = "off"
+
+    @field_validator("torsion_softening", mode="before")
+    @classmethod
+    def _off_as_yaml_reads_it(cls, value):
+        # YAML reads a bare `off` as false
+        return "off" if value is False else value
+
+
+class ReceptorReorganizationConfig(_Section):
+    """Confine and release (Mobley, Chodera and Dill 2007; :mod:`cufep.alchemy.receptor_restraint`)."""
+
+    #: off: the binding free energy of the complex and the solvent leg. confine_release: the complex leg is run
+    #: with the receptor confined to the region of its conformations about the binding site that the unrestrained
+    #: MD of the complex visits (a flat-bottomed restraint W in every lambda window), and two more legs give the
+    #: free energy of switching W on without the ligand (C_apo) and with it (C_holo):
+    #: dG_bind = dG_bind(confined) + C_apo - C_holo
+    mode: Literal["off", "confine_release"] = "off"
+    #: the region: the residues with a heavy atom within this distance of a heavy atom of the ligand
+    region_cutoff_nm: float = Field(default=0.6, gt=0.0)
+    #: the length a difference of a distance between C-alpha atoms is measured in
+    distance_scale_nm: float = Field(default=0.1, gt=0.0)
+    #: the boundary R of the flat bottom: this percentile of the distance Q from the reference over the frames
+    boundary_percentile: float = Field(default=90.0, gt=0.0, le=100.0)
+    #: the spring: k = RT / max(Var(Q), this)
+    variance_floor: float = Field(default=0.01, gt=0.0)
+    #: the lambda windows of the two legs that switch W on: its coefficient evenly from 0 to 1
+    windows: int = Field(default=8, ge=2)
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _off_as_yaml_reads_it(cls, value):
+        # YAML reads a bare `off` as false
+        return "off" if value is False else value
 
 
 class ComplexWindows(_Section):
@@ -335,8 +390,8 @@ class LegCandidates(_Section):
 class LegModes(_Section):
     """How the lambda windows are chosen, for each leg."""
 
-    complex: Literal["adaptive", "fixed", "thermodynamic_length"]
-    solvent: Literal["adaptive", "fixed", "thermodynamic_length"]
+    complex: Literal["adaptive", "fixed", "thermodynamic_length", "reference_table"]
+    solvent: Literal["adaptive", "fixed", "thermodynamic_length", "reference_table"]
 
 
 def _of_leg(value, leg: str):
@@ -491,13 +546,34 @@ class DecoupledEndStart(_Section):
         return value
 
 
+class StartWell(_Section):
+    """One well of the torsion about a rotatable bond of the ligand (``lambda_schedule.start_well``): with
+    ``lambda_schedule.start_from: representative_frame`` the windows of the complex leg start from the
+    representative frame of that well, among the frames of all trajectories of the MD for its restraint, and not
+    from that of MD 0 as a whole. For a ligand whose MD shows two wells of one torsion it is the start from the
+    other bound conformation (issue #34)."""
+
+    #: the rotatable bond: its two atoms, by their number in the prepared ligand (from 0, hydrogens counted, as
+    #: ``site_record.json`` and ``spikes/m65_wells_of_the_restraint_md.py`` name them)
+    axis: tuple[int, int]
+    #: an angle (degrees) of the torsion about that bond that lies in the well, for instance its centre
+    angle_deg: float = Field(allow_inf_nan=False)
+
+    @field_validator("axis")
+    @classmethod
+    def _two_atoms(cls, value):
+        if min(value) < 0 or value[0] == value[1]:
+            raise ValueError("axis is the two atoms of a bond: two different numbers, counted from 0")
+        return value
+
+
 class LambdaScheduleConfig(_Section):
     #: adaptive: the precalculation decides the number and the values of the lambda windows;
     #: fixed: the windows below are used as they are; thermodynamic_length: as many windows per stage as below,
     #: placed at equal steps of the thermodynamic length that a first placement at the values below measures
     #: (:mod:`cufep.alchemy.thermodynamic_length`). One value for both legs, or one per leg
     #: (``{complex: adaptive, solvent: fixed}``)
-    mode: Literal["adaptive", "fixed", "thermodynamic_length"] | LegModes = "adaptive"
+    mode: Literal["adaptive", "fixed", "thermodynamic_length", "reference_table"] | LegModes = "adaptive"
     windows: WindowsConfig = Field(default_factory=WindowsConfig)
     adaptive: AdaptiveConfig = Field(default_factory=AdaptiveConfig)
     #: what the replicas of windows start from that the precalculation of a run does not choose: the windows of
@@ -521,6 +597,11 @@ class LambdaScheduleConfig(_Section):
     #: velocities and its cell; the solvent leg then starts with the ligand of that frame
     #: (:mod:`cufep.alchemy.representative`; it needs ``sampling.record_whole_system_frames``)
     start_from: Literal["pre_equilibration", "restraint_md", "representative_frame"] = "pre_equilibration"
+    #: start_from representative_frame: the representative frame of one well of the torsion about a rotatable bond
+    #: of the ligand (``{axis: [j, k], angle_deg: a}``), among the frames of all trajectories of the MD for the
+    #: restraint, in place of that of MD 0 as a whole; the complex leg alone, the solvent leg then starts from its
+    #: pre-equilibration. None: no well is named
+    start_well: StartWell | None = None
     #: the decoupled-side windows of the complex leg started from MD at its decoupled end (off by default)
     decoupled_end_start: DecoupledEndStart = Field(default_factory=DecoupledEndStart)
     #: start_configurations walk: MD in each window, one window after the other, that gives the replicas their
@@ -676,6 +757,13 @@ class SamplingConfig(_Section):
     #: pocket. By default the production stores the solute of the coupled window alone. It changes nothing of the
     #: sampling and is not a condition of the samples
     record_every_window: bool = False
+    #: a record of the ligand in every lambda window of both legs, as numbers without a verdict: in every
+    #: iteration and for the configuration of every window, the torsion angle about each rotatable bond of the
+    #: ligand (:func:`cufep.sampling.site.torsion_spec`; the bonds of :mod:`cufep.alchemy.torsions`). With the
+    #: state every replica was in, which the samples hold, it tells where each replica's ligand turned and whether
+    #: a turn reached the coupled window (:mod:`cufep.analysis.exchange_tracking`). It changes nothing of the
+    #: sampling and is not a condition of the samples
+    record_torsions: bool = False
     #: boosted replicas at the end states of the complex leg (reduced FEP/(lambda,H)-REMD of Jiang, Thirman, Jo and
     #: Roux, J. Phys. Chem. B 2018, 122, 9435; the paper: 4): this many replicas at the lambda of the coupled end and
     #: as many at that of the decoupled end, with the REST2 hot region scaled more the farther they are from the end,
@@ -685,7 +773,8 @@ class SamplingConfig(_Section):
     #: MD 0 for the restraint of the complex leg also stores the whole system (positions, velocities, cell, float32)
     #: at its frames after ``restraints.interactions.discard_ns``: what ``lambda_schedule.start_from:
     #: representative_frame`` starts from. A record: the MD is the same, and it is not part of what the trajectory is
-    #: made with
+    #: made with. With ``lambda_schedule.start_well`` every trajectory stores them, and a trajectory a leg has
+    #: without them is run again with them, to a file beside it
     record_whole_system_frames: bool = False
 
     @field_validator("equilibration_ns", "production_ns")
@@ -796,6 +885,7 @@ class Config(CommonConfig):
     restraints: RestraintConfig = Field(default_factory=RestraintConfig)
     alchemy: AlchemyConfig = Field(default_factory=AlchemyConfig)
     lambda_schedule: LambdaScheduleConfig = Field(default_factory=LambdaScheduleConfig)
+    receptor_reorganization: ReceptorReorganizationConfig = Field(default_factory=ReceptorReorganizationConfig)
 
     @model_validator(mode="after")
     def _settings_agree(self):
@@ -1009,6 +1099,10 @@ def configuration_problems(cfg: "Config") -> list[str]:
         problems.append("lambda_schedule.start_from: representative_frame starts the legs from a frame of MD 0 for "
                         "the restraint, of which only sampling.record_whole_system_frames: true stores the whole "
                         "system")
+    if schedule.start_well is not None and schedule.start_from != "representative_frame":
+        # the well of the representative frame: with another start it would be named and nothing would read it
+        problems.append("lambda_schedule.start_well names the well whose representative frame the complex leg starts "
+                        f"from with lambda_schedule.start_from: representative_frame (it is '{schedule.start_from}')")
     if schedule.start_from in ("restraint_md", "representative_frame"):
         # the configuration is one of the system of the complex leg, with its cell, in an MD that only this
         # selection of the restraint makes
@@ -1024,6 +1118,7 @@ def configuration_problems(cfg: "Config") -> list[str]:
             problems.append(f"{where}; with sampling.gcmc the leg keeps the cell of its pre-equilibration, which "
                             "is not the cell of that configuration")
     problems += placement_problems(cfg)
+    problems += path_problems(cfg)
     end = schedule.decoupled_end_start
     if end.enabled:
         # the start is one beside the walk of a precalculation: of the windows a precalculation of this run starts
@@ -1072,9 +1167,14 @@ def decoupled_side_of_a_precalculation_problems(cfg: "Config", what: str) -> lis
         return [f"{what} beside the walk that gives the first windows of the precalculation their start "
                 f"(lambda_schedule.adaptive.start_configurations: walk); with {a.start_configurations} there is no "
                 "such walk"]
+    from cufep.alchemy.paths import LegPath
+
+    path = LegPath("complex", cfg.alchemy.restraint_schedule, cfg.alchemy.torsion_softening)
     try:
-        states = first_iteration_states(["restrain", "discharge", "vanish"], a.initial_windows.for_leg("complex"),
-                                        a.candidates_of("complex"))
+        # the windows of the path of the leg (a leg whose restraint is not sequential has no restrain stage)
+        states = first_iteration_states(list(path.stages), a.initial_windows.for_leg("complex"),
+                                        a.candidates_of("complex"),
+                                        path=None if path.is_first_path else path.to_dict())
     except ValueError:
         return []                                # a start that initial_window_problems refuses
     n = decoupled_side(states, end.sterics_at_most)
@@ -1084,6 +1184,56 @@ def decoupled_side_of_a_precalculation_problems(cfg: "Config", what: str) -> lis
             "(lambda_schedule.adaptive.initial_windows.complex) have the electrostatics off and lambda_sterics at "
             f"most {end.sterics_at_most:g}; at least two are needed (the last window and one that starts from the "
             "walk back). Give a larger sterics_at_most, or a start with more windows there"]
+
+
+def path_problems(cfg: "Config") -> list[str]:
+    """What a leg on another path than that of the first versions (``alchemy.restraint_schedule``,
+    ``alchemy.torsion_softening``; :mod:`cufep.alchemy.paths`) cannot be run with."""
+    a, rc, problems = cfg.alchemy, cfg.restraints, []
+    if rc.type == "lddm":
+        # the groups and the springs come from the unrestrained MD of the complex, which only this selection runs
+        if rc.selection != "interactions":
+            problems.append("restraints.type: lddm fits its restraint to the unrestrained MD of the complex, which "
+                            f"only restraints.selection: interactions runs (it is '{rc.selection}')")
+        if rc.force_constants == "auto":
+            problems.append("restraints.force_constants: auto is the rule of the Boresch restraint between atoms; "
+                            "with restraints.type: lddm use fitted (springs fitted to the MD) or openfe / custom "
+                            "(the two given force constants)")
+        if cfg.membrane.for_restraint_only:
+            problems.append("restraints.type: lddm with membrane.complex_leg: water: the restraint would be fitted "
+                            "in another system than the one of the leg; not available")
+        if rc.coordinates == "spherical_euler" and a.restraint_schedule == "staged":
+            problems.append("restraints.coordinates: spherical_euler with alchemy.restraint_schedule: staged: the "
+                            "two parts of the staged schedule are those of Boresch's six coordinates (the distance "
+                            "with the two angles, and the three dihedral angles); use sequential or synchronous")
+    else:
+        if rc.force_constants == "fitted":
+            problems.append("restraints.force_constants: fitted is the fit of restraints.type: lddm; a Boresch "
+                            "restraint between atoms takes openfe, custom or auto")
+        if rc.coordinates != "group_centres":
+            problems.append(f"restraints.coordinates: {rc.coordinates} names coordinates of restraints.type: lddm; "
+                            "a Boresch restraint is between six atoms")
+    if cfg.receptor_reorganization.mode != "off":
+        # the region of the receptor is made from the unrestrained MD of the complex, which only this selection
+        # runs, in the system of the leg, with the waters that are there
+        mode = f"receptor_reorganization.mode: {cfg.receptor_reorganization.mode}"
+        if rc.selection != "interactions":
+            problems.append(f"{mode} takes the region of the receptor from the unrestrained MD of the complex, which "
+                            f"only restraints.selection: interactions runs (it is '{rc.selection}')")
+        if cfg.membrane.for_restraint_only:
+            problems.append(f"{mode} with membrane.complex_leg: water: the region would be taken in another system "
+                            "than the one of the leg; not available")
+        if cfg.sampling.gcmc.enabled:
+            problems.append(f"{mode} with sampling.gcmc: the legs that confine the receptor make no grand canonical "
+                            "moves of water; not available")
+    if a.restraint_schedule != "sequential" and cfg.sampling.boosted_end_replicas:
+        # the boosted replicas of the coupled end are attached to the first window with the whole restraint on, the
+        # end of the restrain stage; on these paths the restraint is whole only at the decoupled end
+        problems.append(f"sampling.boosted_end_replicas: {cfg.sampling.boosted_end_replicas} replicas are attached "
+                        "to the restrained coupled state of the complex leg, which a leg with "
+                        f"alchemy.restraint_schedule: {a.restraint_schedule} does not pass through. Use "
+                        "restraint_schedule: sequential, or boosted_end_replicas 0")
+    return problems
 
 
 def placement_problems(cfg: "Config") -> list[str]:

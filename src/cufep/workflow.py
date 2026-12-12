@@ -17,6 +17,7 @@ the decoupled ligand into the standard-state volume.
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import time
 import traceback
@@ -138,6 +139,44 @@ def restraint_anchor_problems(host_atoms, guest_atoms, prep: dict) -> list[str]:
         if outside:
             out.append(f"restraints.{key}: {outside} are not atoms of {what} in the prepared complex (atoms are "
                        "numbered from 0 as in prep/complex.pdb)")
+    return out
+
+
+def restraint_members_problems(restraint, prep: dict) -> list[str]:
+    """Why a stored restraint of either type cannot restrain the ligand to the protein in the prepared complex
+    ``prep``: a Boresch restraint by :func:`restraint_anchor_problems`; a restraint between the centres of
+    groups (``restraints.type: lddm``) must have three groups of protein atoms and three groups of ligand
+    atoms."""
+    from cufep.alchemy.lddm import GroupRestraint, SphericalEulerRestraint, restraint_atoms
+
+    if isinstance(restraint, SphericalEulerRestraint):
+        # the coordinates spherical_euler: atoms of the receptor and of the ligand, whose reference positions are
+        # those of the prepared complex
+        out = []
+        positions = np.asarray(prep["positions"], dtype=float)
+        for what, atoms, reference, members in (
+                ("receptor", restraint.host_atoms, restraint.host_reference, prep["protein"]),
+                ("ligand", restraint.guest_atoms, restraint.guest_reference, prep["ligand"])):
+            outside = [i for i in atoms if i not in set(int(m) for m in members)]
+            if outside:
+                out.append(f"the atoms {outside[:5]} of the restraint are not atoms of the {what} in the prepared "
+                           "complex")
+            elif not np.allclose(positions[list(atoms)], np.asarray(reference), rtol=0.0, atol=1.0e-6):
+                out.append(f"the reference positions of the {what} atoms of the restraint are not those of the "
+                           "prepared complex")
+        return out
+    if not isinstance(restraint, GroupRestraint):
+        return restraint_anchor_problems(restraint.host_atoms, restraint.guest_atoms, prep)
+    out = []
+    host, guest = restraint_atoms(restraint)
+    for what, groups, atoms, members in (("receptor", restraint.host_groups, host, prep["protein"]),
+                                         ("ligand", restraint.guest_groups, guest, prep["ligand"])):
+        if len(groups) != 3 or not all(len(group) for group in groups):
+            out.append(f"the restraint must have three groups of {what} atoms, each with an atom")
+        outside = [i for i in atoms if i not in set(int(m) for m in members)]
+        if outside:
+            out.append(f"the atoms {outside[:5]} of the groups of the restraint are not atoms of the {what} in the "
+                       "prepared complex")
     return out
 
 
@@ -365,6 +404,7 @@ def load_prepared(prep_dir: Path, name: str) -> dict:
     info_file = Path(prep_dir) / "prep.json"
     info = json.loads(info_file.read_text()) if info_file.exists() else {}
     return {"input_chains": info.get("input_chains"),       # None for a preparation of an earlier version
+            "ligand_json": Path(prep_dir) / "ligand.json",   # the prepared ligand, where it is (softened_axes_of)
             "system_xml": (prep_dir / f"{name}_system.xml").read_text(),
             "topology": topology_from_dict(json.loads((prep_dir / f"{name}_topology.json").read_text())),
             "positions": data["positions"], "box": data["box"], "ligand": [int(i) for i in data["ligand"]],
@@ -617,7 +657,7 @@ def restraint_contradictions(stored: dict, cfg: Config) -> list[str]:
                 out.append(f"restraints.{key}: {list(restraint[key])} -> {list(asked)}")
     # the six force constants, where the run sets them (not taken from the fluctuations, for chosen
     # and for manual anchors alike): the file holds them in kJ/mol/nm^2 and kJ/mol/rad^2
-    if rc.force_constants != "auto":
+    if rc.force_constants not in ("auto", "fitted"):
         from cufep.sampling.storage import _same
         if "k_r" in restraint and not _same(float(restraint["k_r"]), rc.k_r_kcal_per_A2 * KCAL * 100.0):
             out.append(
@@ -660,8 +700,10 @@ def planned_iterations(iteration_ps: float, timestep_fs: float, equilibration_ns
 
 
 def leg_seed(cfg: Config, repeat: int, leg: str) -> int:
-    """The seed of a leg: every repeat and each of its two legs has its own."""
-    return int(cfg.sampling.seed) + 7919 * int(repeat) + (0 if leg == "complex" else 104729)
+    """The seed of a leg: every repeat and each of its legs has its own (the complex and the solvent leg, and
+    the two legs that confine the receptor, :mod:`cufep.receptor_cycle`)."""
+    return int(cfg.sampling.seed) + 7919 * int(repeat) + {"complex": 0, "receptor_holo": 1299709,
+                                                          "receptor_apo": 2750159}.get(leg, 104729)
 
 
 #: settings of ``alchemy`` that were added after samples were first recorded, with the value that
@@ -670,7 +712,327 @@ def leg_seed(cfg: Config, repeat: int, leg: str) -> int:
 #: analysed (recorded whole, the alchemy section would differ from theirs by a key, and every
 #: stored leg would be refused); at another value it is written, and differs from samples that
 #: do not have it.
-ALCHEMY_SETTINGS_ADDED = {"softcore_b": 1, "annihilate_electrostatics": False}
+ALCHEMY_SETTINGS_ADDED = {"softcore_b": 1, "annihilate_electrostatics": False,
+                          # the path of a leg (cufep.alchemy.paths): that of the first versions
+                          "restraint_schedule": "sequential", "torsion_softening": "off"}
+
+
+def path_of(cfg: Config, leg: str):
+    """The path of a leg of this run (:class:`cufep.alchemy.paths.LegPath`): how the coefficients of its states
+    depend on the stage and its lambda (``alchemy.restraint_schedule``, ``alchemy.torsion_softening``)."""
+    from cufep.alchemy.paths import LegPath
+
+    return LegPath(leg, cfg.alchemy.restraint_schedule, cfg.alchemy.torsion_softening)
+
+
+def configured_schedule(cfg: Config, leg: str):
+    """The lambda schedule the configuration gives a leg without a precalculation, on the path of the leg: the
+    windows of ``lambda_schedule.windows`` (mode fixed) or the rows of the reference table of the path (mode
+    reference_table); None in every other mode. The one place where it is made, for the run of a leg and for the
+    checks before a run."""
+    from cufep.alchemy.schedule import schedule_from_table, schedule_from_windows
+
+    ls, leg_path = cfg.lambda_schedule, path_of(cfg, leg)
+    rest2_scale = cfg.sampling.rest2.scale if cfg.sampling.rest2.scale > 1.0 else 1.0
+    if ls.mode_of(leg) == "reference_table":
+        return schedule_from_table(leg_path, rest2_scale)
+    if ls.mode_of(leg) == "fixed":
+        return schedule_from_windows(list(leg_path.stages), ls.windows.for_leg(leg), WindowsConfig().for_leg(leg),
+                                     rest2_scale, path=leg_path)
+    return None
+
+
+def window_record(cfg: Config, prep: dict, is_complex: bool) -> tuple[dict | None, dict | None]:
+    """What every replica of a leg records in the state it is simulated in, and what is written beside the samples
+    about it (``site_record.json``): the numbers of the binding site of the complex leg
+    (``sampling.record_every_window``, :func:`cufep.sampling.site.site_spec`) and the torsions of the rotatable
+    bonds of the ligand in both legs (``sampling.record_torsions``, :func:`cufep.sampling.site.torsion_spec`).
+    Returns (what the workers are given, the record); (None, None) for a leg that records neither."""
+    from cufep.sampling.site import site_spec, torsion_spec, with_torsions
+
+    site, record = None, {}
+    if is_complex and cfg.sampling.record_every_window:
+        site = site_spec(prep["topology"], prep["positions"], prep["ligand"], prep["protein"])
+        record = {"pocket": site["pocket"], "water_nm": site["water_nm"], "protein_nm": site["protein_nm"],
+                  "pocket_nm": site["pocket_nm"], "ligand_heavy_atoms": len(site["ligand"]),
+                  "pocket_heavy_atoms": len(site["protein"]), "water_molecules": len(site["waters"])}
+    if cfg.sampling.record_torsions:
+        source = prep.get("ligand_json")
+        if source is None or not Path(source).exists():
+            raise WorkflowError("sampling.record_torsions needs the prepared ligand (prep/ligand.json), from which "
+                                "the rotatable bonds are chosen; it is not there")
+        from openff.toolkit import Molecule
+
+        torsions = torsion_spec(Molecule.from_json(Path(source).read_text()).to_rdkit(), prep["ligand"])
+        site = with_torsions(site, torsions)
+        # by the atom numbers of the prepared ligand, the same in both legs
+        # (and by the atoms of the System of this leg, from which the wells are taken: exchange_tracking_of)
+        record["ligand_torsions"] = {"atoms": torsions["torsion_ligand_atoms"], "system_atoms": torsions["torsions"],
+                                     "symmetry": torsions["torsion_symmetry"]}
+    if site is None:
+        return None, None
+    return site, {"columns": site["columns"], **record}
+
+
+def preliminary_torsion_angles(leg_dir: Path, quads) -> tuple[np.ndarray | None, str]:
+    """The torsion angles of the ligand in the preliminary trajectory of a leg, from which the wells of its
+    torsions are taken (``quads``: the four atoms of the System of every torsion), and what that trajectory is:
+    the frames of the MD for the restraint of a complex leg after their discarded part, where the leg has that MD
+    (``restraints.selection: interactions``), else the frames of its pre-equilibration. Every angle is taken in
+    the cell of its frame, as the leg records its own (:func:`cufep.sampling.site.torsions_in_cell`). (None, why)
+    for a leg that has neither, and for a pre-equilibration of an earlier version, which holds no cells of its
+    frames."""
+    from cufep.analysis.exchange_tracking import torsion_angles
+    from cufep.sampling.restraint_md import read_trajectories, trajectory_file
+
+    leg_dir = Path(leg_dir)
+    files = leg_files(leg_dir)
+    stored = _read_json(files["restraint.json"]) if files["restraint.json"] is not None else None
+    interactions = ((stored or {}).get("made_with") or {}).get("interactions") or {}
+    home = files["restraint.json"].parent if files["restraint.json"] is not None else leg_dir
+    n = 0
+    while trajectory_file(home, n).exists():
+        n += 1
+    if n and (stored or {}).get("info", {}).get("selection") == "interactions" and "discard_ns" in interactions:
+        md = read_trajectories(home, n).after(float(interactions["discard_ns"]))
+        return torsion_angles(md.frames, md.frame_atoms, quads, md.boxes), "MD for the restraint"
+    if files["equil.npz"] is not None:
+        with np.load(files["equil.npz"]) as eq:
+            if "frames" in eq.files and len(eq["frames"]):
+                if "frame_boxes" not in eq.files:
+                    return None, "the pre-equilibration of the leg holds no cells of its frames"
+                return (torsion_angles(np.asarray(eq["frames"]), eq["frame_atoms"], quads, eq["frame_boxes"]),
+                        "pre-equilibration")
+    return None, "the leg has no preliminary trajectory"
+
+
+def exchange_tracking_of(leg_dir: Path, samples: dict, first: int) -> dict | None:
+    """What the replicas of a leg did with the torsions of the ligand (``sampling.record_torsions``): for every
+    torsion the numbers of :mod:`cufep.analysis.exchange_tracking` over the production (from iteration
+    ``first``): the wells, the crossings between them that one replica made, those made outside the coupled
+    window and how many of them were carried to it, and the shares of the wells in the coupled window with the
+    number of independent iterations. Numbers without a verdict.
+
+    The wells of a torsion are those of the physical end of the leg itself: of its preliminary trajectory
+    (:func:`preliminary_torsion_angles`) and of the configurations of the coupled window of its production. (The
+    preliminary trajectory alone is too little for a solvent leg, a few tens of frames of its pre-equilibration:
+    the two wells of a torsion of ejm_49 in water, each with half of the coupled window, were one well by them.)
+
+    A structure is followed by its replica, the column of ``states``. ``record_of_replicas`` says what the rows of
+    the samples hold of every replica besides its angles (its cell, its worker, its states before and after the
+    exchange) and where replicas were given to other workers
+    (:func:`cufep.analysis.exchange_tracking.record_of_replicas`); None for samples written before that was
+    recorded.
+
+    None for a leg that did not record the torsions, for one with boosted replicas (their windows are not of the
+    path), and for a record that does not name the atoms of the System (the first version of the setting)."""
+    from cufep.analysis.exchange_tracking import find_wells, record_of_replicas, track_torsions
+    from cufep.sampling.site import TORSION_COLUMN
+
+    record = _read_json(Path(leg_dir) / SITE_RECORD) if (Path(leg_dir) / SITE_RECORD).exists() else None
+    torsions = (record or {}).get("ligand_torsions")
+    if not torsions or "system_atoms" not in torsions or "site" not in samples or "replica_states" in samples:
+        return None
+    columns = [i for i, name in enumerate(record["columns"]) if name.startswith(TORSION_COLUMN)]
+    site = np.asarray(samples["site"], dtype=float)
+    if not columns or site.ndim != 3 or site.shape[2] != len(record["columns"]):
+        return None
+    production = site[first:][:, :, columns]
+    preliminary, source = preliminary_torsion_angles(leg_dir, torsions["system_atoms"])
+    coupled = production[:, 0, :]                          # the configurations of the coupled window
+    angles = coupled if preliminary is None else np.concatenate([preliminary, coupled])
+    wells = [find_wells(angles[:, t], n) for t, n in enumerate(torsions["symmetry"])]
+    numbers = track_torsions(production, np.asarray(samples["states"])[first:], wells)
+    return {"wells_from": ("" if preliminary is None else f"{source} and ") + "the coupled window of the production",
+            "preliminary_frames": 0 if preliminary is None else int(preliminary.shape[0]),
+            "record_of_replicas": record_of_replicas(samples),
+            "torsions": [{"ligand_atoms": [int(i) for i in quad], "symmetry": int(n),
+                          "wells_deg": [float(np.degrees(c)) for c in well["centres"]],
+                          "borders_deg": [float(np.degrees(b)) for b in well["borders"]], **tracked}
+                         for quad, n, well, tracked in zip(torsions["atoms"], torsions["symmetry"], wells, numbers,
+                                                           strict=True)]}
+
+
+def recorded_restraint(restraint) -> dict | None:
+    """What the workers of a complex leg are given to record the six coordinates of its restraint in every lambda
+    window: the restraint of ``restraints.type: lddm`` (of either scheme of its coordinates) as its file holds it;
+    None for a restraint between six atoms and for a leg without one, which record none."""
+    from cufep.alchemy.lddm import GroupRestraint, SphericalEulerRestraint
+
+    return restraint.to_dict() if isinstance(restraint, (GroupRestraint, SphericalEulerRestraint)) else None
+
+
+def restraint_drift_of(leg_dir: Path, samples: dict, first: int) -> dict | None:
+    """How far the six coordinates of the restraint between groups of a complex leg (``restraints.type: lddm``)
+    are from the centres of its springs, lambda window by lambda window over the production (from iteration
+    ``first``): the record of :func:`cufep.analysis.restraint_drift.drift`, numbers without a verdict. None for a
+    leg without such a restraint.
+
+    The coordinates are those every replica recorded (the row ``restraint`` of the samples). Samples written
+    before they were recorded hold configurations of the coupled window alone, the frames stored of it: the
+    coordinates of that window are made from them, by the function that measured the frames the restraint was
+    fitted to (:func:`cufep.alchemy.lddm.coordinates_of_frames`), where the frames hold the atoms of the groups;
+    which atoms of the System the frames hold is not in the samples, they are those of the pre-equilibration of
+    the leg (``equil.npz``). Every lambda window without numbers says why. The coordinates of the scheme
+    ``spherical_euler`` were recorded from the first leg that had them: of such a leg only the record is read."""
+    from cufep.alchemy.lddm import GroupRestraint, coordinate_record, coordinates_of_frames, restraint_from_dict
+    from cufep.alchemy.restraints import RestraintError
+    from cufep.analysis.restraint_drift import NOT_STORED, drift
+
+    files = leg_files(Path(leg_dir))
+    stored = _read_json(files["restraint.json"]) if files["restraint.json"] is not None else None
+    if ((stored or {}).get("restraint") or {}).get("type") != "lddm":
+        return None
+    restraint = restraint_from_dict(stored["restraint"])
+    record = coordinate_record(restraint)
+    centres = record["centres"]
+    named = None if isinstance(restraint, GroupRestraint) else record
+    if "restraint" in samples:
+        return drift(np.asarray(samples["restraint"], dtype=float)[first:], centres,
+                     "the record of every lambda window", named=named)
+    n_windows = int(np.asarray(samples["states"]).shape[1])
+    missing = dict.fromkeys(range(n_windows), NOT_STORED)
+    values, why = None, None
+    if named is not None:
+        why = "these samples hold no record of the coordinates of the lambda windows"
+    elif any(name not in samples for name in ("frames", "frame_box", "frame_iter")) or not len(samples["frames"]):
+        why = "these samples hold no frames of it"
+    else:
+        frames, atoms = np.asarray(samples["frames"], dtype=float), None
+        if files["equil.npz"] is not None:
+            with np.load(files["equil.npz"]) as eq:
+                if "frame_atoms" in eq.files and len(eq["frame_atoms"]) == frames.shape[1]:
+                    atoms = np.asarray(eq["frame_atoms"], dtype=int)
+        if atoms is None:
+            why = ("the atoms of the frames stored of the coupled window are not known: they are those of the "
+                   "pre-equilibration of the leg (equil.npz), which is not there or holds other atoms")
+        else:
+            try:
+                values = coordinates_of_frames(restraint.host_groups, restraint.guest_groups, frames, atoms,
+                                               samples["frame_box"])
+            except RestraintError as exc:
+                why = str(exc)
+    by_window = np.full((0 if values is None else len(values), n_windows, 6), np.nan)
+    if values is None:
+        missing[0] = f"{NOT_STORED}; {why}"
+        return drift(by_window, centres, "nothing", missing, named=named)
+    by_window[:, 0] = values
+    return drift(by_window[np.asarray(samples["frame_iter"]) >= first], centres,
+                 "the frames stored of the coupled window", missing)
+
+
+#: what a leg on another path than that of the first versions writes beside its samples: the path, and the
+#: rotatable bonds of the ligand whose torsions it softens
+PATH_RECORD = "path.json"
+#: what ``path.json`` holds. 1 (a file that names no version): the path, the rotatable bonds and the number of
+#: softened torsion terms about each. 2: also every softened term, the coefficients of the decoupled end of the
+#: leg and the atoms of the ligand (:func:`path_record`)
+PATH_RECORD_VERSION = 2
+#: the units of a softened torsion term in ``path.json``
+SOFTENED_TERM_UNITS = {"phase": "rad", "k": "kJ/mol"}
+#: the coefficients of a state that say what is left of the ligand at the decoupled end of a leg: they must be
+#: the same in the complex and in the solvent leg. The coefficients of the restraint are of the complex leg
+#: alone, whose restraint is released analytically, and the REST2 scale is 1 at both ends of every leg
+DECOUPLED_END_COEFFICIENTS = ("lambda_electrostatics", "lambda_sterics", "lambda_torsions")
+
+
+def softened_term_record(atoms, periodicity: int, phase: float, k: float) -> dict:
+    """A softened torsion term as ``path.json`` holds it, written one way whatever the System gives: the four
+    atoms with the lower atom of the bond second (i-j-k-l and l-k-j-i are one torsion), the phase in radians in
+    [0, 2 pi), the force constant in kJ/mol (:data:`SOFTENED_TERM_UNITS`)."""
+    atoms = [int(a) for a in atoms]
+    if atoms[1] > atoms[2]:
+        atoms = atoms[::-1]
+    phase = math.fmod(float(phase), 2.0 * math.pi)
+    if phase < 0.0:
+        phase += 2.0 * math.pi
+    if 2.0 * math.pi - phase < 1e-12:                      # (a phase of -0 or of a whole turn)
+        phase = 0.0
+    return {"ligand_atoms": atoms, "periodicity": int(periodicity), "phase": phase, "k": float(k)}
+
+
+def _term_order(term: dict) -> tuple:
+    return (*term["ligand_atoms"], term["periodicity"], term["phase"], term["k"])
+
+
+def path_record(built, prep: dict) -> dict:
+    """The path of a leg and the force-field terms it scales, as the leg writes them (``path.json``): the path
+    with the version of its rule, its stages and the number of rows of its reference table, whether the restraint
+    is in two parts, and every coefficient of the decoupled end of the leg. For softened torsions also the two
+    patterns, every rotatable bond in the atom numbers of the prepared ligand and in those of the System of this
+    leg with the number of torsion terms about it that are scaled, every such term (:func:`softened_term_record`,
+    in the atom numbers of the prepared ligand and in ascending order, so that the records of the two legs of a
+    ligand can be compared: :func:`decoupled_end_differences`), and the atoms of the ligand
+    (:func:`ligand_atom_maps`). ``built``: :func:`alchemical_leg`."""
+    from cufep.alchemy.factory import softened_terms
+    from cufep.alchemy.torsions import AMIDE, ROTOR
+
+    leg_path = built.path
+    record = {"record_version": PATH_RECORD_VERSION, "path": leg_path.to_dict(), "stages": list(leg_path.stages),
+              "reference_rows": leg_path.rows, "restraint_in_parts": leg_path.restraint_in_parts,
+              "decoupled_end": {"coefficients": leg_path.ends()[1].coefficients()}}
+    if built.ligand_axes is not None:
+        maps = ligand_atom_maps(prep)
+        local = {atom: i for i, atom in enumerate(maps["ligand_to_system"])}
+        terms = sorted((softened_term_record([local[a] for a in atoms], periodicity, phase, k)
+                        for atoms, periodicity, phase, k in softened_terms(built.alch.system)), key=_term_order)
+        about: dict[tuple[int, int], int] = {}
+        for term in terms:
+            bond = tuple(term["ligand_atoms"][1:3])
+            about[bond] = about.get(bond, 0) + 1
+        axes = []
+        for i, j in built.ligand_axes:
+            a, b = sorted((prep["ligand"][i], prep["ligand"][j]))
+            axes.append({"ligand_atoms": [int(i), int(j)], "system_atoms": [int(a), int(b)],
+                         "torsion_terms": int(about.get((min(i, j), max(i, j)), 0))})
+        record["softened_torsions"] = {"rotor_pattern": ROTOR, "amide_pattern": AMIDE, "bonds": axes,
+                                       "torsion_terms": int(built.alch.softened_torsions),
+                                       "terms": terms, "terms_units": dict(SOFTENED_TERM_UNITS)}
+        record["atom_maps"] = maps
+    return record
+
+
+def prepared_ligand_molecule(prep: dict):
+    """The prepared ligand of both legs (``prep/ligand.json``) as an RDKit molecule with its hydrogens. Its atoms
+    are in the order of the prepared ligand, which is that of ``prep["ligand"]``, the atoms of the ligand in the
+    System of a leg."""
+    source = prep.get("ligand_json")
+    if source is None or not Path(source).exists():
+        raise WorkflowError("alchemy.torsion_softening: rotatable needs the prepared ligand (prep/ligand.json), "
+                            "from which the rotatable bonds are chosen; it is not there")
+    from openff.toolkit import Molecule
+
+    return Molecule.from_json(Path(source).read_text()).to_rdkit()
+
+
+def softened_axes_of(prep: dict) -> list[tuple[int, int]]:
+    """The rotatable axes of the prepared ligand (:func:`cufep.alchemy.torsions.rotatable_axes`), as pairs of
+    its own atom numbers (:func:`prepared_ligand_molecule`). Chosen from the one prepared ligand of both legs."""
+    from cufep.alchemy.torsions import rotatable_axes
+
+    return [tuple(axis) for axis in rotatable_axes(prepared_ligand_molecule(prep))]
+
+
+def ligand_atom_maps(prep: dict) -> dict:
+    """How the atoms on which the rotatable bonds of a ligand are chosen are numbered, from the molecule the
+    patterns are matched on to the System of a leg (the part ``atom_maps`` of ``path.json``; each leg writes the
+    atoms of its own System):
+
+    * ``rdkit_without_hydrogens_to_rdkit``: for every atom of the RDKit molecule after its hydrogens are removed
+      (:func:`cufep.alchemy.torsions.without_hydrogens`), its number in the molecule before;
+    * ``rdkit_to_ligand``: for every atom of the RDKit molecule with its hydrogens, its number in the prepared
+      ligand (the same order: :func:`prepared_ligand_molecule`);
+    * ``ligand_to_system``: for every atom of the prepared ligand, its atom in the System of this leg."""
+    from cufep.alchemy.torsions import without_hydrogens
+
+    molecule = prepared_ligand_molecule(prep)
+    system_atoms = [int(a) for a in prep["ligand"]]
+    if molecule.GetNumAtoms() != len(system_atoms):
+        raise WorkflowError(f"the prepared ligand (prep/ligand.json) has {molecule.GetNumAtoms()} atoms and the "
+                            f"System of this leg {len(system_atoms)} ligand atoms: the rotatable bonds chosen on "
+                            "the one cannot be named in the other")
+    return {"rdkit_without_hydrogens_to_rdkit": [int(i) for i in without_hydrogens(molecule)[1]],
+            "rdkit_to_ligand": list(range(len(system_atoms))), "ligand_to_system": system_atoms}
 
 #: settings of ``analysis`` that were added after results were first recorded, with the value that
 #: gives the analysis those results were made with: at that value a setting is not written to the
@@ -687,14 +1049,22 @@ MEMBRANE_SETTINGS_ADDED = {"complex_leg": "bilayer", "water": None}
 #: (``fixed_walk_ps``), and every walk began at the end of the pre-equilibration. At another value the record of
 #: the start configurations says how they were made (:func:`given_windows_record`, :func:`start_at_restraint_md`)
 LAMBDA_SCHEDULE_SETTINGS_ADDED = {"start_configurations": "walk", "start_from": "pre_equilibration",
+                                  # (no well was named for the representative frame)
+                                  "start_well": None,
                                   # (every window started from the walk of its leg)
                                   "decoupled_end_start": {"enabled": False, "sterics_at_most": 0.25,
                                                           "end_md_ps": "pooled"}}
+
+#: settings of ``restraints`` that were added after restraints were first recorded, with the value that gives
+#: what a restraint was before: at that value a setting is not written to the record of what a restraint was
+#: made with (:func:`restraint_made_with`)
+RESTRAINT_SETTINGS_ADDED = {"coordinates": "group_centres"}
 
 #: the settings added later, by section of the configuration: a record of a configuration that an
 #: earlier version wrote is read with these values where it lacks them (``write_run_record``)
 SETTINGS_ADDED = {"alchemy": ALCHEMY_SETTINGS_ADDED, "analysis": ANALYSIS_SETTINGS_ADDED,
                   "membrane": MEMBRANE_SETTINGS_ADDED, "lambda_schedule": LAMBDA_SCHEDULE_SETTINGS_ADDED,
+                  "restraints": RESTRAINT_SETTINGS_ADDED,
                   # no water relocation moves and no grand canonical moves of water: the sections as
                   # they are by default
                   "sampling": {"relocation_mc": {"enabled": False, "interval_ps": 4.0, "trial_poses": 16384,
@@ -705,6 +1075,8 @@ SETTINGS_ADDED = {"alchemy": ALCHEMY_SETTINGS_ADDED, "analysis": ANALYSIS_SETTIN
                                         "standard_volume_nm3": "auto"},
                                # (no record of the binding site in every lambda window)
                                "record_every_window": False,
+                               # (no record of the torsions of the ligand in every lambda window)
+                               "record_torsions": False,
                                # (no boosted replicas at the end states)
                                "boosted_end_replicas": 0,
                                # (MD 0 for the restraint stored the frames of the solute alone)
@@ -781,9 +1153,13 @@ def leg_system(cfg: Config, prep: dict, leg: str):
     return system, spec
 
 
-def alchemy_record(cfg: Config) -> dict:
-    """The ``alchemy`` section as the conditions of samples record it (ALCHEMY_SETTINGS_ADDED)."""
+def alchemy_record(cfg: Config, leg: str | None = None) -> dict:
+    """The ``alchemy`` section as the conditions of samples record it (ALCHEMY_SETTINGS_ADDED). For the solvent
+    ``leg`` without ``restraint_schedule``: that leg has no restraint, so its System, its states and its samples
+    are the same whatever the setting is, and its record does not name it."""
     record = cfg.alchemy.model_dump(mode="json")
+    if leg == "solvent":
+        record.pop("restraint_schedule", None)
     return {key: value for key, value in record.items()
             if key not in ALCHEMY_SETTINGS_ADDED or value != ALCHEMY_SETTINGS_ADDED[key]}
 
@@ -795,6 +1171,15 @@ def electrostatics_annihilated(conditions: dict | None) -> bool:
     settings = (conditions or {}).get("settings")
     alchemy = settings.get("alchemy") if isinstance(settings, dict) else None
     return bool(alchemy.get("annihilate_electrostatics", False)) if isinstance(alchemy, dict) else False
+
+
+def torsion_softening_of(conditions: dict | None) -> str:
+    """How samples with these recorded conditions treated the proper torsions about the rotatable bonds of the
+    ligand (``alchemy.torsion_softening``): ``rotatable`` if they were scaled to zero along the leg, so that the
+    ligand ends without them; samples that do not say so kept them (``off``), the only treatment there was."""
+    settings = (conditions or {}).get("settings")
+    alchemy = settings.get("alchemy") if isinstance(settings, dict) else None
+    return str(alchemy.get("torsion_softening", "off")) if isinstance(alchemy, dict) else "off"
 
 
 def alchemical_box(eq, gcmc=None, leg_dir: Path | None = None) -> np.ndarray:
@@ -867,7 +1252,7 @@ def samples_settings(cfg: Config, leg: str | None = None) -> dict:
     iteration and the tail correction; and, for the ``leg`` that has them (the complex leg), the
     water relocation moves. The moves are written only where they are made, so that the samples
     of every leg without them, also those of earlier versions, have the record they had."""
-    settings = {"alchemy": alchemy_record(cfg), "rest2": cfg.sampling.rest2.model_dump(mode="json"),
+    settings = {"alchemy": alchemy_record(cfg, leg), "rest2": cfg.sampling.rest2.model_dump(mode="json"),
                 "time_per_iteration_ps": float(cfg.sampling.time_per_iteration_ps),
                 "tail": None if cfg.analysis.lrc == "none" else {"cutoff_nm": float(cfg.analysis.lrc_cutoff_nm)}}
     if leg == "complex" and cfg.sampling.relocation_mc.enabled:
@@ -876,7 +1261,26 @@ def samples_settings(cfg: Config, leg: str | None = None) -> dict:
         settings["gcmc"] = gcmc_record(cfg)
     if boosted_end_replicas(cfg, leg):
         settings["boosted_end_replicas"] = boosted_end_replicas(cfg, leg)
+    if leg is not None and not path_of(cfg, leg).is_first_path:
+        # the path of the leg with the version of its rule; samples of the path of the first versions name none
+        settings["path"] = path_of(cfg, leg).to_dict()
+    if receptor_confined(cfg, leg):
+        settings["receptor_reorganization"] = receptor_region_settings(cfg)
     return settings
+
+
+def receptor_confined(cfg: Config, leg: str | None) -> bool:
+    """Whether the leg is run with the receptor confined (``receptor_reorganization.mode: confine_release``):
+    the complex leg."""
+    return leg == "complex" and cfg.receptor_reorganization.mode != "off"
+
+
+def receptor_region_settings(cfg: Config) -> dict:
+    """The settings the restraint on the receptor is made with (``receptor_reorganization`` without the number
+    of lambda windows of the legs that switch it on)."""
+    data = cfg.receptor_reorganization.model_dump(mode="json")
+    data.pop("windows", None)
+    return data
 
 
 def boosted_end_replicas(cfg: Config, leg: str | None) -> int:
@@ -901,54 +1305,98 @@ def boosted_windows(states: list) -> tuple[int, int]:
     the two ends of the replica exchange of the paper, whose holo end is restrained ("U(lambda_LJ=1, lambda_elec=1,
     lambda_rstr=1)"; the restraint is released in a stage of its own): a boosted replica of the unrestrained first
     window would let a heated ligand leave the site (review of 110b246)."""
-    holo = next(i for i, s in enumerate(states) if s.lambda_restraints >= 1.0 - 1e-9)
+    holo = next(i for i, s in enumerate(states)
+                if s.lambda_restraints >= 1.0 - 1e-9 and s.restraint_dihedrals >= 1.0 - 1e-9)
     return len(states) - 1, holo
+
+
+def boosted_replicas(cfg: Config, leg: str, schedule) -> list[tuple[int, object]]:
+    """The boosted replicas of a leg (``sampling.boosted_end_replicas``; none without the setting), in the order of
+    the states of its replica exchange: those of its decoupled end, then those of its restrained coupled state
+    (:func:`boosted_windows`), each as ``(the place of the window it is made from, its state)``: a copy of that
+    window with the REST2 scales of :func:`boosted_scales` from the scale of the window outwards. The one place
+    where they are made: their states, the window each is made from and their start configurations follow from it."""
+    from dataclasses import replace
+
+    n = boosted_end_replicas(cfg, leg)
+    if not n:
+        return []
+    peak = cfg.sampling.rest2.scale
+    return [(index, replace(schedule.states[index], rest2_scale=s))
+            for index in boosted_windows(list(schedule.states))
+            for s in boosted_scales(schedule.states[index].rest2_scale, peak, n)]
 
 
 def replica_states(cfg: Config, leg: str, schedule) -> list[dict]:
     """The states of the replica exchange of a leg: its lambda windows, then with ``sampling.boosted_end_replicas``
-    the boosted replicas of its decoupled end and those of its restrained coupled state (:func:`boosted_windows`),
-    each a copy of its window with the REST2 scales of :func:`boosted_scales` from the scale of that window outwards.
+    the boosted replicas of its decoupled end and those of its restrained coupled state (:func:`boosted_replicas`).
     The one list for the run of a leg, the conditions it is held to before a run, and its analysis (the samples
     record how many are boosted, :func:`cufep.sampling.storage.path_samples`)."""
-    from dataclasses import replace
+    return [state.to_dict() for state in [*schedule.states, *(state for _index, state in
+                                                               boosted_replicas(cfg, leg, schedule))]]
 
-    states = list(schedule.states)
-    n = boosted_end_replicas(cfg, leg)
-    if n:
-        peak = cfg.sampling.rest2.scale
-        for index in boosted_windows(list(schedule.states)):
-            window = schedule.states[index]
-            states += [replace(window, rest2_scale=s) for s in boosted_scales(window.rest2_scale, peak, n)]
-    return [state.to_dict() for state in states]
+
+def replica_state_table(cfg: Config, leg: str, schedule) -> list[dict]:
+    """One row per state of the replica exchange of a leg, in the order of :func:`replica_states`, with what says
+    which state it is: its persistent ID (``state_id``), the ID of the window it was made from
+    (``parent_state_id``: None for a lambda window of the schedule), its progress on the path of the leg (``t``) and
+    every coefficient by its name (:meth:`cufep.alchemy.schedule.Schedule.state_table`, whose rows those of the
+    windows are). A boosted replica is an auxiliary window: it is not on the alchemical path, its ID is a new one
+    (:func:`cufep.alchemy.schedule.new_state_id`, numbered on from the IDs of the schedule), its parent is the
+    window it is a copy of, named when it is made and not found again by its lambda values, and its ``t`` and
+    lambda values are those of that window."""
+    from cufep.alchemy.schedule import new_state_id
+
+    rows = schedule.state_table()
+    first = new_state_id(schedule.state_ids)
+    for j, (index, state) in enumerate(boosted_replicas(cfg, leg, schedule)):
+        rows.append({**rows[index], **state.coefficients(), "state_id": first + j,
+                     "parent_state_id": schedule.state_ids[index]})
+    return rows
+
+
+def replica_state_ids(cfg: Config, leg: str, schedule) -> dict:
+    """What the samples of a leg record of the identity of the states of :func:`replica_states`, as
+    :func:`leg_spec` is given it: ``state_ids`` and ``parent_state_ids`` in the order of the states
+    (:func:`replica_state_table`), and ``stage_state_ids``, the stages of the path by the IDs of their first and
+    last window (:meth:`cufep.alchemy.schedule.Schedule.stage_state_ids`). The one record for the run of a leg and
+    for the conditions it is held to before a run; the analysis reads it from the samples."""
+    table = replica_state_table(cfg, leg, schedule)
+    return {"state_ids": [row["state_id"] for row in table],
+            "parent_state_ids": [row["parent_state_id"] for row in table],
+            "stage_state_ids": schedule.stage_state_ids()}
 
 
 def with_boosted_starts(cfg: Config, leg: str, schedule, configs: tuple) -> tuple:
-    """The start configurations of the replicas of :func:`replica_states`: those of the windows, then for the
-    boosted replicas of each window they are attached to the one of that window."""
-    n = boosted_end_replicas(cfg, leg)
-    if not n:
+    """The start configurations of the replicas of :func:`replica_states`: those of the windows, then for every
+    boosted replica the one of the window it is made from."""
+    rows = [index for index, _state in boosted_replicas(cfg, leg, schedule)]
+    if not rows:
         return configs
-    rows = [index for index in boosted_windows(list(schedule.states)) for _ in range(n)]
     return tuple(np.concatenate([np.asarray(a), np.asarray(a)[rows]]) for a in configs)
 
 
-def windows_settings(cfg: Config) -> dict:
+def windows_settings(cfg: Config, leg: str | None = None) -> dict:
     """The settings of the System that the start configurations of the lambda windows of a leg
     were made with, and its windows too where the same precalculation chose them: the soft-core
     and the electrostatics inside the ligand, and REST2. (What else the System depends on is
     recorded and checked where it is made: the prepared systems, the pre-equilibration, the
     restraint.) The settings of ``lambda_schedule`` are not among them: a leg that has its windows
-    keeps them, and its log says so every time."""
-    return {"alchemy": alchemy_record(cfg), "rest2": cfg.sampling.rest2.model_dump(mode="json")}
+    keeps them, and its log says so every time. With the receptor confined
+    (``receptor_reorganization.mode: confine_release``, the complex leg) the settings of its region
+    are among them, and only then."""
+    settings = {"alchemy": alchemy_record(cfg, leg), "rest2": cfg.sampling.rest2.model_dump(mode="json")}
+    if receptor_confined(cfg, leg):
+        settings["receptor_reorganization"] = receptor_region_settings(cfg)
+    return settings
 
 
-def start_record(cfg: Config, schedule, how: dict) -> dict:
+def start_record(cfg: Config, schedule, how: dict, leg: str | None = None) -> dict:
     """What is written with the start configurations of the lambda windows of a leg (``made_with``
     of ``start_configs.npz``): how they were made (``how``: the way, and whether this
     precalculation chose the windows or they were given), the settings of the System they were
     made with (:func:`windows_settings`) and the windows they are of."""
-    return {**how, "settings": windows_settings(cfg), "states": [state.to_dict() for state in schedule.states]}
+    return {**how, "settings": windows_settings(cfg, leg), "states": [state.to_dict() for state in schedule.states]}
 
 
 def start_record_of(start_file: Path) -> dict:
@@ -1002,7 +1450,7 @@ def check_windows_settings(made: dict, settings: dict, where: Path, log=print) -
     return True
 
 
-def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: bool, gcmc=None):
+def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: bool, gcmc=None, receptor=None):
     """The alchemical System of a leg as its samples are made with it, and what belongs to it.
 
     One function for the run of a leg (:func:`run_leg`) and for the check before a run
@@ -1010,7 +1458,9 @@ def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: 
     what the checksum in the conditions of the samples is taken of. The order is part of that:
     the equilibrated ``box`` is set on the prepared ``system`` of the leg (which is changed), the
     alchemical System is made from it, the force of the ``restraint`` (None for the solvent leg)
-    is added, and the result is serialised. Needs no GPU. ``system`` and ``gcmc`` are those of
+    is added, then that of the restraint on the receptor (``receptor``, with
+    ``receptor_reorganization.mode: confine_release`` in the complex leg), and the result is
+    serialised. Needs no GPU. ``system`` and ``gcmc`` are those of
     :func:`leg_system`: with grand canonical moves of water the System has its ghosts switched off,
     and ``box`` is the cell the leg is fixed in (:func:`alchemical_box`).
 
@@ -1032,13 +1482,27 @@ def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: 
     if rest2_on and is_complex:
         hot_atoms, hot_residues = rest2_region(rest2, prep["topology"], prep["positions"], prep["ligand"],
                                                prep["protein"], prep.get("input_chains"))
+    # the path of the leg: on that of the first versions nothing below differs from what it always was
+    leg_path = path_of(cfg, "complex" if is_complex else "solvent")
+    ligand_axes = softened_axes_of(prep) if leg_path.softened else None
     alch = make_alchemical_system(system, prep["ligand"], cfg.alchemy.softcore_alpha, rest2=rest2_on,
                                   rest2_atoms=hot_atoms,
                                   bonds=[(b[0].index, b[1].index) for b in prep["topology"].bonds()],
                                   annihilate_electrostatics=cfg.alchemy.annihilate_electrostatics,
-                                  softcore_b=cfg.alchemy.softcore_b)
+                                  softcore_b=cfg.alchemy.softcore_b,
+                                  softened_axes=None if ligand_axes is None else
+                                  [(prep["ligand"][i], prep["ligand"][j]) for i, j in ligand_axes])
     if restraint is not None:
-        alch.system.addForce(restraint.create_force())
+        from cufep.alchemy.lddm import SphericalEulerRestraint
+
+        # (the forces of a least-squares rotation hold a reference position for every particle of the System)
+        every = {"particles": alch.system.getNumParticles()} if isinstance(restraint, SphericalEulerRestraint) else {}
+        alch.system.addForce(restraint.create_force(parts=leg_path.restraint_in_parts, **every))
+    if receptor is not None:
+        # receptor_reorganization.mode: confine_release: the restraint on the receptor's region, the same in every
+        # lambda window of the complex leg (cufep.alchemy.receptor_restraint); it is in the group of the forces
+        # that no lambda scales
+        alch.system.addForce(receptor.create_force())
     xml = mm.XmlSerializer.serialize(alch.system)
     tail = None
     if cfg.analysis.lrc in ("reweight", "isotropic"):
@@ -1069,7 +1533,7 @@ def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: 
             raise WorkflowError(f"sampling.relocation_mc cannot be used with this system: {exc}") from exc
     return SimpleNamespace(alch=alch, xml=xml, tail=tail, rest2_on=rest2_on, hot_atoms=hot_atoms,
                            hot_residues=hot_residues, relocation=relocation, gcmc=gcmc,
-                           leg="complex" if is_complex else "solvent")
+                           leg="complex" if is_complex else "solvent", path=leg_path, ligand_axes=ligand_axes)
 
 
 def leg_spec(cfg: Config, built, states: list[dict], barostat: str, timestep_fs: float, backend_name: str, seed: int,
@@ -1079,7 +1543,8 @@ def leg_spec(cfg: Config, built, states: list[dict], barostat: str, timestep_fs:
 
     Its ``conditions()`` are what the samples record, so the run of a leg and the check before a
     run make it here, in one place. ``timestep_fs`` is the time step that was used in the
-    pre-equilibration, ``more`` what only a run needs (name, frame atoms, MPS share).
+    pre-equilibration, ``more`` what only a run needs (name, frame atoms, MPS share) and the IDs of
+    ``states`` (:func:`replica_state_ids`, which are among the conditions).
     """
     from cufep.sampling.worker import LegSpec
 
@@ -1126,7 +1591,7 @@ def conditions_of_this_run(cfg: Config, lig_dir: Path, leg: str, repeat: int, pr
     ConditionsError if a file that is needed for that is not there.
     """
 
-    from cufep.alchemy.restraints import BoreschRestraint
+    from cufep.alchemy.lddm import restraint_from_dict
     from cufep.alchemy.schedule import Schedule
     from cufep.sampling.storage import ConditionsError
 
@@ -1146,15 +1611,16 @@ def conditions_of_this_run(cfg: Config, lig_dir: Path, leg: str, repeat: int, pr
             "the leg anew, use --reschedule.")
     prep = load_prepared(lig_dir / "prep", leg)
     eq = np.load(leg_dir / "equil.npz")
-    restraint = BoreschRestraint.from_dict(json.loads((leg_dir / "restraint.json").read_text())["restraint"]) \
+    restraint = restraint_from_dict(json.loads((leg_dir / "restraint.json").read_text())["restraint"]) \
         if is_complex else None
     system, gcmc = leg_system(cfg, prep, leg)
     built = alchemical_leg(
         cfg, system, prep, alchemical_box(eq, gcmc, leg_dir), restraint, is_complex, gcmc
     )
-    states = replica_states(cfg, leg, Schedule.load(leg_dir / "schedule.yaml"))
+    schedule = Schedule.load(leg_dir / "schedule.yaml")
     barostat = prep_info["complex_barostat"] if is_complex else "isotropic"
-    return leg_spec(cfg, built, states, barostat, float(eq["timestep_fs"]), backend_name, 0).conditions()
+    return leg_spec(cfg, built, replica_states(cfg, leg, schedule), barostat, float(eq["timestep_fs"]), backend_name,
+                    0, **replica_state_ids(cfg, leg, schedule)).conditions()
 
 
 def leg_is_complete(leg_hrex: Path, total: int) -> bool:
@@ -1291,19 +1757,40 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
             made_with = restraint_md_made_with(cfg, leg_seed(cfg, repeat, leg), md_in_membrane, np.load(md_equil))
             for k in stored:
                 check_restraint_md_file(trajectory_file(leg_dir, k), k, made_with, quiet)
+    if receptor_confined(cfg, leg):
+        # receptor_reorganization.mode: confine_release: the restraint on the receptor the leg has, if it has one,
+        # is one of this run (the leg keeps it, also when its windows are determined again)
+        from cufep.receptor_cycle import RESTRAINT_FILE, check_stored_restraint
+
+        if (leg_dir / RESTRAINT_FILE).exists():
+            check_stored_restraint(cfg, leg_dir, quiet)
     if starts_from_restraint_md(cfg, leg):
         # the trajectory whose end the lambda windows start from: once the leg has its restraint, or that
         # trajectory, it is the one this run would read (a leg without either makes it, with its end)
         from cufep.sampling.restraint_md import trajectory_file
 
-        if rfile.exists() or trajectory_file(leg_dir, START_TRAJECTORY).exists():
+        # (lambda_schedule.start_well reads every trajectory, the other starts the first one)
+        read = range(int(cfg.restraints.interactions.trajectories)) if cfg.lambda_schedule.start_well is not None \
+            else [START_TRAJECTORY]
+        if rfile.exists() or any(trajectory_file(leg_dir, k).exists() for k in read):
             if not md_equil.exists():
                 raise WorkflowError(f"{leg_dir} holds the restraint of this leg or MD for it but {md_equil}, which "
                                     "that MD started from, is not there. Nothing was changed; run the calculation "
                                     "in a new output.dir")
-            check_start_trajectory(leg_dir, restraint_md_made_with(cfg, leg_seed(cfg, repeat, leg), md_in_membrane,
-                                                                   np.load(md_equil)), quiet,
-                                   cfg.lambda_schedule.start_from, float(cfg.restraints.interactions.discard_ns) * 1000)
+            md_made_with = restraint_md_made_with(cfg, leg_seed(cfg, repeat, leg), md_in_membrane, np.load(md_equil))
+            if cfg.lambda_schedule.start_well is not None:
+                # the frame of a well: the trajectories, the bond and its wells (a trajectory without the frames of
+                # the whole system is run again with them, and not refused)
+                from openff.toolkit import Molecule
+
+                with np.load(lig_dir / "prep" / "complex.npz") as prepared:
+                    ligand = [int(i) for i in prepared["ligand"]]
+                check_start_well(cfg, leg_dir, md_made_with,
+                                 Molecule.from_json((lig_dir / "prep" / "ligand.json").read_text()).to_rdkit(), ligand,
+                                 rfile.exists(), quiet)
+            else:
+                check_start_trajectory(leg_dir, md_made_with, quiet, cfg.lambda_schedule.start_from,
+                                       float(cfg.restraints.interactions.discard_ns) * 1000)
     if reschedule:
         return                           # the windows and samples the leg has are set aside; it starts anew
     rest2_scale = cfg.sampling.rest2.scale if cfg.sampling.rest2.scale > 1.0 else 1.0
@@ -1318,9 +1805,11 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
     windows = sched_file if sched_file.exists() else (src if src is not None and src.exists() else None)
 
     def samples_have_their_windows() -> None:
-        # (the states of the replica exchange: with boosted replicas more than the windows, review of 110b246)
-        check_samples_have_their_windows(leg_dir, None if windows is None
-                                         else replica_states(cfg, leg, Schedule.load(windows)))
+        # (the states of the replica exchange: with boosted replicas more than the windows, review of 110b246;
+        # and their IDs, which samples that record them are held to)
+        used = None if windows is None else Schedule.load(windows)
+        check_samples_have_their_windows(leg_dir, None if used is None else replica_states(cfg, leg, used),
+                                         None if used is None else replica_state_ids(cfg, leg, used))
 
     has_starts = False                               # the start configurations of the windows of the leg
     if sched_file.exists():
@@ -1334,7 +1823,7 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
         if start_file.exists():
             made = start_record_of(start_file)
             if starts_are_of(made, schedule):         # start configurations of other windows are made again
-                check_windows_settings(made, windows_settings(cfg), start_file, quiet)
+                check_windows_settings(made, windows_settings(cfg, leg), start_file, quiet)
         has_starts = has_starts_of(leg_dir, schedule)
     n_stored, conditions = stored_conditions(leg_dir / "hrex")
     if n_stored == 0:
@@ -1621,6 +2110,10 @@ def restraint_made_with(cfg: Config) -> dict:
     data = cfg.restraints.model_dump(mode="json")
     if cfg.restraints.selection != "interactions":
         data.pop("interactions", None)
+    # the coordinates of type lddm were added later: those of the centres of groups, which a restraint of that
+    # type had before, are not written, so that the record of such a restraint stays the one it was
+    if data.get("coordinates") == RESTRAINT_SETTINGS_ADDED["coordinates"]:
+        data.pop("coordinates")
     return data
 
 
@@ -1757,6 +2250,14 @@ def starts_from_restraint_md(cfg: Config, leg: str) -> bool:
     return leg == "complex" and cfg.lambda_schedule.start_from in ("restraint_md", "representative_frame")
 
 
+def solvent_starts_with_the_frame(cfg: Config) -> bool:
+    """Whether the solvent leg starts with the ligand of the frame its complex leg starts from:
+    ``lambda_schedule.start_from: representative_frame`` without a named well. ``lambda_schedule.start_well`` is a
+    start of the complex leg alone, as ``restraint_md`` is: its wells are those of the bound ligand, and the solvent
+    leg then starts from its pre-equilibration, as in the calculation it is compared with."""
+    return cfg.lambda_schedule.start_from == "representative_frame" and cfg.lambda_schedule.start_well is None
+
+
 def check_solvent_start_of_the_representative_frame(cfg: Config, lig_dir: Path, leg: str, repeat: int,
                                                     reschedule: bool = False, prep_info: dict | None = None) -> None:
     """Before a run writes anything: a solvent leg that would make the start configurations of its windows with
@@ -1767,7 +2268,7 @@ def check_solvent_start_of_the_representative_frame(cfg: Config, lig_dir: Path, 
     from cufep.alchemy.schedule import Schedule
     from cufep.sampling.restraint_md import trajectory_file
 
-    if leg != "solvent" or cfg.lambda_schedule.start_from != "representative_frame":
+    if leg != "solvent" or not solvent_starts_with_the_frame(cfg):
         return
     leg_dir = Path(lig_dir) / f"repeat_{repeat}" / leg
     complex_dir = Path(lig_dir) / f"repeat_{repeat}" / "complex"
@@ -1834,17 +2335,316 @@ def start_at_representative_frame(leg_dir: Path, made_with: dict, restraint, rdm
     """The configuration the lambda windows of a complex leg start from with ``lambda_schedule.start_from:
     representative_frame`` (:func:`representative_of_md0`) and the record of it, with the energy of the restraint
     of the leg there as a number. MD ``START_TRAJECTORY`` is held to :func:`check_start_trajectory` first."""
-    from cufep.alchemy.restraints import energy_as_the_force_measures
+    from cufep.alchemy.lddm import energy_in_cell
 
     check_start_trajectory(leg_dir, made_with, log, "representative_frame", discard_ps)
     state, record = representative_of_md0(leg_dir, rdmol, ligand)
-    energy = energy_as_the_force_measures(restraint, state["positions"], state["box"])
+    energy = energy_in_cell(restraint, state["positions"], state["box"])
     record["restraint_energy_kJ_per_mol"] = float(energy)
     log(f"lambda windows: started from {record['configuration']} ({record['frame_time_ps']:g} ps of "
         f"{record['frames_compared']} frames, {record['rotatable_torsions']} torsions, "
         f"{record['rms_from_the_means_deg']:g} degrees from their means; energy of the restraint there "
         f"{energy / KCAL:.2f} kcal/mol)")
     return state, record
+
+
+#: what the seed of a leg is raised by for the velocities that are drawn for a start configuration stored without
+#: them (``lambda_schedule.start_well``), so that they share no random stream with anything else of the leg
+START_VELOCITY_SEED = 43
+
+
+def restraint_md_torsions(leg_dir: Path, quads, trajectories: int, discard_ns: float):
+    """The torsion angles (rad; frames x torsions) of ``quads`` (the four atoms of the System of every torsion) in
+    the frames of the MD for the restraint of a complex leg after their discarded part, one trajectory after the
+    other, and those frames (:class:`cufep.sampling.restraint_md.Trajectories`: the trajectory and the time of
+    each). The sign is that of the angles a leg records (``sampling.record_torsions``)."""
+    from cufep.analysis.exchange_tracking import torsion_angles
+    from cufep.sampling.restraint_md import read_trajectories
+
+    md = read_trajectories(leg_dir, int(trajectories)).after(float(discard_ns))
+    return torsion_angles(md.frames, md.frame_atoms, quads, md.boxes), md
+
+
+def wells_of_restraint_md(leg_dir: Path, rdmol, ligand: list[int], trajectories: int, discard_ns: float) -> list[dict]:
+    """What the MD for the restraint of a complex leg (``leg_dir``; its frames after the discarded part, all
+    trajectories together) shows of every rotatable bond of the ligand (:func:`cufep.sampling.site.torsion_spec`:
+    the bonds and torsions a leg records with ``sampling.record_torsions``; ``ligand``: the atoms of the ligand in
+    the System, in the order of ``rdmol``). Per bond: its two atoms and the four of its torsion (numbers of the
+    prepared ligand), how often the torsion turns into itself, the number of its wells with their centres and
+    borders (degrees; :func:`cufep.alchemy.representative.wells_of_frames`), the number of frames, the frames in
+    each well in all and by trajectory, their shares, and the representative frame of each well among these
+    frames (its trajectory, its time and its angle; :func:`cufep.alchemy.representative.representative_frame_among`).
+    Numbers without a verdict: what ``lambda_schedule.start_well`` can name, and what there is to record of a
+    ligand whose MD shows no second well."""
+    from cufep.alchemy.representative import (
+        representative_frame_among,
+        rotatable_torsions,
+        torsion_symmetries,
+        wells_of_frames,
+    )
+    from cufep.sampling.site import torsion_spec
+
+    spec = torsion_spec(rdmol, ligand)
+    angles, md = restraint_md_torsions(leg_dir, spec["torsions"], trajectories, discard_ns)
+    row = {int(a): i for i, a in enumerate(md.frame_atoms)}
+    of_ligand = md.frames[:, [row[int(i)] for i in ligand]]
+    torsions = rotatable_torsions(rdmol)
+    symmetries = torsion_symmetries(rdmol, torsions)
+    out = []
+    for t, quad in enumerate(spec["torsion_ligand_atoms"]):
+        seen = wells_of_frames(angles[:, t], spec["torsion_symmetry"][t])
+        member = seen.pop("member")
+        del seen["found"]
+        representative = []
+        for w in range(seen["wells"]):
+            i = representative_frame_among(of_ligand, torsions, symmetries, member == w)["index"]
+            representative.append({"trajectory": int(md.trajectory[i]), "frame_time_ps": float(md.time_ps[i]),
+                                   "angle_deg": float(np.degrees(angles[i, t]) % seen["period_deg"])})
+        out.append({"axis": [int(quad[1]), int(quad[2])], "ligand_atoms": [int(i) for i in quad], **seen,
+                    "frames_in_wells_by_trajectory": [[int(((member == w) & (md.trajectory == k)).sum())
+                                                       for w in range(seen["wells"])]
+                                                      for k in range(int(trajectories))],
+                    "representative_frames": representative})
+    return out
+
+
+def named_well(cfg: Config, leg_dir: Path, rdmol, ligand: list[int]) -> dict:
+    """The well that ``lambda_schedule.start_well`` names, in the MD for the restraint of a complex leg: the torsion
+    of the bond (``ligand_atoms``, numbers of the prepared ligand) with how often it turns into itself, its wells
+    in the frames of that MD after their discarded part (``found``,
+    :func:`cufep.analysis.exchange_tracking.find_wells`; centres, borders and frames in each as numbers) and the one
+    the named angle lies in (``well``). Refused: a bond that is no rotatable bond of the ligand
+    (:func:`cufep.sampling.site.torsion_spec`), and a torsion with one well in that MD, which shows no other
+    conformation to start from."""
+    from cufep.alchemy.representative import frames_in_wells, wells_of_frames
+    from cufep.sampling.site import torsion_spec
+
+    well, ri = cfg.lambda_schedule.start_well, cfg.restraints.interactions
+    spec = torsion_spec(rdmol, ligand)
+    bonds = [tuple(sorted(quad[1:3])) for quad in spec["torsion_ligand_atoms"]]
+    name = f"{well.axis[0]}-{well.axis[1]}"
+    if tuple(sorted(well.axis)) not in bonds:
+        raise WorkflowError(
+            f"lambda_schedule.start_well: {name} is no rotatable bond of the ligand (atom numbers of the prepared "
+            "ligand, from 0, hydrogens counted); its rotatable bonds are "
+            + (", ".join(f"{j}-{k}" for j, k in bonds) or "none") + ". Nothing of the windows of the leg was written")
+    t = bonds.index(tuple(sorted(well.axis)))
+    quad = [int(i) for i in spec["torsion_ligand_atoms"][t]]
+    angles, _md = restraint_md_torsions(leg_dir, [spec["torsions"][t]], int(ri.trajectories), float(ri.discard_ns))
+    seen = wells_of_frames(angles[:, 0], spec["torsion_symmetry"][t])
+    if seen["wells"] < 2:
+        raise WorkflowError(
+            f"lambda_schedule.start_well: the torsion about the bond {name} of the ligand (atoms "
+            f"{'-'.join(map(str, quad))}) has {seen['wells']} well(s) in the MD for the restraint of this leg ("
+            + ", ".join(f"at {c:.0f} degrees" for c in seen["wells_deg"])
+            + f"; {seen['frames']} frames of {int(ri.trajectories)} trajectories after {ri.discard_ns:g} ns, the "
+            f"torsion on a circle of {seen['period_deg']:g} degrees): that MD shows no other conformation to start "
+            "from. Nothing of the windows of the leg was written")
+    return {"axis": [int(well.axis[0]), int(well.axis[1])], "ligand_atoms": quad, "symmetry": seen["symmetry"],
+            "angle_deg": float(well.angle_deg),
+            "well": int(frames_in_wells([np.radians(float(well.angle_deg))], seen["found"])[0]),
+            "wells_deg": seen["wells_deg"], "borders_deg": seen["borders_deg"], "frames": seen["frames"],
+            "frames_in_wells": seen["frames_in_wells"], "found": seen["found"]}
+
+
+def whole_system_sources(cfg: Config, leg_dir: Path, made_with: dict, log=print) -> dict:
+    """For every trajectory of the MD for the restraint of a complex leg, the file that holds the whole system at
+    its frames after the discarded part of this run (``lambda_schedule.start_well``): the trajectory file itself
+    where it stores them (``sampling.record_whole_system_frames`` when it was made), else the file of the trajectory
+    obtained again (:func:`cufep.sampling.restraint_md.whole_system_file`) if the leg has it, else None. A file
+    of a trajectory obtained again must be one of this run (:func:`check_restraint_md_file`, ``made_with`` from
+    :func:`restraint_md_made_with`) with its frames stored after that time; another one is refused, never run over."""
+    from cufep.sampling.restraint_md import trajectory_file, whole_system_after_ps, whole_system_file
+
+    discard_ps = float(cfg.restraints.interactions.discard_ns) * 1000.0
+    sources = {}
+    for k in range(int(cfg.restraints.interactions.trajectories)):
+        own, again = trajectory_file(leg_dir, k), whole_system_file(leg_dir, k)
+        after = whole_system_after_ps(own)
+        if after is not None and abs(after - discard_ps) <= 1e-6:
+            sources[k] = own
+        elif again.exists():
+            check_restraint_md_file(again, k, made_with, log)
+            after = whole_system_after_ps(again)
+            if after is None or abs(after - discard_ps) > 1e-6:
+                raise WorkflowError(
+                    f"lambda_schedule.start_well reads the whole system at the frames of MD {k} for the restraint "
+                    f"from {again}, which holds " + ("no such frames" if after is None else
+                                                     f"them after {after:g} ps")
+                    + f" where restraints.interactions.discard_ns leaves out {discard_ps:g} ps. Nothing was changed. "
+                    "Run the calculation in a new output.dir, or remove that file to have the trajectory run again")
+            sources[k] = again
+        else:
+            sources[k] = None
+    return sources
+
+
+def check_start_well(cfg: Config, leg_dir: Path, made_with: dict, rdmol, ligand: list[int],
+                     restraint_chosen: bool, log=print) -> None:
+    """Refuse a complex leg whose lambda windows are to start from the frame of a well
+    (``lambda_schedule.start_well``) when the files it has cannot give it. The trajectories of the MD for its
+    restraint that are there are ones of this run (:func:`check_restraint_md_file`), and so are the files of
+    trajectories obtained again with the whole system (:func:`whole_system_sources`); a leg that has its restraint
+    (``restraint_chosen``) has every trajectory, since none is run for it any more; and once all are there, the bond
+    is a rotatable bond of the ligand whose torsion has two wells in them (:func:`named_well`). A trajectory
+    without the frames of the whole system is not refused: it is run again with them
+    (:func:`obtain_whole_system_frames`). The one check, before a run and where the start is made."""
+    from cufep.sampling.restraint_md import trajectory_file
+
+    files = [trajectory_file(leg_dir, k) for k in range(int(cfg.restraints.interactions.trajectories))]
+    missing = [file for file in files if not file.exists()]
+    if missing and restraint_chosen:
+        raise WorkflowError(
+            "lambda_schedule.start_well starts the lambda windows of this leg from a frame of the MD for its "
+            f"restraint, and {missing[0]} is not there (the leg has its restraint, so no trajectory is run for it "
+            "any more). Nothing was changed. Run the calculation in a new output.dir, or with "
+            "lambda_schedule.start_from: pre_equilibration")
+    for k, file in enumerate(files):
+        if file.exists():
+            check_restraint_md_file(file, k, made_with, log)
+    whole_system_sources(cfg, leg_dir, made_with, log)
+    if not missing:
+        named_well(cfg, leg_dir, rdmol, ligand)
+
+
+def obtain_whole_system_frames(cfg: Config, job: "LegJob", leg_dir: Path, prep: dict, eq, in_membrane: bool,
+                               seed: int, log=print) -> dict:
+    """``lambda_schedule.start_well``: the whole system at the frames of every trajectory of the MD for the
+    restraint of a complex leg (:func:`whole_system_sources`). A trajectory whose file holds the frames of the
+    solute alone is obtained again: the same MD (the start, the seeds and the settings of that trajectory) with the
+    whole system stored at its frames after the discarded part, written to a file of its own; the trajectory files
+    and the restraint that was chosen from them are left as they are. On a platform that gives the same numbers in
+    every run it is the same trajectory; on a GPU it is another one of the same start and ensemble, which is why
+    the frame is then chosen among the frames of the MD obtained again (:func:`frame_of_the_well`). Returns the
+    file of every trajectory. As :func:`restraint_trajectories`, the job asks for GPUs only if a trajectory is to
+    be run, and goes on with the first of them (``job.devices``)."""
+    from cufep.sampling.restraint_md import whole_system_file
+
+    made_with = restraint_md_made_with(cfg, seed, in_membrane, eq)
+    sources = whole_system_sources(cfg, leg_dir, made_with, log)
+    again = [k for k, source in sources.items() if source is None]
+    if again:
+        log(f"lambda_schedule.start_well: MD {', '.join(map(str, again))} for the restraint: stored with the frames of "
+            "the solute alone; run again with the whole system at the frames (the same start, seeds and settings)")
+        run_restraint_md(cfg, job, prep, eq, in_membrane, seed, {k: whole_system_file(leg_dir, k) for k in again},
+                         again, log)
+        sources = whole_system_sources(cfg, leg_dir, made_with, log)
+    return sources
+
+
+def frame_of_the_well(rdmol, ligand: list[int], well: dict, sources: dict, temperature_K: float,
+                      seed: int) -> tuple[dict, dict]:
+    """The representative frame of the well ``well`` (:func:`named_well`) among the frames of the whole system of
+    the MD for the restraint of a complex leg (``sources``: the file of every trajectory,
+    :func:`whole_system_sources`): the frames whose angle lies between the borders of the well, and of them the one
+    whose ligand torsions are nearest their means there (:func:`cufep.alchemy.representative.representative_frame`,
+    the rule of ``start_from: representative_frame``). Returns the whole system there (positions, cell, and its
+    velocities or None) and what the record of a start says of it: the file, trajectory, number and time of the
+    frame, the time step, backend and notes of that trajectory, the bond and the well with the numbers of the MD
+    the wells were made from and of the frames compared.
+    Velocities that were not stored are drawn at ``temperature_K`` with the seed of the leg (``seed``, one per
+    repeat) raised by ``START_VELOCITY_SEED``, which the record says; with them stored it says that. Refused when
+    no frame of the whole system lies in the well."""
+    from cufep.alchemy.representative import (
+        frames_in_wells,
+        representative_frame_among,
+        rotatable_torsions,
+        torsion_symmetries,
+    )
+    from cufep.analysis.exchange_tracking import torsion_angles
+    from cufep.sampling.restraint_md import start_digest, whole_system_frame, whole_system_frames
+
+    of_ligand, cells, where = [], [], []       # the ligand and the cell in every frame; (trajectory, frame, time)
+    for k in sorted(sources):
+        frames = whole_system_frames(sources[k], ligand)
+        of_ligand.append(frames["positions"])
+        cells.append(frames["boxes"])
+        where += [(k, i, float(t)) for i, t in enumerate(frames["time_ps"])]
+    of_ligand, cells = np.concatenate(of_ligand), np.concatenate(cells)
+    # the atoms of the ligand are in the order of the prepared ligand, by which the torsion is named; the angle is
+    # taken in the cell of its frame, as a leg records it
+    angles = torsion_angles(of_ligand, np.arange(len(ligand)), [well["ligand_atoms"]], cells)[:, 0]
+    member = frames_in_wells(angles, well["found"])
+    counts = [int((member == w).sum()) for w in range(len(well["wells_deg"]))]
+    bond, centre = "-".join(map(str, well["axis"])), well["wells_deg"][well["well"]]
+    if not counts[well["well"]]:
+        raise WorkflowError(
+            f"lambda_schedule.start_well: none of the {len(member)} frames of the whole system of the MD for the "
+            f"restraint of this leg is in the well at {centre:.0f} degrees of the torsion about the bond {bond} of "
+            f"the ligand (frames in its wells: {', '.join(map(str, counts))}; in the trajectories the wells were "
+            f"made from: {', '.join(map(str, well['frames_in_wells']))}). Nothing of the windows of the leg was "
+            "written")
+    torsions = rotatable_torsions(rdmol)
+    chosen = representative_frame_among(of_ligand, torsions, torsion_symmetries(rdmol, torsions),
+                                        member == well["well"])
+    k, i, time_ps = where[chosen["index"]]
+    state = whole_system_frame(sources[k], i)
+    period = 360.0 / well["symmetry"]
+    record = {"configuration": f"the frame of the MD for the restraint in the well at {centre:.0f} degrees of the "
+                               f"torsion about the bond {bond} of the ligand whose ligand torsions are nearest "
+                               "their means there",
+              "trajectory": int(k), "frame": int(i), "frame_time_ps": time_ps,
+              "file": f"{Path(sources[k]).parent.name}/{Path(sources[k]).name}",
+              # the time step and the backend that trajectory ended with, and what happened to it (a repeat at
+              # 2 fs or on stock OpenMM): a recovery is in the record of what was started from it
+              "timestep_fs": state["timestep_fs"], "backend": state["backend"], "notes": state["notes"],
+              "frames_compared": int(chosen["frames_compared"]), "rotatable_torsions": int(chosen["torsions"]),
+              "torsion_symmetries": chosen.get("symmetries", []),
+              "rms_from_the_means_deg": round(chosen["distance_deg"], 3),
+              "well": {**{key: value for key, value in well.items() if key != "found"},
+                       "whole_system_frames": int(len(member)), "whole_system_frames_in_wells": counts,
+                       "angle_of_the_frame_deg": float(np.degrees(angles[chosen["index"]]) % period)},
+              "velocities": "of the frame" if state["velocities"] is not None else
+              {"drawn_at_K": float(temperature_K), "seed": int(seed) + START_VELOCITY_SEED},
+              "digest": start_digest(state["positions"], np.zeros(0) if state["velocities"] is None
+                                     else state["velocities"], state["box"])}
+    return state, record
+
+
+def start_at_the_frame_of_a_well(cfg: Config, job: "LegJob", leg_dir: Path, prep: dict, eq, in_membrane: bool,
+                                 seed: int, restraint, rdmol, log=print) -> tuple[dict, dict]:
+    """The configuration the lambda windows of a complex leg start from with ``lambda_schedule.start_from:
+    representative_frame`` and a named well (``lambda_schedule.start_well``), and the record of it with the energy
+    of the restraint of the leg there as a number: the files are held to :func:`check_start_well`, the whole system
+    is obtained where the trajectories do not hold it (:func:`obtain_whole_system_frames`, which may run MD and
+    leave the job on another GPU), and the frame is chosen (:func:`frame_of_the_well`)."""
+    from cufep.alchemy.lddm import energy_in_cell
+
+    check_start_well(cfg, leg_dir, restraint_md_made_with(cfg, seed, in_membrane, eq), rdmol, prep["ligand"], True,
+                     log)
+    well = named_well(cfg, leg_dir, rdmol, prep["ligand"])
+    sources = obtain_whole_system_frames(cfg, job, leg_dir, prep, eq, in_membrane, seed, log)
+    state, record = frame_of_the_well(rdmol, prep["ligand"], well, sources,
+                                      float(cfg.thermodynamics.temperature_K), seed)
+    energy = energy_in_cell(restraint, state["positions"], state["box"])
+    record["restraint_energy_kJ_per_mol"] = float(energy)
+    drawn = record["velocities"]
+    log(f"lambda windows: started from {record['configuration']} (frame {record['frame']} of {record['file']}, "
+        f"{record['frame_time_ps']:g} ps; {record['frames_compared']} frames of the well compared, "
+        f"{record['rms_from_the_means_deg']:g} degrees from their means; "
+        + ("with its velocities" if drawn == "of the frame" else
+           f"velocities drawn at {drawn['drawn_at_K']:g} K with seed {drawn['seed']}")
+        + f"; energy of the restraint there {energy / KCAL:.2f} kcal/mol)")
+    return state, record
+
+
+def leg_context_at(spec, system, begin: dict, started_from: dict, device, seed: int):
+    """The Context of a leg (:func:`cufep.engine.leg.leg_context`) at a configuration of an MD for its restraint
+    (``begin``: positions, cell, velocities). A configuration that was stored without velocities
+    (:func:`frame_of_the_well`) gets them drawn as its record says (``started_from["velocities"]``: the temperature
+    and the seed, that of the leg raised by ``START_VELOCITY_SEED``), the constraints of the System kept: every
+    calculation of one seed and repeat draws by the same rule."""
+    from cufep.engine.leg import leg_context
+
+    stored = begin["velocities"] is not None
+    ctx, integ = leg_context(spec, system, begin["box"], begin["positions"],
+                             begin["velocities"] if stored else np.zeros_like(begin["positions"]), device, seed)
+    if not stored:
+        import openmm.unit as unit
+
+        drawn = started_from["velocities"]
+        ctx.setVelocitiesToTemperature(float(drawn["drawn_at_K"]) * unit.kelvin, int(drawn["seed"]))
+    return ctx, integ
 
 
 def superposed(moving: np.ndarray, onto: np.ndarray) -> tuple[np.ndarray, float]:
@@ -1961,12 +2761,12 @@ def start_at_restraint_md(leg_dir: Path, made_with: dict, restraint, log=print) 
     :func:`cufep.sampling.restraint_md.end_state`), its digest, the time step and the backend that trajectory
     ended with, and the energy of the restraint of the leg in it, as a number (kJ/mol, at full strength; no
     verdict). The trajectory is held to :func:`check_start_trajectory` first."""
-    from cufep.alchemy.restraints import energy_as_the_force_measures
+    from cufep.alchemy.lddm import energy_in_cell
     from cufep.sampling.restraint_md import end_state, start_digest
 
     check_start_trajectory(leg_dir, made_with, log)
     end = end_state(leg_dir, START_TRAJECTORY)
-    energy = energy_as_the_force_measures(restraint, end["positions"], end["box"])
+    energy = energy_in_cell(restraint, end["positions"], end["box"])
     record = {"configuration": f"the last configuration of MD {START_TRAJECTORY} for the restraint",
               "trajectory": START_TRAJECTORY,
               "digest": start_digest(end["positions"], end["velocities"], end["box"]),
@@ -2046,11 +2846,8 @@ def check_decoupled_side(cfg: Config, lig_dir: Path, leg: str, repeat: int, resc
     configurations are started so only as a precalculation starts given windows
     (:func:`refuse_a_walk_for_the_decoupled_end`). The windows a precalculation of this run starts with are held
     to the rule by the configuration."""
-    from cufep.alchemy.schedule import Schedule, schedule_from_windows
-    from cufep.config.schema import WindowsConfig
-    from cufep.sampling.states import STAGES_COMPLEX
+    from cufep.alchemy.schedule import Schedule
 
-    ls = cfg.lambda_schedule
     if decoupled_end_of(cfg, leg) is None:
         return
     leg_dir = Path(lig_dir) / f"repeat_{repeat}" / leg
@@ -2062,12 +2859,11 @@ def check_decoupled_side(cfg: Config, lig_dir: Path, leg: str, repeat: int, resc
         refuse_a_walk_for_the_decoupled_end(cfg, leg)
     elif given is not None and given.exists():
         schedule = Schedule.load(given)
-    elif ls.mode_of(leg) == "fixed":
-        rest2_scale = cfg.sampling.rest2.scale if cfg.sampling.rest2.scale > 1.0 else 1.0
-        schedule = schedule_from_windows(list(STAGES_COMPLEX), ls.windows.for_leg(leg),
-                                         WindowsConfig().for_leg(leg), rest2_scale)
     else:
-        return
+        # the windows of the configuration (mode fixed, or the rows of the reference table), on the path of the leg
+        schedule = configured_schedule(cfg, leg)
+        if schedule is None:
+            return
     decoupled_end_of(cfg, leg, schedule)
 
 
@@ -2081,8 +2877,7 @@ def restraint_trajectories(cfg: Config, job: "LegJob", leg_dir: Path, prep: dict
     first GPU of the grant, which is the one the scheduler leaves it when it says that it needs one
     worker again: ``job.devices`` is set to it, and the caller must use it from then on.
     """
-    from cufep.mps import thread_percentage
-    from cufep.sampling.restraint_md import TrajectoryTask, read_trajectories, run_trajectories, trajectory_file
+    from cufep.sampling.restraint_md import read_trajectories, trajectory_file
 
     ri = cfg.restraints.interactions
     made_with = restraint_md_made_with(cfg, seed, in_membrane, eq)
@@ -2093,48 +2888,64 @@ def restraint_trajectories(cfg: Config, job: "LegJob", leg_dir: Path, prep: dict
         else:
             missing.append(k)
     if missing:
-        settings = plain_md_settings(cfg, float(eq["timestep_fs"]), "membrane" if in_membrane else "isotropic", seed,
-                                     production_ns=float(ri.length_ns), frame_interval_ps=float(ri.frame_interval_ps),
-                                     bilayer_report=False)
-        devices = list(job.devices)
-
-        def whole_frames_of(made, k: int):
-            # sampling.record_whole_system_frames: MD 0 also stores the whole system at the frames it is analysed
-            # by (after discard_ns), what lambda_schedule.start_from: representative_frame starts from
-            if k != START_TRAJECTORY or not cfg.sampling.record_whole_system_frames:
-                return made
-            from dataclasses import replace
-
-            return replace(made, whole_frames_after_ps=float(ri.discard_ns) * 1000.0)
-
-        granted = None
-        if job.control is not None and not job.inline and len(missing) > 1:
-            work = md_work(ri.length_ns * 1000.0, len(prep["positions"]), cfg.sampling.time_per_iteration_ps)
-            granted = job.control.request_devices(
-                len(missing), len(missing) * work / max(1, job.oversubscription), pinned=True,
-                what=f"{len(missing)} trajectories for the restraint")
-            devices = granted or devices
-        tasks = [TrajectoryTask(index=k, path=str(trajectory_file(leg_dir, k)), system_xml=prep["system_xml"],
-                                positions=np.asarray(eq["positions"]), velocities=np.asarray(eq["velocities"]),
-                                box=np.asarray(eq["box"]), frame_atoms=[int(i) for i in prep["solute"]],
-                                settings=whole_frames_of(settings, k), timestep_fs=float(eq["timestep_fs"]),
-                                made_with=dict(made_with, trajectory=k),
-                                cpu_threads=int(cfg.resources.cpu_threads_per_worker),
-                                mps_thread_percentage=thread_percentage(job.oversubscription))
-                 for k in missing]
-        on_gpus = [str(d) for d in devices if d is not None]             # a run without GPUs has the device None
-        log(f"MD for the restraint: {len(missing)} of {ri.trajectories} trajectories of {ri.length_ns:g} ns to run "
-            f"on {len(devices)} worker(s)" + (f" (GPU {', '.join(on_gpus)})" if on_gpus else ""))
-        try:
-            for done in run_trajectories(tasks, devices, log, inline=job.inline):
-                log(f"MD {done['index']} for the restraint: {done['frames']} frames on {done['backend']} "
-                    f"(time step {done['timestep_fs']:g} fs)" + "".join(f"; {note}" for note in done["notes"]))
-        finally:
-            if granted:
-                # the job is serial again and stays on the first GPU of the grant, the one the scheduler keeps for it
-                job.devices = [granted[0]]
-                job.control.serial()
+        # sampling.record_whole_system_frames: MD 0 also stores the whole system at the frames it is analysed by
+        # (after discard_ns), what lambda_schedule.start_from: representative_frame starts from; with
+        # lambda_schedule.start_well every trajectory does, since the frame of a well can be of any of them
+        whole = [k for k in missing if cfg.sampling.record_whole_system_frames
+                 and (k == START_TRAJECTORY or cfg.lambda_schedule.start_well is not None)]
+        run_restraint_md(cfg, job, prep, eq, in_membrane, seed, {k: trajectory_file(leg_dir, k) for k in missing},
+                         whole, log)
     return read_trajectories(leg_dir, int(ri.trajectories))
+
+
+def run_restraint_md(cfg: Config, job: "LegJob", prep: dict, eq, in_membrane: bool, seed: int, files: dict,
+                     whole: list[int], log=print) -> None:
+    """Run trajectories of the MD for the restraint of a complex leg (:mod:`cufep.sampling.restraint_md`):
+    ``files`` gives the file of every trajectory to run by its number, and the trajectories ``whole`` also store
+    the whole system at their frames after ``restraints.interactions.discard_ns``. Every trajectory is the one of
+    its number: the start (the end of the pre-equilibration ``eq``), the seeds and the settings are the same
+    whatever file it is written to. They run at the same time on the GPUs the scheduler grants; the job is serial
+    again afterwards, on the first GPU of the grant (``job.devices``)."""
+    from dataclasses import replace
+
+    from cufep.mps import thread_percentage
+    from cufep.sampling.restraint_md import TrajectoryTask, run_trajectories
+
+    ri = cfg.restraints.interactions
+    made_with = restraint_md_made_with(cfg, seed, in_membrane, eq)
+    missing = sorted(files)
+    settings = plain_md_settings(cfg, float(eq["timestep_fs"]), "membrane" if in_membrane else "isotropic", seed,
+                                 production_ns=float(ri.length_ns), frame_interval_ps=float(ri.frame_interval_ps),
+                                 bilayer_report=False)
+    with_whole = replace(settings, whole_frames_after_ps=float(ri.discard_ns) * 1000.0)
+    devices = list(job.devices)
+    granted = None
+    if job.control is not None and not job.inline and len(missing) > 1:
+        work = md_work(ri.length_ns * 1000.0, len(prep["positions"]), cfg.sampling.time_per_iteration_ps)
+        granted = job.control.request_devices(
+            len(missing), len(missing) * work / max(1, job.oversubscription), pinned=True,
+            what=f"{len(missing)} trajectories for the restraint")
+        devices = granted or devices
+    tasks = [TrajectoryTask(index=k, path=str(files[k]), system_xml=prep["system_xml"],
+                            positions=np.asarray(eq["positions"]), velocities=np.asarray(eq["velocities"]),
+                            box=np.asarray(eq["box"]), frame_atoms=[int(i) for i in prep["solute"]],
+                            settings=with_whole if k in whole else settings, timestep_fs=float(eq["timestep_fs"]),
+                            made_with=dict(made_with, trajectory=k),
+                            cpu_threads=int(cfg.resources.cpu_threads_per_worker),
+                            mps_thread_percentage=thread_percentage(job.oversubscription))
+             for k in missing]
+    on_gpus = [str(d) for d in devices if d is not None]             # a run without GPUs has the device None
+    log(f"MD for the restraint: {len(missing)} of {ri.trajectories} trajectories of {ri.length_ns:g} ns to run "
+        f"on {len(devices)} worker(s)" + (f" (GPU {', '.join(on_gpus)})" if on_gpus else ""))
+    try:
+        for done in run_trajectories(tasks, devices, log, inline=job.inline):
+            log(f"MD {done['index']} for the restraint: {done['frames']} frames on {done['backend']} "
+                f"(time step {done['timestep_fs']:g} fs)" + "".join(f"; {note}" for note in done["notes"]))
+    finally:
+        if granted:
+            # the job is serial again and stays on the first GPU of the grant, the one the scheduler keeps for it
+            job.devices = [granted[0]]
+            job.control.serial()
 
 
 def interaction_restraint(cfg: Config, prep: dict, rdmol, eq, trajectories, temperature_K: float, start=None):
@@ -2342,6 +3153,169 @@ def interaction_restraint(cfg: Config, prep: dict, rdmol, eq, trajectories, temp
     return restraint, info, report
 
 
+def group_restraint(cfg: Config, prep: dict, eq, trajectories, temperature_K: float) -> tuple:
+    """The restraint of ``restraints.type: lddm`` from the trajectories of the leg (the unrestrained MD of the
+    complex that ``restraints.selection: interactions`` runs): ``(restraint, info)``, ``info`` what
+    ``restraint.json`` records of it.
+
+    The groups are chosen in the prepared pose (:func:`cufep.alchemy.lddm.choose_groups`); the six coordinates
+    of the frames later than ``discard_ns`` are measured as the force measures them, and a spring is fitted to
+    each (:func:`cufep.alchemy.lddm.fitted_restraint`; with ``restraints.force_constants`` other than ``fitted``
+    the centres are the fitted ones and the force constants the two that are given). The restraint is held to
+    the rules every restraint of cuFEP is held to (:func:`cufep.alchemy.restraints.anchor_geometry_problem`,
+    :func:`cufep.alchemy.restraints.flat_rule_problem`), of its six centres: not on a line in every frame, the
+    dihedral angles defined where the alchemical run starts, and theta_A and theta_B 10 kT from a straight line
+    in every frame, at that start and at their reference values, by the force constants the restraint has."""
+    from cufep.alchemy.lddm import POINTS, centres_of_frames, choose_groups, fitted_restraint
+    from cufep.alchemy.restraints import (
+        COORDINATES,
+        RestraintError,
+        anchor_geometry_problem,
+        coordinate_fluctuations,
+        flat_rule_problem,
+    )
+
+    rc, ri = cfg.restraints, cfg.restraints.interactions
+    analysed = trajectories.after(ri.discard_ns)
+    n = int(analysed.frames.shape[0])
+    if n == 0:
+        raise WorkflowError(f"no frame of the MD for the restraint is later than restraints.interactions.discard_ns = "
+                            f"{ri.discard_ns:g} ns: there is nothing to fit a restraint to")
+    fixed = None if rc.force_constants == "fitted" else (rc.k_r_kcal_per_A2 * KCAL * 100.0,
+                                                         rc.k_angle_kcal_per_rad2 * KCAL)
+    try:
+        host, guest, groups = choose_groups(prep["topology"], prep["positions"], prep["ligand"], prep["protein"])
+        centres = centres_of_frames(host, guest, analysed.frames, analysed.frame_atoms, analysed.boxes)
+        values = POINTS.values(centres)
+        restraint, fits = fitted_restraint(host, guest, values, temperature_K, fixed)
+    except RestraintError as exc:
+        raise WorkflowError(f"restraints.type: lddm: no restraint can be fitted to the MD of the complex: {exc}. "
+                            "Nothing was sampled") from exc
+    positions = np.asarray(eq["positions"], dtype=float)
+    start = centres_of_frames(host, guest, positions[None], np.arange(len(positions)),
+                              np.asarray(eq["box"], dtype=float)[None])
+    held = np.concatenate([values[:, 1:3], POINTS.values(start)[:, 1:3],
+                           [[restraint.theta_a0, restraint.theta_b0]]])
+    problem = anchor_geometry_problem(POINTS, centres, None, reference_copies=[start[0]],
+                                      last_frame_is_reference=False) \
+        or flat_rule_problem(restraint.k_theta_a, restraint.k_theta_b, held, temperature_K)
+    if problem:
+        raise WorkflowError(f"restraints.type: lddm: the restraint between the centres of the groups cannot be "
+                            f"used: {problem}. Nothing was sampled")
+    in_degrees = lambda v: [float(v[0]), *[float(np.degrees(x)) for x in v[1:]]]             # noqa: E731
+    info = {"selection": "interactions", "type": "lddm", "method": "lddm", "force_constants": rc.force_constants,
+            "flat_angle_rule": FLAT_ANGLE_RULE, "frames": n, "groups": groups, "fits": fits,
+            "fluctuations": coordinate_fluctuations(values),
+            "start_values": dict(zip(COORDINATES, in_degrees(POINTS.values(start)[0]))),
+            "start_values_units": {"r": "nm", "angles": "degrees"},          # the restraint itself is in nm and radians
+            "md": {"trajectories": int(ri.trajectories), "frames_analysed": n, "backends": list(trajectories.backends),
+                   "timesteps_fs": [float(x) for x in trajectories.timesteps_fs]},
+            "notes": list(trajectories.notes)}
+    return restraint, info
+
+
+def spherical_euler_restraint(cfg: Config, prep: dict, eq, trajectories, temperature_K: float) -> tuple:
+    """The restraint of ``restraints.type: lddm`` in the coordinates ``restraints.coordinates: spherical_euler``,
+    from the trajectories of the leg (the unrestrained MD of the complex that ``restraints.selection:
+    interactions`` runs): ``(restraint, info)``, ``info`` what ``restraint.json`` records of it.
+
+    The atoms, their weights (the masses of the prepared System) and their reference positions (the prepared
+    complex) by :func:`cufep.alchemy.lddm.choose_reference_atoms`; the six coordinates of the frames later than
+    ``discard_ns``, the ligand in the image next to the receptor atoms; a spring fitted to each at its highest
+    peak, with the fit of every trajectory alone (:func:`cufep.alchemy.lddm.fitted_euler_restraint`; with
+    ``restraints.force_constants`` other than ``fitted`` the centres are the fitted ones and the force constants
+    the two that are given). The calculation stops where an angle is not determined in a frame or where the
+    alchemical run starts (:func:`cufep.alchemy.lddm.not_unique_by`). How near the frames come to those places is
+    recorded as numbers, without a verdict: the lowest of the numbers that are zero there, and how many kT the
+    spring of each of the two angles with poles has at its nearest pole from its reference value."""
+    import hashlib
+
+    import openmm as mm
+    import openmm.unit as unit
+
+    from cufep.alchemy.lddm import (
+        COORDINATE_VERSIONS,
+        EULER_COORDINATES,
+        SPHERICAL_EULER,
+        VECTOR_OFFSET,
+        choose_reference_atoms,
+        euler_coordinates_and_uniqueness_of_frames,
+        fitted_euler_restraint,
+        not_unique_by,
+        vector_room,
+    )
+    from cufep.alchemy.restraints import R_GAS, RestraintError
+
+    rc, ri = cfg.restraints, cfg.restraints.interactions
+    what = f"restraints.type: lddm, coordinates: {SPHERICAL_EULER}"
+    analysed = trajectories.after(ri.discard_ns)
+    n = int(analysed.frames.shape[0])
+    if n == 0:
+        raise WorkflowError(f"no frame of the MD for the restraint is later than restraints.interactions.discard_ns = "
+                            f"{ri.discard_ns:g} ns: there is nothing to fit a restraint to")
+    system = mm.XmlSerializer.deserialize(prep["system_xml"])
+    masses = [system.getParticleMass(i).value_in_unit(unit.dalton) for i in range(system.getNumParticles())]
+    fixed = None if rc.force_constants == "fitted" else (rc.k_r_kcal_per_A2 * KCAL * 100.0,
+                                                         rc.k_angle_kcal_per_rad2 * KCAL)
+    try:
+        probe, atoms = choose_reference_atoms(prep["topology"], prep["positions"], prep["ligand"], prep["protein"],
+                                              masses)
+        values, numbers = euler_coordinates_and_uniqueness_of_frames(probe, analysed.frames, analysed.frame_atoms,
+                                                                     analysed.boxes)
+        positions = np.asarray(eq["positions"], dtype=float)
+        start, at_start = euler_coordinates_and_uniqueness_of_frames(
+            probe, positions[None], np.arange(len(positions)), np.asarray(eq["box"], dtype=float)[None])
+        undefined = not_unique_by({key: np.concatenate([numbers[key], at_start[key]]) for key in numbers})
+        if undefined:
+            raise RestraintError("; ".join(f"{', '.join(case['angles'])} in {case['configurations']} of the {n} "
+                                           f"frames and the start: {case['reason']}" for case in undefined))
+        # the force measures the vector between the centres of mass with periodic distances: in a cell that is
+        # not rectangular it must be shorter than half the cell by the offset of that measurement
+        cells = np.concatenate([np.asarray(analysed.boxes, dtype=float).reshape(-1, 3, 3),
+                                np.asarray(eq["box"], dtype=float)[None]])
+        room = vector_room(np.concatenate([values[:, 0], start[:, 0]]), cells)
+        skewed = np.abs(cells[:, [1, 2, 2], [0, 0, 1]]).max(axis=1) > 0.0
+        if np.any(skewed & ~(room > 0.0)):
+            raise RestraintError(
+                f"the vector between the centres of mass of the receptor atoms and the ligand comes within "
+                f"{VECTOR_OFFSET:g} nm of half the cell ({float(room[skewed].min()) + VECTOR_OFFSET:.2f} nm from it): "
+                "in a cell that is not rectangular the force of these coordinates cannot measure it there")
+        restraint, fits = fitted_euler_restraint(probe, values, temperature_K, analysed.trajectory, fixed)
+    except RestraintError as exc:
+        raise WorkflowError(f"{what}: no restraint can be fitted to the MD of the complex: {exc}. "
+                            "Nothing was sampled") from exc
+    kt = R_GAS * temperature_K
+    poles = {}
+    for name, k, centre, places in (("polar_theta", restraint.k_polar_theta, restraint.polar_theta0, (0.0, np.pi)),
+                                    ("euler_theta", restraint.k_euler_theta, restraint.euler_theta0,
+                                     (-0.5 * np.pi, 0.5 * np.pi))):
+        poles[name] = {"kT_at_the_nearest_pole": float(0.5 * k * min(abs(centre - p) for p in places) ** 2 / kt)}
+    reference = np.concatenate([np.asarray(restraint.host_reference), np.asarray(restraint.guest_reference)])
+    in_degrees = lambda v: [float(v[0]), *[float(np.degrees(x)) for x in v[1:]]]             # noqa: E731
+    info = {"selection": "interactions", "type": "lddm", "coordinates": SPHERICAL_EULER,
+            "version": COORDINATE_VERSIONS[SPHERICAL_EULER], "method": "lddm", "force_constants": rc.force_constants,
+            "frames": n, "atoms": atoms,
+            # of the reference positions as the restraint holds them (nm, float64, receptor atoms then ligand atoms)
+            "reference_sha256": hashlib.sha256(np.ascontiguousarray(reference, dtype="<f8").tobytes()).hexdigest(),
+            "fits": fits,
+            "uniqueness": {key: {"lowest_of_frames": float(np.min(numbers[key])), "start": float(at_start[key][0])}
+                           for key in numbers},
+            "poles": poles,
+            # how much shorter than half the cell the vector between the centres of mass is, less the offset of
+            # its measurement by the force (nm): the lowest of the frames and the start
+            "vector_room_nm": float(room.min()),
+            # the six coordinates of every analysed frame, what the springs were fitted to (nm, rad)
+            "observed": {"order": list(EULER_COORDINATES), "units": {"r": "nm", "angles": "rad"},
+                         "trajectory": [int(t) for t in analysed.trajectory],
+                         "values": [[float(v) for v in row] for row in values]},
+            "start_values": dict(zip(EULER_COORDINATES, in_degrees(start[0]), strict=True)),
+            "start_values_units": {"r": "nm", "angles": "degrees"},          # the restraint itself is in nm and radians
+            "md": {"trajectories": int(ri.trajectories), "frames_analysed": n, "backends": list(trajectories.backends),
+                   "timesteps_fs": [float(x) for x in trajectories.timesteps_fs]},
+            "notes": list(trajectories.notes)}
+    return restraint, info
+
+
 def restraint_from_interactions(cfg: Config, job: "LegJob", leg_dir: Path, prep: dict, rdmol, eq, in_membrane: bool,
                                 seed: int, n_atoms: int, log=print, start=None):
     """The restraint stage of a complex leg with ``restraints.selection: interactions``:
@@ -2358,14 +3332,24 @@ def restraint_from_interactions(cfg: Config, job: "LegJob", leg_dir: Path, prep:
     from cufep.alchemy.restraints import ligand_pose_rmsd
     from cufep.analysis.interactions import packages_problem
 
-    problem = packages_problem()
+    between_groups = cfg.restraints.type == "lddm"
+    problem = None if between_groups else packages_problem()
     if problem:
         raise WorkflowError(problem)
     t_md = time.perf_counter()
     trajectories = restraint_trajectories(cfg, job, leg_dir, prep, eq, in_membrane, seed, log)
     md_seconds = time.perf_counter() - t_md
-    restraint, info, report = interaction_restraint(cfg, prep, rdmol, eq, trajectories,
-                                                    cfg.thermodynamics.temperature_K, start=start)
+    if between_groups and cfg.restraints.coordinates == "spherical_euler":
+        # restraints.type: lddm in the coordinates of its paper: the same MD, the six springs fitted to it
+        restraint, info = spherical_euler_restraint(cfg, prep, eq, trajectories, cfg.thermodynamics.temperature_K)
+        report = None
+    elif between_groups:
+        # restraints.type: lddm: the same MD, the restraint between the centres of groups fitted to it
+        restraint, info = group_restraint(cfg, prep, eq, trajectories, cfg.thermodynamics.temperature_K)
+        report = None
+    else:
+        restraint, info, report = interaction_restraint(cfg, prep, rdmol, eq, trajectories,
+                                                        cfg.thermodynamics.temperature_K, start=start)
     # how far the ligand moved from the pose it was given, measured as for every selection, over the free MD
     # of this one: the analysed frames of the trajectories (at most 200 of them, evenly spaced, as whole systems)
     analysed = trajectories.after(cfg.restraints.interactions.discard_ns)
@@ -2380,6 +3364,22 @@ def restraint_from_interactions(cfg: Config, job: "LegJob", leg_dir: Path, prep:
 
     info.update(ligand_rmsd_A=10 * rmsd, ligand_rmsd_reference="input pose",
                 start=start_digest(eq["positions"], eq["velocities"], eq["box"]))
+    if report is None and info.get("coordinates") == "spherical_euler":
+        springs = ", ".join(f"{fit['coordinate']} {fit['centre']:.3f} / {k:.0f}" for fit, k in zip(
+            info["fits"], restraint.springs(), strict=True))
+        log(f"restraint (lddm, spherical coordinates and Euler angles: {info['atoms']['receptor_heavy_atoms']} heavy "
+            f"atoms of chain {info['atoms']['chain']} and {info['atoms']['ligand_heavy_atoms']} of the ligand; force "
+            f"constants {info['force_constants']}) from {info['frames']} frames: centre / force constant (nm, rad; "
+            f"kJ/mol per square of them) {springs} | ligand RMSD {10 * rmsd:.2f} A")
+        return restraint, info, md_seconds
+    if report is None:
+        springs = ", ".join(f"{fit['coordinate']} {fit['centre']:.3f} / {k:.0f}" for fit, k in zip(
+            info["fits"], restraint.between_points().parameters()[0::2], strict=True))
+        log(f"restraint (lddm, between the centres of groups: {info['groups']['c_alpha_atoms']} C-alpha atoms of "
+            f"chain {info['groups']['chain']} and {info['groups']['ligand_heavy_atoms']} heavy atoms of the ligand; "
+            f"force constants {info['force_constants']}) from {info['frames']} frames: centre / force constant "
+            f"(nm, rad; kJ/mol per square of them) {springs} | ligand RMSD {10 * rmsd:.2f} A")
+        return restraint, info, md_seconds
     report["made_with"] = restraint_made_with(cfg)
     report["start"] = info["start"]              # with the anchors, what ties this analysis to the restraint of the leg
     publish_text(leg_dir / "interactions.json", json.dumps(report, indent=1))
@@ -2471,6 +3471,60 @@ def _check_box(modeller, cutoff_nm: float, what: str) -> None:
         raise WorkflowError(f"{what}: {problem}. Give a larger padding or a smaller dynamics.cutoff_nm")
 
 
+def receptor_in_its_environment(cfg: Config, protein, ligand, bilayer: bool, membrane: bool, box_shape: str,
+                                log=print, name: str | None = None, forcefield=None) -> dict:
+    """The receptor with the ligand in the pose that was given (``ligand`` None: the receptor alone), in a
+    bilayer or in water: the Modeller, the System, the ligand atoms, the barostat it runs under and the numbers
+    of its bilayer. ``membrane``: whether the run has a bilayer (``bilayer``: whether this system is in it);
+    ``forcefield``: the force field of the run, if the caller has made it (with the lipid file where the run has
+    a bilayer); ``name``: what a message about the box calls the system. One function for the complex of a
+    ligand (:func:`prepare_ligand`) and for the receptor without it (:func:`cufep.receptor_cycle.prepare_apo`)."""
+    from cufep.prep.forcefield import ForceFieldSpec, SystemSpec, create_system, make_forcefield
+    from cufep.prep.solvate import SolvationSpec, combine, ligand_atom_indices, min_box_height_nm, solvate
+
+    ligands = [] if ligand is None else [ligand]
+    ffspec = ForceFieldSpec(protein=cfg.forcefield.protein, water=cfg.forcefield.water,
+                            lipid=cfg.forcefield.lipid, ligand=cfg.forcefield.ligand)
+    if forcefield is None:
+        forcefield = make_forcefield(ffspec, ligands, include_lipid=membrane)
+    sysspec = SystemSpec(cutoff_nm=cfg.dynamics.cutoff_nm, hydrogen_mass_amu=cfg.dynamics.hmr_mass_amu,
+                         constraints="hbonds" if cfg.dynamics.constraints in ("auto", "hbonds") else "none")
+    modeller = combine((protein.topology, protein.positions), ligand)
+    notes: list[str] = []
+    if ligand is not None:
+        n_removed = _remove_clashing_waters(modeller, ligand.positions_nm()[ligand.heavy_atom_indices()])
+        notes = [f"{n_removed} water(s) overlapping the ligand were removed"] if n_removed else []
+    numbers: dict = {}
+    if bilayer:
+        from dataclasses import replace
+
+        from cufep.prep.membrane import add_membrane
+
+        # the water of the bilayer system: forcefield.water, or membrane.water where the bilayer is the
+        # system of the MD of the restraint alone. A bilayer is built with a 3-site water whatever the
+        # model: add_membrane asks for that force field when the model has more sites
+        water = cfg.bilayer_water
+        field = forcefield if water == cfg.forcefield.water else make_forcefield(
+            replace(ffspec, water=water), ligands, include_lipid=True)
+        numbers = add_membrane(
+            modeller, field, cfg, log, water=water,
+            forcefield_with_water=lambda file: make_forcefield(replace(ffspec, water=file), ligands,
+                                                               include_lipid=True))
+        notes += [f"membrane: {w}" for w in numbers.pop("warnings", [])]
+    else:
+        # a complex in water is built without the lipid file, as a run without a bilayer builds it
+        field = forcefield if not membrane else make_forcefield(ffspec, ligands, include_lipid=False)
+        solvate(modeller, field, SolvationSpec(padding_nm=cfg.solvation.padding_complex_nm, box_shape=box_shape,
+                                               water=cfg.forcefield.water,
+                                               ionic_strength_M=cfg.thermodynamics.ionic_strength_M,
+                                               min_edge_nm=min_box_height_nm(cfg.dynamics.cutoff_nm,
+                                                                             cfg.backend.name)))
+    _check_box(modeller, cfg.dynamics.cutoff_nm, name or f"{ligand.name}: the solvated complex")
+    return {"modeller": modeller, "system": create_system(field, modeller.topology, sysspec),
+            "ligand": ligand_atom_indices(modeller.topology), "barostat": "membrane" if bilayer else "isotropic",
+            "membrane_info": numbers, "notes": notes}
+
+
 def prepare_ligand(cfg: Config, ligand, protein, lig_dir: Path, membrane: bool, box_shape: str, log=print) -> dict:
     """Build and save the solvated complex and the solvated ligand for one ligand."""
     from cufep.prep.forcefield import ForceFieldSpec, SystemSpec, create_system, make_forcefield
@@ -2505,38 +3559,9 @@ def prepare_ligand(cfg: Config, ligand, protein, lig_dir: Path, membrane: bool, 
 
     # ---- complex ------------------------------------------------------------------------
     def complex_in(bilayer: bool) -> dict:
-        """The complex of the pose that was given, in a bilayer or in water: the Modeller, the System,
-        the ligand atoms, the barostat it runs under and the numbers of its bilayer."""
-        modeller = combine((protein.topology, protein.positions), ligand)
-        n_removed = _remove_clashing_waters(modeller, ligand.positions_nm()[ligand.heavy_atom_indices()])
-        notes = [f"{n_removed} water(s) overlapping the ligand were removed"] if n_removed else []
-        numbers: dict = {}
-        if bilayer:
-            from dataclasses import replace
-
-            from cufep.prep.membrane import add_membrane
-
-            # the water of the bilayer system: forcefield.water, or membrane.water where the bilayer is the
-            # system of the MD of the restraint alone. A bilayer is built with a 3-site water whatever the
-            # model: add_membrane asks for that force field when the model has more sites
-            water = cfg.bilayer_water
-            field = forcefield if water == cfg.forcefield.water else make_forcefield(
-                replace(ffspec, water=water), [ligand], include_lipid=True)
-            numbers = add_membrane(
-                modeller, field, cfg, log, water=water,
-                forcefield_with_water=lambda file: make_forcefield(replace(ffspec, water=file), [ligand],
-                                                                   include_lipid=True))
-            notes += [f"membrane: {w}" for w in numbers.pop("warnings", [])]
-        else:
-            # a complex in water is built without the lipid file, as a run without a bilayer builds it
-            field = forcefield if not membrane else make_forcefield(ffspec, [ligand], include_lipid=False)
-            solvate(modeller, field, SolvationSpec(padding_nm=cfg.solvation.padding_complex_nm, box_shape=box_shape,
-                                                   water=cfg.forcefield.water,
-                                                   ionic_strength_M=ionic, min_edge_nm=min_edge))
-        _check_box(modeller, cfg.dynamics.cutoff_nm, f"{ligand.name}: the solvated complex")
-        return {"modeller": modeller, "system": create_system(field, modeller.topology, sysspec),
-                "ligand": ligand_atom_indices(modeller.topology), "barostat": "membrane" if bilayer else "isotropic",
-                "membrane_info": numbers, "notes": notes}
+        """The complex of the pose that was given, in a bilayer or in water."""
+        return receptor_in_its_environment(cfg, protein, ligand, bilayer, membrane, box_shape, log,
+                                           forcefield=forcefield)
 
     # With membrane.complex_leg: water the bilayer is the system of the MD from which the restraint is chosen
     # and the alchemical run is made on the complex in water: two systems of the same pose. The bilayer is
@@ -2686,15 +3711,14 @@ def backend_fallback_refusal(exc: BaseException, backend_name: str, fallback: st
     """Whether a leg whose run raised ``exc`` is repeated on stock OpenMM: None if it is, else why not.
 
     Only a failure of the backend is a reason: a worker that failed, hung or did not start
-    (:class:`cufep.sampling.hrex.WorkerError`), or an error of OpenMM in the controller. A leg
-    that already had samples before this run is not repeated from its start automatically:
-    that would set its finished samples aside.
+    (:class:`cufep.sampling.hrex.WorkerError`), or an error of OpenMM or of the plugin in the controller
+    (:func:`cufep.backends.base.raised_by_a_backend`). A leg that already had samples before this run is not
+    repeated from its start automatically: that would set its finished samples aside.
     """
-    import openmm as mm
-
+    from cufep.backends.base import raised_by_a_backend
     from cufep.sampling.hrex import WorkerError
 
-    if not isinstance(exc, (WorkerError, mm.OpenMMException)):
+    if not (isinstance(exc, WorkerError) or raised_by_a_backend(exc)):
         return "not a failure of the backend"
     if backend_name != "cupotential":
         return "the leg runs on stock OpenMM already"
@@ -2726,7 +3750,7 @@ BILAYER_COMPLEX = "complex_bilayer"
 #: the pre-equilibration of that system in the directory of the leg: where the MD for the restraint starts
 RESTRAINT_EQUIL = "restraint_equil.npz"
 #: the files of a leg that its samples were made from and that a new set of lambda windows uses again
-LEG_INPUT_FILES = ("equil.npz", "restraint.json", RESTRAINT_EQUIL)
+LEG_INPUT_FILES = ("equil.npz", "restraint.json", RESTRAINT_EQUIL, "receptor_restraint.json")
 
 
 def restraint_system(prep_info: dict) -> dict | None:
@@ -3239,14 +4263,14 @@ def run_leg(job: LegJob) -> dict:
     """Run (or resume, or extend) one leg and return its result dictionary."""
     import openmm as mm
 
+    from cufep.alchemy.lddm import restraint_from_dict
     from cufep.alchemy.restraints import (
-        BoreschRestraint,
         RestraintSearchSettings,
         find_boresch_restraint,
         ligand_symmetry_number,
         with_force_constants_from_fluctuations,
     )
-    from cufep.alchemy.schedule import Schedule, schedule_from_windows
+    from cufep.alchemy.schedule import Schedule
     from cufep.engine.leg import (
         adaptive_windows,
         check_kept_windows,
@@ -3262,7 +4286,6 @@ def run_leg(job: LegJob) -> dict:
         with_fallback,
     )
     from cufep.mps import thread_percentage
-    from cufep.sampling.states import STAGES_COMPLEX, STAGES_SOLVENT, stage_state
     from cufep.sampling.storage import stored_conditions
     from cufep.sampling.worker import LegSpec
 
@@ -3320,8 +4343,8 @@ def run_leg(job: LegJob) -> dict:
             if not check_restraint_file(stored, rfile, cfg, log):
                 origin_not_recorded.append("the restraint")
             check_restraint_of_leg(stored, rfile, leg_dir)
-            restraint = BoreschRestraint.from_dict(stored["restraint"])
-            problems = restraint_anchor_problems(restraint.host_atoms, restraint.guest_atoms, prep)
+            restraint = restraint_from_dict(stored["restraint"])
+            problems = restraint_members_problems(restraint, prep)
             if problems:
                 raise WorkflowError(f"the restraint in {rfile} cannot be used: " + "; ".join(problems))
         else:
@@ -3410,8 +4433,17 @@ def run_leg(job: LegJob) -> dict:
     timing["phases"]["restraint"] = timing["phases"].get("restraint", 0.0) \
         + (time.perf_counter() - t_restraint) - md_seconds
 
+    # receptor_reorganization.mode: confine_release: the restraint on the receptor of this complex leg, from the MD
+    # its restraint was chosen from (cufep.receptor_cycle)
+    receptor = None
+    if receptor_confined(cfg, job.leg):
+        from cufep.receptor_cycle import receptor_restraint_of_leg
+
+        receptor = receptor_restraint_of_leg(cfg, leg_dir, prep, log)
+
     # ---- 3. alchemical System ------------------------------------------------------------------
-    built = alchemical_leg(cfg, system, prep, alchemical_box(eq, gcmc, leg_dir), restraint, is_complex, gcmc)
+    built = alchemical_leg(cfg, system, prep, alchemical_box(eq, gcmc, leg_dir), restraint, is_complex, gcmc,
+                           receptor=receptor)
     alch, alch_xml = built.alch, built.xml
     rest2 = cfg.sampling.rest2
     rest2_on, hot_atoms, hot_residues = built.rest2_on, built.hot_atoms, built.hot_residues
@@ -3428,7 +4460,14 @@ def run_leg(job: LegJob) -> dict:
         )
     # samples of two backends are never mixed: a leg that has samples goes on with their backend
     backend_name = chosen_backend(run, alch.system)
-    stages = list(STAGES_COMPLEX if is_complex else STAGES_SOLVENT)
+    leg_path = built.path
+    stages = list(leg_path.stages)
+    if not leg_path.is_first_path:
+        publish_text(leg_dir / PATH_RECORD, json.dumps(path_record(built, prep), indent=1))
+        log(f"path of the leg: restraint_schedule {leg_path.restraint_schedule}, torsion_softening "
+            f"{leg_path.torsion_softening}; stages {', '.join(stages)}"
+            + (f"; {alch.softened_torsions} torsion terms about {len(alch.softened_axes)} rotatable bonds of the "
+               "ligand are scaled by lambda_torsions" if leg_path.softened else ""))
     pressure = cfg.thermodynamics.pressure_bar
     iteration_ps = cfg.sampling.time_per_iteration_ps
     plan = planned_iterations(iteration_ps, timestep_fs, cfg.sampling.equilibration(job.leg), job.production_ns)
@@ -3443,21 +4482,27 @@ def run_leg(job: LegJob) -> dict:
     frame_ca = [where[i] for i in prep["protein"] if top_atoms[i].name == "CA" and i in where] if is_complex else []
     # sampling.record_every_window: every replica of the complex leg records the numbers of the binding site in the
     # state it is simulated in; what the columns of that record are is written beside the samples
-    site = None
-    if is_complex and cfg.sampling.record_every_window:
-        from cufep.sampling.site import site_spec
-
-        site = site_spec(prep["topology"], prep["positions"], prep["ligand"], prep["protein"])
-        publish_text(leg_dir / SITE_RECORD, json.dumps({
-            "columns": site["columns"], "pocket": site["pocket"], "water_nm": site["water_nm"],
-            "protein_nm": site["protein_nm"], "pocket_nm": site["pocket_nm"],
-            "ligand_heavy_atoms": len(site["ligand"]), "pocket_heavy_atoms": len(site["protein"]),
-            "water_molecules": len(site["waters"])}, indent=1))
-        log(f"record of every lambda window: {len(site['columns'])} numbers of the binding site per configuration "
-            f"(waters and atoms of the pocket at the ligand, {len(site['ca_pairs'])} C-alpha distances and "
-            f"{len(site['chi1'])} chi1 angles of {len(site['pocket'])} residues)")
+    # sampling.record_torsions: every replica of both legs records the torsions of the rotatable bonds of the ligand
+    site, site_record = window_record(cfg, prep, is_complex)
+    if site is not None:
+        record_file = leg_dir / SITE_RECORD
+        if record_file.exists() and stored_conditions(leg_dir / "hrex")[0]:
+            # the samples of a leg hold one record: its columns cannot change while the leg has samples
+            had = (_read_json(record_file) or {}).get("columns")
+            if had is not None and list(had) != list(site["columns"]):
+                raise WorkflowError(
+                    f"the samples in {leg_dir / 'hrex'} hold a record of every lambda window with other columns "
+                    f"({len(had)}) than this run would record ({len(site['columns'])}): "
+                    "sampling.record_every_window or sampling.record_torsions was changed. Nothing was changed. "
+                    "Use the settings the samples were made with, or start the leg anew with --reschedule")
+        publish_text(record_file, json.dumps(site_record, indent=1))
+        log(f"record of every lambda window: {len(site['columns'])} numbers per configuration"
+            + (f" (waters and atoms of the pocket at the ligand, {len(site['ca_pairs'])} C-alpha distances and "
+               f"{len(site['chi1'])} chi1 angles of {len(site['pocket'])} residues)" if "waters" in site else "")
+            + (f"; {len(site['torsions'])} torsions of the ligand" if site.get("torsions") else ""))
 
     def run_with(backend_name: str) -> tuple[dict, Schedule]:
+        nonlocal device0                           # (lambda_schedule.start_well can run MD on granted GPUs)
         hrex_dir = leg_dir / "hrex"
         sched_file = leg_dir / "schedule.yaml"
 
@@ -3476,8 +4521,8 @@ def run_leg(job: LegJob) -> dict:
             src = given_schedule_file(cfg, ligand_dir_name(job.ligand), job.leg, job.repeat)
             if not src.exists():
                 raise WorkflowError(f"lambda_schedule.file is set but there is no schedule at {src}")
-            given = given_schedule(src, job.leg, stages, rest2.scale if rest2_on else 1.0)
-        stored = stored_windows(leg_dir, job.leg, stages, windows_settings(cfg), log)
+            given = given_schedule(src, job.leg, stages, rest2.scale if rest2_on else 1.0, leg_path=leg_path)
+        stored = stored_windows(leg_dir, job.leg, stages, windows_settings(cfg, job.leg), log, leg_path=built.path)
         if stored is not None:
             schedule, configs, made = stored
             # windows without a record of their settings and without samples are sampled by this run
@@ -3485,7 +4530,7 @@ def run_leg(job: LegJob) -> dict:
             # samples the leg goes on in the states its samples were made in, under the settings
             # they record, which this run was held to (check_leg_reuse)
             if "settings" not in made and not stored_conditions(hrex_dir)[0]:
-                made = adopt_windows(leg_dir, schedule, configs, cfg, made)
+                made = adopt_windows(leg_dir, schedule, configs, cfg, made, job.leg)
             windows_origin = made.get("origin_not_recorded")
             # said every time: a change of lambda_schedule in the YAML does not reach a leg that has its windows
             log(f"lambda schedule ({schedule.mode}): the {len(schedule.states)} windows this leg already has "
@@ -3498,7 +4543,7 @@ def run_leg(job: LegJob) -> dict:
             pool_spec = LegSpec(
                 name=job.tag,
                 system_xml=alch_xml,
-                states=[stage_state(stages[0], 0.0).to_dict(), stage_state(stages[-1], 1.0).to_dict()],
+                states=[end.to_dict() for end in leg_path.ends()],
                 n_atoms=alch.system.getNumParticles(),
                 backend=backend_name,
                 precision=_precision(cfg, backend_name),
@@ -3528,22 +4573,33 @@ def run_leg(job: LegJob) -> dict:
                 # pre-equilibration as its default (alchemical_leg), so it is the System of a leg started
                 # from there, and so are the conditions of its samples
                 md_made_with = restraint_md_made_with(cfg, seed, in_membrane, eq)
-                if cfg.lambda_schedule.start_from == "representative_frame":
+                if cfg.lambda_schedule.start_from == "representative_frame" \
+                        and cfg.lambda_schedule.start_well is not None:
+                    # the representative frame of one well of a torsion of the ligand (issue #34: the start from
+                    # the other bound conformation). Trajectories that hold the frames of the solute alone are run
+                    # again with the whole system first, after which the job goes on with the GPU it is left
+                    t_md = time.perf_counter()
+                    begin, started_from = start_at_the_frame_of_a_well(
+                        cfg, job, leg_dir, prep, eq, in_membrane, seed, restraint, rdmol, log)
+                    device0 = job.devices[0] if job.devices else None
+                    timing["phases"]["restraint_md"] = timing["phases"].get("restraint_md", 0.0) \
+                        + time.perf_counter() - t_md
+                elif cfg.lambda_schedule.start_from == "representative_frame":
                     # the frame of MD 0 whose ligand torsions are nearest their means (Chen et al. 2023)
                     begin, started_from = start_at_representative_frame(
                         leg_dir, md_made_with, restraint, rdmol, prep["ligand"], log,
                         float(cfg.restraints.interactions.discard_ns) * 1000.0)
                 else:
                     begin, started_from = start_at_restraint_md(leg_dir, md_made_with, restraint, log)
-                ctx, integ = leg_context(pool_spec, alch.system, begin["box"], begin["positions"],
-                                         begin["velocities"], device0, seed)
+                # (a frame that was stored without velocities gets them drawn, as its record says)
+                ctx, integ = leg_context_at(pool_spec, alch.system, begin, started_from, device0, seed)
             else:
                 ctx, integ = leg_context(
                     pool_spec, alch.system, start_box,
                     eq["positions"] if np.array_equal(start_box, np.asarray(eq["box"], dtype=float)) else
                     (lambda c: positions_in_cell(eq["positions"], eq["box"], start_box, c.getMolecules())),
                     eq["velocities"], device0, seed)
-                if job.leg == "solvent" and cfg.lambda_schedule.start_from == "representative_frame":
+                if job.leg == "solvent" and solvent_starts_with_the_frame(cfg):
                     # the solvent leg starts with the ligand of the representative frame of the complex leg
                     from openff.toolkit import Molecule
 
@@ -3558,19 +4614,20 @@ def run_leg(job: LegJob) -> dict:
             def production_conditions(windows) -> dict:
                 return leg_spec(cfg, built, replica_states(cfg, job.leg, windows), barostat, timestep_fs,
                                 backend_name, seed + 17, name=job.tag, frame_atoms=frame_atoms,
-                                frame_ligand=frame_ligand, frame_ca=frame_ca).conditions()
+                                frame_ligand=frame_ligand, frame_ca=frame_ca,
+                                **replica_state_ids(cfg, job.leg, windows)).conditions()
 
             if given is None and not sched_file.exists():
                 refuse_samples_without_windows(leg_dir)
             keeps = False                               # the leg keeps windows of samples it may have
-            if given is not None or sched_file.exists() or ls.mode_of(job.leg) == "fixed":
+            if given is not None or sched_file.exists() or ls.mode_of(job.leg) in ("fixed", "reference_table"):
                 # the windows are given: only make a start configuration for each of them
                 if given is not None:
                     schedule = given
                     check_kept_windows(leg_dir, schedule, production_conditions(schedule), refuse_unrecorded=False)
                     keeps = True
                 elif sched_file.exists():
-                    kept = _schedule_of_this_leg(sched_file, job.leg, stages)
+                    kept = _schedule_of_this_leg(sched_file, job.leg, stages, leg_path=leg_path)
                     check_scale(kept)
                     check_kept_windows(leg_dir, kept, production_conditions(kept), refuse_unrecorded=False)
                     # lambda_schedule.decoupled_end_start: refused before own_schedule writes the file again
@@ -3578,12 +4635,12 @@ def run_leg(job: LegJob) -> dict:
                     refuse_a_walk_for_the_decoupled_end(cfg, job.leg)
                     if ls.start_configurations == "precalculation":
                         decoupled_end_of(cfg, job.leg, kept)
-                    schedule = own_schedule(leg_dir, job.leg, stages, ligand=job.ligand, repeat=job.repeat,
-                                            seed=seed, backend=backend_name)
+                    schedule = own_schedule(leg_dir, job.leg, stages, leg_path=leg_path, ligand=job.ligand,
+                                            repeat=job.repeat, seed=seed, backend=backend_name)
                     keeps = True
                 else:
-                    schedule = schedule_from_windows(stages, ls.windows.for_leg(job.leg),
-                                                     WindowsConfig().for_leg(job.leg), rest2.scale)
+                    # the windows of the configuration, or the rows of the reference table of the path
+                    schedule = configured_schedule(cfg, job.leg)
                 check_scale(schedule)                      # before anything is written for these windows
                 if ls.start_configurations == "precalculation":
                     # as a precalculation starts the windows of its first iteration (the walk, then the MD of
@@ -3615,7 +4672,7 @@ def run_leg(job: LegJob) -> dict:
                 if keeps:
                     # samples taken up as they were made keep their start (unknown without a record of these
                     # windows); how the file was made now is said apart (reviews of PR #18)
-                    made_with = kept_start_record(leg_dir, schedule, windows_settings(cfg), made_with, log)
+                    made_with = kept_start_record(leg_dir, schedule, windows_settings(cfg, job.leg), made_with, log)
             elif ls.mode_of(job.leg) == "thermodynamic_length":
                 # the windows of the configuration, as many per stage, placed at equal steps of the thermodynamic
                 # length that a first placement at their given values measures (cufep.alchemy.thermodynamic_length)
@@ -3648,8 +4705,9 @@ def run_leg(job: LegJob) -> dict:
                                 {"decoupled_end_start": dict(schedule.provenance["decoupled_end_start"])}),
                              "windows": "chosen by this precalculation"}
             del ctx, integ
-            configs = publish_windows(leg_dir, schedule, cfgs, start_record(cfg, schedule, made_with), leg=job.leg,
-                                      ligand=job.ligand, repeat=job.repeat, seed=seed, backend=backend_name)
+            configs = publish_windows(leg_dir, schedule, cfgs, start_record(cfg, schedule, made_with, job.leg),
+                                      leg=job.leg, ligand=job.ligand, repeat=job.repeat, seed=seed,
+                                      backend=backend_name)
             windows_origin = made_with.get("origin_not_recorded")
             # how the file was made now (fifth review of PR #18: KeyError for samples whose start is not known)
             made_now = made_with.get("start_configurations_made_again") or made_with
@@ -3671,7 +4729,9 @@ def run_leg(job: LegJob) -> dict:
         # ---- 5. replica exchange -----------------------------------------------------------------
         spec = leg_spec(cfg, built, replica_states(cfg, job.leg, schedule), barostat, timestep_fs, backend_name,
                         seed + 17, name=job.tag, frame_atoms=frame_atoms, frame_ligand=frame_ligand, frame_ca=frame_ca,
-                        mps_thread_percentage=thread_percentage(job.oversubscription), site=site)
+                        mps_thread_percentage=thread_percentage(job.oversubscription), site=site,
+                        group_restraint=recorded_restraint(restraint),
+                        **replica_state_ids(cfg, job.leg, schedule))
 
         def unrecorded(sampler) -> None:
             # samples of an earlier version, whose conditions are not recorded: a leg that has
@@ -3806,16 +4866,18 @@ def als_settings(cfg, leg: str, rest2_scale: float = 1.0):
                        window_ps=a.window(leg), equilibration_ps=a.equilibration(leg),
                        sample_interval_ps=a.sample_interval_ps,
                        start_configurations=a.start_configurations, walk_ps=a.walk_ps,
-                       max_windows=int(getattr(a.max_windows, leg)), rest2_scale=float(rest2_scale))
+                       max_windows=int(getattr(a.max_windows, leg)), rest2_scale=float(rest2_scale),
+                       # the windows and the candidates of a precalculation are states of the path of the leg
+                       path=None if path_of(cfg, leg).is_first_path else path_of(cfg, leg).to_dict())
 
 
-def _schedule_of_this_leg(path: Path, leg: str, stages: list[str]):
+def _schedule_of_this_leg(path: Path, leg: str, stages: list[str], leg_path=None):
     """Load a lambda schedule and make sure it is one of this leg (see ``Schedule.check_leg``)."""
     from cufep.alchemy.schedule import Schedule
 
     try:
         schedule = Schedule.load(path)
-        schedule.check_leg(leg, stages)
+        schedule.check_leg(leg, stages, leg_path)
     except ValueError as exc:
         raise WorkflowError(f"the lambda schedule {path} cannot be used for the {leg} leg: {exc}") from exc
     return schedule
@@ -3859,7 +4921,6 @@ def check_given_schedule(cfg: Config, lig_dir: Path, leg: str, repeat: int, resc
     without ``--reschedule`` only, the leg not at all; a leg started anew with a schedule it could
     not take had its samples set aside and then failed). Raises WorkflowError;
     :func:`given_schedule` checks again when the leg takes the schedule."""
-    from cufep.sampling.states import STAGES_COMPLEX, STAGES_SOLVENT
 
     given = given_schedule_file(cfg, Path(lig_dir).name, leg, repeat)
     leg_dir = Path(lig_dir) / f"repeat_{repeat}" / leg
@@ -3881,11 +4942,12 @@ def check_given_schedule(cfg: Config, lig_dir: Path, leg: str, repeat: int, resc
                             "(previous_<n>/).")
     if not given.exists():
         raise WorkflowError(f"lambda_schedule.file is set but there is no schedule at {given}")
-    _schedule_of_this_leg(given, leg, list(STAGES_COMPLEX if leg == "complex" else STAGES_SOLVENT))
+    leg_path = path_of(cfg, leg)
+    _schedule_of_this_leg(given, leg, list(leg_path.stages), leg_path)
     check_given_schedule_scale(given, cfg.sampling.rest2.scale if cfg.sampling.rest2.scale > 1.0 else 1.0)
 
 
-def given_schedule(src: Path, leg: str, stages: list[str], rest2_scale: float):
+def given_schedule(src: Path, leg: str, stages: list[str], rest2_scale: float, leg_path=None):
     """The lambda schedule in ``src`` (``lambda_schedule.file``) for a leg that has no windows, if
     it is one of this leg and of the REST2 scale the leg runs with; raises WorkflowError if not.
 
@@ -3898,7 +4960,7 @@ def given_schedule(src: Path, leg: str, stages: list[str], rest2_scale: float):
     a run stopped during the walk left windows that a later run could not tell from those of an
     earlier version; and one stopped between the two writes kept the record of the leg the file
     came from.)"""
-    schedule = _schedule_of_this_leg(src, leg, stages)
+    schedule = _schedule_of_this_leg(src, leg, stages, leg_path)
     check_given_schedule_scale(src, rest2_scale)
     return schedule
 
@@ -3910,7 +4972,7 @@ def given_schedule(src: Path, leg: str, stages: list[str], rest2_scale: float):
 WINDOWS_ORIGINS = ("the lambda windows and their start configurations", "the lambda windows")
 
 
-def own_schedule(leg_dir: Path, leg: str, stages: list[str], **origin):
+def own_schedule(leg_dir: Path, leg: str, stages: list[str], leg_path=None, **origin):
     """The schedule a leg has without start configurations, with the record of this leg written
     to it before the walk through its windows (``origin``: ligand, repeat, seed, backend).
 
@@ -3919,7 +4981,7 @@ def own_schedule(leg_dir: Path, leg: str, stages: list[str], **origin):
     configurations are published, so that the leg cannot end with start configurations of its
     own under a schedule that names another ligand (review of 93d42ee: a run stopped between the
     two writes of :func:`publish_windows` left that, and the next run took both files)."""
-    schedule = _schedule_of_this_leg(Path(leg_dir) / "schedule.yaml", leg, stages)
+    schedule = _schedule_of_this_leg(Path(leg_dir) / "schedule.yaml", leg, stages, leg_path)
     schedule.save(Path(leg_dir) / "schedule.yaml", leg=leg, **origin)
     return schedule
 
@@ -3958,7 +5020,7 @@ def windows_origin_of(leg_dir: Path) -> str | None:
     return origin if origin in WINDOWS_ORIGINS else None
 
 
-def adopt_windows(leg_dir: Path, schedule, configs: tuple, cfg: Config, made: dict) -> dict:
+def adopt_windows(leg_dir: Path, schedule, configs: tuple, cfg: Config, made: dict, leg: str | None = None) -> dict:
     """Give start configurations that an earlier version wrote without a record of their settings
     the record of the run that samples them first: its settings, the windows, what the file said
     of how they were made, and that their origin is not recorded. Returns the record.
@@ -3967,13 +5029,13 @@ def adopt_windows(leg_dir: Path, schedule, configs: tuple, cfg: Config, made: di
     was said until the first checkpoint, after which the leg had samples and went on without the
     note), and a run with other settings is refused as for any leg that has its windows."""
     how = {key: made[key] for key in ("start_configurations", "walk_ps") if key in made}
-    record = dict(start_record(cfg, schedule, how), origin_not_recorded=WINDOWS_ORIGINS[0])
+    record = dict(start_record(cfg, schedule, how, leg), origin_not_recorded=WINDOWS_ORIGINS[0])
     publish_npz(Path(leg_dir) / "start_configs.npz", positions=configs[0], boxes=configs[1], velocities=configs[2],
                 made_with=json.dumps(record), **({"water_on": configs[3]} if len(configs) > 3 else {}))
     return record
 
 
-def stored_windows(leg_dir: Path, leg: str, stages: list[str], settings: dict, log=print):
+def stored_windows(leg_dir: Path, leg: str, stages: list[str], settings: dict, log=print, leg_path=None):
     """The lambda windows a leg has with the start configurations of their replicas, if this run
     can go on from them: ``(schedule, (positions, boxes, velocities), the record written with the
     start configurations)``, the record empty for files of a version that wrote none. None if the
@@ -3984,7 +5046,7 @@ def stored_windows(leg_dir: Path, leg: str, stages: list[str], settings: dict, l
     sched_file, start_file = Path(leg_dir) / "schedule.yaml", Path(leg_dir) / "start_configs.npz"
     if not (sched_file.exists() and start_file.exists()):
         return None
-    schedule = _schedule_of_this_leg(sched_file, leg, stages)
+    schedule = _schedule_of_this_leg(sched_file, leg, stages, leg_path)
     made = start_record_of(start_file)
     with np.load(start_file) as start:
         configs = (start["positions"], start["boxes"], start["velocities"],
@@ -4187,8 +5249,8 @@ def analyse_leg_directory(directory, config=None, equilibration_ns: float | None
         settings = analysis_settings_of({"lrc": tail}, attrs)
         source = "the defaults: the leg has no record of the settings it was analysed with"
     try:
-        result = leg_result_from_samples(d, settings, run_record_of(earlier, d), samples=samples,
-                                         n_equilibration=n_equilibration)
+        result = result_from_samples(d, settings, run_record_of(earlier, d), samples=samples,
+                                     n_equilibration=n_equilibration)
     except NoProduction as exc:
         raise WorkflowError(f"{hrex}: no production yet: {exc}") from exc
     return {"result": result, "samples": samples, "n_equilibration": n_equilibration, "source": source,
@@ -4291,6 +5353,16 @@ def restraint_choice(info: dict) -> dict | None:
         # the MD was made on another prepared system than the alchemical run (membrane.complex_leg: water: the
         # complex in the bilayer); said only then, so that every other result stays as it was
         choice["md_system"] = info["md_system"]["name"]
+    if info.get("type") == "lddm":
+        # the restraint between the centres of groups (restraints.type: lddm): its groups and the fit of every
+        # spring, said only then
+        choice.update(type="lddm", groups=info.get("groups"), fits=info.get("fits"), frames=info.get("frames"))
+        if info.get("coordinates") == "spherical_euler":
+            # the coordinates of the paper: named, with their atoms and how near the frames came to the places
+            # where an angle is not determined; said only then
+            del choice["groups"]
+            choice.update({key: info.get(key) for key in ("coordinates", "version", "atoms", "reference_sha256",
+                                                          "uniqueness", "poles")})
     return choice
 
 
@@ -4332,7 +5404,7 @@ def restraint_release_of(leg_dir: Path, attrs: dict, temperature_K: float) -> tu
     cannot be taken at another temperature than the free energy it is added to. A leg whose
     stored states have a restrain stage must have the file.
     """
-    from cufep.alchemy.restraints import BoreschRestraint
+    from cufep.alchemy.lddm import restraint_from_dict
 
     states = attrs.get("states") if isinstance(attrs.get("states"), list) else []
     restrained = any(float(state.get("lambda_restraints", 1.0)) < 1.0 for state in states)
@@ -4344,11 +5416,17 @@ def restraint_release_of(leg_dir: Path, attrs: dict, temperature_K: float) -> tu
         return 0.0, 0.0
     if not restrained and states:
         return 0.0, 0.0
+    if states:
+        # the release is that of the whole restraint: both of its parts must be on at the decoupled end
+        whole = float(states[-1].get("lambda_restraints", 1.0))
+        if min(whole, float(states[-1].get("lambda_restraint_dihedrals", whole))) < 1.0 - 1e-9:
+            raise WorkflowError(f"the last lambda window of the samples in {leg_dir} does not have the whole "
+                                "restraint on: the release of the restraint cannot be computed")
     stored = _read_json(found) or {}
     # a restraint chosen from interactions belongs to the pre-equilibration its MD started from: the run of a
     # leg refuses another one, and so does every reading of its samples
     check_restraint_of_leg(stored, found, leg_dir)
-    restraint = BoreschRestraint.from_dict(stored.get("restraint") or {})
+    restraint = restraint_from_dict(stored.get("restraint") or {})
     return (float(restraint.release_free_energy(temperature_K, "numerical")),
             float(restraint.release_free_energy(temperature_K, "analytical")))
 
@@ -4448,6 +5526,20 @@ def run_record_of(result: dict | None, leg_dir: Path | None = None) -> dict:
     return record
 
 
+def result_from_samples(leg_dir: Path, analysis, run: dict, samples: dict | None = None, schedule=None,
+                        n_equilibration: int | None = None) -> dict:
+    """The result of a leg from the samples in its directory, whatever the leg is: a leg of the ABFE
+    (:func:`leg_result_from_samples`), or one that confines the receptor
+    (:func:`cufep.receptor_cycle.receptor_leg_result`; the record of its run, or its directory, names it). The
+    one way for a result that is made again and for ``cufep analyze`` (review of 8266aef: both took every leg
+    for a leg of the ABFE)."""
+    from cufep.receptor_cycle import LEGS, receptor_leg_result
+
+    name = run.get("leg") or Path(leg_dir).name
+    made = receptor_leg_result if name in LEGS else leg_result_from_samples
+    return made(leg_dir, analysis, run, samples=samples, schedule=schedule, n_equilibration=n_equilibration)
+
+
 def leg_result_from_samples(leg_dir: Path, analysis, run: dict, samples: dict | None = None, schedule=None,
                             n_equilibration: int | None = None) -> dict:
     """The result of a leg of the ABFE from the samples in its directory. Needs no GPU.
@@ -4476,13 +5568,48 @@ def leg_result_from_samples(leg_dir: Path, analysis, run: dict, samples: dict | 
                 "restraint_release": release, "restraint_release_analytical": release_analytical,
                 # the end the ligand is decoupled to: with the electrostatics inside it kept, or annihilated
                 "annihilate_electrostatics": electrostatics_annihilated(of["conditions"]),
+                # ... and with the proper torsions about its rotatable bonds kept (off), or scaled to zero
+                "torsion_softening": torsion_softening_of(of["conditions"]),
                 "ligand_symmetry_number": run.get("ligand_symmetry_number", 1)})
         elif key == "start_configurations":
             # the water relocation moves and the grand canonical moves of water of the production that is
             # analysed, by lambda window (None: none)
             result["relocation_mc"] = relocation_numbers(of["samples"], of["first"])
             result["gcmc"] = gcmc_numbers(of["samples"], of["first"])
+    confined = receptor_restraint_of_samples(leg_dir, of["conditions"])
+    if confined is not None:
+        # a complex leg whose samples were made with the receptor confined: the restraint it was confined by.
+        # Its free energy is a binding free energy only with the two terms of the legs that switch that
+        # restraint on (cufep.receptor_cycle.receptor_terms); every other result has no such key
+        result["receptor_restraint_sha256"] = confined
+    tracking = exchange_tracking_of(leg_dir, of["samples"], of["first"])
+    if tracking is not None:
+        # a leg that recorded the torsions of the ligand (sampling.record_torsions): what its replicas did with
+        # them, as numbers (cufep.analysis.exchange_tracking); every other result has no such key
+        result["exchange_tracking"] = tracking
+    drifted = restraint_drift_of(leg_dir, of["samples"], of["first"])
+    if drifted is not None:
+        # a complex leg with a restraint between groups (restraints.type: lddm): how far its six coordinates
+        # are from the centres of the springs in every lambda window, as numbers
+        # (cufep.analysis.restraint_drift); every other result has no such key
+        result["restraint_drift"] = drifted
     return result
+
+
+def receptor_restraint_of_samples(leg_dir: Path, conditions: dict | None) -> str | None:
+    """The checksum of the restraint on the receptor that the samples of a leg were made with
+    (``receptor_reorganization.mode: confine_release``), from the file of the leg; None for samples that were
+    made without one. Samples that record the setting need the file."""
+    settings = (conditions or {}).get("settings")
+    if not (isinstance(settings, dict) and settings.get("receptor_reorganization")):
+        return None
+    from cufep.receptor_cycle import RESTRAINT_FILE, restraint_digest
+
+    found = leg_files(leg_dir)[RESTRAINT_FILE]
+    if found is None:
+        raise WorkflowError(f"the samples in {leg_dir} were made with the receptor confined, but {RESTRAINT_FILE} "
+                            "of the leg is not there: its result cannot say which restraint that was")
+    return restraint_digest(_read_json(found) or {})
 
 
 def start_configurations_of(leg_dir: Path) -> str | None:
@@ -4642,12 +5769,14 @@ CYCLE_CONDITIONS = (("temperature_K", "temperature (K)"), ("pressure_bar", "pres
                     ("prepared_systems_sha256", "prepared systems (input, force field, solvation)"),
                     ("lrc_method", "correction for the dispersion tail"),
                     ("lrc_long_cutoff_nm", "outer radius of the tail correction (nm)"),
-                    ("annihilate_electrostatics", "electrostatics inside the ligand annihilated"))
+                    ("annihilate_electrostatics", "electrostatics inside the ligand annihilated"),
+                    ("torsion_softening", "proper torsions about the rotatable bonds of the ligand at its "
+                                          "decoupled end (off: kept, rotatable: scaled to zero)"))
 #: what a result that does not record a condition was made with: the only treatment there was
 #: before the condition existed. Such a result is compared by it, not left uncompared (a leg
 #: with annihilated electrostatics and an earlier result of the other leg would else be combined
 #: with a warning)
-CYCLE_CONDITION_DEFAULTS = {"annihilate_electrostatics": False}
+CYCLE_CONDITION_DEFAULTS = {"annihilate_electrostatics": False, "torsion_softening": "off"}
 #: conditions that count only for some legs: the outer radius enters the correction by
 #: reweighting alone (the isotropic correction and no correction do not depend on it)
 CYCLE_CONDITION_APPLIES = {"lrc_long_cutoff_nm": lambda result: result.get("lrc_method") == "reweight"}
@@ -4671,16 +5800,20 @@ def refresh_leg_result(leg_dir: Path, analysis, log=print) -> str:
     result could not be made again; it is left as it is and :func:`combine_ligand` says so) or
     "not finished". The result that is replaced is kept as ``result.replaced.json``.
     """
+    from cufep.receptor_cycle import analysis_of_leg
+
     state, data = leg_state(leg_dir)
     if state != "finished":
         return "not finished"
+    # (the settings of the analysis of this leg: for a leg that confines the receptor without the tail correction)
+    analysis = analysis_of_leg(analysis, data.get("leg") or leg_dir.name)
     if data.get("analysis_record") == analysis_record(analysis):
         return "current"
     where = "/".join(leg_dir.parts[-3:])
     try:
         if not (leg_dir / "hrex" / "samples.h5").exists():
             raise WorkflowError("its samples are not there")
-        result = leg_result_from_samples(leg_dir, analysis, run_record_of(data, leg_dir))
+        result = result_from_samples(leg_dir, analysis, run_record_of(data, leg_dir))
     except Exception as exc:  # noqa: BLE001  whatever keeps the samples from being analysed
         log(f"{where}: the result of this leg is of another analysis ({analysis_differences(data, analysis)}) and "
             f"could not be made again from its samples: {type(exc).__name__}: {exc}")
@@ -4754,7 +5887,7 @@ def with_cycle_conditions(leg_dir: Path, data: dict) -> dict:
     no conditions, was made with the electrostatics kept (:data:`CYCLE_CONDITION_DEFAULTS`)."""
     from cufep.sampling.storage import StorageError, stored_conditions
 
-    if data.get("annihilate_electrostatics") is not None:
+    if data.get("annihilate_electrostatics") is not None and data.get("torsion_softening") is not None:
         return data
     try:
         n_stored, conditions = stored_conditions(Path(leg_dir) / "hrex")
@@ -4762,7 +5895,10 @@ def with_cycle_conditions(leg_dir: Path, data: dict) -> dict:
         return data
     if n_stored == 0 or conditions is None:
         return data
-    return dict(data, annihilate_electrostatics=electrostatics_annihilated(conditions))
+    # (the same for the torsions about the rotatable bonds of the ligand, a condition since they can be softened)
+    lacking = {"annihilate_electrostatics": electrostatics_annihilated(conditions),
+               "torsion_softening": torsion_softening_of(conditions)}
+    return dict(data, **{key: value for key, value in lacking.items() if data.get(key) is None})
 
 
 def combined_record(leg_dir: Path, data: dict, cfg: Config) -> tuple[dict, list[str]]:
@@ -4780,7 +5916,8 @@ def combined_record(leg_dir: Path, data: dict, cfg: Config) -> tuple[dict, list[
     record = {key: data.get(key) for key, _name in CYCLE_CONDITIONS}
     record.update(temperature_K=attrs.get("temperature_K"), pressure_bar=pressure_of_samples(conditions),
                   lrc_method=cfg.analysis.lrc, lrc_long_cutoff_nm=recorded_tail_radius(attrs),
-                  annihilate_electrostatics=electrostatics_annihilated(conditions))
+                  annihilate_electrostatics=electrostatics_annihilated(conditions),
+                  torsion_softening=torsion_softening_of(conditions))
     return record, samples_analysis_problems(leg_dir, cfg)
 
 
@@ -4804,6 +5941,7 @@ def check_partner_legs(lig_dir: Path, ligand_name: str, selected: set, repeats: 
         "lrc_method": cfg.analysis.lrc,
         "lrc_long_cutoff_nm": float(cfg.analysis.lrc_cutoff_nm),
         "annihilate_electrostatics": bool(cfg.alchemy.annihilate_electrostatics),
+        "torsion_softening": str(cfg.alchemy.torsion_softening),
     }
     legs, differing = [("the legs this run samples", own)], []
     for r in range(repeats):
@@ -4859,6 +5997,152 @@ def cycle_differences(legs: list[tuple[str, dict]]) -> tuple[list[str], list[str
     return differing, not_compared
 
 
+#: the unit of the free energies in the result of a leg, which every version of cuFEP has written there
+#: (``units``); the combination of a ligand converts from it to kcal/mol (:data:`KCAL`)
+LEG_RESULT_UNITS = "kJ/mol"
+#: what the combination of a ligand compares among its legs beyond :data:`CYCLE_CONDITIONS`, by the names its
+#: result records with them (``cycle_conditions``): the end the ligand is decoupled to
+#: (:func:`decoupled_end_differences`) and the unit of the results (:func:`units_differences`)
+COMBINATION_CHECKS = ("decoupled_end", "units")
+
+
+def compared_in_a_combination() -> list[str]:
+    """What this version compares among the legs it combines, as the result of a ligand records it."""
+    return [key for key, _name in CYCLE_CONDITIONS] + list(COMBINATION_CHECKS)
+
+
+def units_differences(legs: list[tuple[str, dict]]) -> list[str]:
+    """Why leg results cannot be combined for the unit of their free energies (empty if they can): a result that
+    names no unit, or another one than cuFEP writes, has free energies of an unknown unit, and results in
+    different units are not terms of one sum. ``legs`` as for :func:`cycle_differences`; the sentence names
+    every leg with what its result says."""
+    units = [(where, result.get("units")) for where, result in legs]
+    if all(unit == LEG_RESULT_UNITS for _where, unit in units):
+        return []
+    said = ", ".join(f"{where} {unit if isinstance(unit, str) and unit else 'not recorded'}" for where, unit in units)
+    return [f"unit of the free energies of a leg ({LEG_RESULT_UNITS} in every result cuFEP writes, from which the "
+            f"combination converts): {said}"]
+
+
+def recorded_decoupled_end(leg_dir: Path) -> dict:
+    """What a leg that softens torsions records of the end its ligand is decoupled to (``path.json``,
+    :func:`path_record`), for the comparison of the legs of a ligand: ``record`` (the version of the record;
+    None: the directory has no record of a path with softened torsions), ``terms`` (every softened torsion term;
+    None in a record of version 1), ``bonds`` ((the two ligand atoms of a rotatable bond, the number of softened
+    terms about it)) and ``coefficients`` (:data:`DECOUPLED_END_COEFFICIENTS`; None in a record of version 1)."""
+    file = Path(leg_dir) / PATH_RECORD
+    record = _read_json(file) if file.exists() else None
+    softened = record.get("softened_torsions") if isinstance(record, dict) else None
+    if not isinstance(softened, dict) or (record.get("path") or {}).get("torsion_softening") != "rotatable":
+        return {"record": None}
+    version = int(record.get("record_version", 1))
+    bonds = sorted((int(b["ligand_atoms"][0]), int(b["ligand_atoms"][1]), int(b["torsion_terms"]))
+                   for b in softened.get("bonds", []))
+    recorded = (record.get("decoupled_end") or {}).get("coefficients")
+    if version < 2 or not isinstance(recorded, dict) or "terms" not in softened:
+        return {"record": 1, "terms": None, "bonds": bonds, "coefficients": None}
+    return {"record": version, "terms": list(softened["terms"]), "bonds": bonds,
+            "coefficients": {name: float(recorded[name]) for name in DECOUPLED_END_COEFFICIENTS}}
+
+
+#: the two ways the ends of the legs of a ligand are compared, as its result names them
+#: (``decoupled_end_compared``): by a record of version 2 of every leg, or by what a record of version 1 holds
+DECOUPLED_END_COMPARED = {
+    "terms": "every softened torsion term (the four ligand atoms, periodicity, phase, force constant) and the "
+             "coefficients of the decoupled end (" + ", ".join(DECOUPLED_END_COEFFICIENTS) + ")",
+    "bonds": "the rotatable bonds and the number of softened torsion terms about each"}
+#: how many softened terms that differ a message names
+_TERMS_NAMED = 3
+
+
+def _same_term_values(one: list, other: list) -> bool:
+    """Whether two lists of (phase, force constant) are the same terms: the force constants as stored numbers
+    are compared everywhere, the phases on the circle."""
+    from cufep.sampling.storage import _same
+
+    return len(one) == len(other) and all(
+        _same(a[1], b[1]) and abs(math.remainder(a[0] - b[0], 2.0 * math.pi)) <= 1e-9
+        for a, b in zip(one, other, strict=True))
+
+
+def decoupled_end_differences(legs: list[tuple[str, Path, dict]]) -> tuple[list[str], list[str], dict | None]:
+    """Whether the legs of a ligand decouple it to the same end, by what each recorded of its own System in the
+    atom numbers of the prepared ligand (:func:`recorded_decoupled_end`; the atom numbers of a System are not read).
+
+    ``legs`` holds (name of the leg in a message, its directory, its result with its conditions). Returns what
+    differs (sentences that name the term or the coefficient, with what every leg has), what could not be
+    compared, and how the ends were compared. Legs with a record of version 2 are compared term by term and in
+    the coefficients of the end; if a leg has a record of version 1, all are compared by what that holds, the
+    rotatable bonds and the number of terms about each, and the returned record says so.
+
+    Nothing is compared, and the third value is None, unless every leg softens torsions. Legs that do not
+    agree in that are named by :data:`CYCLE_CONDITIONS`. A leg that softens none has no softened term and ends
+    where every such path ends (charges and Lennard-Jones interactions gone, every torsion kept), and its
+    directory is not asked: a leg on the path of the first versions writes no record and can keep the one of
+    samples it had before on another path."""
+    from cufep.sampling.storage import _same
+
+    softening = {result.get("torsion_softening") or CYCLE_CONDITION_DEFAULTS["torsion_softening"]
+                 for _where, _leg_dir, result in legs}
+    if softening != {"rotatable"}:
+        return [], [], None
+    ends = [(where, recorded_decoupled_end(leg_dir)) for where, leg_dir, _result in legs]
+    missing = [where for where, end in ends if end["record"] is None]
+    not_compared = ([f"softened torsions of the ligand at its decoupled end: not recorded for the "
+                     f"{', the '.join(missing)} ({PATH_RECORD} of the leg is not there, or is not of its samples)"]
+                    if missing else [])
+    known = [(where, end) for where, end in ends if end["record"] is not None]
+    by = "terms" if all(end["record"] >= 2 for _where, end in known) else "bonds"
+    compared = {"by": by, "compared": DECOUPLED_END_COMPARED[by],
+                "record_versions": {where: end["record"] for where, end in ends}}
+    differing: list[str] = []
+    if len(known) < 2:
+        return differing, not_compared, compared
+    if by == "bonds":
+        bonds = sorted({bond[:2] for _where, end in known for bond in end["bonds"]})
+        for i, j in bonds:
+            counts = [(where, next((n for a, b, n in end["bonds"] if (a, b) == (i, j)), None)) for where, end in known]
+            if len({n for _where, n in counts}) > 1:
+                differing.append(f"softened torsion terms about the rotatable bond between the ligand atoms {i}-{j}: "
+                                 + ", ".join(f"{where} {'no such bond' if n is None else n}" for where, n in counts))
+        return differing, not_compared, compared
+    for name in DECOUPLED_END_COEFFICIENTS:
+        values = [(where, end["coefficients"][name]) for where, end in known]
+        if any(not _same(value, values[0][1]) for _where, value in values[1:]):
+            differing.append(f"coefficient {name} of the decoupled end: "
+                             + ", ".join(f"{where} {value:g}" for where, value in values))
+    # the terms of every leg by the torsion and its periodicity (a torsion can have several terms of one)
+    by_term: list[dict[tuple, list]] = []
+    for _where, end in known:
+        grouped: dict[tuple, list] = {}
+        for term in end["terms"]:
+            grouped.setdefault((*term["ligand_atoms"], term["periodicity"]), []).append((term["phase"], term["k"]))
+        by_term.append({key: sorted(values) for key, values in grouped.items()})
+    unequal = [key for key in sorted({key for grouped in by_term for key in grouped})
+               if any(not _same_term_values(grouped.get(key, []), by_term[0].get(key, [])) for grouped in by_term[1:])]
+
+    def said(values: list) -> str:
+        return " and ".join(f"(phase {phase:.6g} rad, force constant {k:.6g} kJ/mol)"
+                            for phase, k in values) or "(no such term)"
+
+    for *atoms, periodicity in unequal[:_TERMS_NAMED]:
+        differing.append(
+            f"softened torsion term about the ligand atoms {'-'.join(str(a) for a in atoms)} with periodicity "
+            f"{periodicity}: " + ", ".join(f"{where} {said(grouped.get((*atoms, periodicity), []))}"
+                                           for (where, _end), grouped in zip(known, by_term, strict=True)))
+    if len(unequal) > _TERMS_NAMED:
+        differing.append(f"{len(unequal) - _TERMS_NAMED} more softened torsion terms differ between the legs")
+    return differing, not_compared, compared
+
+
+def legs_with_a_result(lig_dir: Path, repeat: int) -> tuple[str, ...]:
+    """The legs of a repeat that the combination of a ligand reads: the complex and the solvent leg, and the legs
+    that confine the receptor where the repeat has their directories (:mod:`cufep.receptor_cycle`)."""
+    from cufep.receptor_cycle import LEGS
+
+    return ("complex", "solvent", *(leg for leg in LEGS if (Path(lig_dir) / f"repeat_{repeat}" / leg).is_dir()))
+
+
 def leg_digest(leg_dir: Path) -> str | None:
     """A digest of what a leg directory holds for the combination (:func:`leg_state`): the state of
     the leg and its result or error. Two digests differ whenever the leg would be combined otherwise."""
@@ -4886,9 +6170,11 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
     """
     run_record = record if record is not None else (analysis_record(analysis) if analysis is not None else None)
     digests = {f"{r}/{leg}": leg_digest(lig_dir / f"repeat_{r}" / leg)
-               for r in range(repeats) for leg in ("complex", "solvent")}
+               for r in range(repeats) for leg in legs_with_a_result(lig_dir, r)}
     per_repeat = []
     complete: list[tuple[str, dict]] = []      # the legs of the complete repeats
+    complete_dirs: list[Path] = []             # ... and their directories, in the same order
+    confining_legs: list[tuple[str, dict]] = []    # and the legs that confine the receptor, where a repeat has them
     warnings: list[str] = []
     # legs whose analysis does not meet a level of cufep.analysis.mbar.quality_checks; the checks and their
     # messages are made again from the numbers of every leg with the levels of the run that combines, so that
@@ -4927,9 +6213,30 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
             warnings.append(f"repeat {r} is incomplete")
             continue
         c, s = states["complex"][1], states["solvent"][1]
+        # a complex leg that was run with the receptor confined (receptor_reorganization.mode: confine_release)
+        # gives a binding free energy only with the two terms of confine and release, of the legs of its repeat
+        # that switch the same restraint on (cufep.receptor_cycle): dG = dG(confined) + C_apo - C_holo
+        receptor = None
+        if c.get("receptor_restraint_sha256") is not None:
+            from cufep.receptor_cycle import receptor_terms
+
+            receptor, why = receptor_terms(lig_dir, r, c)
+            if receptor is None:
+                said = {"failed": "failed", "no result": "has no result", "no free energy": "gave no free energy",
+                        "another restraint": "confined the receptor by another restraint than the complex leg"}
+                warnings.append(f"repeat {r} is incomplete: its complex leg was run with the receptor confined, and "
+                                + "; ".join(f"the leg {leg} {said[what]}" for leg, what in why))
+                for leg, what in why:
+                    if what != "no result":
+                        # a leg that ran and gives no term is a failed leg, as a complex or a solvent leg without
+                        # a free energy is: the command that ran it ends with an error (review of 8266aef)
+                        failed_legs.append(f"{leg} leg" + (f" of repeat {r}" if repeats > 1 else ""))
+                        failed_leg_ids.append([r, leg])
+                continue
         complete += [(f"{leg} leg" + (f" of repeat {r}" if repeats > 1 else ""),
                       with_cycle_conditions(lig_dir / f"repeat_{r}" / leg, states[leg][1]))
                      for leg in ("complex", "solvent")]
+        complete_dirs += [lig_dir / f"repeat_{r}" / leg for leg in ("complex", "solvent")]
         dg = s["delta_g_decouple"] - c["delta_g_decouple"] - c["restraint_release"]
         # the standard error of a leg (from time blocks since version 4 of the analysis; a result of
         # an earlier version holds MBAR's alone) and the one MBAR gives
@@ -4974,7 +6281,27 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
                 "production_ns": {"complex": c["production_ns"], "solvent": s["production_ns"]},
             }
         )
-        for leg_result in (c, s):
+        confining = []
+        if receptor is not None:
+            confining = [receptor["results"][leg] for leg in sorted(receptor["results"])]
+            confining_legs += [(f"{leg['leg']} leg" + (f" of repeat {r}" if repeats > 1 else ""), leg)
+                               for leg in confining]
+            entry = per_repeat[-1]
+            entry.update(
+                dg_bind_confined=dg, dg_bind=dg + receptor["c_apo"] - receptor["c_holo"],
+                error=float(np.sqrt(entry["error"] ** 2 + receptor["c_apo_error"] ** 2
+                                    + receptor["c_holo_error"] ** 2)),
+                mbar_error=None,                      # (of the complex and the solvent leg alone: not given)
+                error_from_time_blocks=entry["error_from_time_blocks"] and all(
+                    error_from_time_blocks(leg) for leg in confining),
+                c_apo=receptor["c_apo"], c_apo_error=receptor["c_apo_error"],
+                c_holo=receptor["c_holo"], c_holo_error=receptor["c_holo_error"])
+            for leg in confining:
+                entry["lambda_windows"][leg["leg"]] = leg["n_states"]
+                entry["min_overlap"][leg["leg"]] = leg["analysis"]["min_overlap"]
+                entry["min_overlap_used"][leg["leg"]] = leg["analysis"].get("min_overlap_used")
+                entry["production_ns"][leg["leg"]] = leg["production_ns"]
+        for leg_result in (c, s, *confining):
             notes = [n for n in leg_result.get("notes", []) if not str(n).startswith(_ANALYSIS_NOTES)]
             notes += quality_warnings(leg_result, levels)
             warnings += [f"repeat {r} {leg_result['leg']}: {n}" for n in notes]
@@ -4991,6 +6318,35 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
                         + "; ".join(inconsistent) + "). Run the legs that differ again under the conditions of "
                         "the others, in a new output.dir if their samples are to be kept")
         per_repeat = []
+    # the legs must decouple the ligand to the same end: where torsions are softened, the terms that each leg
+    # scaled in its own System and the coefficients of its last window (path.json, in the atom numbers of the
+    # prepared ligand)
+    ends_differ, ends_not_compared, ends_compared = decoupled_end_differences(
+        [(where, leg_dir, result) for (where, result), leg_dir in zip(complete, complete_dirs, strict=True)])
+    if ends_differ:
+        warnings.insert(0, "NO BINDING FREE ENERGY: the legs do not decouple the ligand to the same end ("
+                        + "; ".join(ends_differ) + "). The softened torsions of a ligand are those of its prepared "
+                        "systems, the same in every leg; run the legs that differ again, in a new output.dir if "
+                        "their samples are to be kept")
+        per_repeat = []
+    if ends_compared is not None and ends_compared["by"] == "bonds":
+        old = [where for where, version in ends_compared["record_versions"].items() if version == 1]
+        warnings.append("the ends the legs decouple the ligand to were compared by "
+                        f"{ends_compared['compared']} alone: {PATH_RECORD} of the {', the '.join(old)} is of a "
+                        "version that recorded no more (the softened terms themselves and the coefficients of the "
+                        "decoupled end are recorded since version 2 of that file)")
+    # the free energies of every leg that is combined, also of the legs that confine the receptor, are read as
+    # kJ/mol: with a result that says otherwise, or nothing, no number is made
+    other_units = units_differences([*complete, *confining_legs])
+    if other_units:
+        warnings.insert(0, "NO BINDING FREE ENERGY: the results of the legs do not all give their free energies in "
+                        f"{LEG_RESULT_UNITS} ({'; '.join(other_units)}). cuFEP writes the result of a leg in "
+                        f"{LEG_RESULT_UNITS} and names the unit in it; a result that says otherwise, or nothing, is "
+                        "not converted. Put the result of the leg back as it was written, or run the leg again in "
+                        "a new output.dir")
+        per_repeat = []
+    inconsistent = other_units + inconsistent + ends_differ
+    not_compared = not_compared + ends_not_compared
     warnings += [f"could not be compared between the legs: {item}" for item in not_compared]
     # legs that used files of an earlier version whose origin is not recorded
     unrecorded = [f"{where}: {', '.join(result['origin_not_recorded'])}" for where, result in complete
@@ -4998,8 +6354,11 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
     # legs whose result is of another analysis than this run's and could not be made again
     old_analysis = []
     if run_record is not None:
-        for where, result in complete:
-            differs = record_differences(result.get("analysis_record"), run_record)
+        # (a leg that confines the receptor is analysed without the tail correction: its record says none,
+        # cufep.receptor_cycle.analysis_of_leg)
+        for where, result in (*complete, *confining_legs):
+            wanted = dict(run_record, lrc="none") if (where, result) in confining_legs else run_record
+            differs = record_differences(result.get("analysis_record"), wanted)
             if differs:
                 # what the numbers of such a result cannot decide (it lacks those of the samples)
                 quality = leg_quality(result["analysis"], levels)
@@ -5012,8 +6371,8 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
             for item in old_analysis
         ]
     # the version of the analysis behind every leg that is combined (None: not recorded)
-    versions = sorted({(result.get("analysis_record") or {}).get("version") for _where, result in complete},
-                      key=lambda v: -1 if v is None else v)
+    versions = sorted({(result.get("analysis_record") or {}).get("version")
+                       for _where, result in (*complete, *confining_legs)}, key=lambda v: -1 if v is None else v)
     out: dict = {
         "ligand": ligand_name,
         "units": "kcal/mol",
@@ -5032,9 +6391,13 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
         "repeats_planned": int(repeats),
         "analysis_record": run_record,
         "leg_digests": digests,
-        # the conditions of the cycle that this combination compared among its legs
-        "cycle_conditions": [key for key, _name in CYCLE_CONDITIONS],
+        # the conditions of the cycle that this combination compared among its legs, and what else it compared
+        "cycle_conditions": compared_in_a_combination(),
     }
+    if ends_compared is not None:
+        # legs that soften torsions: how the ends they decouple the ligand to were compared, with the version
+        # of the record of every leg (a result of legs that soften none has no such key)
+        out["decoupled_end_compared"] = ends_compared
     if per_repeat:
         vals = np.array([p["dg_bind"] for p in per_repeat]) / KCAL
         out["dg_bind"] = float(vals.mean())
@@ -5050,10 +6413,15 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
         out["min_overlap_used"] = float(min(used)) if used else None
         energy_keys = ("dg_bind", "error", "mbar_error", "dg_complex", "dg_solvent", "restraint_release", "lrc_complex",
                        "lrc_solvent")
+        # with the receptor confined (receptor_reorganization.mode: confine_release) in every repeat: the terms
+        receptor_keys = ("dg_bind_confined", "c_apo", "c_apo_error", "c_holo", "c_holo_error")
+        if all("c_apo" in p for p in per_repeat):
+            for key in ("dg_bind_confined", "c_apo", "c_holo"):
+                out[key] = float(np.mean([p[key] for p in per_repeat]) / KCAL)
         converted = []
         for p in per_repeat:
             q = dict(p)
-            for k in energy_keys:
+            for k in energy_keys + tuple(key for key in receptor_keys if key in p):
                 q[k] = None if p[k] is None else p[k] / KCAL
             for k in ("stage_complex", "stage_solvent"):
                 q[k] = {name: value / KCAL for name, value in p[k].items()}
@@ -5091,7 +6459,7 @@ def stored_ligand_result(lig_dir: Path, name: str) -> dict:
         # version compares (review of 2861b93: a ligand that a version before
         # annihilate_electrostatics had combined from legs that differ in it was shown again as it was)
         return ((result.get("analysis_record") or {}).get("version") == ANALYSIS_VERSION
-                and result.get("cycle_conditions") == [key for key, _name in CYCLE_CONDITIONS])
+                and result.get("cycle_conditions") == compared_in_a_combination())
 
     lig_dir = Path(lig_dir)
     path = lig_dir / "result.json"
@@ -5112,7 +6480,7 @@ def stored_ligand_result(lig_dir: Path, name: str) -> dict:
         return dict(out, not_part_of_this_run=True, combined_again_from_legs=True)
     if isinstance(stored.get("repeats_planned"), int) and isinstance(stored.get("leg_digests"), dict):
         repeats, recorded = int(stored["repeats_planned"]), stored["leg_digests"]
-        changed = [(r, leg) for r in range(repeats) for leg in ("complex", "solvent")
+        changed = [(r, leg) for r in range(repeats) for leg in legs_with_a_result(lig_dir, r)
                    if recorded.get(f"{r}/{leg}") != leg_digest(lig_dir / f"repeat_{r}" / leg)]
         if not changed and verdicts_current(stored):
             return dict(stored, not_part_of_this_run=True)
