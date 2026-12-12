@@ -157,10 +157,29 @@ class GroupRestraint:
         return cls(**d)
 
 
+def maxima_of(samples, periodic: bool = False) -> int:
+    """How many maxima the distribution of a coordinate has, by the rule of the wells of a torsion
+    (:func:`cufep.analysis.exchange_tracking.find_wells`: a histogram of 36 bins smoothed over three, a maximum
+    that reaches a tenth of the highest one, with a valley on both sides). An angle on the whole circle is taken
+    on its circle; another coordinate is laid on half a circle, whose other half is empty, so that its two ends
+    are not neighbours. The spring is fitted about the fullest bin whatever this number is; issue #34 asks that a
+    distribution with several maxima be told."""
+    from cufep.analysis.exchange_tracking import find_wells
+
+    x = np.asarray(samples, dtype=float).ravel()
+    if not periodic:
+        span = float(x.max() - x.min()) if len(x) else 0.0
+        if not span > 0.0:
+            return 1 if len(x) else 0
+        x = (x - x.min()) / span * np.pi
+    return len(find_wells(x)["centres"])
+
+
 def fit_spring(samples, temperature_K: float, periodic: bool = False) -> dict:
     """The harmonic spring that the distribution of one coordinate asks for (module docstring): ``centre`` and
     ``k`` of -RT ln p(q) = c + k (q - centre)^2 / 2 near the fullest bin, with what the fit was made of
-    (``low`` and ``high``, the range of the bins it took; ``samples`` in them; ``bin``, their width). The units
+    (``low`` and ``high``, the range of the bins it took; ``samples`` in them; ``bin``, their width; ``maxima``,
+    how many maxima the distribution of all samples has, :func:`maxima_of`: a number, no verdict). The units
     are those of the samples (nm or rad) and kJ/mol. ``periodic``: an angle on the whole circle, taken about
     its circular mean. Raises :class:`RestraintError` where no parabola with a minimum can be fitted."""
     x = np.asarray(samples, dtype=float).ravel()
@@ -191,7 +210,7 @@ def fit_spring(samples, temperature_K: float, periodic: bool = False) -> dict:
         centre = float(0.5 * (edges[peak] + edges[peak + 1]))
     if periodic:
         centre = float((centre + np.pi) % (2.0 * np.pi) - np.pi)
-    return {"centre": centre, "k": float(2.0 * a), "low": low, "high": high,
+    return {"centre": centre, "k": float(2.0 * a), "low": low, "high": high, "maxima": maxima_of(samples, periodic),
             "samples": int(counts[taken].sum()), "bin": float(width)}
 
 

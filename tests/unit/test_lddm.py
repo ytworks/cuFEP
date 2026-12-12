@@ -471,3 +471,19 @@ def test_a_spring_is_fitted_to_the_few_independent_frames_a_trajectory_has():
                        for seed in range(300)])
     assert np.all(fitted > 0.4 * k) and np.all(fitted < 2.0 * k)
     assert np.median(fitted) == pytest.approx(k, rel=0.1)
+
+
+def test_the_record_of_a_fit_says_how_many_maxima_the_distribution_has():
+    """Issue #34: a distribution with several maxima is told. The spring is that of the fullest one."""
+    from cufep.alchemy.lddm import maxima_of
+
+    rng = np.random.default_rng(11)
+    one = rng.normal(1.0, 0.05, 4000)
+    two = np.concatenate([rng.normal(1.0, 0.05, 3000), rng.normal(1.6, 0.05, 1500)])
+    assert maxima_of(one) == 1 and maxima_of(two) == 2 and maxima_of(np.full(50, 2.0)) == 1 and maxima_of([]) == 0
+    assert fit_spring(one, 298.15)["maxima"] == 1 and fit_spring(two, 298.15)["maxima"] == 2
+    # an angle on the circle: one maximum across the end of the circle is one, two on the circle are two
+    across = (rng.normal(np.pi, 0.2, 4000) + np.pi) % (2 * np.pi) - np.pi
+    assert maxima_of(across, periodic=True) == 1 and fit_spring(across, 298.15, periodic=True)["maxima"] == 1
+    both = np.concatenate([rng.normal(-2.0, 0.2, 3000), rng.normal(1.0, 0.2, 2000)])
+    assert maxima_of(both, periodic=True) == 2
