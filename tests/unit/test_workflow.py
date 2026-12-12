@@ -1301,6 +1301,7 @@ def test_samples_without_a_record_of_their_settings_are_checked_before_anything_
         leg_spec,
         load_prepared,
         prep_made_from,
+        replica_state_ids,
     )
 
     lig = ligands[0]
@@ -1359,15 +1360,19 @@ def test_samples_without_a_record_of_their_settings_are_checked_before_anything_
         assert changed.alch.annihilate_electrostatics is sections.get("annihilate_electrostatics", False)
         assert changed.alch.softcore_b == sections.get("softcore_b", 1)
         assert hashlib.sha256(changed.xml.encode()).hexdigest() != checksum
-    spec = leg_spec(first, built, states, "isotropic", 2.0, "openmm", 7, name="a leg", frame_atoms=[1, 2])
+    spec = leg_spec(first, built, states, "isotropic", 2.0, "openmm", 7, name="a leg", frame_atoms=[1, 2],
+                    **replica_state_ids(first, "solvent", schedule))
     assert spec.name == "a leg" and spec.seed == 7 and spec.frame_atoms == [1, 2] and spec.steps_per_iteration == 1250
     assert spec.settings["alchemy"]["softcore_alpha"] == 0.5 and spec.conditions()["system_sha256"] == checksum
     current = conditions_of_this_run(first, lig_dir, "solvent", 0, prep_info, "openmm", 6)
     assert current == spec.conditions()
+    # the IDs of the states are among the conditions (issue #34); a leg without boosted replicas names no parents
+    assert current["state_ids"] == [0, 1, 2, 3] and "parent_state_ids" not in current
 
-    # the samples of that version: all conditions, the tail with all its parameters, no settings
+    # the samples of that version: all conditions, the tail with all its parameters, no settings, and no IDs of
+    # the states, which came later still
     conditions = dict(current, lrc=built.tail)
-    del conditions["settings"]
+    del conditions["settings"], conditions["state_ids"]
     storage = LegStorage(leg_dir / "hrex", len(states), len(states))
     assert storage.check_conditions(conditions) == "new"
     for _ in range(6):

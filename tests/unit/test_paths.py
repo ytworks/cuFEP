@@ -56,6 +56,18 @@ def test_the_windows_of_a_staged_leg_are_the_rows_of_the_table():
     validate_states(schedule.states)
     assert schedule.path == {"leg": "complex", "restraint_schedule": "staged", "torsion_softening": "off",
                              "version": 1}
+    # every row has its ID and its progress t_i = i / (N - 1), and the file of the schedule holds both
+    assert schedule.state_ids == list(range(64))
+    assert schedule.t == pytest.approx([i / 63 for i in range(64)], abs=1e-12)
+    written = schedule.to_dict()
+    assert written["state_ids"] == schedule.state_ids and written["t"] == schedule.t
+    assert schedule.stage_state_ids() == {"discharge": [0, 20], "vanish": [20, 63]}
+    # one function gives a row per state with everything of it: ID, parent, t and every coefficient
+    row = schedule.state_table()[32]
+    assert row == {"state_id": 32, "parent_state_id": None, "t": pytest.approx(32 / 63),
+                   "lambda_electrostatics": 0.0, "lambda_sterics": pytest.approx(0.6836),
+                   "lambda_restraint_dihedrals": 1.0, "lambda_restraints": pytest.approx(0.0100),
+                   "lambda_torsions": 1.0, "rest2_scale": 1.0}
 
 
 def test_the_windows_of_the_solvent_leg_are_the_rows_of_the_free_table():
@@ -80,6 +92,9 @@ def test_softened_torsions_go_linearly_with_the_rows_of_the_table(path, rows):
     assert len(schedule.states) == rows == path.rows
     left = [s.lambda_torsions for s in schedule.states]
     assert left == pytest.approx([1.0 - i / (rows - 1) for i in range(rows)], abs=1e-12)
+    # the progress of the rows, which the schedule holds: a = 1 - t
+    assert schedule.t == pytest.approx([i / (rows - 1) for i in range(rows)], abs=1e-12)
+    assert schedule.state_ids == list(range(rows))
     if path.restraint_schedule == "synchronous":
         # the whole restraint comes on with the progress of the leg
         assert [s.lambda_restraints for s in schedule.states] == pytest.approx([1.0 - a for a in left], abs=1e-12)
@@ -111,6 +126,25 @@ def test_a_window_between_two_rows_is_linear_in_the_progress_and_moves_no_other_
     longer = schedule_from_windows(list(path.stages), more, more, path=path)
     assert len(longer.states) == 65
     assert longer.states[:33] == rows.states[:33] and longer.states[34:] == rows.states[33:]
+    # the same window put into the schedule of the rows (issue #34, 1.4): it gets an ID no row has, and every row
+    # keeps its ID, its coefficients (so its forces) and its t; the t of the new window lies between its neighbours
+    lam = more["vanish"][13]
+    put_in = rows.with_window("vanish", lam)
+    assert put_in.states == longer.states and put_in.states[33] == path.state("vanish", lam)
+    assert put_in.state_ids == [*range(33), 64, *range(33, 64)] and rows.state_ids == list(range(64))
+    of_id = dict(zip(put_in.state_ids, zip(put_in.states, put_in.t, strict=True), strict=True))
+    assert all(of_id[i] == (state, t) for i, state, t in zip(rows.state_ids, rows.states, rows.t, strict=True))
+    assert of_id[64][1] == pytest.approx(32.5 / 63) and rows.t[32] < of_id[64][1] < rows.t[33]
+    assert put_in.stage_state_ids() == rows.stage_state_ids() == {"discharge": [0, 20], "vanish": [20, 63]}
+    # one more: the next number, wherever the window lies
+    two = put_in.with_window("discharge", 0.025)
+    assert two.state_ids == [0, 65, *range(1, 33), 64, *range(33, 64)]
+    assert two.states[1] == path.state("discharge", 0.025) and two.states[2:] == put_in.states[1:]
+    # (a schedule made at once has the IDs of its positions: it is another schedule than the one of the rows)
+    assert longer.state_ids == list(range(65))
+    for stage, at in (("vanish", lam), ("vanish", 1.0), ("discharge", 0.0), ("restrain", 0.5)):
+        with pytest.raises(ValueError, match="a window is added inside a stage|not a stage of this schedule"):
+            put_in.with_window(stage, at)
 
 
 @pytest.mark.parametrize("leg, stages", [("complex", ["restrain", "discharge", "vanish"]),
@@ -369,6 +403,21 @@ def test_the_legs_of_a_ligand_must_agree_in_the_softened_torsions():
     assert stage_boundaries(staged) == {"discharge": (0, 20), "vanish": (20, 63)}
     sequential = [s.to_dict() for s in schedule_from_table(LegPath("complex", "sequential", "rotatable")).states]
     assert stage_boundaries(sequential) == {"restrain": (0, 5), "discharge": (5, 25), "vanish": (25, 68)}
+    # samples that name the stages of their path by the IDs of their windows (issue #34, 1.4) have the same ranges
+    # on every path, in the same order, so the free energies of the stages are what they were; the IDs are looked
+    # up, not taken as positions
+    for path in (LegPath("complex"), LegPath("solvent"), LegPath("complex", "staged"),
+                 LegPath("complex", "synchronous", "rotatable"), LegPath("complex", "sequential", "rotatable"),
+                 LegPath("solvent", "sequential", "rotatable")):
+        rows = schedule_from_table(path)
+        for schedule in (rows, rows.with_window("vanish", 0.5).with_window("discharge", 0.512)):
+            dicts = [s.to_dict() for s in schedule.states]
+            named = stage_boundaries(dicts, schedule.state_ids, schedule.stage_state_ids())
+            assert named == stage_boundaries(dicts) and list(named) == list(stage_boundaries(dicts)) == list(
+                path.stages)
+    assert schedule.state_ids != sorted(schedule.state_ids)
+    with pytest.raises(ValueError, match="by the IDs of states they do not have"):
+        stage_boundaries(dicts, schedule.state_ids, {"discharge": [0, 999], "vanish": [999, 47]})
 
 
 # ----------------------------------------------------------------------------- the decoupled end of the two legs
@@ -820,6 +869,14 @@ def test_a_precalculation_chooses_windows_on_the_path_of_the_leg(dipeptides_in_w
     assert schedule.stages == ["discharge", "vanish"] and 5 <= len(schedule.states) <= 7
     for state, lam, k in zip(schedule.states, schedule.stage_lambda, schedule.stage_of_state, strict=True):
         assert state == path.state(schedule.stages[k], lam)
+    # the five windows of the start are 0 to 4 in their order; a window the precalculation added has a later
+    # number, and every window has its progress on the path
+    started = [("discharge", 0.0), ("discharge", 0.5), ("discharge", 1.0), ("vanish", 0.5), ("vanish", 1.0)]
+    places = [(schedule.stages[k], round(lam, 6)) for k, lam in zip(schedule.stage_of_state, schedule.stage_lambda)]
+    assert len(set(schedule.state_ids)) == len(places)
+    assert all(i == started.index(place) if place in started else i >= 5
+               for i, place in zip(schedule.state_ids, places, strict=True))
+    assert schedule.t == pytest.approx([path.progress(*place) for place in places]) and schedule.t == sorted(schedule.t)
     schedule.check_leg("complex", list(path.stages), path)
     assert schedule.states[0] == AlchemicalState(0.0, 1.0, 1.0) and schedule.states[-1] == AlchemicalState(
         1.0, 0.0, 0.0, lambda_torsions=0.0)

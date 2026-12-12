@@ -185,6 +185,11 @@ def conditions_differences(stored: dict, current: dict) -> list[str]:
             continue
         if key == "states":
             differing.append("the lambda states")
+        elif key == "state_ids":
+            # (samples written before the states had IDs record none, and are held to their lambda states alone)
+            differing.append(f"the IDs of the lambda states: {old} -> {new}")
+        elif key == "parent_state_ids":
+            differing.append(f"the windows the boosted replicas were made from: {old} -> {new}")
         elif key == "system_sha256":
             differing.append("the System (force field, soft-core, restraint or REST2 region)")
         elif key == "lrc" and isinstance(old, dict) and isinstance(new, dict):
@@ -474,8 +479,8 @@ def path_samples(samples: dict) -> dict:
     replicas that were in them, in the order of the states, and the rows kept per state or per pair of neighbouring
     states for the path alone. What the replicas did is kept in ``replica_states``: the state of each replica in
     every iteration, a boosted state counted as the end it is attached to, for the round trips and the moves between
-    neighbouring windows. The window a boosted state is attached to is the one with its lambda values. Samples
-    without boosted states are returned as they are."""
+    neighbouring windows. The window a boosted state is attached to is the one it was made from
+    (:func:`boosted_parents`). Samples without boosted states are returned as they are."""
     attrs = samples.get("attrs", {})
     boosted = int(attrs.get("boosted_states", 0) or 0)
     if not boosted or "u" not in samples:
@@ -487,23 +492,7 @@ def path_samples(samples: dict) -> dict:
     path = k - boosted
     if path < 2 or boosted % 2:
         raise StorageError(f"{boosted} boosted states of {k}: the samples are damaged")
-    every = list(attrs.get("states") or [])
-
-    def lambdas(state: dict) -> tuple[float, ...]:
-        # every lambda value of a state, those it does not name too (a state written before the two parts of the
-        # restraint and the softened torsions existed names neither): two windows of a path differ in one of them
-        restraints = float(state.get("lambda_restraints", 1.0))
-        return (restraints, float(state.get("lambda_restraint_dihedrals", restraints)),
-                float(state.get("lambda_electrostatics", 1.0)), float(state.get("lambda_sterics", 1.0)),
-                float(state.get("lambda_torsions", 1.0)))
-
-    attached = []
-    for state in every[path:]:
-        same = [i for i, window in enumerate(every[:path])
-                if all(abs(a - b) < 1e-9 for a, b in zip(lambdas(window), lambdas(state), strict=True))]
-        if not same:
-            raise StorageError(f"a boosted state of the samples has the lambda values of no window: {state}")
-        attached.append(same[0])
+    attached = boosted_parents(attrs, path)
     order = np.argsort(states, axis=1)[:, :path]                    # the replica in each state of the path
     rows = np.arange(u.shape[0])[:, None]
     out = dict(samples)
@@ -522,8 +511,64 @@ def path_samples(samples: dict) -> dict:
     #: the window of the path each boosted state is attached to
     attrs["boosted_parents"] = [int(i) for i in attached]
     attrs["states"] = list(attrs.get("states") or [])[:path]
+    for key in ("state_ids", "parent_state_ids"):
+        if attrs.get(key) is not None:
+            # the IDs as the states: those of the path, and those of the boosted states (with their parents) apart
+            attrs["boosted_" + key] = list(attrs[key])[path:]
+            attrs[key] = list(attrs[key])[:path]
     out["attrs"] = attrs
     return out
+
+
+def boosted_parents(attrs: dict, path: int) -> list[int]:
+    """For every boosted state of samples with these attributes (the states after the first ``path``, the windows
+    of the alchemical path), the window it was made from, as its place among the windows.
+
+    Samples that record the IDs of their states (``state_ids`` and ``parent_state_ids``, in the order of the states;
+    :func:`cufep.workflow.replica_state_table`): the window whose ID the boosted state names as its parent. The
+    lambda values are not asked: a path can have two windows with the same ones (windows that differ in the REST2
+    scale alone), and a boosted state has those of both.
+
+    Samples written before the states had IDs record no parent. It is restored where one window alone has the lambda
+    values of the boosted state, which is how those samples were always read. With two or more such windows it
+    cannot be restored: StorageError, which says so (until issue #34 the first of them was taken, whichever window
+    the replica had been made from)."""
+    every = list(attrs.get("states") or [])
+    ids, parents = attrs.get("state_ids"), attrs.get("parent_state_ids")
+    if ids is not None and parents is not None:
+        if len(ids) != len(every) or len(parents) != len(every) or len(set(ids)) != len(ids):
+            raise StorageError(f"the samples record {len(every)} states, {len(ids)} state IDs "
+                               f"({len(set(ids))} different) and {len(parents)} parents: they are damaged")
+        place = {i: n for n, i in enumerate(ids[:path])}
+        unknown = [p for p in parents[path:] if p not in place]
+        if unknown:
+            raise StorageError(f"a boosted state of the samples names the state {unknown[0]} as the window it was "
+                               f"made from, and no window of the path has that ID ({', '.join(map(str, place))}): "
+                               "the samples are damaged")
+        return [place[p] for p in parents[path:]]
+
+    def lambdas(state: dict) -> tuple[float, ...]:
+        # every lambda value of a state, those it does not name too (a state written before the two parts of the
+        # restraint and the softened torsions existed names neither)
+        restraints = float(state.get("lambda_restraints", 1.0))
+        return (restraints, float(state.get("lambda_restraint_dihedrals", restraints)),
+                float(state.get("lambda_electrostatics", 1.0)), float(state.get("lambda_sterics", 1.0)),
+                float(state.get("lambda_torsions", 1.0)))
+
+    attached = []
+    for state in every[path:]:
+        same = [i for i, window in enumerate(every[:path])
+                if all(abs(a - b) < 1e-9 for a, b in zip(lambdas(window), lambdas(state), strict=True))]
+        if not same:
+            raise StorageError(f"a boosted state of the samples has the lambda values of no window: {state}")
+        if len(same) > 1:
+            raise StorageError(
+                f"a boosted state of the samples ({state}) has the lambda values of {len(same)} windows of the path "
+                f"(windows {', '.join(map(str, same))}), and these samples were written before a boosted state "
+                "recorded the window it was made from: which of them that was cannot be restored from the samples, "
+                "so they are not read as if it were the first")
+        attached.append(same[0])
+    return attached
 
 
 class _Memory(NamedTuple):

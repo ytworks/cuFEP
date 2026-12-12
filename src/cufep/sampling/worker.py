@@ -80,9 +80,24 @@ class LegSpec:
     #: how many of the last ``states`` are those of boosted replicas at the end states (reduced FEP/(lambda,H)-REMD,
     #: ``sampling.boosted_end_replicas``): they exchange with the others and are not of the alchemical path
     boosted_states: int = 0
+    #: the persistent IDs of ``states``, in their order (:func:`cufep.workflow.replica_state_table`: those of the
+    #: windows of the schedule, then those of the boosted replicas). None: a leg whose states are named by their
+    #: lambda values alone (a relative leg, a leg of the receptor), as every leg was before the IDs existed
+    state_ids: list | None = None
+    #: per state the ID of the window it was made from (a boosted replica), None for a window of the schedule
+    parent_state_ids: list | None = None
+    #: per stage of the leg the IDs of its first and of its last window
+    #: (:meth:`cufep.alchemy.schedule.Schedule.stage_state_ids`), or None. A record for the analysis, not a
+    #: condition of the samples
+    stage_state_ids: dict | None = None
 
     def __post_init__(self) -> None:
         self.check_segment(self.steps_per_iteration, "the MD of one replica in one iteration")
+        for name, ids in (("state_ids", self.state_ids), ("parent_state_ids", self.parent_state_ids)):
+            if ids is not None and len(ids) != len(self.states):
+                raise ValueError(f"{name}: {len(ids)} for {len(self.states)} states")
+        if self.parent_state_ids is not None and self.state_ids is None:
+            raise ValueError("parent_state_ids without state_ids")
 
     @property
     def n_switched_waters(self) -> int:
@@ -135,6 +150,13 @@ class LegSpec:
                 **({"settings": dict(self.settings)} if self.settings else {}),
                 # (only where there are boosted replicas: the conditions of every other leg are as they were)
                 **({"boosted_states": int(self.boosted_states)} if self.boosted_states else {}),
+                # the IDs of the states, and of a leg with boosted replicas the window each was made from: a leg
+                # is continued only in the states its samples name (samples written before the IDs existed name
+                # none and are held to the lambda states alone, cufep.sampling.storage.conditions_differences)
+                **({"state_ids": [int(i) for i in self.state_ids]} if self.state_ids is not None else {}),
+                **({"parent_state_ids": [None if p is None else int(p) for p in self.parent_state_ids]}
+                   if self.parent_state_ids is not None and any(p is not None for p in self.parent_state_ids)
+                   else {}),
                 # the protocol of a leg that is not of the ABFE (the conditions of the ABFE name none)
                 **({"protocol": self.protocol} if self.protocol != ABFE else {})}
 

@@ -409,12 +409,14 @@ def record_the_start_used(leg_dir: Path) -> None:
     publish_npz(start_file, made_with=_json.dumps(record), **arrays)
 
 
-def check_samples_have_their_windows(leg_dir: Path, states) -> None:
+def check_samples_have_their_windows(leg_dir: Path, states, identity: dict | None = None) -> None:
     """Before a run moves or writes anything of a leg (before ``begin_leg``): if its replica exchange goes on from
     samples (or the checkpoint of their start), the leg must have the windows of those samples: ``states`` are the
-    states of the schedule it will use (its own, or the one it is given), None if it has none. Samples that do not
-    record their conditions are not compared. Raises WorkflowError (fifth review of PR #18: a missing schedule was
-    refused after the result of the leg had been set aside, and the leg counted as failed)."""
+    states of the schedule it will use (its own, or the one it is given), None if it has none; ``identity`` their
+    IDs and the windows its boosted replicas are made from (``state_ids`` and ``parent_state_ids``, in the order of
+    the states: :func:`cufep.workflow.replica_state_ids`), which samples that record them are held to as well.
+    Samples that do not record their conditions are not compared. Raises WorkflowError (fifth review of PR #18: a
+    missing schedule was refused after the result of the leg had been set aside, and the leg counted as failed)."""
     from cufep.sampling.storage import _same, stored_layout
     from cufep.workflow import WorkflowError
 
@@ -428,6 +430,14 @@ def check_samples_have_their_windows(leg_dir: Path, states) -> None:
         raise WorkflowError(f"the lambda windows {Path(leg_dir)} is to use are not those of its samples in "
                             f"{Path(leg_dir) / 'hrex'}; nothing was changed (--reschedule starts the leg anew and "
                             "keeps what it had)")
+    # the same windows by their IDs (samples written before the states had IDs record none: not compared)
+    for key, what in (("state_ids", "the IDs of the lambda windows"),
+                      ("parent_state_ids", "the windows the boosted replicas are made from")):
+        if isinstance(stored, dict) and identity is not None and key in stored \
+                and not _same(stored[key], identity.get(key)):
+            raise WorkflowError(f"{what} {Path(leg_dir)} is to use ({identity.get(key)}) are not those of its "
+                                f"samples in {Path(leg_dir) / 'hrex'} ({stored[key]}); nothing was changed "
+                                "(--reschedule starts the leg anew and keeps what it had)")
 
 
 def check_kept_windows(leg_dir: Path, schedule, conditions: dict, refuse_unrecorded: bool = True) -> None:

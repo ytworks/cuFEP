@@ -1283,31 +1283,69 @@ def boosted_windows(states: list) -> tuple[int, int]:
     return len(states) - 1, holo
 
 
-def replica_states(cfg: Config, leg: str, schedule) -> list[dict]:
-    """The states of the replica exchange of a leg: its lambda windows, then with ``sampling.boosted_end_replicas``
-    the boosted replicas of its decoupled end and those of its restrained coupled state (:func:`boosted_windows`),
-    each a copy of its window with the REST2 scales of :func:`boosted_scales` from the scale of that window outwards.
-    The one list for the run of a leg, the conditions it is held to before a run, and its analysis (the samples
-    record how many are boosted, :func:`cufep.sampling.storage.path_samples`)."""
+def boosted_replicas(cfg: Config, leg: str, schedule) -> list[tuple[int, object]]:
+    """The boosted replicas of a leg (``sampling.boosted_end_replicas``; none without the setting), in the order of
+    the states of its replica exchange: those of its decoupled end, then those of its restrained coupled state
+    (:func:`boosted_windows`), each as ``(the place of the window it is made from, its state)``: a copy of that
+    window with the REST2 scales of :func:`boosted_scales` from the scale of the window outwards. The one place
+    where they are made: their states, the window each is made from and their start configurations follow from it."""
     from dataclasses import replace
 
-    states = list(schedule.states)
     n = boosted_end_replicas(cfg, leg)
-    if n:
-        peak = cfg.sampling.rest2.scale
-        for index in boosted_windows(list(schedule.states)):
-            window = schedule.states[index]
-            states += [replace(window, rest2_scale=s) for s in boosted_scales(window.rest2_scale, peak, n)]
-    return [state.to_dict() for state in states]
+    if not n:
+        return []
+    peak = cfg.sampling.rest2.scale
+    return [(index, replace(schedule.states[index], rest2_scale=s))
+            for index in boosted_windows(list(schedule.states))
+            for s in boosted_scales(schedule.states[index].rest2_scale, peak, n)]
+
+
+def replica_states(cfg: Config, leg: str, schedule) -> list[dict]:
+    """The states of the replica exchange of a leg: its lambda windows, then with ``sampling.boosted_end_replicas``
+    the boosted replicas of its decoupled end and those of its restrained coupled state (:func:`boosted_replicas`).
+    The one list for the run of a leg, the conditions it is held to before a run, and its analysis (the samples
+    record how many are boosted, :func:`cufep.sampling.storage.path_samples`)."""
+    return [state.to_dict() for state in [*schedule.states, *(state for _index, state in
+                                                               boosted_replicas(cfg, leg, schedule))]]
+
+
+def replica_state_table(cfg: Config, leg: str, schedule) -> list[dict]:
+    """One row per state of the replica exchange of a leg, in the order of :func:`replica_states`, with what says
+    which state it is: its persistent ID (``state_id``), the ID of the window it was made from
+    (``parent_state_id``: None for a lambda window of the schedule), its progress on the path of the leg (``t``) and
+    every coefficient by its name (:meth:`cufep.alchemy.schedule.Schedule.state_table`, whose rows those of the
+    windows are). A boosted replica is an auxiliary window: it is not on the alchemical path, its ID is a new one
+    (:func:`cufep.alchemy.schedule.new_state_id`, numbered on from the IDs of the schedule), its parent is the
+    window it is a copy of, named when it is made and not found again by its lambda values, and its ``t`` and
+    lambda values are those of that window."""
+    from cufep.alchemy.schedule import new_state_id
+
+    rows = schedule.state_table()
+    first = new_state_id(schedule.state_ids)
+    for j, (index, state) in enumerate(boosted_replicas(cfg, leg, schedule)):
+        rows.append({**rows[index], **state.coefficients(), "state_id": first + j,
+                     "parent_state_id": schedule.state_ids[index]})
+    return rows
+
+
+def replica_state_ids(cfg: Config, leg: str, schedule) -> dict:
+    """What the samples of a leg record of the identity of the states of :func:`replica_states`, as
+    :func:`leg_spec` is given it: ``state_ids`` and ``parent_state_ids`` in the order of the states
+    (:func:`replica_state_table`), and ``stage_state_ids``, the stages of the path by the IDs of their first and
+    last window (:meth:`cufep.alchemy.schedule.Schedule.stage_state_ids`). The one record for the run of a leg and
+    for the conditions it is held to before a run; the analysis reads it from the samples."""
+    table = replica_state_table(cfg, leg, schedule)
+    return {"state_ids": [row["state_id"] for row in table],
+            "parent_state_ids": [row["parent_state_id"] for row in table],
+            "stage_state_ids": schedule.stage_state_ids()}
 
 
 def with_boosted_starts(cfg: Config, leg: str, schedule, configs: tuple) -> tuple:
-    """The start configurations of the replicas of :func:`replica_states`: those of the windows, then for the
-    boosted replicas of each window they are attached to the one of that window."""
-    n = boosted_end_replicas(cfg, leg)
-    if not n:
+    """The start configurations of the replicas of :func:`replica_states`: those of the windows, then for every
+    boosted replica the one of the window it is made from."""
+    rows = [index for index, _state in boosted_replicas(cfg, leg, schedule)]
+    if not rows:
         return configs
-    rows = [index for index in boosted_windows(list(schedule.states)) for _ in range(n)]
     return tuple(np.concatenate([np.asarray(a), np.asarray(a)[rows]]) for a in configs)
 
 
@@ -1474,7 +1512,8 @@ def leg_spec(cfg: Config, built, states: list[dict], barostat: str, timestep_fs:
 
     Its ``conditions()`` are what the samples record, so the run of a leg and the check before a
     run make it here, in one place. ``timestep_fs`` is the time step that was used in the
-    pre-equilibration, ``more`` what only a run needs (name, frame atoms, MPS share).
+    pre-equilibration, ``more`` what only a run needs (name, frame atoms, MPS share) and the IDs of
+    ``states`` (:func:`replica_state_ids`, which are among the conditions).
     """
     from cufep.sampling.worker import LegSpec
 
@@ -1547,9 +1586,10 @@ def conditions_of_this_run(cfg: Config, lig_dir: Path, leg: str, repeat: int, pr
     built = alchemical_leg(
         cfg, system, prep, alchemical_box(eq, gcmc, leg_dir), restraint, is_complex, gcmc
     )
-    states = replica_states(cfg, leg, Schedule.load(leg_dir / "schedule.yaml"))
+    schedule = Schedule.load(leg_dir / "schedule.yaml")
     barostat = prep_info["complex_barostat"] if is_complex else "isotropic"
-    return leg_spec(cfg, built, states, barostat, float(eq["timestep_fs"]), backend_name, 0).conditions()
+    return leg_spec(cfg, built, replica_states(cfg, leg, schedule), barostat, float(eq["timestep_fs"]), backend_name,
+                    0, **replica_state_ids(cfg, leg, schedule)).conditions()
 
 
 def leg_is_complete(leg_hrex: Path, total: int) -> bool:
@@ -1734,9 +1774,11 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
     windows = sched_file if sched_file.exists() else (src if src is not None and src.exists() else None)
 
     def samples_have_their_windows() -> None:
-        # (the states of the replica exchange: with boosted replicas more than the windows, review of 110b246)
-        check_samples_have_their_windows(leg_dir, None if windows is None
-                                         else replica_states(cfg, leg, Schedule.load(windows)))
+        # (the states of the replica exchange: with boosted replicas more than the windows, review of 110b246;
+        # and their IDs, which samples that record them are held to)
+        used = None if windows is None else Schedule.load(windows)
+        check_samples_have_their_windows(leg_dir, None if used is None else replica_states(cfg, leg, used),
+                                         None if used is None else replica_state_ids(cfg, leg, used))
 
     has_starts = False                               # the start configurations of the windows of the leg
     if sched_file.exists():
@@ -4423,7 +4465,8 @@ def run_leg(job: LegJob) -> dict:
             def production_conditions(windows) -> dict:
                 return leg_spec(cfg, built, replica_states(cfg, job.leg, windows), barostat, timestep_fs,
                                 backend_name, seed + 17, name=job.tag, frame_atoms=frame_atoms,
-                                frame_ligand=frame_ligand, frame_ca=frame_ca).conditions()
+                                frame_ligand=frame_ligand, frame_ca=frame_ca,
+                                **replica_state_ids(cfg, job.leg, windows)).conditions()
 
             if given is None and not sched_file.exists():
                 refuse_samples_without_windows(leg_dir)
@@ -4538,7 +4581,8 @@ def run_leg(job: LegJob) -> dict:
         spec = leg_spec(cfg, built, replica_states(cfg, job.leg, schedule), barostat, timestep_fs, backend_name,
                         seed + 17, name=job.tag, frame_atoms=frame_atoms, frame_ligand=frame_ligand, frame_ca=frame_ca,
                         mps_thread_percentage=thread_percentage(job.oversubscription), site=site,
-                        group_restraint=recorded_restraint(restraint))
+                        group_restraint=recorded_restraint(restraint),
+                        **replica_state_ids(cfg, job.leg, schedule))
 
         def unrecorded(sampler) -> None:
             # samples of an earlier version, whose conditions are not recorded: a leg that has

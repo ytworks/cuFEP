@@ -433,10 +433,22 @@ class ReplicaExchangeSampler:
 
     def _write_meta(self) -> None:
         spec = self.spec
+        identity = {}
+        recorded = self.storage.attributes().get("conditions")
+        if spec.state_ids is not None and isinstance(recorded, dict) and "state_ids" in recorded:
+            # the IDs of the states in their order, the window a boosted replica was made from, and the stages by
+            # the IDs of their windows: what the analysis reads of which state is which
+            # (cufep.sampling.storage.boosted_parents, cufep.analysis.mbar.stage_boundaries). Samples whose
+            # conditions name no IDs (written before they existed) stay as they are, and are read as they were
+            # by every entry point
+            identity = {"state_ids": [int(i) for i in spec.state_ids],
+                        "parent_state_ids": [None] * self.k if spec.parent_state_ids is None
+                        else [None if p is None else int(p) for p in spec.parent_state_ids],
+                        "stage_state_ids": spec.stage_state_ids}
         self.storage.set_meta(states=spec.states, temperature_K=spec.temperature_K,
                               backend=spec.backend, leg=spec.name,
                               iteration_ps=spec.steps_per_iteration * spec.timestep_fs * 1e-3,
-                              frame_ligand=list(spec.frame_ligand), frame_ca=list(spec.frame_ca))
+                              frame_ligand=list(spec.frame_ligand), frame_ca=list(spec.frame_ca), **identity)
         if getattr(spec, "boosted_states", 0):
             # the samples of the alchemical path are read without them (cufep.sampling.storage.path_samples)
             self.storage.set_meta(boosted_states=int(spec.boosted_states))
