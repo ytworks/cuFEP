@@ -749,11 +749,73 @@ def window_record(cfg: Config, prep: dict, is_complex: bool) -> tuple[dict | Non
         torsions = torsion_spec(Molecule.from_json(Path(source).read_text()).to_rdkit(), prep["ligand"])
         site = with_torsions(site, torsions)
         # by the atom numbers of the prepared ligand, the same in both legs
-        record["ligand_torsions"] = {"atoms": torsions["torsion_ligand_atoms"],
+        # (and by the atoms of the System of this leg, from which the wells are taken: exchange_tracking_of)
+        record["ligand_torsions"] = {"atoms": torsions["torsion_ligand_atoms"], "system_atoms": torsions["torsions"],
                                      "symmetry": torsions["torsion_symmetry"]}
     if site is None:
         return None, None
     return site, {"columns": site["columns"], **record}
+
+
+def preliminary_torsion_angles(leg_dir: Path, quads) -> tuple[np.ndarray | None, str]:
+    """The torsion angles of the ligand in the preliminary trajectory of a leg, from which the wells of its
+    torsions are taken (``quads``: the four atoms of the System of every torsion), and what that trajectory is:
+    the frames of the MD for the restraint of a complex leg after their discarded part, where the leg has that MD
+    (``restraints.selection: interactions``), else the frames of its pre-equilibration. (None, why) for a leg that
+    has neither."""
+    from cufep.analysis.exchange_tracking import torsion_angles
+    from cufep.sampling.restraint_md import read_trajectories, trajectory_file
+
+    leg_dir = Path(leg_dir)
+    files = leg_files(leg_dir)
+    stored = _read_json(files["restraint.json"]) if files["restraint.json"] is not None else None
+    interactions = ((stored or {}).get("made_with") or {}).get("interactions") or {}
+    home = files["restraint.json"].parent if files["restraint.json"] is not None else leg_dir
+    n = 0
+    while trajectory_file(home, n).exists():
+        n += 1
+    if n and (stored or {}).get("info", {}).get("selection") == "interactions" and "discard_ns" in interactions:
+        md = read_trajectories(home, n).after(float(interactions["discard_ns"]))
+        return torsion_angles(md.frames, md.frame_atoms, quads), "MD for the restraint"
+    if files["equil.npz"] is not None:
+        with np.load(files["equil.npz"]) as eq:
+            if "frames" in eq.files and len(eq["frames"]):
+                return torsion_angles(np.asarray(eq["frames"]), eq["frame_atoms"], quads), "pre-equilibration"
+    return None, "the leg has no preliminary trajectory"
+
+
+def exchange_tracking_of(leg_dir: Path, samples: dict, first: int) -> dict | None:
+    """What the replicas of a leg did with the torsions of the ligand (``sampling.record_torsions``): for every
+    torsion the numbers of :mod:`cufep.analysis.exchange_tracking` over the production (from iteration
+    ``first``): the wells, the crossings between them that one replica made, those made outside the coupled
+    window and how many of them were carried to it, and the shares of the wells in the coupled window with the
+    number of independent iterations. The wells of a torsion are taken once, from the preliminary trajectory of
+    the leg itself (:func:`preliminary_torsion_angles`). Numbers without a verdict.
+
+    None for a leg that did not record the torsions, for one with boosted replicas (their windows are not of the
+    path), and for a record that does not name the atoms of the System (the first version of the setting)."""
+    from cufep.analysis.exchange_tracking import find_wells, track_torsions
+    from cufep.sampling.site import TORSION_COLUMN
+
+    record = _read_json(Path(leg_dir) / SITE_RECORD) if (Path(leg_dir) / SITE_RECORD).exists() else None
+    torsions = (record or {}).get("ligand_torsions")
+    if not torsions or "system_atoms" not in torsions or "site" not in samples or "replica_states" in samples:
+        return None
+    columns = [i for i, name in enumerate(record["columns"]) if name.startswith(TORSION_COLUMN)]
+    site = np.asarray(samples["site"], dtype=float)
+    if not columns or site.ndim != 3 or site.shape[2] != len(record["columns"]):
+        return None
+    angles, source = preliminary_torsion_angles(leg_dir, torsions["system_atoms"])
+    if angles is None:
+        return {"wells_from": None, "note": source, "torsions": []}
+    wells = [find_wells(angles[:, t], n) for t, n in enumerate(torsions["symmetry"])]
+    numbers = track_torsions(site[first:][:, :, columns], np.asarray(samples["states"])[first:], wells)
+    return {"wells_from": source, "preliminary_frames": int(angles.shape[0]),
+            "torsions": [{"ligand_atoms": [int(i) for i in quad], "symmetry": int(n),
+                          "wells_deg": [float(np.degrees(c)) for c in well["centres"]],
+                          "borders_deg": [float(np.degrees(b)) for b in well["borders"]], **tracked}
+                         for quad, n, well, tracked in zip(torsions["atoms"], torsions["symmetry"], wells, numbers,
+                                                           strict=True)]}
 
 
 #: what a leg on another path than that of the first versions writes beside its samples: the path, and the
@@ -4824,6 +4886,11 @@ def leg_result_from_samples(leg_dir: Path, analysis, run: dict, samples: dict | 
         # Its free energy is a binding free energy only with the two terms of the legs that switch that
         # restraint on (cufep.receptor_cycle.receptor_terms); every other result has no such key
         result["receptor_restraint_sha256"] = confined
+    tracking = exchange_tracking_of(leg_dir, of["samples"], of["first"])
+    if tracking is not None:
+        # a leg that recorded the torsions of the ligand (sampling.record_torsions): what its replicas did with
+        # them, as numbers (cufep.analysis.exchange_tracking); every other result has no such key
+        result["exchange_tracking"] = tracking
     return result
 
 

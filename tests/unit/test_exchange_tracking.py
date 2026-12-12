@@ -110,3 +110,86 @@ def test_the_occupancy_counts_independent_iterations():
     assert slow_numbers["crossings"] == 7 and slow_numbers["crossings_by_window"] == [7]
     # a well that never changes: every iteration is counted, there is nothing to correlate
     assert track(np.full((n, 1), 60 * DEG), states, wells)["occupancy"]["independent"] == n
+
+
+def test_the_result_of_a_leg_that_recorded_its_torsions_holds_what_its_replicas_did(tmp_path):
+    """Through the result of a leg: a solvent leg of four windows that recorded one torsion. The wells are those
+    of its pre-equilibration (two, at 60 and 180 degrees); one replica turns in the last window and is carried
+    to the coupled window, another turns back and forth where it is. The result holds the numbers of
+    :func:`cufep.analysis.exchange_tracking.track` for it; a leg without the record has no such key."""
+    import json
+
+    from test_sampling import harmonic_samples
+
+    from cufep.alchemy.restraints import _dihedral
+    from cufep.config.schema import AnalysisConfig
+    from cufep.sampling.site import TORSION_COLUMN
+    from cufep.sampling.storage import LegStorage
+    from cufep.workflow import SITE_RECORD, exchange_tracking_of, leg_result_from_samples
+
+    def frames_of(angles: np.ndarray) -> np.ndarray:
+        """Four atoms i, j, k, l whose torsion about j-k is each of ``angles`` (frames x 4 x 3)."""
+        out = np.zeros((len(angles), 4, 3))
+        out[:, 0] = [1.0, 0.0, 0.0]
+        out[:, 2] = [0.0, 0.0, 1.0]
+        out[:, 3] = np.stack([np.cos(angles), np.sin(angles), np.ones(len(angles))], axis=1)
+        return out
+
+    rng = np.random.default_rng(3)
+    preliminary = np.concatenate([rng.normal(60.0, 8.0, 600), rng.normal(180.0, 8.0, 400)]) * DEG
+    frames = frames_of(preliminary)
+    # (the sign of the angle is the one the leg records)
+    recorded = _dihedral(frames[:, 0], frames[:, 1], frames[:, 2], frames[:, 3])
+    sign = 1.0 if np.allclose(np.cos(recorded - preliminary), 1.0) else -1.0
+    leg = tmp_path / "lig" / "repeat_0" / "solvent"
+    leg.mkdir(parents=True)
+    np.savez(leg / "equil.npz", frames=frames.astype(np.float32), frame_atoms=np.array([10, 11, 12, 13]))
+    (leg / SITE_RECORD).write_text(json.dumps({
+        "columns": [TORSION_COLUMN + "0-1-2-3"],
+        "ligand_torsions": {"atoms": [[0, 1, 2, 3]], "system_atoms": [[10, 11, 12, 13]], "symmetry": [1]}}))
+    # 200 iterations of 4 windows: replica 0 starts in the last window, turns at iteration 60 and walks to the
+    # coupled window by iteration 120; replica 3 flips between the wells every 25 iterations in window 2
+    n, k = 200, 4
+    states = np.tile(np.arange(k), (n, 1))
+    walk = np.clip(3 - (np.arange(n) - 60) // 20, 0, 3)
+    walk[:60] = 3
+    states[:, 0] = walk
+    for it in range(n):                                   # the other replicas fill the windows replica 0 is not in
+        states[it, 1:] = [s for s in range(k) if s != states[it, 0]]
+    angle = np.full((n, k), 60.0)                         # by replica
+    angle[60:, 0] = 180.0
+    flipping = (np.arange(n) // 25) % 2 == 1
+    angle[flipping, 3] = 180.0
+    angle = sign * (angle + rng.normal(0.0, 3.0, (n, k))) * DEG
+    by_state = np.zeros((n, k, 1))
+    by_state[np.arange(n)[:, None], states, 0] = angle
+    u, _states, _x = harmonic_samples(
+        n, np.array([1.0, 1.6, 2.6, 4.2]), np.linspace(0.0, 0.6, 4), np.random.default_rng(12), exchange=False)
+    storage = LegStorage(leg / "hrex", k, k)
+    for it in range(n):
+        storage.append(u[it], states[it], np.ones(k), site=by_state[it])
+    storage.set_meta(temperature_K=300.0, iteration_ps=2.5, backend="openmm", leg="solvent")
+    storage.set_plan(0, n)
+    storage.close()
+    run = {"ligand": "lig", "leg": "solvent", "repeat": 0, "backend": "openmm", "notes": []}
+    result = leg_result_from_samples(leg, AnalysisConfig(lrc="none"), run)
+    tracking = result["exchange_tracking"]
+    assert tracking["wells_from"] == "pre-equilibration" and tracking["preliminary_frames"] == 1000
+    torsion, = tracking["torsions"]
+    assert torsion["ligand_atoms"] == [0, 1, 2, 3] and torsion["wells"] == 2
+    assert sorted(np.round(np.abs(torsion["wells_deg"]), -1) % 360) == pytest.approx([60.0, 180.0], abs=10.0)
+    # replica 0: one crossing, outside the coupled window, carried to it; replica 3: 7 crossings in a window that
+    # is not the coupled one (it is in window 3 or 2 throughout), none carried
+    assert torsion["crossings"] == 8 and torsion["crossings_outside_the_coupled_window"] == 8
+    assert torsion["arrivals"] == 1 and torsion["replicas_that_crossed"] == 2
+    # the coupled window: the well at 60 degrees until replica 0 arrives with the other one (iteration 120)
+    assert sorted(torsion["occupancy"]["shares"]) == pytest.approx([0.4, 0.6], abs=0.02)
+    assert json.loads(json.dumps(tracking)) == tracking
+    # a leg that did not record the torsions, or whose record does not name the atoms of the System
+    samples = {"site": by_state, "states": states}
+    assert exchange_tracking_of(leg, samples, 0)["torsions"][0]["crossings"] == 8
+    (leg / SITE_RECORD).write_text(json.dumps({
+        "columns": [TORSION_COLUMN + "0-1-2-3"], "ligand_torsions": {"atoms": [[0, 1, 2, 3]], "symmetry": [1]}}))
+    assert exchange_tracking_of(leg, samples, 0) is None
+    (leg / SITE_RECORD).unlink()
+    assert "exchange_tracking" not in leg_result_from_samples(leg, AnalysisConfig(lrc="none"), run)

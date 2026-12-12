@@ -20,8 +20,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-from cufep.alchemy.restraints import _dihedral
-from cufep.analysis.exchange_tracking import find_wells, replica_series, track
+from cufep.analysis.exchange_tracking import find_wells, torsion_angles, track_torsions
 from cufep.sampling.restraint_md import read_trajectories
 from cufep.sampling.site import TORSION_COLUMN
 from cufep.sampling.storage import read_samples
@@ -37,13 +36,6 @@ def record_of(leg_dir: Path) -> dict | None:
         return None
     record = json.loads(file.read_text())
     return record if "ligand_torsions" in record else None
-
-
-def angles_of_frames(frames: np.ndarray, frame_atoms, quads) -> np.ndarray:
-    """(frames, torsions): the torsion angles of frames that hold the atoms ``frame_atoms`` of the System."""
-    where = {int(a): i for i, a in enumerate(frame_atoms)}
-    q = np.array([[where[a] for a in quad] for quad in quads], dtype=int)
-    return np.stack([_dihedral(frames[:, i], frames[:, j], frames[:, k], frames[:, m]) for i, j, k, m in q], axis=1)
 
 
 def preliminary_angles(run: Path, ligand: str) -> tuple[list, list, dict]:
@@ -64,10 +56,10 @@ def preliminary_angles(run: Path, ligand: str) -> tuple[list, list, dict]:
             if leg == "complex" and (repeat / leg / "restraint_md").exists():
                 md = read_trajectories(repeat / leg, int(interactions["trajectories"])).after(
                     float(interactions["discard_ns"]))
-                angles[leg].append(angles_of_frames(md.frames, md.frame_atoms, quads))
+                angles[leg].append(torsion_angles(md.frames, md.frame_atoms, quads))
             elif leg == "solvent":
                 with np.load(repeat / leg / "equil.npz") as eq:
-                    angles[leg].append(angles_of_frames(np.asarray(eq["frames"]), eq["frame_atoms"], quads))
+                    angles[leg].append(torsion_angles(np.asarray(eq["frames"]), eq["frame_atoms"], quads))
     if torsions is None:
         raise SystemExit(f"no leg of {run} recorded the torsions of {ligand} (sampling.record_torsions)")
     return torsions, symmetry, {leg: np.concatenate(a) if a else np.zeros((0, len(torsions)))
@@ -85,8 +77,7 @@ def tracked(leg_dir: Path, wells: list[dict]) -> list[dict] | None:
     columns = [i for i, name in enumerate(record["columns"]) if name.startswith(TORSION_COLUMN)]
     first = int(samples.get("attrs", {}).get("n_equilibration_iterations", 0))
     states = np.asarray(samples["states"])[first:]
-    by_replica = replica_series(np.asarray(samples["site"], dtype=float)[first:][:, :, columns], states)
-    return [track(by_replica[:, :, t], states, wells[t]) for t in range(len(columns))]
+    return track_torsions(np.asarray(samples["site"], dtype=float)[first:][:, :, columns], states, wells)
 
 
 def main() -> None:

@@ -168,3 +168,25 @@ def track(angles: np.ndarray, states: np.ndarray, wells: dict, coupled: int = 0)
             "replicas_that_crossed": int(turned),
             "occupancy": {"shares": shares, "iterations": int(n_iterations),
                           "independent": None if most is None else _independent(at_coupled == most)}}
+
+
+def torsion_angles(frames_nm, frame_atoms, quads) -> np.ndarray:
+    """(frames, torsions): the torsion angles (rad) of frames that hold the atoms ``frame_atoms`` of the System
+    (frames x frame atoms x 3); ``quads`` are the four atoms of the System of every torsion. The sign is that of
+    the angles a leg records (:func:`cufep.sampling.site.site_numbers`)."""
+    from cufep.alchemy.restraints import _dihedral
+
+    frames = np.asarray(frames_nm, dtype=float)
+    where = {int(a): i for i, a in enumerate(np.asarray(frame_atoms, dtype=int))}
+    if not len(quads):
+        return np.zeros((frames.shape[0], 0))
+    q = np.array([[where[int(a)] for a in quad] for quad in quads], dtype=int)
+    return np.stack([_dihedral(frames[:, i], frames[:, j], frames[:, k], frames[:, m]) for i, j, k, m in q], axis=1)
+
+
+def track_torsions(site_by_state: np.ndarray, states: np.ndarray, wells: list[dict], coupled: int = 0) -> list[dict]:
+    """:func:`track` for every torsion a leg recorded: ``site_by_state`` (iterations, lambda windows, torsions)
+    holds the angle of the configuration sampled in each window, ``states`` the window of every replica."""
+    states = np.asarray(states, dtype=int)
+    by_replica = replica_series(np.asarray(site_by_state, dtype=float), states)
+    return [track(by_replica[:, :, t], states, wells[t], coupled) for t in range(by_replica.shape[2])]
