@@ -159,7 +159,7 @@ def test_combination_follows_the_thermodynamic_cycle(tmp_path):
         d.mkdir(parents=True)
         (d / "result.json").write_text(json.dumps({
             "leg": name, "delta_g_decouple": dg, "delta_g_mbar_error": 0.4, "restraint_release": release,
-            "lrc": -1.0, "backend": "openmm",
+            "lrc": -1.0, "backend": "openmm", "units": "kJ/mol",
             "analysis": {"stage_delta_g": {"vanish": dg}, "min_overlap": 0.02 if (r, name) == (1, "complex") else 0.2},
             "n_states": 14, "production_ns": 5.0, "notes": ["a note"] if r == 0 and name == "complex" else []}))
     for r, (c, s) in enumerate([(160.0, 80.0), (164.184, 80.0)]):
@@ -307,6 +307,7 @@ def test_checks_of_the_analysis_reach_the_leg_notes_and_the_ligand_result(tmp_pa
         (d / "result.json").write_text(json.dumps({
             "leg": name, "delta_g_decouple": analysis["delta_g"], "delta_g_mbar_error": 0.4, "restraint_release": 0.0,
             "lrc": 0.0, "backend": "openmm", "analysis": analysis, "n_states": 15, "production_ns": 5.0,
+            "units": "kJ/mol",
             # notes of an earlier version, with its own verdicts: made again, and those of removed checks are gone
             "notes": ["a note about the pose", "the two halves of the production differ by 1.70 kcal/mol (2.9 kT)",
                       "BAR between neighbouring lambda windows gives 101.50 kcal/mol and MBAR 100.00"],
@@ -356,7 +357,7 @@ def test_a_leg_that_starts_anew_keeps_what_it_had(tmp_path):
 def _leg_result(dg, production_ns=5.0, leg="complex"):
     return {"leg": leg, "delta_g_decouple": dg, "delta_g_mbar_error": 0.4, "restraint_release": 0.0, "lrc": 0.0,
             "backend": "openmm", "analysis": {"stage_delta_g": {"vanish": dg}, "min_overlap": 0.2}, "n_states": 15,
-            "production_ns": production_ns, "notes": []}
+            "production_ns": production_ns, "notes": [], "units": "kJ/mol"}
 
 
 def test_legs_made_under_different_conditions_are_not_combined(tmp_path):
@@ -495,6 +496,54 @@ def test_legs_made_under_different_conditions_are_not_combined(tmp_path):
         {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "analysis": {"lrc": "isotropic"}}
     )
     check_partner_legs(tmp_path / "f", "lig", {(0, "complex")}, 1, isotropic)                       # does not use it
+
+
+def test_legs_whose_results_are_not_in_kj_per_mol_are_not_combined(tmp_path):
+    """Issue #34, 4.3: the combination converts the free energies of the legs from kJ/mol and did not ask a
+    result for its unit. A complex leg written in kcal/mol was combined as kJ/mol: 160 for 669.4, and a binding
+    free energy of -19.1 kcal/mol where the legs give -140.9."""
+    from cufep.run import failed_legs
+
+    def write(lig, repeat, leg, **fields):
+        d = lig / f"repeat_{repeat}" / leg
+        d.mkdir(parents=True, exist_ok=True)
+        result = dict(_leg_result(160.0 if leg == "complex" else 80.0, leg=leg), temperature_K=298.15,
+                      lrc_method="none", **fields)
+        (d / "result.json").write_text(json.dumps({key: value for key, value in result.items() if value is not None}))
+        return lig
+
+    def combined(name, repeats=1, **units_of_leg):
+        for repeat in range(repeats):
+            for leg in ("complex", "solvent"):
+                write(tmp_path / name, repeat, leg, **units_of_leg.get(f"{leg}_{repeat}", {}))
+        return combine_ligand(tmp_path / name, "lig", repeats)
+
+    out = combined("kj")
+    assert out["dg_bind"] == pytest.approx((80.0 - 160.0) / 4.184) and out["inconsistent_legs"] == []
+    assert out["units"] == "kcal/mol" and "units" in out["cycle_conditions"]
+    said = "unit of the free energies of a leg (kJ/mol in every result cuFEP writes, from which the combination " \
+           "converts): "
+    # results in two units
+    out = combined("mixed", complex_0={"units": "kcal/mol"})
+    assert "dg_bind" not in out and out["n_repeats"] == 0 and "repeats" not in out
+    assert out["inconsistent_legs"] == [said + "complex leg kcal/mol, solvent leg kJ/mol"]
+    assert out["warnings"][0].startswith("NO BINDING FREE ENERGY: the results of the legs do not all give their free "
+                                         "energies in kJ/mol (" + said + "complex leg kcal/mol")
+    assert failed_legs([dict(out, selected_legs=[[0, "solvent"]])]) == [
+        f"lig: legs made under different conditions ({said}complex leg kcal/mol, solvent leg kJ/mol)"]
+    # a result that names no unit, and one that names what is none
+    assert combined("none", solvent_0={"units": None})["inconsistent_legs"] == [
+        said + "complex leg kJ/mol, solvent leg not recorded"]
+    out = combined("unknown", complex_0={"units": "kT"})
+    assert "dg_bind" not in out and out["inconsistent_legs"] == [said + "complex leg kT, solvent leg kJ/mol"]
+    # every leg in the same other unit: not the unit the combination converts from
+    out = combined("kcal", complex_0={"units": "kcal/mol"}, solvent_0={"units": "kcal/mol"})
+    assert "dg_bind" not in out and out["inconsistent_legs"] == [said + "complex leg kcal/mol, solvent leg kcal/mol"]
+    # one leg of a further repeat: the ligand has no binding free energy, not the mean of the other repeat
+    out = combined("repeats", repeats=2, solvent_1={"units": "kcal/mol"})
+    assert "dg_bind" not in out and out["inconsistent_legs"] == [
+        said + "complex leg of repeat 0 kJ/mol, solvent leg of repeat 0 kJ/mol, complex leg of repeat 1 kJ/mol, "
+               "solvent leg of repeat 1 kcal/mol"]
 
 
 def test_a_leg_whose_analysis_gave_no_free_energy_is_a_failed_leg(tmp_path):

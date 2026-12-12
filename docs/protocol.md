@@ -1458,6 +1458,20 @@ belong together:
   correction for samples made without its data, or a correction by reweighting for a leg with
   no tail energies in its production. What an analysis needs from samples is checked in one
   place for the run, for the legs it does not sample and for `cufep analyze`.
+- The result of a leg gives its free energies in kJ/mol and says so (`units`); the result of a
+  ligand is in kcal/mol. Before legs are combined, the unit of every result that enters is
+  read: those of the complex and the solvent leg of every complete repeat and, with
+  `receptor_reorganization.mode: confine_release`, those of the two legs that confine the
+  receptor. If a result names no unit, or another one than kJ/mol, the ligand gets no binding
+  free energy, the result names every leg with the unit its result gives, and the command ends
+  with an error.
+- Legs that soften torsions (`alchemy.torsion_softening: rotatable`) are combined only if they
+  decouple the ligand to the same end: the softened torsion terms and the coefficients of the
+  decoupled end that each leg recorded of its own System (`path.json`; configuration.md,
+  "Paths") are compared, and the result names the term or the coefficient that differs. The
+  result of the ligand says how the ends were compared (`decoupled_end_compared`); for legs
+  whose `path.json` is of the first version of that file, by the rotatable bonds and the
+  number of terms about each alone.
 - A leg that a run does not sample (`--leg`, `--ligand`) keeps the result of an earlier run.
   If that result is of another analysis (another version of the method, other settings of
   the `analysis` section, or other levels for the notes on bilayer and pose), it is made again

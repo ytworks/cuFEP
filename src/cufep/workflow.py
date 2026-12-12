@@ -5798,15 +5798,31 @@ def cycle_differences(legs: list[tuple[str, dict]]) -> tuple[list[str], list[str
     return differing, not_compared
 
 
+#: the unit of the free energies in the result of a leg, which every version of cuFEP has written there
+#: (``units``); the combination of a ligand converts from it to kcal/mol (:data:`KCAL`)
+LEG_RESULT_UNITS = "kJ/mol"
 #: what the combination of a ligand compares among its legs beyond :data:`CYCLE_CONDITIONS`, by the names its
 #: result records with them (``cycle_conditions``): the end the ligand is decoupled to
-#: (:func:`decoupled_end_differences`)
-COMBINATION_CHECKS = ("decoupled_end",)
+#: (:func:`decoupled_end_differences`) and the unit of the results (:func:`units_differences`)
+COMBINATION_CHECKS = ("decoupled_end", "units")
 
 
 def compared_in_a_combination() -> list[str]:
     """What this version compares among the legs it combines, as the result of a ligand records it."""
     return [key for key, _name in CYCLE_CONDITIONS] + list(COMBINATION_CHECKS)
+
+
+def units_differences(legs: list[tuple[str, dict]]) -> list[str]:
+    """Why leg results cannot be combined for the unit of their free energies (empty if they can): a result that
+    names no unit, or another one than cuFEP writes, has free energies of an unknown unit, and results in
+    different units are not terms of one sum. ``legs`` as for :func:`cycle_differences`; the sentence names
+    every leg with what its result says."""
+    units = [(where, result.get("units")) for where, result in legs]
+    if all(unit == LEG_RESULT_UNITS for _where, unit in units):
+        return []
+    said = ", ".join(f"{where} {unit if isinstance(unit, str) and unit else 'not recorded'}" for where, unit in units)
+    return [f"unit of the free energies of a leg ({LEG_RESULT_UNITS} in every result cuFEP writes, from which the "
+            f"combination converts): {said}"]
 
 
 def recorded_decoupled_end(leg_dir: Path) -> dict:
@@ -6120,7 +6136,17 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
                         f"{ends_compared['compared']} alone: {PATH_RECORD} of the {', the '.join(old)} is of a "
                         "version that recorded no more (the softened terms themselves and the coefficients of the "
                         "decoupled end are recorded since version 2 of that file)")
-    inconsistent = inconsistent + ends_differ
+    # the free energies of every leg that is combined, also of the legs that confine the receptor, are read as
+    # kJ/mol: with a result that says otherwise, or nothing, no number is made
+    other_units = units_differences([*complete, *confining_legs])
+    if other_units:
+        warnings.insert(0, "NO BINDING FREE ENERGY: the results of the legs do not all give their free energies in "
+                        f"{LEG_RESULT_UNITS} ({'; '.join(other_units)}). cuFEP writes the result of a leg in "
+                        f"{LEG_RESULT_UNITS} and names the unit in it; a result that says otherwise, or nothing, is "
+                        "not converted. Put the result of the leg back as it was written, or run the leg again in "
+                        "a new output.dir")
+        per_repeat = []
+    inconsistent = other_units + inconsistent + ends_differ
     not_compared = not_compared + ends_not_compared
     warnings += [f"could not be compared between the legs: {item}" for item in not_compared]
     # legs that used files of an earlier version whose origin is not recorded

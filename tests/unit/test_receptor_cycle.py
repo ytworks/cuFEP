@@ -218,7 +218,8 @@ def _other_legs(lig_dir, repeat: int, digest: str | None) -> None:
             "leg": leg, "delta_g_decouple": dg, "delta_g_error": 0.4, "delta_g_mbar_error": 0.4,
             "restraint_release": -40.0 if leg == "complex" else 0.0, "lrc": 0.0, "backend": "openmm",
             "analysis": {"stage_delta_g": {"vanish": dg}, "min_overlap": 0.2}, "n_states": 14, "production_ns": 5.0,
-            "notes": [], **({"receptor_restraint_sha256": digest} if leg == "complex" and digest else {})}))
+            "notes": [], "units": "kJ/mol",
+            **({"receptor_restraint_sha256": digest} if leg == "complex" and digest else {})}))
 
 
 def test_confining_a_state_that_the_ligand_favours_adds_what_the_receptor_pays_to_reach_it(tmp_path):
@@ -315,6 +316,38 @@ def test_a_confined_complex_leg_without_the_two_terms_of_its_restraint_gives_no_
     assert failed_legs([ran_all]) == [f"lig: {APO} leg failed or has no free energy",
                                       f"lig: {HOLO} leg failed or has no free energy"]
     assert failed_legs([dict(out, selected_legs=[[0, "solvent"]], n_repeats_planned=1)]) == []
+
+
+def test_the_terms_of_the_legs_that_confine_the_receptor_are_read_in_the_unit_of_a_leg(tmp_path):
+    """Issue #34, 4.3: C_apo and C_holo are added to the binding free energy of the confined receptor as kJ/mol,
+    whatever the results of the two legs said. A result of such a leg in another unit, or without one, gives
+    the ligand no binding free energy, and the leg is named."""
+    from cufep.receptor_cycle import receptor_leg_result
+    from cufep.workflow import combine_ligand, write_leg_result
+
+    cfg = _config(**ON)
+    lig_dir = tmp_path / "lig"
+    _other_legs(lig_dir, 0, "w")
+    for name, seed in ((APO, 5), (HOLO, 6)):
+        leg_dir = lig_dir / "repeat_0" / name
+        _confining_leg(leg_dir, 0.2, seed, n=400)
+        write_leg_result(leg_dir, receptor_leg_result(leg_dir, cfg, {
+            "ligand": "lig", "leg": name, "repeat": 0, "backend": "openmm", "notes": [],
+            "receptor_restraint_sha256": "w"}))
+    out = combine_ligand(lig_dir, "lig", 1)
+    assert "dg_bind" in out and "c_apo" in out["repeats"][0] and out["inconsistent_legs"] == []
+    file = lig_dir / "repeat_0" / APO / "result.json"
+    result = json.loads(file.read_text())
+    assert result["units"] == "kJ/mol"                              # what a leg that confines the receptor writes
+    for units, said in (("kcal/mol", "kcal/mol"), (None, "not recorded")):
+        file.write_text(json.dumps({key: value for key, value in dict(result, units=units).items()
+                                    if key != "units" or value is not None}))
+        out = combine_ligand(lig_dir, "lig", 1)
+        assert "dg_bind" not in out and out["n_repeats"] == 0
+        assert out["inconsistent_legs"] == [
+            "unit of the free energies of a leg (kJ/mol in every result cuFEP writes, from which the combination "
+            f"converts): complex leg kJ/mol, solvent leg kJ/mol, {APO} leg {said}, {HOLO} leg kJ/mol"]
+        assert out["warnings"][0].startswith("NO BINDING FREE ENERGY: the results of the legs do not all give")
 
 
 def test_what_the_receptor_cycle_has_is_held_to_a_run_before_the_run_writes(tmp_path):
