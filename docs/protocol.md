@@ -375,6 +375,20 @@ and the correction for releasing it are the ABFE's.
      minimised. The open points of the rule are cuFEP's own (`docs/configuration.md`). The
      solvent leg reads the MD of the complex leg of its repeat: it is refused before a run
      until that MD is there.
+   - With `lambda_schedule.start_well` (`{axis: [j, k], angle_deg: a}`; null by default) that
+     start is the representative frame of one well of the torsion about a rotatable bond of
+     the ligand: for a ligand whose MD of the bound state shows two wells of one torsion, the
+     calculation started from the other bound conformation. The wells are those of the
+     frames of all trajectories of the MD for the restraint; the frame is the one of the
+     frames between the borders of the named well whose ligand torsions are nearest their
+     means there. A trajectory that holds the frames of the solute alone is run again with
+     the whole system stored (the same start, seeds and settings), to a file of its own
+     beside the trajectory, which is left as it is with the restraint chosen from it; the
+     frame is then one of the trajectories run again. A frame stored without velocities gets
+     them drawn at the temperature of the run with the seed of the leg. The record of the
+     start configurations and the result of the leg name the file, the trajectory and the
+     frame, the bond and the well. A torsion with one well in that MD is refused, before a
+     run where the MD is there. The solvent leg starts from its pre-equilibration.
 3. Lambda windows: adaptive lambda scheduling, or the windows given in the configuration.
 4. Hamiltonian replica exchange, one replica per lambda window, 2.5 ps per iteration: 1 ns
    equilibration and 10 ns production per window. The samples hold the solute of the coupled

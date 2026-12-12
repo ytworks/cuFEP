@@ -84,6 +84,49 @@ def whole_frames(leg_dir: Path | str, index: int) -> dict | None:
         return {key[len("whole_"):]: np.asarray(data[key]) for key in WHOLE_ARRAYS}
 
 
+def whole_system_file(leg_dir: Path | str, index: int) -> Path:
+    """The file of trajectory ``index`` of a leg obtained again with the whole system at its frames
+    (``lambda_schedule.start_well``, for a trajectory whose own file holds the frames of the solute alone): the
+    same MD, of the same start, seeds and settings, written beside the trajectory, which is left as it is."""
+    return Path(leg_dir) / DIRECTORY / f"whole_system_{int(index)}.npz"
+
+
+def whole_system_after_ps(path: Path | str) -> float | None:
+    """The time (ps) after which the trajectory file ``path`` stored the whole system at its frames (-1 for a file
+    that does not say); None for a file without such frames, or none. Reads the names of the arrays and that number
+    alone. A file that holds positions, cells and times and no velocities is one with such frames
+    (:func:`whole_system_frame`)."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    with np.load(path) as data:
+        if any(key not in data.files for key in WHOLE_ARRAYS if key != "whole_velocities"):
+            return None
+        return float(data["whole_after_ps"]) if "whole_after_ps" in data.files else -1.0
+
+
+def whole_system_frames(path: Path | str, atoms) -> dict:
+    """The frames of the whole system in the trajectory file ``path`` (:func:`whole_system_after_ps`), for choosing
+    one of them: their times (``time_ps``) and the positions of ``atoms`` in every frame (``positions``)."""
+    with np.load(Path(path)) as data:
+        return {"time_ps": np.asarray(data["whole_time_ps"], dtype=float),
+                "positions": np.asarray(data["whole_positions"])[:, np.asarray(atoms, dtype=int)]}
+
+
+def whole_system_frame(path: Path | str, frame: int) -> dict:
+    """Frame ``frame`` of the whole system in the trajectory file ``path`` (:func:`whole_system_frames`):
+    ``positions`` (nm), ``box`` (nm) and ``velocities`` (nm/ps), None for a file that stored none: no velocities
+    are made up here. With the ``timestep_fs`` and the ``backend`` the trajectory ended with and its ``notes`` (a
+    trajectory that was repeated at 2 fs, or on stock OpenMM, says so)."""
+    with np.load(Path(path)) as data:
+        return {"positions": np.asarray(data["whole_positions"][int(frame)], dtype=float),
+                "velocities": np.asarray(data["whole_velocities"][int(frame)], dtype=float)
+                if "whole_velocities" in data.files else None,
+                "box": np.asarray(data["whole_boxes"][int(frame)], dtype=float),
+                "timestep_fs": float(data["timestep_fs"]), "backend": str(data["backend"]),
+                "notes": [str(note) for note in json.loads(str(data["notes"]))] if "notes" in data.files else []}
+
+
 def end_state(leg_dir: Path | str, index: int) -> dict | None:
     """The last configuration of trajectory ``index`` of a leg, of the whole system: ``positions`` (nm),
     ``velocities`` (nm/ps) and ``box`` (nm), with the ``timestep_fs`` and the ``backend`` the trajectory ended

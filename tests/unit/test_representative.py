@@ -134,6 +134,43 @@ def test_the_frame_of_a_well_is_the_representative_frame_among_the_frames_of_tha
     assert folded["wells_deg"] == pytest.approx([30.0], abs=6.0)
 
 
+def test_a_start_stored_without_velocities_gets_them_drawn_as_its_record_says(water_ligand_system):
+    """``lambda_schedule.start_well``: the Context of a leg at a frame of the whole system has the velocities of
+    the frame; a frame stored without velocities gets them drawn at the temperature and with the seed its record
+    names, the same ones in every Context of that seed (two calculations of one seed and repeat draw by one rule)
+    and others with the seed of another repeat. Reference platform."""
+    import openmm as mm
+    import openmm.unit as unit
+
+    from cufep.config.schema import Config
+    from cufep.sampling.worker import LegSpec
+    from cufep.workflow import START_VELOCITY_SEED, leg_context_at, leg_seed
+
+    system, pos, box, _ligand = water_ligand_system
+    n = system.getNumParticles()
+    spec = LegSpec(name="start", system_xml=mm.XmlSerializer.serialize(system), states=[], n_atoms=n,
+                   backend="openmm", platform="Reference", precision="double", temperature_K=300.0, pressure_bar=1.0,
+                   barostat="isotropic", barostat_frequency=5, timestep_fs=2.0, steps_per_iteration=10, seed=5,
+                   frame_atoms=list(range(n)))
+
+    def velocities(of_the_frame, record) -> np.ndarray:
+        begin = {"positions": np.asarray(pos, dtype=float), "velocities": of_the_frame, "box": np.asarray(box)}
+        ctx, _integ = leg_context_at(spec, system, begin, record, None, 5)
+        return np.asarray(ctx.getState(getVelocities=True).getVelocities(asNumpy=True).value_in_unit(
+            unit.nanometer / unit.picosecond))
+
+    stored = np.random.default_rng(2).normal(0.0, 0.3, size=(n, 3))
+    assert np.array_equal(velocities(stored, {"velocities": "of the frame"}), stored)
+    cfg = Config.model_validate({"system": {"protein": "protein.pdb", "ligand": "ligand.sdf"}})
+    seeds = [leg_seed(cfg, repeat, "complex") + START_VELOCITY_SEED for repeat in range(2)]
+    drawn = [velocities(None, {"velocities": {"drawn_at_K": 300.0, "seed": seed}}) for seed in (*seeds, seeds[0])]
+    assert np.array_equal(drawn[0], drawn[2]) and not np.allclose(drawn[0], drawn[1])
+    # of the temperature: 3 kT of kinetic energy per rigid water in the mean, to the scatter of the waters of the box
+    masses = np.array([system.getParticleMass(i).value_in_unit(unit.dalton) for i in range(n)])
+    kinetic = 0.5 * float((masses[:, None] * drawn[0] ** 2).sum())
+    assert kinetic == pytest.approx(0.5 * (2 * n - 3) * 0.0083144626 * 300.0, rel=0.2)
+
+
 def test_the_ligand_is_put_in_place_and_the_box_minimised_on_the_processor(water_ligand_system):
     """The solvent leg of ``start_from: representative_frame``: another conformation of the ligand is superposed on
     the ligand of the box (all its atoms), the box is minimised on the processor with the ligand's interactions

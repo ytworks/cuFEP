@@ -962,6 +962,8 @@ MEMBRANE_SETTINGS_ADDED = {"complex_leg": "bilayer", "water": None}
 #: (``fixed_walk_ps``), and every walk began at the end of the pre-equilibration. At another value the record of
 #: the start configurations says how they were made (:func:`given_windows_record`, :func:`start_at_restraint_md`)
 LAMBDA_SCHEDULE_SETTINGS_ADDED = {"start_configurations": "walk", "start_from": "pre_equilibration",
+                                  # (no well was named for the representative frame)
+                                  "start_well": None,
                                   # (every window started from the walk of its leg)
                                   "decoupled_end_start": {"enabled": False, "sterics_at_most": 0.25,
                                                           "end_md_ps": "pooled"}}
@@ -1630,14 +1632,28 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
         # trajectory, it is the one this run would read (a leg without either makes it, with its end)
         from cufep.sampling.restraint_md import trajectory_file
 
-        if rfile.exists() or trajectory_file(leg_dir, START_TRAJECTORY).exists():
+        # (lambda_schedule.start_well reads every trajectory, the other starts the first one)
+        read = range(int(cfg.restraints.interactions.trajectories)) if cfg.lambda_schedule.start_well is not None \
+            else [START_TRAJECTORY]
+        if rfile.exists() or any(trajectory_file(leg_dir, k).exists() for k in read):
             if not md_equil.exists():
                 raise WorkflowError(f"{leg_dir} holds the restraint of this leg or MD for it but {md_equil}, which "
                                     "that MD started from, is not there. Nothing was changed; run the calculation "
                                     "in a new output.dir")
-            check_start_trajectory(leg_dir, restraint_md_made_with(cfg, leg_seed(cfg, repeat, leg), md_in_membrane,
-                                                                   np.load(md_equil)), quiet,
-                                   cfg.lambda_schedule.start_from, float(cfg.restraints.interactions.discard_ns) * 1000)
+            md_made_with = restraint_md_made_with(cfg, leg_seed(cfg, repeat, leg), md_in_membrane, np.load(md_equil))
+            if cfg.lambda_schedule.start_well is not None:
+                # the frame of a well: the trajectories, the bond and its wells (a trajectory without the frames of
+                # the whole system is run again with them, and not refused)
+                from openff.toolkit import Molecule
+
+                with np.load(lig_dir / "prep" / "complex.npz") as prepared:
+                    ligand = [int(i) for i in prepared["ligand"]]
+                check_start_well(cfg, leg_dir, md_made_with,
+                                 Molecule.from_json((lig_dir / "prep" / "ligand.json").read_text()).to_rdkit(), ligand,
+                                 rfile.exists(), quiet)
+            else:
+                check_start_trajectory(leg_dir, md_made_with, quiet, cfg.lambda_schedule.start_from,
+                                       float(cfg.restraints.interactions.discard_ns) * 1000)
     if reschedule:
         return                           # the windows and samples the leg has are set aside; it starts anew
     rest2_scale = cfg.sampling.rest2.scale if cfg.sampling.rest2.scale > 1.0 else 1.0
@@ -2091,6 +2107,14 @@ def starts_from_restraint_md(cfg: Config, leg: str) -> bool:
     return leg == "complex" and cfg.lambda_schedule.start_from in ("restraint_md", "representative_frame")
 
 
+def solvent_starts_with_the_frame(cfg: Config) -> bool:
+    """Whether the solvent leg starts with the ligand of the frame its complex leg starts from:
+    ``lambda_schedule.start_from: representative_frame`` without a named well. ``lambda_schedule.start_well`` is a
+    start of the complex leg alone, as ``restraint_md`` is: its wells are those of the bound ligand, and the solvent
+    leg then starts from its pre-equilibration, as in the calculation it is compared with."""
+    return cfg.lambda_schedule.start_from == "representative_frame" and cfg.lambda_schedule.start_well is None
+
+
 def check_solvent_start_of_the_representative_frame(cfg: Config, lig_dir: Path, leg: str, repeat: int,
                                                     reschedule: bool = False, prep_info: dict | None = None) -> None:
     """Before a run writes anything: a solvent leg that would make the start configurations of its windows with
@@ -2101,7 +2125,7 @@ def check_solvent_start_of_the_representative_frame(cfg: Config, lig_dir: Path, 
     from cufep.alchemy.schedule import Schedule
     from cufep.sampling.restraint_md import trajectory_file
 
-    if leg != "solvent" or cfg.lambda_schedule.start_from != "representative_frame":
+    if leg != "solvent" or not solvent_starts_with_the_frame(cfg):
         return
     leg_dir = Path(lig_dir) / f"repeat_{repeat}" / leg
     complex_dir = Path(lig_dir) / f"repeat_{repeat}" / "complex"
@@ -2179,6 +2203,303 @@ def start_at_representative_frame(leg_dir: Path, made_with: dict, restraint, rdm
         f"{record['rms_from_the_means_deg']:g} degrees from their means; energy of the restraint there "
         f"{energy / KCAL:.2f} kcal/mol)")
     return state, record
+
+
+#: what the seed of a leg is raised by for the velocities that are drawn for a start configuration stored without
+#: them (``lambda_schedule.start_well``), so that they share no random stream with anything else of the leg
+START_VELOCITY_SEED = 43
+
+
+def restraint_md_torsions(leg_dir: Path, quads, trajectories: int, discard_ns: float):
+    """The torsion angles (rad; frames x torsions) of ``quads`` (the four atoms of the System of every torsion) in
+    the frames of the MD for the restraint of a complex leg after their discarded part, one trajectory after the
+    other, and those frames (:class:`cufep.sampling.restraint_md.Trajectories`: the trajectory and the time of
+    each). The sign is that of the angles a leg records (``sampling.record_torsions``)."""
+    from cufep.analysis.exchange_tracking import torsion_angles
+    from cufep.sampling.restraint_md import read_trajectories
+
+    md = read_trajectories(leg_dir, int(trajectories)).after(float(discard_ns))
+    return torsion_angles(md.frames, md.frame_atoms, quads), md
+
+
+def wells_of_restraint_md(leg_dir: Path, rdmol, ligand: list[int], trajectories: int, discard_ns: float) -> list[dict]:
+    """What the MD for the restraint of a complex leg (``leg_dir``; its frames after the discarded part, all
+    trajectories together) shows of every rotatable bond of the ligand (:func:`cufep.sampling.site.torsion_spec`:
+    the bonds and torsions a leg records with ``sampling.record_torsions``; ``ligand``: the atoms of the ligand in
+    the System, in the order of ``rdmol``). Per bond: its two atoms and the four of its torsion (numbers of the
+    prepared ligand), how often the torsion turns into itself, the number of its wells with their centres and
+    borders (degrees; :func:`cufep.alchemy.representative.wells_of_frames`), the number of frames, the frames in
+    each well in all and by trajectory, their shares, and the representative frame of each well among these
+    frames (its trajectory, its time and its angle; :func:`cufep.alchemy.representative.representative_frame_among`).
+    Numbers without a verdict: what ``lambda_schedule.start_well`` can name, and what there is to record of a
+    ligand whose MD shows no second well."""
+    from cufep.alchemy.representative import (
+        representative_frame_among,
+        rotatable_torsions,
+        torsion_symmetries,
+        wells_of_frames,
+    )
+    from cufep.sampling.site import torsion_spec
+
+    spec = torsion_spec(rdmol, ligand)
+    angles, md = restraint_md_torsions(leg_dir, spec["torsions"], trajectories, discard_ns)
+    row = {int(a): i for i, a in enumerate(md.frame_atoms)}
+    of_ligand = md.frames[:, [row[int(i)] for i in ligand]]
+    torsions = rotatable_torsions(rdmol)
+    symmetries = torsion_symmetries(rdmol, torsions)
+    out = []
+    for t, quad in enumerate(spec["torsion_ligand_atoms"]):
+        seen = wells_of_frames(angles[:, t], spec["torsion_symmetry"][t])
+        member = seen.pop("member")
+        del seen["found"]
+        representative = []
+        for w in range(seen["wells"]):
+            i = representative_frame_among(of_ligand, torsions, symmetries, member == w)["index"]
+            representative.append({"trajectory": int(md.trajectory[i]), "frame_time_ps": float(md.time_ps[i]),
+                                   "angle_deg": float(np.degrees(angles[i, t]) % seen["period_deg"])})
+        out.append({"axis": [int(quad[1]), int(quad[2])], "ligand_atoms": [int(i) for i in quad], **seen,
+                    "frames_in_wells_by_trajectory": [[int(((member == w) & (md.trajectory == k)).sum())
+                                                       for w in range(seen["wells"])]
+                                                      for k in range(int(trajectories))],
+                    "representative_frames": representative})
+    return out
+
+
+def named_well(cfg: Config, leg_dir: Path, rdmol, ligand: list[int]) -> dict:
+    """The well that ``lambda_schedule.start_well`` names, in the MD for the restraint of a complex leg: the torsion
+    of the bond (``ligand_atoms``, numbers of the prepared ligand) with how often it turns into itself, its wells
+    in the frames of that MD after their discarded part (``found``,
+    :func:`cufep.analysis.exchange_tracking.find_wells`; centres, borders and frames in each as numbers) and the one
+    the named angle lies in (``well``). Refused: a bond that is no rotatable bond of the ligand
+    (:func:`cufep.sampling.site.torsion_spec`), and a torsion with one well in that MD, which shows no other
+    conformation to start from."""
+    from cufep.alchemy.representative import frames_in_wells, wells_of_frames
+    from cufep.sampling.site import torsion_spec
+
+    well, ri = cfg.lambda_schedule.start_well, cfg.restraints.interactions
+    spec = torsion_spec(rdmol, ligand)
+    bonds = [tuple(sorted(quad[1:3])) for quad in spec["torsion_ligand_atoms"]]
+    name = f"{well.axis[0]}-{well.axis[1]}"
+    if tuple(sorted(well.axis)) not in bonds:
+        raise WorkflowError(
+            f"lambda_schedule.start_well: {name} is no rotatable bond of the ligand (atom numbers of the prepared "
+            "ligand, from 0, hydrogens counted); its rotatable bonds are "
+            + (", ".join(f"{j}-{k}" for j, k in bonds) or "none") + ". Nothing of the windows of the leg was written")
+    t = bonds.index(tuple(sorted(well.axis)))
+    quad = [int(i) for i in spec["torsion_ligand_atoms"][t]]
+    angles, _md = restraint_md_torsions(leg_dir, [spec["torsions"][t]], int(ri.trajectories), float(ri.discard_ns))
+    seen = wells_of_frames(angles[:, 0], spec["torsion_symmetry"][t])
+    if seen["wells"] < 2:
+        raise WorkflowError(
+            f"lambda_schedule.start_well: the torsion about the bond {name} of the ligand (atoms "
+            f"{'-'.join(map(str, quad))}) has {seen['wells']} well(s) in the MD for the restraint of this leg ("
+            + ", ".join(f"at {c:.0f} degrees" for c in seen["wells_deg"])
+            + f"; {seen['frames']} frames of {int(ri.trajectories)} trajectories after {ri.discard_ns:g} ns, the "
+            f"torsion on a circle of {seen['period_deg']:g} degrees): that MD shows no other conformation to start "
+            "from. Nothing of the windows of the leg was written")
+    return {"axis": [int(well.axis[0]), int(well.axis[1])], "ligand_atoms": quad, "symmetry": seen["symmetry"],
+            "angle_deg": float(well.angle_deg),
+            "well": int(frames_in_wells([np.radians(float(well.angle_deg))], seen["found"])[0]),
+            "wells_deg": seen["wells_deg"], "borders_deg": seen["borders_deg"], "frames": seen["frames"],
+            "frames_in_wells": seen["frames_in_wells"], "found": seen["found"]}
+
+
+def whole_system_sources(cfg: Config, leg_dir: Path, made_with: dict, log=print) -> dict:
+    """For every trajectory of the MD for the restraint of a complex leg, the file that holds the whole system at
+    its frames after the discarded part of this run (``lambda_schedule.start_well``): the trajectory file itself
+    where it stores them (``sampling.record_whole_system_frames`` when it was made), else the file of the trajectory
+    obtained again (:func:`cufep.sampling.restraint_md.whole_system_file`) if the leg has it, else None. A file
+    of a trajectory obtained again must be one of this run (:func:`check_restraint_md_file`, ``made_with`` from
+    :func:`restraint_md_made_with`) with its frames stored after that time; another one is refused, never run over."""
+    from cufep.sampling.restraint_md import trajectory_file, whole_system_after_ps, whole_system_file
+
+    discard_ps = float(cfg.restraints.interactions.discard_ns) * 1000.0
+    sources = {}
+    for k in range(int(cfg.restraints.interactions.trajectories)):
+        own, again = trajectory_file(leg_dir, k), whole_system_file(leg_dir, k)
+        after = whole_system_after_ps(own)
+        if after is not None and abs(after - discard_ps) <= 1e-6:
+            sources[k] = own
+        elif again.exists():
+            check_restraint_md_file(again, k, made_with, log)
+            after = whole_system_after_ps(again)
+            if after is None or abs(after - discard_ps) > 1e-6:
+                raise WorkflowError(
+                    f"lambda_schedule.start_well reads the whole system at the frames of MD {k} for the restraint "
+                    f"from {again}, which holds " + ("no such frames" if after is None else
+                                                     f"them after {after:g} ps")
+                    + f" where restraints.interactions.discard_ns leaves out {discard_ps:g} ps. Nothing was changed. "
+                    "Run the calculation in a new output.dir, or remove that file to have the trajectory run again")
+            sources[k] = again
+        else:
+            sources[k] = None
+    return sources
+
+
+def check_start_well(cfg: Config, leg_dir: Path, made_with: dict, rdmol, ligand: list[int],
+                     restraint_chosen: bool, log=print) -> None:
+    """Refuse a complex leg whose lambda windows are to start from the frame of a well
+    (``lambda_schedule.start_well``) when the files it has cannot give it. The trajectories of the MD for its
+    restraint that are there are ones of this run (:func:`check_restraint_md_file`), and so are the files of
+    trajectories obtained again with the whole system (:func:`whole_system_sources`); a leg that has its restraint
+    (``restraint_chosen``) has every trajectory, since none is run for it any more; and once all are there, the bond
+    is a rotatable bond of the ligand whose torsion has two wells in them (:func:`named_well`). A trajectory
+    without the frames of the whole system is not refused: it is run again with them
+    (:func:`obtain_whole_system_frames`). The one check, before a run and where the start is made."""
+    from cufep.sampling.restraint_md import trajectory_file
+
+    files = [trajectory_file(leg_dir, k) for k in range(int(cfg.restraints.interactions.trajectories))]
+    missing = [file for file in files if not file.exists()]
+    if missing and restraint_chosen:
+        raise WorkflowError(
+            "lambda_schedule.start_well starts the lambda windows of this leg from a frame of the MD for its "
+            f"restraint, and {missing[0]} is not there (the leg has its restraint, so no trajectory is run for it "
+            "any more). Nothing was changed. Run the calculation in a new output.dir, or with "
+            "lambda_schedule.start_from: pre_equilibration")
+    for k, file in enumerate(files):
+        if file.exists():
+            check_restraint_md_file(file, k, made_with, log)
+    whole_system_sources(cfg, leg_dir, made_with, log)
+    if not missing:
+        named_well(cfg, leg_dir, rdmol, ligand)
+
+
+def obtain_whole_system_frames(cfg: Config, job: "LegJob", leg_dir: Path, prep: dict, eq, in_membrane: bool,
+                               seed: int, log=print) -> dict:
+    """``lambda_schedule.start_well``: the whole system at the frames of every trajectory of the MD for the
+    restraint of a complex leg (:func:`whole_system_sources`). A trajectory whose file holds the frames of the
+    solute alone is obtained again: the same MD (the start, the seeds and the settings of that trajectory) with the
+    whole system stored at its frames after the discarded part, written to a file of its own; the trajectory files
+    and the restraint that was chosen from them are left as they are. On a platform that gives the same numbers in
+    every run it is the same trajectory; on a GPU it is another one of the same start and ensemble, which is why
+    the frame is then chosen among the frames of the MD obtained again (:func:`frame_of_the_well`). Returns the
+    file of every trajectory. As :func:`restraint_trajectories`, the job asks for GPUs only if a trajectory is to
+    be run, and goes on with the first of them (``job.devices``)."""
+    from cufep.sampling.restraint_md import whole_system_file
+
+    made_with = restraint_md_made_with(cfg, seed, in_membrane, eq)
+    sources = whole_system_sources(cfg, leg_dir, made_with, log)
+    again = [k for k, source in sources.items() if source is None]
+    if again:
+        log(f"lambda_schedule.start_well: MD {', '.join(map(str, again))} for the restraint: stored with the frames of "
+            "the solute alone; run again with the whole system at the frames (the same start, seeds and settings)")
+        run_restraint_md(cfg, job, prep, eq, in_membrane, seed, {k: whole_system_file(leg_dir, k) for k in again},
+                         again, log)
+        sources = whole_system_sources(cfg, leg_dir, made_with, log)
+    return sources
+
+
+def frame_of_the_well(rdmol, ligand: list[int], well: dict, sources: dict, temperature_K: float,
+                      seed: int) -> tuple[dict, dict]:
+    """The representative frame of the well ``well`` (:func:`named_well`) among the frames of the whole system of
+    the MD for the restraint of a complex leg (``sources``: the file of every trajectory,
+    :func:`whole_system_sources`): the frames whose angle lies between the borders of the well, and of them the one
+    whose ligand torsions are nearest their means there (:func:`cufep.alchemy.representative.representative_frame`,
+    the rule of ``start_from: representative_frame``). Returns the whole system there (positions, cell, and its
+    velocities or None) and what the record of a start says of it: the file, trajectory, number and time of the
+    frame, the time step, backend and notes of that trajectory, the bond and the well with the numbers of the MD
+    the wells were made from and of the frames compared.
+    Velocities that were not stored are drawn at ``temperature_K`` with the seed of the leg (``seed``, one per
+    repeat) raised by ``START_VELOCITY_SEED``, which the record says; with them stored it says that. Refused when
+    no frame of the whole system lies in the well."""
+    from cufep.alchemy.representative import (
+        frames_in_wells,
+        representative_frame_among,
+        rotatable_torsions,
+        torsion_symmetries,
+    )
+    from cufep.analysis.exchange_tracking import torsion_angles
+    from cufep.sampling.restraint_md import start_digest, whole_system_frame, whole_system_frames
+
+    of_ligand, where = [], []                  # the ligand in every frame; (trajectory, frame, time) of every frame
+    for k in sorted(sources):
+        frames = whole_system_frames(sources[k], ligand)
+        of_ligand.append(frames["positions"])
+        where += [(k, i, float(t)) for i, t in enumerate(frames["time_ps"])]
+    of_ligand = np.concatenate(of_ligand)
+    # the atoms of the ligand are in the order of the prepared ligand, by which the torsion is named
+    angles = torsion_angles(of_ligand, np.arange(len(ligand)), [well["ligand_atoms"]])[:, 0]
+    member = frames_in_wells(angles, well["found"])
+    counts = [int((member == w).sum()) for w in range(len(well["wells_deg"]))]
+    bond, centre = "-".join(map(str, well["axis"])), well["wells_deg"][well["well"]]
+    if not counts[well["well"]]:
+        raise WorkflowError(
+            f"lambda_schedule.start_well: none of the {len(member)} frames of the whole system of the MD for the "
+            f"restraint of this leg is in the well at {centre:.0f} degrees of the torsion about the bond {bond} of "
+            f"the ligand (frames in its wells: {', '.join(map(str, counts))}; in the trajectories the wells were "
+            f"made from: {', '.join(map(str, well['frames_in_wells']))}). Nothing of the windows of the leg was "
+            "written")
+    torsions = rotatable_torsions(rdmol)
+    chosen = representative_frame_among(of_ligand, torsions, torsion_symmetries(rdmol, torsions),
+                                        member == well["well"])
+    k, i, time_ps = where[chosen["index"]]
+    state = whole_system_frame(sources[k], i)
+    period = 360.0 / well["symmetry"]
+    record = {"configuration": f"the frame of the MD for the restraint in the well at {centre:.0f} degrees of the "
+                               f"torsion about the bond {bond} of the ligand whose ligand torsions are nearest "
+                               "their means there",
+              "trajectory": int(k), "frame": int(i), "frame_time_ps": time_ps,
+              "file": f"{Path(sources[k]).parent.name}/{Path(sources[k]).name}",
+              # the time step and the backend that trajectory ended with, and what happened to it (a repeat at
+              # 2 fs or on stock OpenMM): a recovery is in the record of what was started from it
+              "timestep_fs": state["timestep_fs"], "backend": state["backend"], "notes": state["notes"],
+              "frames_compared": int(chosen["frames_compared"]), "rotatable_torsions": int(chosen["torsions"]),
+              "torsion_symmetries": chosen.get("symmetries", []),
+              "rms_from_the_means_deg": round(chosen["distance_deg"], 3),
+              "well": {**{key: value for key, value in well.items() if key != "found"},
+                       "whole_system_frames": int(len(member)), "whole_system_frames_in_wells": counts,
+                       "angle_of_the_frame_deg": float(np.degrees(angles[chosen["index"]]) % period)},
+              "velocities": "of the frame" if state["velocities"] is not None else
+              {"drawn_at_K": float(temperature_K), "seed": int(seed) + START_VELOCITY_SEED},
+              "digest": start_digest(state["positions"], np.zeros(0) if state["velocities"] is None
+                                     else state["velocities"], state["box"])}
+    return state, record
+
+
+def start_at_the_frame_of_a_well(cfg: Config, job: "LegJob", leg_dir: Path, prep: dict, eq, in_membrane: bool,
+                                 seed: int, restraint, rdmol, log=print) -> tuple[dict, dict]:
+    """The configuration the lambda windows of a complex leg start from with ``lambda_schedule.start_from:
+    representative_frame`` and a named well (``lambda_schedule.start_well``), and the record of it with the energy
+    of the restraint of the leg there as a number: the files are held to :func:`check_start_well`, the whole system
+    is obtained where the trajectories do not hold it (:func:`obtain_whole_system_frames`, which may run MD and
+    leave the job on another GPU), and the frame is chosen (:func:`frame_of_the_well`)."""
+    from cufep.alchemy.lddm import energy_in_cell
+
+    check_start_well(cfg, leg_dir, restraint_md_made_with(cfg, seed, in_membrane, eq), rdmol, prep["ligand"], True,
+                     log)
+    well = named_well(cfg, leg_dir, rdmol, prep["ligand"])
+    sources = obtain_whole_system_frames(cfg, job, leg_dir, prep, eq, in_membrane, seed, log)
+    state, record = frame_of_the_well(rdmol, prep["ligand"], well, sources,
+                                      float(cfg.thermodynamics.temperature_K), seed)
+    energy = energy_in_cell(restraint, state["positions"], state["box"])
+    record["restraint_energy_kJ_per_mol"] = float(energy)
+    drawn = record["velocities"]
+    log(f"lambda windows: started from {record['configuration']} (frame {record['frame']} of {record['file']}, "
+        f"{record['frame_time_ps']:g} ps; {record['frames_compared']} frames of the well compared, "
+        f"{record['rms_from_the_means_deg']:g} degrees from their means; "
+        + ("with its velocities" if drawn == "of the frame" else
+           f"velocities drawn at {drawn['drawn_at_K']:g} K with seed {drawn['seed']}")
+        + f"; energy of the restraint there {energy / KCAL:.2f} kcal/mol)")
+    return state, record
+
+
+def leg_context_at(spec, system, begin: dict, started_from: dict, device, seed: int):
+    """The Context of a leg (:func:`cufep.engine.leg.leg_context`) at a configuration of an MD for its restraint
+    (``begin``: positions, cell, velocities). A configuration that was stored without velocities
+    (:func:`frame_of_the_well`) gets them drawn as its record says (``started_from["velocities"]``: the temperature
+    and the seed, that of the leg raised by ``START_VELOCITY_SEED``), the constraints of the System kept: every
+    calculation of one seed and repeat draws by the same rule."""
+    from cufep.engine.leg import leg_context
+
+    stored = begin["velocities"] is not None
+    ctx, integ = leg_context(spec, system, begin["box"], begin["positions"],
+                             begin["velocities"] if stored else np.zeros_like(begin["positions"]), device, seed)
+    if not stored:
+        import openmm.unit as unit
+
+        drawn = started_from["velocities"]
+        ctx.setVelocitiesToTemperature(float(drawn["drawn_at_K"]) * unit.kelvin, int(drawn["seed"]))
+    return ctx, integ
 
 
 def superposed(moving: np.ndarray, onto: np.ndarray) -> tuple[np.ndarray, float]:
@@ -2411,8 +2732,7 @@ def restraint_trajectories(cfg: Config, job: "LegJob", leg_dir: Path, prep: dict
     first GPU of the grant, which is the one the scheduler leaves it when it says that it needs one
     worker again: ``job.devices`` is set to it, and the caller must use it from then on.
     """
-    from cufep.mps import thread_percentage
-    from cufep.sampling.restraint_md import TrajectoryTask, read_trajectories, run_trajectories, trajectory_file
+    from cufep.sampling.restraint_md import read_trajectories, trajectory_file
 
     ri = cfg.restraints.interactions
     made_with = restraint_md_made_with(cfg, seed, in_membrane, eq)
@@ -2423,48 +2743,64 @@ def restraint_trajectories(cfg: Config, job: "LegJob", leg_dir: Path, prep: dict
         else:
             missing.append(k)
     if missing:
-        settings = plain_md_settings(cfg, float(eq["timestep_fs"]), "membrane" if in_membrane else "isotropic", seed,
-                                     production_ns=float(ri.length_ns), frame_interval_ps=float(ri.frame_interval_ps),
-                                     bilayer_report=False)
-        devices = list(job.devices)
-
-        def whole_frames_of(made, k: int):
-            # sampling.record_whole_system_frames: MD 0 also stores the whole system at the frames it is analysed
-            # by (after discard_ns), what lambda_schedule.start_from: representative_frame starts from
-            if k != START_TRAJECTORY or not cfg.sampling.record_whole_system_frames:
-                return made
-            from dataclasses import replace
-
-            return replace(made, whole_frames_after_ps=float(ri.discard_ns) * 1000.0)
-
-        granted = None
-        if job.control is not None and not job.inline and len(missing) > 1:
-            work = md_work(ri.length_ns * 1000.0, len(prep["positions"]), cfg.sampling.time_per_iteration_ps)
-            granted = job.control.request_devices(
-                len(missing), len(missing) * work / max(1, job.oversubscription), pinned=True,
-                what=f"{len(missing)} trajectories for the restraint")
-            devices = granted or devices
-        tasks = [TrajectoryTask(index=k, path=str(trajectory_file(leg_dir, k)), system_xml=prep["system_xml"],
-                                positions=np.asarray(eq["positions"]), velocities=np.asarray(eq["velocities"]),
-                                box=np.asarray(eq["box"]), frame_atoms=[int(i) for i in prep["solute"]],
-                                settings=whole_frames_of(settings, k), timestep_fs=float(eq["timestep_fs"]),
-                                made_with=dict(made_with, trajectory=k),
-                                cpu_threads=int(cfg.resources.cpu_threads_per_worker),
-                                mps_thread_percentage=thread_percentage(job.oversubscription))
-                 for k in missing]
-        on_gpus = [str(d) for d in devices if d is not None]             # a run without GPUs has the device None
-        log(f"MD for the restraint: {len(missing)} of {ri.trajectories} trajectories of {ri.length_ns:g} ns to run "
-            f"on {len(devices)} worker(s)" + (f" (GPU {', '.join(on_gpus)})" if on_gpus else ""))
-        try:
-            for done in run_trajectories(tasks, devices, log, inline=job.inline):
-                log(f"MD {done['index']} for the restraint: {done['frames']} frames on {done['backend']} "
-                    f"(time step {done['timestep_fs']:g} fs)" + "".join(f"; {note}" for note in done["notes"]))
-        finally:
-            if granted:
-                # the job is serial again and stays on the first GPU of the grant, the one the scheduler keeps for it
-                job.devices = [granted[0]]
-                job.control.serial()
+        # sampling.record_whole_system_frames: MD 0 also stores the whole system at the frames it is analysed by
+        # (after discard_ns), what lambda_schedule.start_from: representative_frame starts from; with
+        # lambda_schedule.start_well every trajectory does, since the frame of a well can be of any of them
+        whole = [k for k in missing if cfg.sampling.record_whole_system_frames
+                 and (k == START_TRAJECTORY or cfg.lambda_schedule.start_well is not None)]
+        run_restraint_md(cfg, job, prep, eq, in_membrane, seed, {k: trajectory_file(leg_dir, k) for k in missing},
+                         whole, log)
     return read_trajectories(leg_dir, int(ri.trajectories))
+
+
+def run_restraint_md(cfg: Config, job: "LegJob", prep: dict, eq, in_membrane: bool, seed: int, files: dict,
+                     whole: list[int], log=print) -> None:
+    """Run trajectories of the MD for the restraint of a complex leg (:mod:`cufep.sampling.restraint_md`):
+    ``files`` gives the file of every trajectory to run by its number, and the trajectories ``whole`` also store
+    the whole system at their frames after ``restraints.interactions.discard_ns``. Every trajectory is the one of
+    its number: the start (the end of the pre-equilibration ``eq``), the seeds and the settings are the same
+    whatever file it is written to. They run at the same time on the GPUs the scheduler grants; the job is serial
+    again afterwards, on the first GPU of the grant (``job.devices``)."""
+    from dataclasses import replace
+
+    from cufep.mps import thread_percentage
+    from cufep.sampling.restraint_md import TrajectoryTask, run_trajectories
+
+    ri = cfg.restraints.interactions
+    made_with = restraint_md_made_with(cfg, seed, in_membrane, eq)
+    missing = sorted(files)
+    settings = plain_md_settings(cfg, float(eq["timestep_fs"]), "membrane" if in_membrane else "isotropic", seed,
+                                 production_ns=float(ri.length_ns), frame_interval_ps=float(ri.frame_interval_ps),
+                                 bilayer_report=False)
+    with_whole = replace(settings, whole_frames_after_ps=float(ri.discard_ns) * 1000.0)
+    devices = list(job.devices)
+    granted = None
+    if job.control is not None and not job.inline and len(missing) > 1:
+        work = md_work(ri.length_ns * 1000.0, len(prep["positions"]), cfg.sampling.time_per_iteration_ps)
+        granted = job.control.request_devices(
+            len(missing), len(missing) * work / max(1, job.oversubscription), pinned=True,
+            what=f"{len(missing)} trajectories for the restraint")
+        devices = granted or devices
+    tasks = [TrajectoryTask(index=k, path=str(files[k]), system_xml=prep["system_xml"],
+                            positions=np.asarray(eq["positions"]), velocities=np.asarray(eq["velocities"]),
+                            box=np.asarray(eq["box"]), frame_atoms=[int(i) for i in prep["solute"]],
+                            settings=with_whole if k in whole else settings, timestep_fs=float(eq["timestep_fs"]),
+                            made_with=dict(made_with, trajectory=k),
+                            cpu_threads=int(cfg.resources.cpu_threads_per_worker),
+                            mps_thread_percentage=thread_percentage(job.oversubscription))
+             for k in missing]
+    on_gpus = [str(d) for d in devices if d is not None]             # a run without GPUs has the device None
+    log(f"MD for the restraint: {len(missing)} of {ri.trajectories} trajectories of {ri.length_ns:g} ns to run "
+        f"on {len(devices)} worker(s)" + (f" (GPU {', '.join(on_gpus)})" if on_gpus else ""))
+    try:
+        for done in run_trajectories(tasks, devices, log, inline=job.inline):
+            log(f"MD {done['index']} for the restraint: {done['frames']} frames on {done['backend']} "
+                f"(time step {done['timestep_fs']:g} fs)" + "".join(f"; {note}" for note in done["notes"]))
+    finally:
+        if granted:
+            # the job is serial again and stays on the first GPU of the grant, the one the scheduler keeps for it
+            job.devices = [granted[0]]
+            job.control.serial()
 
 
 def interaction_restraint(cfg: Config, prep: dict, rdmol, eq, trajectories, temperature_K: float, start=None):
@@ -3907,6 +4243,7 @@ def run_leg(job: LegJob) -> dict:
             + (f"; {len(site['torsions'])} torsions of the ligand" if site.get("torsions") else ""))
 
     def run_with(backend_name: str) -> tuple[dict, Schedule]:
+        nonlocal device0                           # (lambda_schedule.start_well can run MD on granted GPUs)
         hrex_dir = leg_dir / "hrex"
         sched_file = leg_dir / "schedule.yaml"
 
@@ -3977,22 +4314,33 @@ def run_leg(job: LegJob) -> dict:
                 # pre-equilibration as its default (alchemical_leg), so it is the System of a leg started
                 # from there, and so are the conditions of its samples
                 md_made_with = restraint_md_made_with(cfg, seed, in_membrane, eq)
-                if cfg.lambda_schedule.start_from == "representative_frame":
+                if cfg.lambda_schedule.start_from == "representative_frame" \
+                        and cfg.lambda_schedule.start_well is not None:
+                    # the representative frame of one well of a torsion of the ligand (issue #34: the start from
+                    # the other bound conformation). Trajectories that hold the frames of the solute alone are run
+                    # again with the whole system first, after which the job goes on with the GPU it is left
+                    t_md = time.perf_counter()
+                    begin, started_from = start_at_the_frame_of_a_well(
+                        cfg, job, leg_dir, prep, eq, in_membrane, seed, restraint, rdmol, log)
+                    device0 = job.devices[0] if job.devices else None
+                    timing["phases"]["restraint_md"] = timing["phases"].get("restraint_md", 0.0) \
+                        + time.perf_counter() - t_md
+                elif cfg.lambda_schedule.start_from == "representative_frame":
                     # the frame of MD 0 whose ligand torsions are nearest their means (Chen et al. 2023)
                     begin, started_from = start_at_representative_frame(
                         leg_dir, md_made_with, restraint, rdmol, prep["ligand"], log,
                         float(cfg.restraints.interactions.discard_ns) * 1000.0)
                 else:
                     begin, started_from = start_at_restraint_md(leg_dir, md_made_with, restraint, log)
-                ctx, integ = leg_context(pool_spec, alch.system, begin["box"], begin["positions"],
-                                         begin["velocities"], device0, seed)
+                # (a frame that was stored without velocities gets them drawn, as its record says)
+                ctx, integ = leg_context_at(pool_spec, alch.system, begin, started_from, device0, seed)
             else:
                 ctx, integ = leg_context(
                     pool_spec, alch.system, start_box,
                     eq["positions"] if np.array_equal(start_box, np.asarray(eq["box"], dtype=float)) else
                     (lambda c: positions_in_cell(eq["positions"], eq["box"], start_box, c.getMolecules())),
                     eq["velocities"], device0, seed)
-                if job.leg == "solvent" and cfg.lambda_schedule.start_from == "representative_frame":
+                if job.leg == "solvent" and solvent_starts_with_the_frame(cfg):
                     # the solvent leg starts with the ligand of the representative frame of the complex leg
                     from openff.toolkit import Molecule
 

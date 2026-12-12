@@ -900,3 +900,274 @@ def test_the_legs_can_start_from_the_representative_frame_of_md_0(tyk2, tmp_path
     turn *= np.sign(np.linalg.det(turn))
     placed, rmsd = workflow.superposed(pos[ligand] @ turn.T + 1.5, pos[ligand])
     assert np.allclose(placed, pos[ligand], atol=1e-9) and rmsd < 1e-9
+
+
+def turned_about(pos, ligand, rdmol, quad, degrees):
+    """``pos`` with the torsion ``quad`` of the ligand (atom numbers of the ligand) at ``degrees``: the atoms beyond
+    the bond on the side of its third atom turned about it as one body."""
+    from cufep.alchemy.restraints import _dihedral
+
+    i, j, k, m = quad
+    side, stack = {k}, [k]
+    while stack:
+        for neighbour in rdmol.GetAtomWithIdx(stack.pop()).GetNeighbors():
+            if neighbour.GetIdx() != j and neighbour.GetIdx() not in side:
+                side.add(neighbour.GetIdx())
+                stack.append(neighbour.GetIdx())
+    x = np.asarray(pos, dtype=float)[ligand]
+    by = np.radians(degrees) - _dihedral(x[i], x[j], x[k], x[m])
+    axis = (x[k] - x[j]) / np.linalg.norm(x[k] - x[j])
+    moved = sorted(side)
+    rel = x[moved] - x[k]
+    x[moved] = x[k] + rel * np.cos(by) + np.cross(axis, rel) * np.sin(by) \
+        + np.outer(rel @ axis, axis) * (1 - np.cos(by))
+    out = np.array(pos, dtype=float)
+    out[ligand] = x
+    return out
+
+
+def trajectories_in_two_wells(monkeypatch, pos, ligand, rdmol, quad, wells=(60.0, 180.0), n_frames=20):
+    """In the place of the MD: trajectory 0 keeps the torsion ``quad`` of the ligand about ``wells[0]``, every other
+    trajectory goes to ``wells[1]`` after its first half; written as the MD writes it, with the whole system at the
+    frames a task asks for. A trajectory is the same whatever file it is written to, as on a platform that gives
+    the same numbers in every run. Returns the list of the tasks that were run."""
+    import json
+    from pathlib import Path
+
+    from cufep.files import publish_npz
+    from cufep.sampling import restraint_md
+
+    made = []
+
+    def run(tasks, devices, log=print, inline=False):
+        summaries = []
+        for task in tasks:
+            rng = np.random.default_rng(100 + task.index)
+            at = [wells[0] if task.index == 0 or f < n_frames // 2 else wells[1] for f in range(n_frames)]
+            whole = np.array([turned_about(pos, ligand, rdmol, quad, a + rng.normal(0.0, 4.0)) for a in at])
+            times = restraint_md.frame_times_ps(n_frames, task.settings.production_ns,
+                                                task.settings.frame_interval_ps, task.timestep_fs)
+            more = {}
+            after = task.settings.whole_frames_after_ps
+            if after is not None:
+                keep = times > float(after) + 1e-9
+                velocities = np.array([np.full_like(pos, 0.1 * (f + 1) + task.index) for f in range(n_frames)])
+                more = dict(whole_positions=whole[keep].astype(np.float32), whole_time_ps=times[keep],
+                            whole_velocities=velocities[keep].astype(np.float32), whole_after_ps=float(after),
+                            whole_boxes=np.repeat(BOX[None], int(keep.sum()), axis=0).astype(np.float32))
+            Path(task.path).parent.mkdir(parents=True, exist_ok=True)
+            publish_npz(task.path, frames=whole[:, task.frame_atoms].astype(np.float32),
+                        frame_boxes=np.repeat(BOX[None], n_frames, axis=0), frame_atoms=np.array(task.frame_atoms),
+                        timestep_fs=task.timestep_fs, time_ps=times, simulated_ns=task.settings.production_ns,
+                        backend=task.settings.md_backend, notes=json.dumps(list(task.notes)),
+                        made_with=json.dumps(task.made_with), **more)
+            made.append(task)
+            summaries.append({"index": task.index, "backend": task.settings.md_backend,
+                              "timestep_fs": task.timestep_fs, "frames": n_frames, "notes": []})
+        return summaries
+
+    monkeypatch.setattr(restraint_md, "run_trajectories", run)
+    return made
+
+
+def test_the_complex_leg_can_start_from_the_frame_of_one_well_of_a_torsion_of_the_ligand(tyk2, tmp_path, monkeypatch):
+    """``lambda_schedule.start_well`` (issue #34, the control that starts from the other bound conformation), in a
+    leg directory that holds the MD and the restraint of a finished run made without the setting: the torsion
+    about the bond 3-12 of ejm_31 has two wells in that MD (trajectory 0 at 60 degrees, trajectory 1 at 180). The
+    trajectories hold the frames of the solute alone: they are run again with the whole system, to files of their
+    own, and are left as they are. The windows start from the representative frame of the named well, the whole
+    system with its velocities and cell, and the record names the file, the trajectory, the frame, the bond and
+    the well. A bond whose torsion has one well, and one that is no rotatable bond, are refused before a run and
+    before any MD; the solvent leg is not concerned; frames stored without velocities get them drawn with the
+    seed of the leg."""
+    import json
+
+    from openff.toolkit import Molecule
+
+    from cufep import workflow
+    from cufep.alchemy.representative import representative_frame, rotatable_torsions, torsion_symmetries
+    from cufep.alchemy.restraints import BoreschRestraint, _dihedral
+    from cufep.config.schema import Config
+    from cufep.files import publish_npz
+    from cufep.sampling import restraint_md
+    from cufep.sampling.site import torsion_spec
+
+    topology, pos, ligand, rdmol, _protein = tyk2
+    cfg, job, leg_dir, prep, eq = leg_inputs(tyk2, tmp_path)
+    assert torsion_spec(rdmol, ligand)["torsion_ligand_atoms"] == [[1, 0, 4, 11], [5, 3, 12, 4], [13, 14, 16, 17]]
+    quad = [5, 3, 12, 4]
+    data = cfg.model_dump(mode="json")
+
+    def started(axis, angle_deg):
+        return Config.model_validate({
+            **data, "sampling": {**data["sampling"], "record_whole_system_frames": True},
+            "lambda_schedule": {**data["lambda_schedule"], "start_from": "representative_frame",
+                                "start_well": {"axis": axis, "angle_deg": angle_deg}}})
+
+    on = started([3, 12], 170.0)
+    seed = workflow.leg_seed(cfg, 0, "complex")
+    lig_dir, prep_info = tmp_path / "ejm_31", {"complex_barostat": "isotropic"}
+    # what a finished run without the setting left: the prepared ligand, the pre-equilibration, the trajectories
+    # with the frames of the solute alone, the restraint
+    (lig_dir / "prep").mkdir()
+    (lig_dir / "prep" / "ligand.json").write_text(Molecule.from_rdkit(rdmol, allow_undefined_stereo=True).to_json())
+    np.savez(lig_dir / "prep" / "complex.npz", ligand=np.array(ligand))
+    np.savez(leg_dir / "equil.npz", positions=eq["positions"], velocities=eq["velocities"], box=eq["box"],
+             timestep_fs=4.0, simulated_ns=5.0, simulated_ns_is_integrated=True, notes="[]",
+             made_with=json.dumps(workflow.equil_made_with(cfg, "complex", False, seed)))
+    made = trajectories_in_two_wells(monkeypatch, pos, ligand, rdmol, quad)
+    workflow.restraint_trajectories(cfg, job, leg_dir, prep, eq, False, seed, lambda line: None)
+    assert [task.settings.whole_frames_after_ps for task in made] == [None, None]
+    (leg_dir / "restraint.json").write_text(json.dumps({"restraint": {}, "info": {"selection": "interactions"},
+                                                        "made_with": workflow.restraint_made_with(cfg)}))
+    files = [restraint_md.trajectory_file(leg_dir, k) for k in range(2)]
+    again = [restraint_md.whole_system_file(leg_dir, k) for k in range(2)]
+    as_copied = [file.read_bytes() for file in files]
+
+    # what the MD shows of every rotatable bond: two wells of 3-12, one of the others
+    bonds = workflow.wells_of_restraint_md(leg_dir, rdmol, ligand, 2, 0.1)
+    assert [(bond["axis"], bond["wells"], bond["frames"]) for bond in bonds] == [
+        ([0, 4], 1, 20), ([3, 12], 2, 20), ([14, 16], 1, 20)]
+    assert bonds[1]["ligand_atoms"] == quad and bonds[1]["wells_deg"] == pytest.approx([60.0, 180.0], abs=10.0)
+    assert bonds[1]["frames_in_wells"] == [10, 10] and bonds[1]["shares"] == [0.5, 0.5]
+    assert bonds[1]["frames_in_wells_by_trajectory"] == [[10, 0], [0, 10]]
+    assert [frame["trajectory"] for frame in bonds[1]["representative_frames"]] == [0, 1]
+    assert bonds[2]["frames_in_wells"] == [20] and bonds[2]["borders_deg"] == []
+
+    atoms = list(topology.atoms())
+    host = [next(a.index for a in atoms if a.residue.index == hinge(topology) and a.name == name)
+            for name in ("N", "CA", "C")]
+    guest = [i for i in ligand if atoms[i].element.symbol != "H"][:3]
+    probe = BoreschRestraint(tuple(host), tuple(guest), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    restraint = BoreschRestraint(tuple(host), tuple(guest), *[float(v) for v in probe.values(pos)])
+
+    def start(config, lines=None):
+        return workflow.start_at_the_frame_of_a_well(config, job, leg_dir, prep, eq, False, seed, restraint, rdmol,
+                                                     (lambda line: None) if lines is None else lines.append)
+
+    # refused before a run and before any MD: a torsion with one well, a bond that is no rotatable bond
+    for config, why in ((started([14, 16], 0.0), r"bond 14-16 of the ligand \(atoms 13-14-16-17\) has 1 well\(s\) "
+                                                 r"in the MD for the restraint of this leg \(at \d+ degrees; 20 "
+                                                 r"frames of 2 trajectories after 0.1 ns"),
+                        (started([0, 1], 0.0), "0-1 is no rotatable bond of the ligand .*0-4, 3-12, 14-16")):
+        with pytest.raises(workflow.WorkflowError, match=why):
+            workflow.check_leg_reuse(config, lig_dir, "complex", 0, prep_info, 5.0)
+        with pytest.raises(workflow.WorkflowError, match=why):
+            start(config)
+    assert len(made) == 2 and not any(file.exists() for file in again)
+
+    # trajectories without the whole system are not refused, and the solvent leg waits for nothing
+    workflow.check_leg_reuse(on, lig_dir, "complex", 0, prep_info, 5.0)
+    workflow.check_leg_reuse(on, lig_dir, "solvent", 0, prep_info, 5.0)
+    assert not workflow.solvent_starts_with_the_frame(on)
+    lines = []
+    begin, record = start(on, lines)
+    # both trajectories were run again with the whole system after the discarded part, to files of their own
+    assert [(task.index, task.path, task.settings.whole_frames_after_ps) for task in made[2:]] == [
+        (0, str(again[0]), 100.0), (1, str(again[1]), 100.0)]
+    assert [task.made_with for task in made[2:]] == [task.made_with for task in made[:2]]
+    assert [file.read_bytes() for file in files] == as_copied
+    # the frame: of trajectory 1, the one of its ten frames at 180 degrees whose torsions are nearest their means
+    with np.load(again[1]) as stored:
+        whole = {key: stored[key] for key in stored.files}
+    torsions = rotatable_torsions(rdmol)
+    symmetries = torsion_symmetries(rdmol, torsions)
+    i = representative_frame(whole["whole_positions"][:, ligand], torsions, symmetries)["index"]
+    assert np.array_equal(begin["positions"], whole["whole_positions"][i].astype(float))
+    assert np.array_equal(begin["velocities"], whole["whole_velocities"][i].astype(float))
+    assert np.array_equal(begin["box"], BOX)
+    x = begin["positions"][ligand]
+    angle = float(np.degrees(_dihedral(x[5], x[3], x[12], x[4])) % 360.0)
+    assert abs(angle - 180.0) < 15.0
+    well = record.pop("well")
+    assert np.isfinite(record.pop("restraint_energy_kJ_per_mol"))
+    assert record == {
+        "configuration": f"the frame of the MD for the restraint in the well at {well['wells_deg'][1]:.0f} degrees "
+                         "of the torsion about the bond 3-12 of the ligand whose ligand torsions are nearest their "
+                         "means there",
+        "trajectory": 1, "frame": i, "frame_time_ps": float(whole["whole_time_ps"][i]),
+        "file": "restraint_md/whole_system_1.npz", "timestep_fs": 4.0, "backend": "cupotential", "notes": [],
+        "frames_compared": 10, "rotatable_torsions": len(torsions),
+        "torsion_symmetries": symmetries, "rms_from_the_means_deg": record["rms_from_the_means_deg"],
+        "velocities": "of the frame",
+        "digest": restraint_md.start_digest(begin["positions"], begin["velocities"], begin["box"])}
+    assert well == {"axis": [3, 12], "ligand_atoms": quad, "symmetry": 1, "angle_deg": 170.0, "well": 1,
+                    "wells_deg": bonds[1]["wells_deg"], "borders_deg": bonds[1]["borders_deg"], "frames": 20,
+                    "frames_in_wells": [10, 10], "whole_system_frames": 20,
+                    "whole_system_frames_in_wells": [10, 10], "angle_of_the_frame_deg": pytest.approx(angle, abs=1e-3)}
+    json.dumps({**record, "well": well})                                # the record of a start is written as JSON
+    assert "MD 0, 1 for the restraint: stored with the frames of the solute alone; run again" in lines[0]
+    assert "frame %d of restraint_md/whole_system_1.npz" % i in lines[-1] and "with its velocities" in lines[-1]
+    # the same again: nothing is run a second time, and the frame is the same; the other well gives trajectory 0
+    workflow.check_leg_reuse(on, lig_dir, "complex", 0, prep_info, 5.0)
+    assert start(on)[1]["digest"] == record["digest"] and len(made) == 4
+    _first, of_first = start(started([3, 12], 50.0))
+    assert (of_first["trajectory"], of_first["well"]["well"], of_first["frames_compared"]) == (0, 0, 10)
+    assert abs(of_first["well"]["angle_of_the_frame_deg"] - 60.0) < 15.0 and len(made) == 4
+
+    # frames stored without velocities: none are made up where they are read; the record says how they are drawn.
+    # A trajectory that was repeated on stock OpenMM: the record of the start says so
+    publish_npz(again[1], **{**{key: value for key, value in whole.items() if key != "whole_velocities"},
+                             "backend": "openmm", "notes": json.dumps(["MD 1 was repeated on stock OpenMM"])})
+    begin, drawn = start(on, lines)
+    assert begin["velocities"] is None and np.array_equal(begin["positions"], whole["whole_positions"][i].astype(float))
+    assert drawn["velocities"] == {"drawn_at_K": 298.15, "seed": seed + workflow.START_VELOCITY_SEED}
+    assert (drawn["backend"], drawn["notes"]) == ("openmm", ["MD 1 was repeated on stock OpenMM"])
+    assert f"velocities drawn at 298.15 K with seed {seed + workflow.START_VELOCITY_SEED}" in lines[-1]
+    # no frame of the whole system in the named well: refused with the numbers, nothing is taken in its place
+    with np.load(again[0]) as stored:
+        publish_npz(again[1], **{**whole, "whole_positions": stored["whole_positions"]})
+    with pytest.raises(workflow.WorkflowError, match=r"none of the 20 frames of the whole system .* is in the well at "
+                                                     r"\d+ degrees .*frames in its wells: 20, 0; in the trajectories "
+                                                     r"the wells were made from: 10, 10"):
+        start(on)
+    # a file of a trajectory obtained again that is not of this run, or of another discarded part: refused
+    publish_npz(again[1], **{**whole, "whole_after_ps": 50.0})
+    with pytest.raises(workflow.WorkflowError, match="whole_system_1.npz, which holds them after 50 ps where"):
+        workflow.check_leg_reuse(on, lig_dir, "complex", 0, prep_info, 5.0)
+    other = dict(json.loads(str(whole["made_with"])), start="the digest of another start")
+    publish_npz(again[1], **{**whole, "made_with": json.dumps(other)})
+    with pytest.raises(workflow.WorkflowError, match="MD 1 for the restraint of this leg"):
+        workflow.check_leg_reuse(on, lig_dir, "complex", 0, prep_info, 5.0)
+    publish_npz(again[1], **whole)
+    workflow.check_leg_reuse(on, lig_dir, "complex", 0, prep_info, 5.0)
+    # a leg that has its restraint has every trajectory the wells are made from
+    files[1].unlink()
+    with pytest.raises(workflow.WorkflowError, match="trajectory_1.npz is not there"):
+        workflow.check_leg_reuse(on, lig_dir, "complex", 0, prep_info, 5.0)
+    workflow.check_leg_reuse(cfg, lig_dir, "complex", 0, prep_info, 5.0)           # without the setting: as before
+
+
+def test_with_a_named_well_every_trajectory_stores_the_whole_system_and_without_one_md_0_alone(tyk2, tmp_path,
+                                                                                               monkeypatch):
+    """A leg that makes its MD for the restraint with ``lambda_schedule.start_well`` stores the whole system in
+    every trajectory, so that none is run a second time and the frame is one of the trajectories the wells are
+    made from; without a named well MD 0 alone stores it, as before."""
+    from cufep import workflow
+    from cufep.config.schema import Config
+    from cufep.sampling import restraint_md
+
+    _topology, pos, ligand, rdmol, _protein = tyk2
+    cfg, job, leg_dir, prep, eq = leg_inputs(tyk2, tmp_path)
+    data = cfg.model_dump(mode="json")
+    whole = {**data, "sampling": {**data["sampling"], "record_whole_system_frames": True},
+             "lambda_schedule": {**data["lambda_schedule"], "start_from": "representative_frame"}}
+    named = Config.model_validate({**whole, "lambda_schedule": {**whole["lambda_schedule"],
+                                                                 "start_well": {"axis": [12, 3], "angle_deg": 180.0}}})
+    seed = workflow.leg_seed(cfg, 0, "complex")
+    made = trajectories_in_two_wells(monkeypatch, pos, ligand, rdmol, [5, 3, 12, 4])
+    workflow.restraint_trajectories(Config.model_validate(whole), job, tmp_path / "md_0_alone", prep, eq, False, seed,
+                                    lambda line: None)
+    assert [task.settings.whole_frames_after_ps for task in made] == [100.0, None]
+    workflow.restraint_trajectories(named, job, leg_dir, prep, eq, False, seed, lambda line: None)
+    assert [task.settings.whole_frames_after_ps for task in made[2:]] == [100.0, 100.0]
+    made_with = workflow.restraint_md_made_with(named, seed, False, eq)
+    files = [restraint_md.trajectory_file(leg_dir, k) for k in range(2)]
+    assert workflow.obtain_whole_system_frames(named, job, leg_dir, prep, eq, False, seed, lambda line: None) == {
+        0: files[0], 1: files[1]} == workflow.whole_system_sources(named, leg_dir, made_with)
+    well = workflow.named_well(named, leg_dir, rdmol, ligand)
+    state, record = workflow.frame_of_the_well(rdmol, ligand, well, {0: files[0], 1: files[1]}, 298.15, seed)
+    assert len(made) == 4 and not restraint_md.whole_system_file(leg_dir, 0).exists()
+    assert (record["file"], record["trajectory"], record["velocities"]) == ("restraint_md/trajectory_1.npz", 1,
+                                                                            "of the frame")
+    assert state["velocities"] is not None and record["well"]["axis"] == [12, 3] and record["well"]["well"] == 1

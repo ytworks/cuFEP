@@ -540,6 +540,27 @@ class DecoupledEndStart(_Section):
         return value
 
 
+class StartWell(_Section):
+    """One well of the torsion about a rotatable bond of the ligand (``lambda_schedule.start_well``): with
+    ``lambda_schedule.start_from: representative_frame`` the windows of the complex leg start from the
+    representative frame of that well, among the frames of all trajectories of the MD for its restraint, and not
+    from that of MD 0 as a whole. For a ligand whose MD shows two wells of one torsion it is the start from the
+    other bound conformation (issue #34)."""
+
+    #: the rotatable bond: its two atoms, by their number in the prepared ligand (from 0, hydrogens counted, as
+    #: ``site_record.json`` and ``spikes/m65_wells_of_the_restraint_md.py`` name them)
+    axis: tuple[int, int]
+    #: an angle (degrees) of the torsion about that bond that lies in the well, for instance its centre
+    angle_deg: float = Field(allow_inf_nan=False)
+
+    @field_validator("axis")
+    @classmethod
+    def _two_atoms(cls, value):
+        if min(value) < 0 or value[0] == value[1]:
+            raise ValueError("axis is the two atoms of a bond: two different numbers, counted from 0")
+        return value
+
+
 class LambdaScheduleConfig(_Section):
     #: adaptive: the precalculation decides the number and the values of the lambda windows;
     #: fixed: the windows below are used as they are; thermodynamic_length: as many windows per stage as below,
@@ -570,6 +591,11 @@ class LambdaScheduleConfig(_Section):
     #: velocities and its cell; the solvent leg then starts with the ligand of that frame
     #: (:mod:`cufep.alchemy.representative`; it needs ``sampling.record_whole_system_frames``)
     start_from: Literal["pre_equilibration", "restraint_md", "representative_frame"] = "pre_equilibration"
+    #: start_from representative_frame: the representative frame of one well of the torsion about a rotatable bond
+    #: of the ligand (``{axis: [j, k], angle_deg: a}``), among the frames of all trajectories of the MD for the
+    #: restraint, in place of that of MD 0 as a whole; the complex leg alone, the solvent leg then starts from its
+    #: pre-equilibration. None: no well is named
+    start_well: StartWell | None = None
     #: the decoupled-side windows of the complex leg started from MD at its decoupled end (off by default)
     decoupled_end_start: DecoupledEndStart = Field(default_factory=DecoupledEndStart)
     #: start_configurations walk: MD in each window, one window after the other, that gives the replicas their
@@ -741,7 +767,8 @@ class SamplingConfig(_Section):
     #: MD 0 for the restraint of the complex leg also stores the whole system (positions, velocities, cell, float32)
     #: at its frames after ``restraints.interactions.discard_ns``: what ``lambda_schedule.start_from:
     #: representative_frame`` starts from. A record: the MD is the same, and it is not part of what the trajectory is
-    #: made with
+    #: made with. With ``lambda_schedule.start_well`` every trajectory stores them, and a trajectory a leg has
+    #: without them is run again with them, to a file beside it
     record_whole_system_frames: bool = False
 
     @field_validator("equilibration_ns", "production_ns")
@@ -1066,6 +1093,10 @@ def configuration_problems(cfg: "Config") -> list[str]:
         problems.append("lambda_schedule.start_from: representative_frame starts the legs from a frame of MD 0 for "
                         "the restraint, of which only sampling.record_whole_system_frames: true stores the whole "
                         "system")
+    if schedule.start_well is not None and schedule.start_from != "representative_frame":
+        # the well of the representative frame: with another start it would be named and nothing would read it
+        problems.append("lambda_schedule.start_well names the well whose representative frame the complex leg starts "
+                        f"from with lambda_schedule.start_from: representative_frame (it is '{schedule.start_from}')")
     if schedule.start_from in ("restraint_md", "representative_frame"):
         # the configuration is one of the system of the complex leg, with its cell, in an MD that only this
         # selection of the restraint makes
