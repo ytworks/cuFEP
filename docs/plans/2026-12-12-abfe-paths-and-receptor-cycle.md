@@ -1,6 +1,6 @@
 # ABFE の精度改善(issue #34): 拘束の経路、内部ねじれ、交換の追跡、LDDM、受容体の再編成
 Status: Planned (2026-12-12: 計画だけ。オーナーの承認待ちで、コードは未着手)
-Refs: issue #34(コードの参照は cca2f0f); this pull request; issue #26(`docs/plans/2026-11-30-abfe-accuracy.md`)、issue #5; `docs/protocol.md`("Thermodynamic cycle", "Lambda windows", "REST2", "Checks of the analysis"); `docs/configuration.md`
+Refs: issue #34(コードの参照は cca2f0f); PR #35(ドラフト); issue #26(`docs/plans/2026-11-30-abfe-accuracy.md`)、issue #5; `docs/protocol.md`("Thermodynamic cycle", "Lambda windows", "REST2", "Checks of the analysis"); `docs/configuration.md`
 
 ## Context
 
