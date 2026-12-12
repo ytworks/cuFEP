@@ -249,6 +249,33 @@ class AlchemyConfig(_Section):
         return "off" if value is False else value
 
 
+class ReceptorReorganizationConfig(_Section):
+    """Confine and release (Mobley, Chodera and Dill 2007; :mod:`cufep.alchemy.receptor_restraint`)."""
+
+    #: off: the binding free energy of the complex and the solvent leg. confine_release: the complex leg is run
+    #: with the receptor confined to the region of its conformations about the binding site that the unrestrained
+    #: MD of the complex visits (a flat-bottomed restraint W in every lambda window), and two more legs give the
+    #: free energy of switching W on without the ligand (C_apo) and with it (C_holo):
+    #: dG_bind = dG_bind(confined) + C_apo - C_holo
+    mode: Literal["off", "confine_release"] = "off"
+    #: the region: the residues with a heavy atom within this distance of a heavy atom of the ligand
+    region_cutoff_nm: float = Field(default=0.6, gt=0.0)
+    #: the length a difference of a distance between C-alpha atoms is measured in
+    distance_scale_nm: float = Field(default=0.1, gt=0.0)
+    #: the boundary R of the flat bottom: this percentile of the distance Q from the reference over the frames
+    boundary_percentile: float = Field(default=90.0, gt=0.0, le=100.0)
+    #: the spring: k = RT / max(Var(Q), this)
+    variance_floor: float = Field(default=0.01, gt=0.0)
+    #: the lambda windows of the two legs that switch W on: its coefficient evenly from 0 to 1
+    windows: int = Field(default=8, ge=2)
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _off_as_yaml_reads_it(cls, value):
+        # YAML reads a bare `off` as false
+        return "off" if value is False else value
+
+
 class ComplexWindows(_Section):
     restrain: StageWindows = 6
     discharge: StageWindows = 11
@@ -825,6 +852,7 @@ class Config(CommonConfig):
     restraints: RestraintConfig = Field(default_factory=RestraintConfig)
     alchemy: AlchemyConfig = Field(default_factory=AlchemyConfig)
     lambda_schedule: LambdaScheduleConfig = Field(default_factory=LambdaScheduleConfig)
+    receptor_reorganization: ReceptorReorganizationConfig = Field(default_factory=ReceptorReorganizationConfig)
 
     @model_validator(mode="after")
     def _settings_agree(self):
@@ -1140,6 +1168,19 @@ def path_problems(cfg: "Config") -> list[str]:
     elif rc.force_constants == "fitted":
         problems.append("restraints.force_constants: fitted is the fit of restraints.type: lddm; a Boresch "
                         "restraint between atoms takes openfe, custom or auto")
+    if cfg.receptor_reorganization.mode != "off":
+        # the region of the receptor is made from the unrestrained MD of the complex, which only this selection
+        # runs, in the system of the leg, with the waters that are there
+        mode = f"receptor_reorganization.mode: {cfg.receptor_reorganization.mode}"
+        if rc.selection != "interactions":
+            problems.append(f"{mode} takes the region of the receptor from the unrestrained MD of the complex, which "
+                            f"only restraints.selection: interactions runs (it is '{rc.selection}')")
+        if cfg.membrane.for_restraint_only:
+            problems.append(f"{mode} with membrane.complex_leg: water: the region would be taken in another system "
+                            "than the one of the leg; not available")
+        if cfg.sampling.gcmc.enabled:
+            problems.append(f"{mode} with sampling.gcmc: the legs that confine the receptor make no grand canonical "
+                            "moves of water; not available")
     if a.restraint_schedule != "sequential" and cfg.sampling.boosted_end_replicas:
         # the boosted replicas of the coupled end are attached to the first window with the whole restraint on, the
         # end of the restrain stage; on these paths the restraint is whole only at the decoupled end

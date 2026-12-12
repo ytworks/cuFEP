@@ -683,8 +683,10 @@ def planned_iterations(iteration_ps: float, timestep_fs: float, equilibration_ns
 
 
 def leg_seed(cfg: Config, repeat: int, leg: str) -> int:
-    """The seed of a leg: every repeat and each of its two legs has its own."""
-    return int(cfg.sampling.seed) + 7919 * int(repeat) + (0 if leg == "complex" else 104729)
+    """The seed of a leg: every repeat and each of its legs has its own (the complex and the solvent leg, and
+    the two legs that confine the receptor, :mod:`cufep.receptor_cycle`)."""
+    return int(cfg.sampling.seed) + 7919 * int(repeat) + {"complex": 0, "receptor_holo": 1299709,
+                                                          "receptor_apo": 2750159}.get(leg, 104729)
 
 
 #: settings of ``alchemy`` that were added after samples were first recorded, with the value that
@@ -1024,7 +1026,23 @@ def samples_settings(cfg: Config, leg: str | None = None) -> dict:
     if leg is not None and not path_of(cfg, leg).is_first_path:
         # the path of the leg with the version of its rule; samples of the path of the first versions name none
         settings["path"] = path_of(cfg, leg).to_dict()
+    if receptor_confined(cfg, leg):
+        settings["receptor_reorganization"] = receptor_region_settings(cfg)
     return settings
+
+
+def receptor_confined(cfg: Config, leg: str | None) -> bool:
+    """Whether the leg is run with the receptor confined (``receptor_reorganization.mode: confine_release``):
+    the complex leg."""
+    return leg == "complex" and cfg.receptor_reorganization.mode != "off"
+
+
+def receptor_region_settings(cfg: Config) -> dict:
+    """The settings the restraint on the receptor is made with (``receptor_reorganization`` without the number
+    of lambda windows of the legs that switch it on)."""
+    data = cfg.receptor_reorganization.model_dump(mode="json")
+    data.pop("windows", None)
+    return data
 
 
 def boosted_end_replicas(cfg: Config, leg: str | None) -> int:
@@ -1088,8 +1106,13 @@ def windows_settings(cfg: Config, leg: str | None = None) -> dict:
     and the electrostatics inside the ligand, and REST2. (What else the System depends on is
     recorded and checked where it is made: the prepared systems, the pre-equilibration, the
     restraint.) The settings of ``lambda_schedule`` are not among them: a leg that has its windows
-    keeps them, and its log says so every time."""
-    return {"alchemy": alchemy_record(cfg, leg), "rest2": cfg.sampling.rest2.model_dump(mode="json")}
+    keeps them, and its log says so every time. With the receptor confined
+    (``receptor_reorganization.mode: confine_release``, the complex leg) the settings of its region
+    are among them, and only then."""
+    settings = {"alchemy": alchemy_record(cfg, leg), "rest2": cfg.sampling.rest2.model_dump(mode="json")}
+    if receptor_confined(cfg, leg):
+        settings["receptor_reorganization"] = receptor_region_settings(cfg)
+    return settings
 
 
 def start_record(cfg: Config, schedule, how: dict, leg: str | None = None) -> dict:
@@ -1151,7 +1174,7 @@ def check_windows_settings(made: dict, settings: dict, where: Path, log=print) -
     return True
 
 
-def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: bool, gcmc=None):
+def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: bool, gcmc=None, receptor=None):
     """The alchemical System of a leg as its samples are made with it, and what belongs to it.
 
     One function for the run of a leg (:func:`run_leg`) and for the check before a run
@@ -1159,7 +1182,9 @@ def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: 
     what the checksum in the conditions of the samples is taken of. The order is part of that:
     the equilibrated ``box`` is set on the prepared ``system`` of the leg (which is changed), the
     alchemical System is made from it, the force of the ``restraint`` (None for the solvent leg)
-    is added, and the result is serialised. Needs no GPU. ``system`` and ``gcmc`` are those of
+    is added, then that of the restraint on the receptor (``receptor``, with
+    ``receptor_reorganization.mode: confine_release`` in the complex leg), and the result is
+    serialised. Needs no GPU. ``system`` and ``gcmc`` are those of
     :func:`leg_system`: with grand canonical moves of water the System has its ghosts switched off,
     and ``box`` is the cell the leg is fixed in (:func:`alchemical_box`).
 
@@ -1193,6 +1218,11 @@ def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: 
                                   [(prep["ligand"][i], prep["ligand"][j]) for i, j in ligand_axes])
     if restraint is not None:
         alch.system.addForce(restraint.create_force(parts=leg_path.restraint_in_parts))
+    if receptor is not None:
+        # receptor_reorganization.mode: confine_release: the restraint on the receptor's region, the same in every
+        # lambda window of the complex leg (cufep.alchemy.receptor_restraint); it is in the group of the forces
+        # that no lambda scales
+        alch.system.addForce(receptor.create_force())
     xml = mm.XmlSerializer.serialize(alch.system)
     tail = None
     if cfg.analysis.lrc in ("reweight", "isotropic"):
@@ -2696,6 +2726,60 @@ def _check_box(modeller, cutoff_nm: float, what: str) -> None:
         raise WorkflowError(f"{what}: {problem}. Give a larger padding or a smaller dynamics.cutoff_nm")
 
 
+def receptor_in_its_environment(cfg: Config, protein, ligand, bilayer: bool, membrane: bool, box_shape: str,
+                                log=print, name: str | None = None, forcefield=None) -> dict:
+    """The receptor with the ligand in the pose that was given (``ligand`` None: the receptor alone), in a
+    bilayer or in water: the Modeller, the System, the ligand atoms, the barostat it runs under and the numbers
+    of its bilayer. ``membrane``: whether the run has a bilayer (``bilayer``: whether this system is in it);
+    ``forcefield``: the force field of the run, if the caller has made it (with the lipid file where the run has
+    a bilayer); ``name``: what a message about the box calls the system. One function for the complex of a
+    ligand (:func:`prepare_ligand`) and for the receptor without it (:func:`cufep.receptor_cycle.prepare_apo`)."""
+    from cufep.prep.forcefield import ForceFieldSpec, SystemSpec, create_system, make_forcefield
+    from cufep.prep.solvate import SolvationSpec, combine, ligand_atom_indices, min_box_height_nm, solvate
+
+    ligands = [] if ligand is None else [ligand]
+    ffspec = ForceFieldSpec(protein=cfg.forcefield.protein, water=cfg.forcefield.water,
+                            lipid=cfg.forcefield.lipid, ligand=cfg.forcefield.ligand)
+    if forcefield is None:
+        forcefield = make_forcefield(ffspec, ligands, include_lipid=membrane)
+    sysspec = SystemSpec(cutoff_nm=cfg.dynamics.cutoff_nm, hydrogen_mass_amu=cfg.dynamics.hmr_mass_amu,
+                         constraints="hbonds" if cfg.dynamics.constraints in ("auto", "hbonds") else "none")
+    modeller = combine((protein.topology, protein.positions), ligand)
+    notes: list[str] = []
+    if ligand is not None:
+        n_removed = _remove_clashing_waters(modeller, ligand.positions_nm()[ligand.heavy_atom_indices()])
+        notes = [f"{n_removed} water(s) overlapping the ligand were removed"] if n_removed else []
+    numbers: dict = {}
+    if bilayer:
+        from dataclasses import replace
+
+        from cufep.prep.membrane import add_membrane
+
+        # the water of the bilayer system: forcefield.water, or membrane.water where the bilayer is the
+        # system of the MD of the restraint alone. A bilayer is built with a 3-site water whatever the
+        # model: add_membrane asks for that force field when the model has more sites
+        water = cfg.bilayer_water
+        field = forcefield if water == cfg.forcefield.water else make_forcefield(
+            replace(ffspec, water=water), ligands, include_lipid=True)
+        numbers = add_membrane(
+            modeller, field, cfg, log, water=water,
+            forcefield_with_water=lambda file: make_forcefield(replace(ffspec, water=file), ligands,
+                                                               include_lipid=True))
+        notes += [f"membrane: {w}" for w in numbers.pop("warnings", [])]
+    else:
+        # a complex in water is built without the lipid file, as a run without a bilayer builds it
+        field = forcefield if not membrane else make_forcefield(ffspec, ligands, include_lipid=False)
+        solvate(modeller, field, SolvationSpec(padding_nm=cfg.solvation.padding_complex_nm, box_shape=box_shape,
+                                               water=cfg.forcefield.water,
+                                               ionic_strength_M=cfg.thermodynamics.ionic_strength_M,
+                                               min_edge_nm=min_box_height_nm(cfg.dynamics.cutoff_nm,
+                                                                             cfg.backend.name)))
+    _check_box(modeller, cfg.dynamics.cutoff_nm, name or f"{ligand.name}: the solvated complex")
+    return {"modeller": modeller, "system": create_system(field, modeller.topology, sysspec),
+            "ligand": ligand_atom_indices(modeller.topology), "barostat": "membrane" if bilayer else "isotropic",
+            "membrane_info": numbers, "notes": notes}
+
+
 def prepare_ligand(cfg: Config, ligand, protein, lig_dir: Path, membrane: bool, box_shape: str, log=print) -> dict:
     """Build and save the solvated complex and the solvated ligand for one ligand."""
     from cufep.prep.forcefield import ForceFieldSpec, SystemSpec, create_system, make_forcefield
@@ -2730,38 +2814,9 @@ def prepare_ligand(cfg: Config, ligand, protein, lig_dir: Path, membrane: bool, 
 
     # ---- complex ------------------------------------------------------------------------
     def complex_in(bilayer: bool) -> dict:
-        """The complex of the pose that was given, in a bilayer or in water: the Modeller, the System,
-        the ligand atoms, the barostat it runs under and the numbers of its bilayer."""
-        modeller = combine((protein.topology, protein.positions), ligand)
-        n_removed = _remove_clashing_waters(modeller, ligand.positions_nm()[ligand.heavy_atom_indices()])
-        notes = [f"{n_removed} water(s) overlapping the ligand were removed"] if n_removed else []
-        numbers: dict = {}
-        if bilayer:
-            from dataclasses import replace
-
-            from cufep.prep.membrane import add_membrane
-
-            # the water of the bilayer system: forcefield.water, or membrane.water where the bilayer is the
-            # system of the MD of the restraint alone. A bilayer is built with a 3-site water whatever the
-            # model: add_membrane asks for that force field when the model has more sites
-            water = cfg.bilayer_water
-            field = forcefield if water == cfg.forcefield.water else make_forcefield(
-                replace(ffspec, water=water), [ligand], include_lipid=True)
-            numbers = add_membrane(
-                modeller, field, cfg, log, water=water,
-                forcefield_with_water=lambda file: make_forcefield(replace(ffspec, water=file), [ligand],
-                                                                   include_lipid=True))
-            notes += [f"membrane: {w}" for w in numbers.pop("warnings", [])]
-        else:
-            # a complex in water is built without the lipid file, as a run without a bilayer builds it
-            field = forcefield if not membrane else make_forcefield(ffspec, [ligand], include_lipid=False)
-            solvate(modeller, field, SolvationSpec(padding_nm=cfg.solvation.padding_complex_nm, box_shape=box_shape,
-                                                   water=cfg.forcefield.water,
-                                                   ionic_strength_M=ionic, min_edge_nm=min_edge))
-        _check_box(modeller, cfg.dynamics.cutoff_nm, f"{ligand.name}: the solvated complex")
-        return {"modeller": modeller, "system": create_system(field, modeller.topology, sysspec),
-                "ligand": ligand_atom_indices(modeller.topology), "barostat": "membrane" if bilayer else "isotropic",
-                "membrane_info": numbers, "notes": notes}
+        """The complex of the pose that was given, in a bilayer or in water."""
+        return receptor_in_its_environment(cfg, protein, ligand, bilayer, membrane, box_shape, log,
+                                           forcefield=forcefield)
 
     # With membrane.complex_leg: water the bilayer is the system of the MD from which the restraint is chosen
     # and the alchemical run is made on the complex in water: two systems of the same pose. The bilayer is
@@ -2951,7 +3006,7 @@ BILAYER_COMPLEX = "complex_bilayer"
 #: the pre-equilibration of that system in the directory of the leg: where the MD for the restraint starts
 RESTRAINT_EQUIL = "restraint_equil.npz"
 #: the files of a leg that its samples were made from and that a new set of lambda windows uses again
-LEG_INPUT_FILES = ("equil.npz", "restraint.json", RESTRAINT_EQUIL)
+LEG_INPUT_FILES = ("equil.npz", "restraint.json", RESTRAINT_EQUIL, "receptor_restraint.json")
 
 
 def restraint_system(prep_info: dict) -> dict | None:
@@ -3634,8 +3689,17 @@ def run_leg(job: LegJob) -> dict:
     timing["phases"]["restraint"] = timing["phases"].get("restraint", 0.0) \
         + (time.perf_counter() - t_restraint) - md_seconds
 
+    # receptor_reorganization.mode: confine_release: the restraint on the receptor of this complex leg, from the MD
+    # its restraint was chosen from (cufep.receptor_cycle)
+    receptor = None
+    if receptor_confined(cfg, job.leg):
+        from cufep.receptor_cycle import receptor_restraint_of_leg
+
+        receptor = receptor_restraint_of_leg(cfg, leg_dir, prep, log)
+
     # ---- 3. alchemical System ------------------------------------------------------------------
-    built = alchemical_leg(cfg, system, prep, alchemical_box(eq, gcmc, leg_dir), restraint, is_complex, gcmc)
+    built = alchemical_leg(cfg, system, prep, alchemical_box(eq, gcmc, leg_dir), restraint, is_complex, gcmc,
+                           receptor=receptor)
     alch, alch_xml = built.alch, built.xml
     rest2 = cfg.sampling.rest2
     rest2_on, hot_atoms, hot_residues = built.rest2_on, built.hot_atoms, built.hot_residues
@@ -4733,7 +4797,29 @@ def leg_result_from_samples(leg_dir: Path, analysis, run: dict, samples: dict | 
             # analysed, by lambda window (None: none)
             result["relocation_mc"] = relocation_numbers(of["samples"], of["first"])
             result["gcmc"] = gcmc_numbers(of["samples"], of["first"])
+    confined = receptor_restraint_of_samples(leg_dir, of["conditions"])
+    if confined is not None:
+        # a complex leg whose samples were made with the receptor confined: the restraint it was confined by.
+        # Its free energy is a binding free energy only with the two terms of the legs that switch that
+        # restraint on (cufep.receptor_cycle.receptor_terms); every other result has no such key
+        result["receptor_restraint_sha256"] = confined
     return result
+
+
+def receptor_restraint_of_samples(leg_dir: Path, conditions: dict | None) -> str | None:
+    """The checksum of the restraint on the receptor that the samples of a leg were made with
+    (``receptor_reorganization.mode: confine_release``), from the file of the leg; None for samples that were
+    made without one. Samples that record the setting need the file."""
+    settings = (conditions or {}).get("settings")
+    if not (isinstance(settings, dict) and settings.get("receptor_reorganization")):
+        return None
+    from cufep.receptor_cycle import RESTRAINT_FILE, restraint_digest
+
+    found = leg_files(leg_dir)[RESTRAINT_FILE]
+    if found is None:
+        raise WorkflowError(f"the samples in {leg_dir} were made with the receptor confined, but {RESTRAINT_FILE} "
+                            "of the leg is not there: its result cannot say which restraint that was")
+    return restraint_digest(_read_json(found) or {})
 
 
 def start_configurations_of(leg_dir: Path) -> str | None:
@@ -5117,6 +5203,14 @@ def cycle_differences(legs: list[tuple[str, dict]]) -> tuple[list[str], list[str
     return differing, not_compared
 
 
+def legs_with_a_result(lig_dir: Path, repeat: int) -> tuple[str, ...]:
+    """The legs of a repeat that the combination of a ligand reads: the complex and the solvent leg, and the legs
+    that confine the receptor where the repeat has their directories (:mod:`cufep.receptor_cycle`)."""
+    from cufep.receptor_cycle import LEGS
+
+    return ("complex", "solvent", *(leg for leg in LEGS if (Path(lig_dir) / f"repeat_{repeat}" / leg).is_dir()))
+
+
 def leg_digest(leg_dir: Path) -> str | None:
     """A digest of what a leg directory holds for the combination (:func:`leg_state`): the state of
     the leg and its result or error. Two digests differ whenever the leg would be combined otherwise."""
@@ -5144,7 +5238,7 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
     """
     run_record = record if record is not None else (analysis_record(analysis) if analysis is not None else None)
     digests = {f"{r}/{leg}": leg_digest(lig_dir / f"repeat_{r}" / leg)
-               for r in range(repeats) for leg in ("complex", "solvent")}
+               for r in range(repeats) for leg in legs_with_a_result(lig_dir, r)}
     per_repeat = []
     complete: list[tuple[str, dict]] = []      # the legs of the complete repeats
     warnings: list[str] = []
@@ -5185,6 +5279,18 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
             warnings.append(f"repeat {r} is incomplete")
             continue
         c, s = states["complex"][1], states["solvent"][1]
+        # a complex leg that was run with the receptor confined (receptor_reorganization.mode: confine_release)
+        # gives a binding free energy only with the two terms of confine and release, of the legs of its repeat
+        # that switch the same restraint on (cufep.receptor_cycle): dG = dG(confined) + C_apo - C_holo
+        receptor = None
+        if c.get("receptor_restraint_sha256") is not None:
+            from cufep.receptor_cycle import receptor_terms
+
+            receptor, why = receptor_terms(lig_dir, r, c)
+            if receptor is None:
+                warnings.append(f"repeat {r} is incomplete: its complex leg was run with the receptor confined, and "
+                                + "; ".join(why))
+                continue
         complete += [(f"{leg} leg" + (f" of repeat {r}" if repeats > 1 else ""),
                       with_cycle_conditions(lig_dir / f"repeat_{r}" / leg, states[leg][1]))
                      for leg in ("complex", "solvent")]
@@ -5232,7 +5338,25 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
                 "production_ns": {"complex": c["production_ns"], "solvent": s["production_ns"]},
             }
         )
-        for leg_result in (c, s):
+        confining = []
+        if receptor is not None:
+            confining = [receptor["results"][leg] for leg in sorted(receptor["results"])]
+            entry = per_repeat[-1]
+            entry.update(
+                dg_bind_confined=dg, dg_bind=dg + receptor["c_apo"] - receptor["c_holo"],
+                error=float(np.sqrt(entry["error"] ** 2 + receptor["c_apo_error"] ** 2
+                                    + receptor["c_holo_error"] ** 2)),
+                mbar_error=None,                      # (of the complex and the solvent leg alone: not given)
+                error_from_time_blocks=entry["error_from_time_blocks"] and all(
+                    error_from_time_blocks(leg) for leg in confining),
+                c_apo=receptor["c_apo"], c_apo_error=receptor["c_apo_error"],
+                c_holo=receptor["c_holo"], c_holo_error=receptor["c_holo_error"])
+            for leg in confining:
+                entry["lambda_windows"][leg["leg"]] = leg["n_states"]
+                entry["min_overlap"][leg["leg"]] = leg["analysis"]["min_overlap"]
+                entry["min_overlap_used"][leg["leg"]] = leg["analysis"].get("min_overlap_used")
+                entry["production_ns"][leg["leg"]] = leg["production_ns"]
+        for leg_result in (c, s, *confining):
             notes = [n for n in leg_result.get("notes", []) if not str(n).startswith(_ANALYSIS_NOTES)]
             notes += quality_warnings(leg_result, levels)
             warnings += [f"repeat {r} {leg_result['leg']}: {n}" for n in notes]
@@ -5308,10 +5432,15 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
         out["min_overlap_used"] = float(min(used)) if used else None
         energy_keys = ("dg_bind", "error", "mbar_error", "dg_complex", "dg_solvent", "restraint_release", "lrc_complex",
                        "lrc_solvent")
+        # with the receptor confined (receptor_reorganization.mode: confine_release) in every repeat: the terms
+        receptor_keys = ("dg_bind_confined", "c_apo", "c_apo_error", "c_holo", "c_holo_error")
+        if all("c_apo" in p for p in per_repeat):
+            for key in ("dg_bind_confined", "c_apo", "c_holo"):
+                out[key] = float(np.mean([p[key] for p in per_repeat]) / KCAL)
         converted = []
         for p in per_repeat:
             q = dict(p)
-            for k in energy_keys:
+            for k in energy_keys + tuple(key for key in receptor_keys if key in p):
                 q[k] = None if p[k] is None else p[k] / KCAL
             for k in ("stage_complex", "stage_solvent"):
                 q[k] = {name: value / KCAL for name, value in p[k].items()}
@@ -5370,7 +5499,7 @@ def stored_ligand_result(lig_dir: Path, name: str) -> dict:
         return dict(out, not_part_of_this_run=True, combined_again_from_legs=True)
     if isinstance(stored.get("repeats_planned"), int) and isinstance(stored.get("leg_digests"), dict):
         repeats, recorded = int(stored["repeats_planned"]), stored["leg_digests"]
-        changed = [(r, leg) for r in range(repeats) for leg in ("complex", "solvent")
+        changed = [(r, leg) for r in range(repeats) for leg in legs_with_a_result(lig_dir, r)
                    if recorded.get(f"{r}/{leg}") != leg_digest(lig_dir / f"repeat_{r}" / leg)]
         if not changed and verdicts_current(stored):
             return dict(stored, not_part_of_this_run=True)

@@ -12,6 +12,7 @@ from cufep.benchmarks.runner import LEG_FLAGS, flags_of
 from cufep.config.auto import AutoReport, resolve
 from cufep.config.schema import CommonConfig, Config, check_configuration, dump_config, read_settings
 from cufep.files import publish_text, publish_with
+from cufep.receptor_cycle import prepare_apo, receptor_jobs
 from cufep.scheduler import GpuMonitor, run_jobs
 from cufep.workflow import (
     KCAL,
@@ -202,12 +203,16 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
     lig_dirs = ligand_directories(out_dir, [lig.name for lig in ligands])
     to_run = {name for name, _, _ in selected}
     repeats = resolved.sampling.repeats
+    confine = resolved.receptor_reorganization.mode != "off"
     check_before_writing(resolved, ligands, selected, out_dir, reschedule, log)
     if part_of_set is None:
         write_run_record(out_dir, resolved, report, protein, log)
     for lig in ligands:
         if lig.name in to_run:
             prepare_ligand(resolved, lig, protein, lig_dirs[lig.name], membrane, resolved.solvation.box_shape, log)
+            if confine:
+                # the receptor without the ligand, for the leg that confines it there (cufep.receptor_cycle)
+                prepare_apo(resolved, lig, protein, lig_dirs[lig.name], membrane, resolved.solvation.box_shape, log)
             check_before_jobs(resolved, lig_dirs[lig.name],             # before any job starts
                               {(r, leg) for name, r, leg in selected if name == lig.name})
 
@@ -221,6 +226,14 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         f"{resolved.sampling.equilibration('complex'):g} ns equilibration and "
         f"{resolved.sampling.production('complex'):g} ns production (complex leg)")
     results, monitor, mps_used = execute_jobs(jobs, gpus, resolved.resources.oversubscription_factor, log)
+    # receptor_reorganization.mode: confine_release: the two legs of every repeat that confine the receptor, after
+    # the complex legs, which make the restraint they switch on (cufep.receptor_cycle)
+    confining = receptor_jobs(resolved, selected, lig_dirs, cfg_dict, reschedule)
+    if confining:
+        log(f"{len(confining)} job(s) that confine the receptor, with and without the ligand: "
+            f"{resolved.receptor_reorganization.windows} lambda windows each")
+        more, _monitor, more_mps = execute_jobs(confining, gpus, resolved.resources.oversubscription_factor, log)
+        results, jobs, mps_used = results + more, jobs + confining, mps_used or more_mps
     failed_now: dict[str, list[str]] = {}
     for r in results:
         if "error" in r:
@@ -351,6 +364,10 @@ def write_run_record(out_dir: Path, resolved: Config, report, protein, log=print
     if earlier is not None:
         earlier = dict(earlier, **{section: {**added, **earlier[section]} for section, added in SETTINGS_ADDED.items()
                                    if isinstance(earlier.get(section), dict)})
+    if earlier is not None and "receptor_reorganization" not in earlier \
+            and new["receptor_reorganization"]["mode"] == "off":
+        # a section that was added later: off is what every version without it did, and nothing else of it acts
+        earlier = dict(earlier, receptor_reorganization=new["receptor_reorganization"])
     if earlier is not None and settings_differences(calculation(earlier), calculation(new)):
         n = 1
         while (out_dir / f"resolved_config.previous_{n}.yaml").exists():
