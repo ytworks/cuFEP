@@ -5,6 +5,51 @@ Frozen history: entries are inserted at the marker and never edited or deleted.
 
 <!-- ARCHIVE-INSERT-POINT -->
 
+### 2026-12-12 — [amendment] LDDM in the coordinates of its paper is a force of stock OpenMM (`restraints.coordinates`)
+- What: corrects the entry "A restraint between groups fitted to the complex" below, which said OpenMM has no force
+  for the Euler angles of an optimal rotation. Ten `OrientationRestraintForce` per group against turned reference
+  positions give the products of the quaternion components; with three `CustomCentroidBondForce` in one
+  `CustomCVForce` they are the six coordinates of the paper and of its reference program (distance, polar angle,
+  azimuth, three Euler angles). `restraints.coordinates: group_centres | spherical_euler`, default `group_centres`.
+- Why: issue #34, stage 3A. What differs from the reference program is said in `docs/configuration.md`.
+- Verified: unit tests on Reference and CPU (finite differences, invariances, the measure of the release, NVE);
+  GPU tests on 14e50be 124 passed, 2 skipped (the force on both backends). Not verified: a calculation with it.
+- Refs: PR #36 (dcc0f27, f8414ba, 14e50be); `src/cufep/alchemy/lddm.py`; `tests/unit/test_lddm_original.py`.
+
+### 2026-12-12 — [design] Issue #34, what stages 1 to 4 still asked for: state IDs, the decoupled end, records, a start from a well
+- What: every state has a persistent ID and its progress `t` (`schedule.yaml`, the samples; the parent of a boosted
+  replica by ID); `path.json` holds every softened term, the end coefficients and the atom maps, and the legs of a
+  ligand are combined only if they agree and every leg result is in kJ/mol; torsions are joined across periodic
+  images by one function; a leg that records what replicas sample also stores the cell, the worker and the state
+  after the exchange; a leg with `restraints.type: lddm` records its six coordinates in every window
+  (`restraint_drift`); `lambda_schedule.start_well` (default null) starts the complex leg from one well of a torsion.
+- Why: issue #34 (items 1.4, 1.5, 2.2, 2.3, 3B.4, 4.3 and the control from the other bound conformation).
+- Verified: ae12006: unit 1108 passed, GPU 122 passed and 2 skipped, a short pass of the kit of the issue (seven
+  arms) to the end. `start_well` has not run in a calculation.
+- Refs: PR #36 (e68e1e7..ae12006); `docs/protocol.md`, `docs/configuration.md`.
+
+### 2026-12-12 — [amendment] The plan of issue #34 is the rewritten issue itself
+- What: the verification of the entry "Plan for issue #34" below (three stages of the plan's own, a gate by reverse
+  starts on two compounds) is replaced by the issue as the owner rewrote it: stages 1 to 5 with its arms, repeats,
+  budgets, criteria and kit; stage 3 is split into 3A (LDDM in the coordinates of the paper) and 3B (the centres of
+  groups, in the branch); a machine-readable ledger and six completion conditions.
+- Why: the owner's order of 2026-12-12 (the issue is the specification; nothing is added to it). The arms of ejm_49
+  run before do not match the kit (budget rule, start of the windows, image) and are kept as history.
+- Refs: issue #34 (body of 2026-12-12 13:49 UTC); `docs/plans/2026-12-12-abfe-paths-and-receptor-cycle.md` (the
+  section of the revision and the record); PR #36.
+
+### 2026-12-12 — [design] A restraint between groups fitted to the complex (`restraints.type: lddm`) and the receptor cycle (`receptor_reorganization`)
+- What: `restraints.type: lddm`: Boresch's six coordinates between the centres of three groups of receptor atoms and
+  three of ligand atoms, each spring fitted to the unrestrained MD of the complex (`force_constants: fitted`).
+  `receptor_reorganization.mode: confine_release`: a flat-bottomed restraint on the residues at the ligand in every
+  window of the complex leg, two legs per repeat that switch it on with and without the ligand (protocol `confine`),
+  and `dg_bind = dg_bind_confined + c_apo - c_holo`. Defaults unchanged; a run without them records nothing of them.
+- Why: issue #34, works 3 and 4. cuFEP's own (the group coordinates, the order of the groups, the region of the
+  receptor and its numbers, the period of symmetric side-chain angles) is said in `docs/configuration.md`.
+- Verified: unit tests; GPU tests on both backends (state energies, the force of collective variables on the plugin).
+  Smoke runs of both (one repeat, short) ran to a binding free energy on the plugin; no accuracy result.
+- Refs: PR #36 (e26ab7d, d08b790, 8266aef, 30789a2, 7862be2); `src/cufep/alchemy/lddm.py`, `receptor_restraint.py`, `src/cufep/receptor_cycle.py`.
+
 ### 2026-12-12 — [design] Paths of a leg: the restraint in two parts, softened torsions, windows from the reference table
 - What: `alchemy.restraint_schedule` (`staged`: the 64 rows of the bound leg of Table S1 of Wu et al. 2025;
   `synchronous`: the restraint with the progress of the leg), `alchemy.torsion_softening: rotatable` (the proper
