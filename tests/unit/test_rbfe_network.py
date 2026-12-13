@@ -501,8 +501,7 @@ def test_the_water_moves_of_a_leg_are_those_of_its_result_or_else_of_its_samples
     its samples; a result of a version before a relative leg could make them (no ``gcmc`` at all) was made
     without. A result with counts and without samples was made with the moves, with values of the water that are
     not recorded."""
-    from cufep.rbfe.run import water_moves_differ, water_moves_of_leg, water_values_recorded
-    from cufep.workflow import water_moves_of
+    from cufep.workflow import water_moves_differ, water_moves_of, water_moves_of_leg, water_values_recorded
 
     record = {"enabled": True, "interval_ps": 4.0, "excess_chemical_potential_kcal_per_mol": -6.09,
               "standard_volume_nm3": 0.030345, "cell_pressure_bar": 1.0}

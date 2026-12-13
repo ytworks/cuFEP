@@ -6580,6 +6580,69 @@ def water_moves_of(conditions: dict | None) -> dict | None:
             WATER_RULE: moves.get(WATER_RULE)}
 
 
+#: the two numbers of the water that grand canonical moves are made with
+WATER_VALUES = ("excess_chemical_potential_kcal_per_mol", "standard_volume_nm3")
+#: how the grand canonical moves of water of the complex legs are named where they differ
+WATER_MOVES = "grand canonical moves of water in the complex leg"
+
+
+def water_moves_of_leg(result: dict, leg_dir: Path) -> dict:
+    """The grand canonical moves of water a complex leg was sampled with (:func:`water_moves_of`): as its
+    result records them; for a result that does not (a version before the record), as its samples do. A
+    result of a version before a leg could make the moves (it has no ``gcmc`` at all), and one without the
+    counts of the moves, was made without them. A result with the counts of the moves whose samples are not
+    there was made with them, and with which values of the water is not recorded: ``{"enabled": True}`` alone.
+    Whether the moves were made is so known for every leg, apart from the values (second review of PR #21: such
+    a leg was not compared at all and went into one network with legs without the moves). The rule of the mover
+    for the velocities of an inserted water (:data:`WATER_RULE`) is that of the result, or for a result of a
+    version before it was recorded there, that of its samples; None (or no such key) where neither records one
+    (third review of PR #21: the rule did not reach the result of a leg, and the results did not tell the edges
+    of the earlier mover). One reader for the absolute and the relative calculation."""
+    from cufep.sampling.storage import recorded_conditions
+
+    recorded = result.get("water_moves")
+    if isinstance(recorded, dict) and (not recorded.get("enabled") or WATER_RULE in recorded):
+        return recorded
+    if not isinstance(recorded, dict) and ("gcmc" not in result or result["gcmc"] is None):
+        return {"enabled": False}
+    # from the record of the samples alone: a result is combined also where the parts of its samples were set
+    # aside, which a reader of the samples refuses (fourth review of PR #21)
+    of_samples = water_moves_of(recorded_conditions(Path(leg_dir) / "hrex"))
+    if isinstance(recorded, dict):
+        # a result of a version that recorded the values of the water and not yet the rule of the mover
+        return {**recorded, WATER_RULE: (of_samples or {}).get(WATER_RULE)}
+    return of_samples if of_samples is not None else {"enabled": True}
+
+
+def water_values_recorded(moves: dict) -> bool:
+    """Whether the values of the water of the moves are known: of a leg without the moves there are none to know."""
+    return not moves.get("enabled") or all(moves.get(key) is not None for key in WATER_VALUES)
+
+
+def water_moves_differ(a: dict, b: dict) -> bool:
+    """Whether two complex legs were sampled with other grand canonical moves of water, as far as it is known:
+    one with and one without them, or with another value of the water where both record it."""
+    from cufep.sampling.storage import _same
+
+    if bool(a.get("enabled")) != bool(b.get("enabled")):
+        return True
+    return any(a.get(key) is not None and b.get(key) is not None and not _same(a[key], b[key])
+               for key in WATER_VALUES)
+
+
+def any_water_moves_differ(moves: list[dict]) -> bool:
+    return any(water_moves_differ(a, b) for i, a in enumerate(moves) for b in moves[i + 1:])
+
+
+def water_moves_text(moves: dict) -> str:
+    if not moves.get("enabled"):
+        return "none"
+    if not water_values_recorded(moves):
+        return "made, the values of the water not recorded"
+    return (f"excess chemical potential {moves['excess_chemical_potential_kcal_per_mol']:g} kcal/mol, standard "
+            f"volume {moves['standard_volume_nm3']:g} nm3")
+
+
 def gcmc_numbers(samples: dict, start: int) -> dict | None:
     """The grand canonical moves of water of the iterations from ``start`` on, by lambda window, as
     numbers without a verdict: the trials of an insertion and of a deletion and how many were made,
