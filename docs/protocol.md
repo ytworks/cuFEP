@@ -1028,7 +1028,13 @@ insertion and of a deletion, how many were made, and the number of waters in the
 move (`gcmc`); the checkpoint holds the waters of every replica; the result of the leg gives the
 sums over the production by window and the mean, lowest and highest number of waters in the
 sphere (`gcmc`), as numbers without a verdict. The settings of the moves, with the two numbers of
-the water as they were used, are among the conditions of the samples of the complex leg.
+the water as they were used, are among the conditions of the samples of the complex leg. From
+them the result of a leg records what its samples were made with (`water_moves`): `enabled`,
+and for a leg with the moves `excess_chemical_potential_kcal_per_mol`, `standard_volume_nm3` and
+the rule of the mover for the velocities of an inserted water
+(`velocities_of_an_inserted_water`). The complex legs of the repeats of a ligand must agree in
+whether they made the moves and in the two numbers of the water before they are combined
+("Running again in the same output directory", the legs of a ligand).
 
 Not in this version: nonequilibrium insertions (GCNCMC), moves in the whole cell, moves in the
 solvent leg, the moves together with the water relocation moves.
@@ -1540,6 +1546,20 @@ belong together:
   result of the ligand says how the ends were compared (`decoupled_end_compared`); for legs
   whose `path.json` is of the first version of that file, by the rotatable bonds and the
   number of terms about each alone.
+- The complex legs of the repeats of a ligand are combined only if they were sampled with the
+  same grand canonical moves of water (`sampling.gcmc`): all with the moves or all without,
+  and with the same excess chemical potential and standard volume of water, as the result of
+  each leg records them from its samples (`water_moves`). Complex legs of two chemical
+  potentials were not in equilibrium with one water and are not repeats of one calculation.
+  If they differ, the ligand gets no binding free energy, the result names every complex leg
+  with its moves, and the command ends with an error; a run that would sample a complex leg
+  with other moves than a finished complex leg it does not sample is refused before it samples
+  anything. The solvent leg makes no such moves and is not asked. A result of a version before
+  the record: without the counts of the moves (`gcmc`) it was made without them; with the
+  counts it was made with them, with the values that its samples record. Where those samples
+  are not there, the leg is compared by the moves alone (it is not combined with a leg without
+  them), and the result of the ligand names it under `not_compared`. The reading of the record
+  is the one of the relative calculation (rbfe.md).
 - A leg that a run does not sample (`--leg`, `--ligand`) keeps the result of an earlier run.
   If that result is of another analysis (another version of the method, other settings of
   the `analysis` section, or other levels for the notes on bilayer and pose), it is made again

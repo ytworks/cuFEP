@@ -563,6 +563,199 @@ def test_legs_whose_results_are_not_in_kj_per_mol_are_not_combined(tmp_path):
     assert shown["inconsistent_legs"] == [said + "complex leg kcal/mol, solvent leg kJ/mol"]
 
 
+def _water_moves(mu: float = -6.0, volume: float = 0.03, rule: str | None = "turned with it") -> dict:
+    """What the result of a complex leg with grand canonical moves of water records of them (``water_moves``)."""
+    return {"enabled": True, "excess_chemical_potential_kcal_per_mol": mu, "standard_volume_nm3": volume,
+            "velocities_of_an_inserted_water": rule}
+
+
+def test_repeats_whose_complex_legs_made_other_grand_canonical_moves_of_water_are_not_combined(tmp_path):
+    """Issue #20: the repeats of a ligand were combined without a look at the grand canonical moves of water of
+    their complex legs (``sampling.gcmc``). Repeat 0 at an excess chemical potential of water of -6 kcal/mol and
+    repeat 1 at -4 kcal/mol, two complex legs that were not in equilibrium with one water, gave the mean of the
+    two as the binding free energy; so did a repeat with the moves and one without. The result of a leg had the
+    counts of the moves (``gcmc``) and not what they were made with; it records that now (``water_moves``), and
+    the complex legs of the repeats are compared in it. A result of a version before the record: without the
+    counts of the moves it was made without them and is combined as before; with the counts it was made with
+    them, with the values its samples record, or, where the samples are not there, with values that are named
+    as not compared."""
+    from cufep import workflow
+    from cufep.run import failed_legs
+    from cufep.sampling.storage import MANIFEST
+
+    counts = {"insertions_accepted": [3]}
+    made = {"gcmc": counts, "water_moves": _water_moves()}                        # a result of this version
+    none = {"gcmc": None, "water_moves": {"enabled": False}}
+    name = "grand canonical moves of water in the complex leg: "
+    usual = "excess chemical potential -6 kcal/mol, standard volume 0.03 nm3"
+
+    def combined(lig: str, *complex_legs: dict, cfg=None) -> dict:
+        """The ligand whose repeat r has a solvent leg and a complex leg with the fields ``complex_legs[r]``."""
+        for repeat, fields in enumerate(complex_legs):
+            for leg in ("complex", "solvent"):
+                d = tmp_path / lig / f"repeat_{repeat}" / leg
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "result.json").write_text(json.dumps(dict(
+                    _leg_result(160.0 if leg == "complex" else 80.0, leg=leg), temperature_K=298.15, pressure_bar=1.0,
+                    prepared_systems_sha256="abc", lrc_method="none", **(fields if leg == "complex" else {}))))
+        return combine_ligand(tmp_path / lig, "lig", len(complex_legs), cfg)
+
+    # another excess chemical potential of water (the case of the issue), another standard volume, with and without
+    for lig, other, said in (
+            ("mu", {"gcmc": counts, "water_moves": _water_moves(mu=-4.0)},
+             "excess chemical potential -4 kcal/mol, standard volume 0.03 nm3"),
+            ("volume", {"gcmc": counts, "water_moves": _water_moves(volume=0.0299)},
+             "excess chemical potential -6 kcal/mol, standard volume 0.0299 nm3"),
+            ("with and without", none, "none")):
+        out = combined(lig, made, other)
+        differing = f"{name}complex leg of repeat 0 {usual}, complex leg of repeat 1 {said}"
+        assert "dg_bind" not in out and out["n_repeats"] == 0 and "repeats" not in out
+        assert out["inconsistent_legs"] == [differing]
+        assert out["warnings"][0].startswith("NO BINDING FREE ENERGY: the legs were not made under the same "
+                                             f"conditions ({differing})")
+        # the command ends with an error because of it
+        assert failed_legs([dict(out, selected_legs=[[1, "complex"]])]) == [
+            f"lig: legs made under different conditions ({differing})"]
+    # the same moves in every repeat, and no moves in any: one calculation
+    for lig, legs in (("same", (made, made)), ("without", (none, none)), ("one repeat", (made,))):
+        out = combined(lig, *legs)
+        assert out["dg_bind"] == pytest.approx((80.0 - 160.0) / 4.184) and out["n_repeats"] == len(legs)
+        assert out["inconsistent_legs"] == [] and out["not_compared"] == []
+        assert "water_moves" in out["cycle_conditions"]
+    # (the rule of the mover for the velocities of an inserted water is recorded and is not a condition)
+    out = combined("rule", made, {"gcmc": counts, "water_moves": _water_moves(rule=None)})
+    assert "dg_bind" in out and out["inconsistent_legs"] == []
+
+    # results of versions before the record. Without the counts of the moves (no such key before the moves
+    # existed, None since): made without them, and combined as before, also with a result of this version
+    for lig, legs in (("earlier", ({}, {"gcmc": None})), ("earlier and this", ({}, none))):
+        out = combined(lig, *legs)
+        assert out["dg_bind"] == pytest.approx((80.0 - 160.0) / 4.184) and out["n_repeats"] == 2
+        assert out["inconsistent_legs"] == [] and out["not_compared"] == []
+    out = combined("earlier without, this with", {}, made)
+    assert "dg_bind" not in out and out["inconsistent_legs"] == [
+        f"{name}complex leg of repeat 0 none, complex leg of repeat 1 {usual}"]
+    # with the counts and without its samples: made with the moves, with which values is not recorded. It is
+    # not a repeat of a leg without the moves; with a leg with them it is combined, and named
+    out = combined("counts", {"gcmc": counts}, none)
+    assert "dg_bind" not in out and out["inconsistent_legs"] == [
+        f"{name}complex leg of repeat 0 made, the values of the water not recorded, complex leg of repeat 1 none"]
+    out = combined("counts and this", {"gcmc": counts}, made)
+    assert out["dg_bind"] == pytest.approx((80.0 - 160.0) / 4.184) and out["inconsistent_legs"] == []
+    unknown = ("grand canonical moves of water in the complex leg (excess chemical potential and standard volume "
+               "of the water): not recorded for the complex leg of repeat 0")
+    assert out["not_compared"] == [unknown]
+    assert f"could not be compared between the legs: {unknown}" in out["warnings"]
+    # with the counts and the record of its samples: the values of that record are compared
+    for lig, mu, combines in (("samples of the same", -6.0, True), ("samples of another", -4.0, False)):
+        hrex = tmp_path / lig / "repeat_0" / "complex" / "hrex"
+        hrex.mkdir(parents=True)
+        (hrex / MANIFEST).write_text(json.dumps({
+            "parts": [{"file": "segment_000001.h5", "rows": 10, "tail": 0, "frames": 0}],
+            "attrs": {"conditions": {"settings": {"gcmc": {
+                "enabled": True, "excess_chemical_potential_kcal_per_mol": mu, "standard_volume_nm3": 0.03}}}}}))
+        out = combined(lig, {"gcmc": counts}, made)
+        assert ("dg_bind" in out) is combines and out["not_compared"] == []
+        assert out["inconsistent_legs"] == ([] if combines else [
+            f"{name}complex leg of repeat 0 excess chemical potential -4 kcal/mol, standard volume 0.03 nm3, "
+            f"complex leg of repeat 1 {usual}"])
+
+    # a ligand that is not part of a run and that a version before this comparison had combined from such
+    # repeats: its stored number is not shown, the ligand is combined again as this version combines
+    from cufep.config.schema import Config
+
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}})
+    earlier = combined("same", made, made, cfg=cfg)
+    compared_then = [key for key in earlier["cycle_conditions"] if key != "water_moves"]
+    lig = tmp_path / "mu"
+    (lig / "result.json").write_text(json.dumps(dict(
+        earlier, cycle_conditions=compared_then,
+        leg_digests={f"{r}/{leg}": workflow.leg_digest(lig / f"repeat_{r}" / leg)
+                     for r in (0, 1) for leg in ("complex", "solvent")})))
+    shown = workflow.stored_ligand_result(lig, "lig")
+    assert "dg_bind" not in shown and shown["not_part_of_this_run"]
+    assert shown["inconsistent_legs"] == [
+        f"{name}complex leg of repeat 0 {usual}, complex leg of repeat 1 excess chemical potential -4 kcal/mol, "
+        "standard volume 0.03 nm3"]
+
+
+def test_the_moves_of_water_of_a_leg_are_those_of_its_samples_and_are_held_to_a_run_before_it_samples(tmp_path):
+    """Issue #20: the result of a leg says what grand canonical moves of water its samples were made with, from
+    the conditions the samples record and not from a configuration: none, or the excess chemical potential and
+    the standard volume of water as they were used. And the check before a run holds the complex legs the run
+    would sample to the finished complex legs of the other repeats, as the combination will: a repeat is not
+    sampled at another chemical potential, or without the moves, than the repeat the ligand has."""
+    from cufep.config.schema import AnalysisConfig, Config
+    from cufep.sampling.storage import LegStorage
+    from cufep.workflow import (
+        WorkflowError,
+        analysis_record,
+        check_partner_legs,
+        leg_result_from_samples,
+        write_leg_result,
+    )
+
+    def config(**gcmc) -> Config:
+        return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "analysis": {"lrc": "none"},
+                                      "sampling": {"gcmc": gcmc} if gcmc else {}})
+
+    def moving(mu: float) -> Config:
+        return config(enabled=True, excess_chemical_potential_kcal_per_mol=mu, standard_volume_nm3=0.03)
+
+    def sampled(leg_dir, settings: dict) -> None:
+        rng = np.random.default_rng(4)
+        storage = LegStorage(leg_dir / "hrex", 3, 3)
+        storage.check_conditions({"temperature_K": 298.15, "pressure_bar": None if "gcmc" in settings else 1.0,
+                                  "barostat": "none" if "gcmc" in settings else "isotropic", "lrc": None,
+                                  "settings": settings})
+        storage.set_meta(temperature_K=298.15, iteration_ps=2.5, backend="openmm", leg=leg_dir.name)
+        storage.set_plan(20, 120)
+        for _ in range(120):
+            x = rng.normal(size=3)
+            storage.append(np.repeat((0.5 * x ** 2)[:, None], 3, axis=1), np.arange(3), np.ones(3))
+        storage.close()
+
+    # (what the samples of a complex leg with the moves record of them: cufep.workflow.gcmc_record)
+    record = {"enabled": True, "interval_ps": 4.0, "excess_chemical_potential_kcal_per_mol": -6.0,
+              "standard_volume_nm3": 0.03, "cell_pressure_bar": 1.0,
+              "velocities_of_an_inserted_water": "turned with it"}
+    analysis = AnalysisConfig(lrc="none")
+    with_moves, without = tmp_path / "with" / "repeat_0" / "complex", tmp_path / "without" / "repeat_0" / "complex"
+    sampled(with_moves, {"alchemy": {"softcore_alpha": 0.5}, "gcmc": record})
+    sampled(without, {"alchemy": {"softcore_alpha": 0.5}})
+    result = leg_result_from_samples(with_moves, analysis, {"leg": "complex"})
+    assert result["water_moves"] == _water_moves() and result["pressure_bar"] == 1.0
+    assert leg_result_from_samples(without, analysis, {"leg": "complex"})["water_moves"] == {"enabled": False}
+
+    # before a run: repeat 0 has its complex leg, made with the moves at -6 kcal/mol; repeat 1 is to be sampled
+    write_leg_result(with_moves, dict(result, analysis_record=analysis_record(moving(-6.0))))
+    lig, repeat_1 = tmp_path / "with", {(1, "complex"), (1, "solvent")}
+    check_partner_legs(lig, "lig", repeat_1, 2, moving(-6.0))                    # as the leg the ligand has
+    finished = "the complex leg of repeat 0 .finished, not part of this run. excess chemical potential -6 kcal/mol"
+    with pytest.raises(WorkflowError, match="grand canonical moves of water in the complex leg: the complex legs "
+                                            "this run samples excess chemical potential -4 kcal/mol, standard volume "
+                                            f"0.03 nm3, {finished}.*Nothing was run"):
+        check_partner_legs(lig, "lig", repeat_1, 2, moving(-4.0))
+    with pytest.raises(WorkflowError, match=f"the complex legs this run samples none, {finished}"):
+        check_partner_legs(lig, "lig", repeat_1, 2, config())
+    check_partner_legs(lig, "lig", {(1, "solvent")}, 2, moving(-4.0))            # a solvent leg makes no moves
+    # a result of another analysis, which the run will make again from the samples: the moves of the samples
+    (with_moves / "result.json").write_text(json.dumps({
+        "leg": "complex", "temperature_K": 298.15, "pressure_bar": 1.0, "delta_g_decouple": 1.0,
+        "delta_g_mbar_error": 0.1, "analysis_record": dict(analysis_record(moving(-6.0)), version=1)}))
+    check_partner_legs(lig, "lig", repeat_1, 2, moving(-6.0))
+    with pytest.raises(WorkflowError, match=f"the complex legs this run samples none, {finished}"):
+        check_partner_legs(lig, "lig", repeat_1, 2, config())
+    # and a finished complex leg without the moves is not joined by one with them
+    write_leg_result(without, dict(leg_result_from_samples(without, analysis, {"leg": "complex"}),
+                                   analysis_record=analysis_record(config())))
+    check_partner_legs(tmp_path / "without", "lig", repeat_1, 2, config())
+    with pytest.raises(WorkflowError, match="the complex legs this run samples excess chemical potential -6 kcal/mol, "
+                                            "standard volume 0.03 nm3, the complex leg of repeat 0 .finished, not "
+                                            "part of this run. none"):
+        check_partner_legs(tmp_path / "without", "lig", repeat_1, 2, moving(-6.0))
+
+
 def test_a_leg_whose_analysis_gave_no_free_energy_is_a_failed_leg(tmp_path):
     """Windows without any overlap: the result file holds null, and the ligand gets no number from it."""
     from cufep import jsonio

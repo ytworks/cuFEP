@@ -5551,8 +5551,9 @@ def leg_result_from_samples(leg_dir: Path, analysis, run: dict, samples: dict | 
     (:data:`_RUN_KEYS` and its notes). The notes of the pre-equilibration and of the restraint are made from the
     files of the leg (:func:`notes_of_leg_files`). The ABFE adds what its restraint and its moves of water give:
     the release of the restraint, the end the ligand is decoupled to, the symmetry number, the numbers of the
-    moves. The same function serves a leg that has just been sampled, ``cufep analyze``, and a result that is
-    made again because the method or the settings of the analysis have changed.
+    moves and what the grand canonical moves were made with (:func:`water_moves_of`). The same function serves
+    a leg that has just been sampled, ``cufep analyze``, and a result that is made again because the method or
+    the settings of the analysis have changed.
     """
     from cufep.engine.leg import path_result
 
@@ -5576,6 +5577,10 @@ def leg_result_from_samples(leg_dir: Path, analysis, run: dict, samples: dict | 
             # analysed, by lambda window (None: none)
             result["relocation_mc"] = relocation_numbers(of["samples"], of["first"])
             result["gcmc"] = gcmc_numbers(of["samples"], of["first"])
+            # and what the samples were made with: whether the leg made the grand canonical moves, and with which
+            # excess chemical potential and standard volume of water. The complex legs of the repeats of a ligand
+            # must agree in it before they are combined (water_moves_differences; issue #20)
+            result["water_moves"] = water_moves_of(of["attrs"].get("conditions"))
     confined = receptor_restraint_of_samples(leg_dir, of["conditions"])
     if confined is not None:
         # a complex leg whose samples were made with the receptor confined: the restraint it was confined by.
@@ -5764,7 +5769,9 @@ def run_leg_safe(job: LegJob) -> dict:
 #: dispersion tail, and only if the ligand they decouple ends as the same molecule: with the
 #: electrostatics inside it kept in both, or annihilated in both. Backend, time step, number of
 #: lambda windows, lengths, REST2, the soft-core (which acts between the ends only) and the kind
-#: of barostat may differ between the legs and are not listed.
+#: of barostat may differ between the legs and are not listed. The grand canonical moves of water,
+#: which the complex leg alone makes, are compared among the complex legs
+#: (:func:`water_moves_differences`).
 CYCLE_CONDITIONS = (("temperature_K", "temperature (K)"), ("pressure_bar", "pressure (bar)"),
                     ("prepared_systems_sha256", "prepared systems (input, force field, solvation)"),
                     ("lrc_method", "correction for the dispersion tail"),
@@ -5906,7 +5913,7 @@ def combined_record(leg_dir: Path, data: dict, cfg: Config) -> tuple[dict, list[
     and why it could not be: its result as it is, if it was analysed as this run analyses or its
     samples are gone; else the result its samples will give when they are analysed again
     (:func:`refresh_leg_result`): temperature and pressure of the samples, the correction of this
-    run, the outer radius the samples recorded."""
+    run, the outer radius the samples recorded, the grand canonical moves of water they were made with."""
     from cufep.sampling.storage import stored_attributes
 
     n_stored, attrs = stored_attributes(leg_dir / "hrex")
@@ -5917,7 +5924,9 @@ def combined_record(leg_dir: Path, data: dict, cfg: Config) -> tuple[dict, list[
     record.update(temperature_K=attrs.get("temperature_K"), pressure_bar=pressure_of_samples(conditions),
                   lrc_method=cfg.analysis.lrc, lrc_long_cutoff_nm=recorded_tail_radius(attrs),
                   annihilate_electrostatics=electrostatics_annihilated(conditions),
-                  torsion_softening=torsion_softening_of(conditions))
+                  torsion_softening=torsion_softening_of(conditions),
+                  # (as leg_result_from_samples records them)
+                  water_moves=water_moves_of(attrs.get("conditions")))
     return record, samples_analysis_problems(leg_dir, cfg)
 
 
@@ -5928,11 +5937,13 @@ def check_partner_legs(lig_dir: Path, ligand_name: str, selected: set, repeats: 
 
     Each of them is taken as it will be combined (:func:`combined_record`: its result, or what its
     samples give when they are analysed again), and compared with what the legs of this run will
-    record by the rule of the combination itself (:func:`cycle_differences`); samples that cannot
-    be analysed with the settings of this run are named too. ``selected`` holds the (repeat, leg)
-    of this ligand that the run samples, ``prep_info`` the record of its prepared systems if they
-    exist. Raises WorkflowError with what differs, before any time is spent on a leg whose result
-    could not be used.
+    record by the rule of the combination itself (:func:`cycle_differences`, and for the complex
+    legs :func:`water_moves_differences`: the complex legs this run samples make the grand
+    canonical moves of water of its configuration, or none); samples that cannot be analysed with
+    the settings of this run are named too. ``selected`` holds the (repeat, leg) of this ligand
+    that the run samples, ``prep_info`` the record of its prepared systems if they exist. Raises
+    WorkflowError with what differs, before any time is spent on a leg whose result could not be
+    used.
     """
     own = {
         "temperature_K": float(cfg.thermodynamics.temperature_K),
@@ -5944,6 +5955,11 @@ def check_partner_legs(lig_dir: Path, ligand_name: str, selected: set, repeats: 
         "torsion_softening": str(cfg.alchemy.torsion_softening),
     }
     legs, differing = [("the legs this run samples", own)], []
+    complex_legs = []                          # (name, grand canonical moves of water) of the complex legs alone
+    if any(leg == "complex" for _r, leg in selected):
+        # what the samples of a complex leg of this run will record of the moves (samples_settings)
+        complex_legs.append(("the complex legs this run samples", water_moves_of(
+            {"settings": {"gcmc": gcmc_record(cfg)} if gcmc_in(cfg, "complex") else {}})))
     for r in range(repeats):
         for leg in ("complex", "solvent"):
             if (r, leg) in selected:
@@ -5955,9 +5971,11 @@ def check_partner_legs(lig_dir: Path, ligand_name: str, selected: set, repeats: 
             where = f"the {leg} leg of repeat {r} (finished, not part of this run)"
             record, problems = combined_record(leg_dir, data, cfg)
             legs.append((where, record))
+            if leg == "complex":
+                complex_legs.append((where, water_moves_of_leg(record, leg_dir)))
             differing += [f"{where} has samples that cannot be analysed with the settings of this run: {problem}"
                           for problem in problems]
-    differing = cycle_differences(legs)[0] + differing
+    differing = cycle_differences(legs)[0] + water_moves_differences(complex_legs)[0] + differing
     if differing and selected and len(legs) > 1:
         raise WorkflowError(
             f"{ligand_name}: the legs this run would sample could not be combined with the legs the ligand already "
@@ -6002,8 +6020,9 @@ def cycle_differences(legs: list[tuple[str, dict]]) -> tuple[list[str], list[str
 LEG_RESULT_UNITS = "kJ/mol"
 #: what the combination of a ligand compares among its legs beyond :data:`CYCLE_CONDITIONS`, by the names its
 #: result records with them (``cycle_conditions``): the end the ligand is decoupled to
-#: (:func:`decoupled_end_differences`) and the unit of the results (:func:`units_differences`)
-COMBINATION_CHECKS = ("decoupled_end", "units")
+#: (:func:`decoupled_end_differences`), the unit of the results (:func:`units_differences`) and the grand
+#: canonical moves of water of the complex legs (:func:`water_moves_differences`)
+COMBINATION_CHECKS = ("decoupled_end", "units", "water_moves")
 
 
 def compared_in_a_combination() -> list[str]:
@@ -6155,8 +6174,9 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
     """Binding free energy from the finished legs of one ligand.
 
     The legs of all complete repeats must have been made under the same conditions
-    (:data:`CYCLE_CONDITIONS`); if they were not, the ligand gets no binding free energy and the
-    result says what differs. ``analysis`` is the ``analysis`` section of the run: a leg whose
+    (:data:`CYCLE_CONDITIONS`), and their complex legs with the same grand canonical moves of water
+    (:func:`water_moves_differences`); if they were not, the ligand gets no binding free energy and
+    the result says what differs. ``analysis`` is the ``analysis`` section of the run: a leg whose
     result is of another analysis (:func:`refresh_leg_result` could not make it again) is combined
     as it is and named under ``old_analysis`` with the checks its result does not hold. ``record``
     is an analysis record (:func:`analysis_record`) in place of ``analysis``: the one of the run
@@ -6312,6 +6332,13 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
                     legs.append(where)
             overlap_places += [dict(leg=where, **place) for place in overlap_below_level(leg_result, levels)]
     inconsistent, not_compared = cycle_differences(complete)
+    # the complex legs of the repeats must have been sampled with the same grand canonical moves of water
+    # (sampling.gcmc): with or without them, and with one excess chemical potential and standard volume of water
+    # (issue #20: repeats of two chemical potentials were averaged into one binding free energy)
+    moves_differ, moves_not_compared = water_moves_differences(
+        [(where, water_moves_of_leg(result, leg_dir))
+         for (where, result), leg_dir in zip(complete, complete_dirs, strict=True) if leg_dir.name == "complex"])
+    inconsistent, not_compared = inconsistent + moves_differ, not_compared + moves_not_compared
     if inconsistent:
         # these legs are not legs of one thermodynamic cycle: no number is made from them
         warnings.insert(0, "NO BINDING FREE ENERGY: the legs were not made under the same conditions ("
@@ -6566,8 +6593,10 @@ def water_moves_of(conditions: dict | None) -> dict | None:
     (:data:`cufep.sampling.gcmc.INSERTED_WATER_VELOCITIES`; None for samples that record none: a version
     before the record, 2026-11-28, whose earlier movers left those velocities as they were). None if the
     conditions are not recorded. Free energies of legs made with other values of the water are not of one
-    thermodynamic state of the water and are not combined; legs of another rule of the mover are named
-    (:func:`cufep.rbfe.run.edge_result`, :func:`cufep.rbfe.run.combine_network`)."""
+    thermodynamic state of the water and are not combined (:func:`combine_ligand`,
+    :func:`cufep.rbfe.run.edge_result`, :func:`cufep.rbfe.run.combine_network`); legs of another rule of
+    the mover are named by the relative calculation. The one record of the moves in the result of a leg
+    (``water_moves``), of the absolute and of the relative calculation."""
     if not isinstance(conditions, dict):
         return None
     settings = conditions.get("settings") if isinstance(conditions.get("settings"), dict) else {}
@@ -6641,6 +6670,29 @@ def water_moves_text(moves: dict) -> str:
         return "made, the values of the water not recorded"
     return (f"excess chemical potential {moves['excess_chemical_potential_kcal_per_mol']:g} kcal/mol, standard "
             f"volume {moves['standard_volume_nm3']:g} nm3")
+
+
+def water_moves_differences(legs: list[tuple[str, dict]]) -> tuple[list[str], list[str]]:
+    """What differs in the grand canonical moves of water (``sampling.gcmc``) among the complex legs of a
+    ligand that are to be combined, and what could not be compared: two lists of sentences, as
+    :func:`cycle_differences` gives them. ``legs`` holds (name of the leg in a message, its moves as
+    :func:`water_moves_of_leg` reads them) of the complex legs alone; a solvent leg never makes the moves
+    and is not asked.
+
+    Complex legs with and without the moves, or with another excess chemical potential or standard volume of
+    water, were not in equilibrium with one water and are not repeats of one calculation (issue #20: a repeat
+    at -6 and one at -4 kcal/mol were averaged into one binding free energy). A leg that made the moves with
+    values that are not recorded (a result of an earlier version with the counts of the moves, whose samples
+    are not there) is compared by the moves alone and named in the second list."""
+    differing, not_compared = [], []
+    if any_water_moves_differ([moves for _where, moves in legs]):
+        differing.append(f"{WATER_MOVES}: " + ", ".join(f"{where} {water_moves_text(moves)}"
+                                                         for where, moves in legs))
+    missing = [where for where, moves in legs if not water_values_recorded(moves)]
+    if missing and len(legs) > 1:
+        not_compared.append(f"{WATER_MOVES} (excess chemical potential and standard volume of the water): not "
+                            f"recorded for the {', the '.join(missing)}")
+    return differing, not_compared
 
 
 def gcmc_numbers(samples: dict, start: int) -> dict | None:
