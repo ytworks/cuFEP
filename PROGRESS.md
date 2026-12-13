@@ -103,6 +103,17 @@ Open items:
 
 ## Change Log
 
+### 2026-12-13 — [amendment] ABFE: repeats whose complex legs made other grand canonical moves of water are not combined
+- What: the result of a leg records the moves of water it was run with (`water_moves`: on or off, the excess chemical
+  potential, the standard volume; read from the conditions of its samples by the function the relative calculation
+  uses). `combine_ligand` compares the complex legs of the repeats; legs that differ give no binding free energy, and
+  a run is refused before it samples a repeat under other moves than a finished one. Earlier results: no counts of
+  moves means no moves; counts without a record are read from the samples, or named as not compared.
+- Why: issue #20 (repeats at two chemical potentials were averaged into one binding free energy); the owner's order of
+  2026-12-13 to fix it with the water arms of issue #34. `sampling.gcmc` stays off by default for ABFE.
+- Verified: the two new tests fail on the code before the fix; the whole unit suite 1139 passed (08e6970).
+- Refs: issue #20; PR #36 (eb16d48, 08e6970); `src/cufep/workflow.py` (`water_moves_differences`); `docs/protocol.md`.
+
 ### 2026-12-13 — [progress] The scheduler gives a leg its share of the workers for a part it cannot give them back in
 - What: a leg that starts its lambda windows, or the precalculation of adaptive lambda scheduling, keeps its workers
   until that part ends. It is now held to the slots of all GPUs divided by the running legs; before, the legs that
