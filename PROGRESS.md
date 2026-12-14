@@ -103,6 +103,17 @@ Open items:
 
 ## Change Log
 
+### 2026-12-14 — [amendment] Issue #34: the benchmark on the fixed table windows was an error and is stopped
+- What: corrects the entry "arm D goes to both full sets" below. Arm D changes more than the two settings the owner
+  named: windows fixed to the table (no adaptive lambda scheduling), shorter production and equilibration per window,
+  another start of the windows, two records, the start of the recorded run. Stopped after five TYK2 ligands (mean
+  absolute error 0.74 against 1.03 of the default, mean spread 0.99 against 0.73). The verification is made again
+  with only the two settings changed, on ejm_49 and 4k first; then design A (the initial windows of adaptive lambda
+  scheduling on the rows of the table, rounded to 0.01), which the owner chose. No result of either yet.
+- Why: the owner's orders of 2026-12-14: only what he names changes from the default; 5 ns and 1 ns per window stay;
+  the settings of a run are declared before it; nothing runs without his word.
+- Refs: the plan's record "2026-12-14(午後)"; PR #36.
+
 ### 2026-12-14 — [amendment] The workers of a leg on a device are replaced together when the MPS server refuses one
 - What: adds to the entry below. When the replacement of a worker is refused, the other workers of the leg on that
   device are stopped and replaced with it, each with a new number; what they computed in the iteration stays.
