@@ -156,8 +156,11 @@ class _Process:
 #: on a device the server takes no new client until every client of that device has left and the device is
 #: cleared; a worker started in that time is refused, and a moment later it would have been taken (issue #37).
 MPS_NOT_READY = "CUDA_ERROR_MPS_SERVER_NOT_READY"
-#: A worker that is refused so is started again: so many starts at most, so many seconds between them.
-START_ATTEMPTS = 6
+#: A worker that is refused so is started again: so many starts at most, so many seconds between them. The
+#: server of a benchmark run of issue #34 cleared a device in 31 such episodes; the longest took 63.8 s (from the
+#: fatal error to the first client taken), and one on the run of ejm_55 refused for more than 66 s, longer than
+#: six starts 10 s apart wait. 61 starts wait up to 600 s: about ten times the longest that was seen.
+START_ATTEMPTS = 61
 START_WAIT_S = 10.0
 
 

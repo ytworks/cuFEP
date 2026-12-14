@@ -1627,7 +1627,9 @@ exchanged.
   worker dies, its input is still intact; it is restarted once and the iteration repeated.
   A worker that the MPS server does not take when it starts (after a fatal GPU error on a
   device the server takes no new client until every client of that device has left) is
-  started again after 10 s, six starts at most, each written to the log; a start that fails
+  started again after 10 s, 61 starts at most (up to 600 s of waiting, about ten times the
+  longest clearing of a device seen on the runs of issue #37: 63.8 s; six starts, about one
+  minute, were too few on one of them), each written to the log; a start that fails
   for another reason, or is refused every time, is the failure of the backend it was. When
   the replacement of a worker is refused, the other workers of the leg on that device are
   stopped and replaced with it (the error has made their Contexts useless, and one of them
