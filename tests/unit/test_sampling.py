@@ -1926,6 +1926,88 @@ def test_a_failed_change_of_devices_leaves_workers_and_devices_in_agreement(tmp_
     s.close()
 
 
+def test_a_worker_the_mps_server_refuses_is_started_again_and_the_leg_goes_on(tmp_path, tiny_leg, monkeypatch):
+    """Issue #37: after a fatal GPU error on a device the NVIDIA MPS server takes no new client until every client
+    of that device has left. The worker that replaced a dead one came in that time, was refused
+    (CUDA_ERROR_MPS_SERVER_NOT_READY), its start was not tried again, and two legs that had most of their
+    production were repeated on stock OpenMM. A refused worker is started again now, a limited number of times;
+    a start that fails for another reason, and one that is refused every time, is the failure it was."""
+    import cufep.sampling.hrex as hrex
+    from cufep.sampling.hrex import WorkerError, start_workers
+
+    refusal = "OpenMMException: Error initializing CUDA: CUDA_ERROR_MPS_SERVER_NOT_READY (807)"
+
+    class Fake:
+        made: list = []            # every process that was made, in order
+        refuse = 0                 # how many more starts the server refuses
+        broken = False             # a start that fails for another reason
+
+        def __init__(self, ctx, spec, device, names, worker_id, start=0):
+            self.device, self.worker_id, self.start, self.stopped, self.dies = device, worker_id, start, False, False
+            Fake.made.append(self)
+
+        def wait_ready(self, timeout):
+            if Fake.broken:
+                raise WorkerError(f"worker {self.worker_id} failed to start: injected")
+            if Fake.refuse > 0:
+                Fake.refuse -= 1
+                raise WorkerError(f"worker {self.worker_id} failed to start: {refusal}")
+            return "ready"
+
+        def submit(self, *args):
+            pass
+
+        def result(self, timeout):
+            if self.dies:
+                raise WorkerError(f"worker {self.worker_id} (device {self.device}): Exception: Error invoking "
+                                  "kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+            return {"recorded": None}
+
+        def stop(self):
+            self.stopped = True
+
+    monkeypatch.setattr(hrex, "_Process", Fake)
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    spec, pos, box = tiny_leg
+    lines: list[str] = []
+    s = ReplicaExchangeSampler(spec, tmp_path / "hrex", devices=[0, 1], inline=False, log=lines.append)
+    s.start()
+
+    # a worker dies of the error; the server refuses its replacement twice and takes the third start
+    dead, before = s.workers[0], len(Fake.made)
+    dead.dies, Fake.refuse = True, 2
+    assert s._advance(False, None) == [{"recorded": None}, {"recorded": None}]       # the iteration was made
+    new = Fake.made[before:]
+    assert dead.stopped and [w.stopped for w in new] == [True, True, False] and s.workers[0] is new[-1]
+    assert {w.worker_id for w in new} == {2} and s._next_worker_id == 3 and s.restarts == 1
+    assert sum("was not taken by the MPS server" in line for line in lines) == 2
+    assert sum("restarted as worker 2" in line for line in lines) == 1
+
+    # refused at every start: as many starts as are allowed, every one stopped, and the failure is raised
+    before = len(Fake.made)
+    s.workers[1].dies, Fake.refuse = True, 99
+    with pytest.raises(WorkerError, match="CUDA_ERROR_MPS_SERVER_NOT_READY"):
+        s._advance(False, None)
+    assert len(Fake.made) - before == hrex.START_ATTEMPTS and all(w.stopped for w in Fake.made[before:])
+
+    # a start that fails for another reason is not tried again
+    before, Fake.refuse, Fake.broken = len(Fake.made), 0, True
+    with pytest.raises(WorkerError, match="injected"):
+        s._restart_worker(0)
+    assert len(Fake.made) - before == 1 and Fake.made[-1].stopped
+    Fake.broken = False
+
+    # the same at the start of a leg and when a leg is given more workers (start_workers): the refused worker
+    # is made again, the one that was ready is the one that was made first
+    before, Fake.refuse = len(Fake.made), 1
+    workers, described = start_workers([lambda i=i: Fake(None, spec, i, None, 10 + i) for i in range(2)],
+                                       log=lines.append)
+    made = Fake.made[before:]
+    assert described == ["ready", "ready"] and len(made) == 3
+    assert made[0].stopped and workers == [made[2], made[1]] and not made[1].stopped and not made[2].stopped
+    s.close()
+
+
 def test_iterations_that_were_not_stored_have_no_row_and_the_leg_still_resumes(tmp_path, tiny_leg):
     """Review of PR 1: run(4, store=False) as a warm-up, then run(6, record_stride=1): six rows were stored,
     the checkpoint named iteration 10, the frames carried iterations 4 to 9, and restore() refused the leg as

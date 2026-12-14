@@ -152,18 +152,62 @@ class _Process:
         self.parent.close()
 
 
-def start_workers(factories, timeout: float = 600.0) -> tuple[list, list[str]]:
+#: What a worker says when the NVIDIA MPS server of the run does not take it as a client. After a fatal GPU error
+#: on a device the server takes no new client until every client of that device has left and the device is
+#: cleared; a worker started in that time is refused, and a moment later it would have been taken (issue #37).
+MPS_NOT_READY = "CUDA_ERROR_MPS_SERVER_NOT_READY"
+#: A worker that is refused so is started again: so many starts at most, so many seconds between them.
+START_ATTEMPTS = 6
+START_WAIT_S = 10.0
+
+
+def refused_by_mps(exc: BaseException) -> bool:
+    """Whether a worker did not start only because the MPS server takes no new clients yet."""
+    return MPS_NOT_READY in str(exc)
+
+
+def started_worker(make, timeout: float = 600.0, log=None, made=None) -> tuple:
+    """One worker that is ready, and what it says of itself: ``make()`` makes it (``made``: one that is made
+    already and only waited for). A worker the MPS server refuses (:data:`MPS_NOT_READY`) is stopped and made
+    again after :data:`START_WAIT_S` seconds, :data:`START_ATTEMPTS` starts at most, each told to ``log``; any
+    other failure, and the last refusal, is raised with the worker stopped. The one way a worker is started:
+    at the start of a leg, when a leg is given more workers and when a worker is replaced after a failure
+    (:func:`start_workers`, ``ReplicaExchangeSampler._restart_worker``)."""
+    for attempt in range(1, START_ATTEMPTS + 1):
+        worker = made if made is not None and attempt == 1 else make()
+        try:
+            return worker, worker.wait_ready(timeout)
+        except BaseException as exc:
+            try:
+                worker.stop()
+            except Exception:  # noqa: BLE001  the error of the start is the one that is told
+                pass
+            if not (isinstance(exc, WorkerError) and refused_by_mps(exc)) or attempt == START_ATTEMPTS:
+                raise
+            if log is not None:
+                log(f"worker {worker.worker_id} (device {worker.device}) was not taken by the MPS server, which "
+                    f"takes no new clients while it clears a device after a fatal GPU error; it is started again "
+                    f"in {START_WAIT_S:.0f} s (start {attempt + 1} of at most {START_ATTEMPTS})")
+            time.sleep(START_WAIT_S)
+    raise AssertionError("the last start returns or raises")
+
+
+def start_workers(factories, timeout: float = 600.0, log=None) -> tuple[list, list[str]]:
     """Create workers (each callable of ``factories`` makes one) and wait until every one is ready.
 
     If one cannot be made or does not become ready, every worker that was made is stopped (its
     process joined, or killed) before the error is raised: a failed start leaves no process that
-    holds a GPU while the leg goes on, or is repeated on another backend (review of PR 1).
+    holds a GPU while the leg goes on, or is repeated on another backend (review of PR 1). A worker
+    that the MPS server refuses is started again first (:func:`started_worker`).
     """
     workers: list = []
     try:
         for make in factories:
             workers.append(make())
-        described = [w.wait_ready(timeout) for w in workers]
+        described = []
+        for i, make in enumerate(factories):
+            workers[i], text = started_worker(make, timeout, log, made=workers[i])
+            described.append(text)
     except BaseException:
         for w in workers:
             try:
@@ -185,7 +229,8 @@ class WindowPool:
         ctx = mp.get_context("spawn")
         self.spec, self.log = spec, log
         self.workers, _described = start_workers(
-            [lambda d=d, w=w: _Process(ctx, spec, d, None, w) for w, d in enumerate(devices)])
+            [lambda d=d, w=w: _Process(ctx, spec, d, None, w) for w, d in enumerate(devices)],
+            log=lambda text: log(f"[{spec.name}] {text}"))
 
     def run(self, tasks: list[dict], window_timeout: float = 3600.0) -> list[dict]:
         """Run every task (one window each) on the workers as they become free.
@@ -336,7 +381,7 @@ class ReplicaExchangeSampler:
             ctx = mp.get_context("spawn")
             factories = [lambda w=w: _Process(ctx, self.spec, self.devices[w], self.arrays.names, w, self.start_number)
                          for w in range(n)]
-        self.workers, ready = start_workers(factories)
+        self.workers, ready = start_workers(factories, log=lambda text: self.log(f"[{self.spec.name}] {text}"))
         described = ready[-1]
         self._next_worker_id = n
         self.log(f"[{self.spec.name}] {n} worker(s) on {self._device_summary()}: {described.split(' (index')[0]}")
@@ -394,7 +439,8 @@ class ReplicaExchangeSampler:
         self.workers = keep
         self.devices = [w.device for w in keep]
         new, _ready = start_workers(
-            [lambda d=d, i=i: _Process(ctx, self.spec, d, self.arrays.names, i, self.start_number) for d, i in ids]
+            [lambda d=d, i=i: _Process(ctx, self.spec, d, self.arrays.names, i, self.start_number) for d, i in ids],
+            log=lambda text: self.log(f"[{self.spec.name}] {text}"),
         )
         self.workers = keep + new
         self.devices = [w.device for w in self.workers]
@@ -606,11 +652,14 @@ class ReplicaExchangeSampler:
         ctx = mp.get_context("spawn")
         # a new number, and with it a new random stream: with the old one the worker would draw the
         # thermal noise of its first iterations again
-        self.workers[w] = _Process(ctx, self.spec, old.device, self.arrays.names, self._next_worker_id,
-                                   self.start_number)
+        number = self._next_worker_id
         self._next_worker_id += 1
-        self.log(f"[{self.spec.name}] worker {old.worker_id} restarted as worker {self.workers[w].worker_id}: "
-                 f"{self.workers[w].wait_ready(600.0)}")
+        # the worker that failed may have died of a fatal GPU error on its device, after which the MPS server
+        # takes no new client for a moment: the new worker is started again until it is taken (started_worker)
+        self.workers[w], described = started_worker(
+            lambda: _Process(ctx, self.spec, old.device, self.arrays.names, number, self.start_number),
+            600.0, lambda text: self.log(f"[{self.spec.name}] {text}"))
+        self.log(f"[{self.spec.name}] worker {old.worker_id} restarted as worker {number}: {described}")
 
     def _advance(self, record: bool, steps: int | None) -> list[dict]:
         """One iteration on every worker.

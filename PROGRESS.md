@@ -103,6 +103,17 @@ Open items:
 
 ## Change Log
 
+### 2026-12-14 — [progress] A worker the MPS server refuses is started again (issue #37, the first of its points)
+- What: after a fatal GPU error on a device the NVIDIA MPS server takes no new client until every client of that
+  device has left; a worker started in that time was refused (`CUDA_ERROR_MPS_SERVER_NOT_READY`), the start was not
+  tried again, and the leg was repeated on stock OpenMM (two legs of ejm_43 of the full benchmark, most of their
+  production done). Every start of a worker (start of a leg, more workers, replacement) now goes through
+  `started_worker`: a refused worker is started again after 10 s, six starts at most, each written to the log.
+- Why: the owner's order of 2026-12-14. The cause of the GPU error itself is open (issue #37).
+- Verified: the new test fails on the code before the fix (the refusal ends the iteration) and passes after it; not
+  yet met in a run.
+- Refs: issue #37; PR #36; `src/cufep/sampling/hrex.py`; `docs/protocol.md` ("If a worker dies").
+
 ### 2026-12-14 — [amendment] Issue #34: arm D goes to both full sets by the owner's order
 - What: the staged restraint with softened torsions (arm D) is run on TYK2 (16 ligands) and A2A (17), three repeats
   per ligand, each from the pre-equilibration and the restraint of the recorded three-repeat default run of that

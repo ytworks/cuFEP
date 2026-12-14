@@ -1625,6 +1625,10 @@ exchanged.
 - When all workers have finished, the job exchanges lambda windows between replicas and
   commits the iteration. Only energies and window indices pass between processes. If a
   worker dies, its input is still intact; it is restarted once and the iteration repeated.
+  A worker that the MPS server does not take when it starts (after a fatal GPU error on a
+  device the server takes no new client until every client of that device has left) is
+  started again after 10 s, six starts at most, each written to the log; a start that fails
+  for another reason, or is refused every time, is the failure of the backend it was.
 - Several workers share one GPU at the same time through NVIDIA MPS; cuFEP starts its own
   MPS daemon. The oversubscription factor is the number of workers of a job per GPU; it is
   chosen from the size of the system (small systems leave most of a GPU idle). Without MPS
