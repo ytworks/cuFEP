@@ -1628,7 +1628,11 @@ exchanged.
   A worker that the MPS server does not take when it starts (after a fatal GPU error on a
   device the server takes no new client until every client of that device has left) is
   started again after 10 s, six starts at most, each written to the log; a start that fails
-  for another reason, or is refused every time, is the failure of the backend it was.
+  for another reason, or is refused every time, is the failure of the backend it was. When
+  the replacement of a worker is refused, the other workers of the leg on that device are
+  stopped and replaced with it (the error has made their Contexts useless, and one of them
+  that had nothing left to compute would keep the server waiting); what they computed in
+  the iteration before the error stays.
 - Several workers share one GPU at the same time through NVIDIA MPS; cuFEP starts its own
   MPS daemon. The oversubscription factor is the number of workers of a job per GPU; it is
   chosen from the size of the system (small systems leave most of a GPU idle). Without MPS

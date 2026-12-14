@@ -166,13 +166,14 @@ def refused_by_mps(exc: BaseException) -> bool:
     return MPS_NOT_READY in str(exc)
 
 
-def started_worker(make, timeout: float = 600.0, log=None, made=None) -> tuple:
+def started_worker(make, timeout: float = 600.0, log=None, made=None, refused=None) -> tuple:
     """One worker that is ready, and what it says of itself: ``make()`` makes it (``made``: one that is made
     already and only waited for). A worker the MPS server refuses (:data:`MPS_NOT_READY`) is stopped and made
     again after :data:`START_WAIT_S` seconds, :data:`START_ATTEMPTS` starts at most, each told to ``log``; any
-    other failure, and the last refusal, is raised with the worker stopped. The one way a worker is started:
-    at the start of a leg, when a leg is given more workers and when a worker is replaced after a failure
-    (:func:`start_workers`, ``ReplicaExchangeSampler._restart_worker``)."""
+    other failure, and the last refusal, is raised with the worker stopped. ``refused()`` is called after every
+    refusal, before the wait: what the caller can do so that the server takes the next start. The one way a
+    worker is started: at the start of a leg, when a leg is given more workers and when a worker is replaced
+    after a failure (:func:`start_workers`, ``ReplicaExchangeSampler._restart_worker``)."""
     for attempt in range(1, START_ATTEMPTS + 1):
         worker = made if made is not None and attempt == 1 else make()
         try:
@@ -185,9 +186,11 @@ def started_worker(make, timeout: float = 600.0, log=None, made=None) -> tuple:
             if not (isinstance(exc, WorkerError) and refused_by_mps(exc)) or attempt == START_ATTEMPTS:
                 raise
             if log is not None:
-                log(f"worker {worker.worker_id} (device {worker.device}) was not taken by the MPS server, which "
-                    f"takes no new clients while it clears a device after a fatal GPU error; it is started again "
-                    f"in {START_WAIT_S:.0f} s (start {attempt + 1} of at most {START_ATTEMPTS})")
+                log(f"worker {worker.worker_id} (device {worker.device}) was not taken by the MPS server (it takes "
+                    f"no new client while it clears a device, as after a fatal GPU error there); it is started "
+                    f"again in {START_WAIT_S:.0f} s (start {attempt + 1} of at most {START_ATTEMPTS})")
+            if refused is not None:
+                refused()
             time.sleep(START_WAIT_S)
     raise AssertionError("the last start returns or raises")
 
@@ -643,23 +646,53 @@ class ReplicaExchangeSampler:
         also says which structure they are of (:data:`cufep.sampling.storage.RECORD_ROWS`)."""
         return self.spec.site is not None or self.spec.group_restraint is not None
 
-    def _restart_worker(self, w: int) -> None:
+    def _restart_worker(self, w: int) -> set[int]:
+        """Replace worker ``w`` by a new process on its device. Returns the workers that were replaced: ``w``,
+        and with it the other workers of this leg on that device if the MPS server refused the new one. After a
+        fatal GPU error on a device the server takes no new client until every client of the device has left;
+        a worker of this leg there that had nothing left to compute would stay until it is given work, which
+        it is not while its leg waits for the replacement (review of the fix of issue #37). The error has made
+        the Contexts of those workers useless, so nothing is lost with them; what they computed in this
+        iteration before the error stays."""
         old = self.workers[w]
         try:
             old.stop()
         except Exception:  # noqa: BLE001
             pass
         ctx = mp.get_context("spawn")
-        # a new number, and with it a new random stream: with the old one the worker would draw the
-        # thermal noise of its first iterations again
-        number = self._next_worker_id
-        self._next_worker_id += 1
-        # the worker that failed may have died of a fatal GPU error on its device, after which the MPS server
-        # takes no new client for a moment: the new worker is started again until it is taken (started_worker)
-        self.workers[w], described = started_worker(
-            lambda: _Process(ctx, self.spec, old.device, self.arrays.names, number, self.start_number),
-            600.0, lambda text: self.log(f"[{self.spec.name}] {text}"))
-        self.log(f"[{self.spec.name}] worker {old.worker_id} restarted as worker {number}: {described}")
+        others: list[int] = []
+
+        def tell(text: str) -> None:
+            self.log(f"[{self.spec.name}] {text}")
+
+        def clear_the_device() -> None:
+            if others:
+                return
+            others.extend(v for v, other in enumerate(self.workers) if v != w and other.device == old.device)
+            for v in others:
+                try:
+                    self.workers[v].stop()
+                except Exception:  # noqa: BLE001  stopping as many as can be stopped
+                    pass
+            if others:
+                tell(f"the other {len(others)} worker(s) of this leg on device {old.device} are stopped and replaced "
+                     "as well: the MPS server takes no new client until every client of the device has left")
+
+        def replacement(previous):
+            # a new number, and with it a new random stream: with the old one the worker would draw the
+            # thermal noise of its first iterations again (one number, however often its start is refused)
+            number = self._next_worker_id
+            self._next_worker_id += 1
+            worker, described = started_worker(
+                lambda: _Process(ctx, self.spec, old.device, self.arrays.names, number, self.start_number),
+                600.0, tell, refused=clear_the_device)
+            tell(f"worker {previous.worker_id} restarted as worker {number}: {described}")
+            return worker
+
+        self.workers[w] = replacement(old)
+        for v in others:
+            self.workers[v] = replacement(self.workers[v])
+        return {w, *others}
 
     def _advance(self, record: bool, steps: int | None) -> list[dict]:
         """One iteration on every worker.
@@ -679,13 +712,15 @@ class ReplicaExchangeSampler:
                 results[w] = worker.result(timeout)
             except WorkerError as exc:
                 failed.append((w, exc))
+        replaced: set[int] = set()       # a worker that failed may have been replaced with another of its device
         for w, exc in failed:
             if self.inline:
                 raise exc
             self.log(f"[{self.spec.name}] iteration {self.iteration}: {str(exc).splitlines()[0][:200]}; "
                      f"restarting worker {w} and repeating its replicas")
             self.restarts += 1
-            self._restart_worker(w)
+            if w not in replaced:
+                replaced |= self._restart_worker(w)
             self.workers[w].submit(self.cur, self._assignments(w), self.iteration, record, steps)
             try:
                 results[w] = self.workers[w].result(timeout)

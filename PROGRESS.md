@@ -103,6 +103,15 @@ Open items:
 
 ## Change Log
 
+### 2026-12-14 — [amendment] The workers of a leg on a device are replaced together when the MPS server refuses one
+- What: adds to the entry below. When the replacement of a worker is refused, the other workers of the leg on that
+  device are stopped and replaced with it, each with a new number; what they computed in the iteration stays.
+- Why: review of f1e013f by a reader who did not write it: a worker of the leg on the device that had ended its
+  part of the iteration stays alive and is given nothing while its leg waits, so the server went on refusing and
+  the leg was repeated on stock OpenMM as before. Reproduced as a test that fails on f1e013f.
+- Not covered (issue #37): the same refusal when a leg is given more workers or makes a Context of its own.
+- Refs: issue #37; PR #36; `src/cufep/sampling/hrex.py` (`_restart_worker`); `docs/protocol.md`.
+
 ### 2026-12-14 — [progress] A worker the MPS server refuses is started again (issue #37, the first of its points)
 - What: after a fatal GPU error on a device the NVIDIA MPS server takes no new client until every client of that
   device has left; a worker started in that time was refused (`CUDA_ERROR_MPS_SERVER_NOT_READY`), the start was not

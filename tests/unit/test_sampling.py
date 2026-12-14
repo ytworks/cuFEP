@@ -2008,6 +2008,75 @@ def test_a_worker_the_mps_server_refuses_is_started_again_and_the_leg_goes_on(tm
     s.close()
 
 
+def test_a_worker_with_nothing_to_compute_does_not_keep_the_mps_server_from_taking_the_replacement(
+        tmp_path, tiny_leg, monkeypatch):
+    """Review of the fix of issue #37: the MPS server takes no new client until every client of the device with
+    the fatal error has left. A worker of the leg on that device that had ended its part of the iteration
+    before the error stays alive and is given nothing while its leg waits for the replacement of the one that
+    died, so every start of the replacement was refused and the leg was repeated on stock OpenMM as before.
+    The workers of the leg on that device are stopped and replaced with it at the first refusal; what the idle
+    one computed in the iteration stays, a second one that failed is replaced once and computes again."""
+    import cufep.sampling.hrex as hrex
+    from cufep.sampling.hrex import WorkerError
+
+    class Fake:
+        made: list = []             # every process that was made, in order
+        waited_for: list = []       # the clients the server waits for: no new client while one of them lives
+        results = 0                 # how many results the workers gave
+
+        def __init__(self, ctx, spec, device, names, worker_id, start=0):
+            self.device, self.worker_id, self.start, self.stopped, self.dies = device, worker_id, start, False, False
+            Fake.made.append(self)
+
+        def wait_ready(self, timeout):
+            if any(not client.stopped for client in Fake.waited_for):
+                raise WorkerError(f"worker {self.worker_id} failed to start: OpenMMException: Error initializing "
+                                  "CUDA: CUDA_ERROR_MPS_SERVER_NOT_READY (807)")
+            return "ready"
+
+        def submit(self, *args):
+            pass
+
+        def result(self, timeout):
+            if self.dies:
+                raise WorkerError(f"worker {self.worker_id} (device {self.device}): Exception: Error invoking "
+                                  "kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+            Fake.results += 1
+            return {"recorded": None}
+
+        def stop(self):
+            self.stopped = True
+
+    monkeypatch.setattr(hrex, "_Process", Fake)
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    spec, pos, box = tiny_leg
+    lines: list[str] = []
+    s = ReplicaExchangeSampler(spec, tmp_path / "hrex", devices=[0, 0, 1], inline=False, log=lines.append)
+    s.start()
+    first, idle, elsewhere = s.workers
+
+    # the error on device 0: the first worker dies of it, the second had given its result and lives on
+    Fake.waited_for, first.dies, before = [first, idle], True, len(Fake.made)
+    assert s._advance(False, None) == [{"recorded": None}] * 3
+    new = Fake.made[before:]
+    # one start was refused; then the idle worker was stopped, and both were replaced, each by one new number
+    assert first.stopped and idle.stopped and not elsewhere.stopped and s.workers[2] is elsewhere
+    assert [w.worker_id for w in new] == [3, 3, 4] and [w.stopped for w in new] == [True, False, False]
+    assert s.workers[:2] == new[1:] and s._next_worker_id == 5 and s.restarts == 1
+    assert sum("was not taken by the MPS server" in line for line in lines) == 1
+    assert sum("the other 1 worker(s) of this leg on device 0 are stopped and replaced" in line for line in lines) == 1
+    assert Fake.results == 3            # the idle one and the one elsewhere once, the replacement of the dead once
+
+    # both workers of the device fail (the second hangs, alive): each is replaced once and computes again
+    a, b = s.workers[:2]
+    Fake.waited_for, a.dies, b.dies, before, Fake.results = [a, b], True, True, len(Fake.made), 0
+    assert s._advance(False, None) == [{"recorded": None}] * 3
+    new = Fake.made[before:]
+    assert [w.worker_id for w in new] == [5, 5, 6] and s.workers[:2] == new[1:] and s._next_worker_id == 7
+    assert s.restarts == 3 and Fake.results == 3 and s.workers[2] is elsewhere
+    s.close()
+
+
 def test_iterations_that_were_not_stored_have_no_row_and_the_leg_still_resumes(tmp_path, tiny_leg):
     """Review of PR 1: run(4, store=False) as a warm-up, then run(6, record_stride=1): six rows were stored,
     the checkpoint named iteration 10, the frames carried iterations 4 to 9, and restore() refused the leg as
