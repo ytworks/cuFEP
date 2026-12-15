@@ -112,10 +112,10 @@ Open items:
   out leg by leg; a set writes a compound ahead of its preparation and keeps unreadable files and a failed start of
   the next first; a start reads the root record once; a ligand is combined over the numbers of its repeats; a link
   above the legs keeps the unit out whole; the SIGTERM test no longer signals pytest.
-- Verified: 18 reproductions, 17 fail on a75d8a3 (the 18th is the test fix), all pass on 3327a46; one more for a
-  withheld repeat (my check of 3327a46; the independent review found the same) fails there and passes on a49f2fc;
-  the whole unit suite: 3327a46 1328 passed, 4ad16a5 1329 passed.
-- Refs: PR #36 (3327a46, a49f2fc); `docs/protocol.md` (failures during a run).
+- Verified: 18 reproductions, 17 fail on a75d8a3 (the 18th is the test fix); one for a withheld repeat (found by me
+  and by the independent review of 3327a46) fails on 3327a46; the whole unit suite: 3327a46 1328, 4ad16a5 1329
+  passed; two pins of the review's rules (2b6adfd): the modules of sets and recovery, 164 passed.
+- Refs: PR #36 (3327a46, a49f2fc, 2b6adfd); `docs/protocol.md` (failures during a run).
 
 ### 2026-12-15 — [amendment] An independent review of 7963da0: a set writes a compound not run ahead of its run
 - What: a set writes each compound in `not_run.json` ahead of its run and takes it out as its run ends for the set
