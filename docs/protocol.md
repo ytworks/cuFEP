@@ -1525,8 +1525,11 @@ belong together:
   of the run) or a run that ends it well removes it; it is checked as the lock of every command is
   taken and as `cufep rbfe analyze` begins, and one that cannot be read or is no record of failures
   stops the command (and any reader of a leg later) before anything is set aside, combined or
-  written, never taken as a failure of a leg (a start reads it before it touches anything of its
-  leg); the end of a job reads the records of its own start alone. The reader takes the copies first: the leg failed, whatever
+  written, never taken as a failure of a leg (a start reads it once, before it touches anything of
+  its leg, and takes the leg out of the record as it read it); a run it stops keeps every ligand or
+  edge whose legs it began to change and did not settle, or whose failure no record holds, not run
+  as a whole (`not_run.json`) before it raises, and a unit none of whose legs began keeps what it
+  has; a set stops there. The end of a job reads the records of its own start alone. The reader takes the copies first: the leg failed, whatever
   its directory holds (an earlier result its run could not set aside, an error not written, of the
   same time or not seen for a moment), until a new start of the leg (after its earlier result is
   set aside) or a new result removes them; a result made again from the samples does not. Every
@@ -1566,21 +1569,27 @@ belong together:
   (ligand or edge) that did not run (its file could not be read, its preparation failed, or its
   run raised) gives no result and says why, also in later runs of other units and in `cufep rbfe
   analyze`, until a run runs it (`not_run.json` in the directory, read as the records of a leg;
-  one that cannot be read stops the tables); each leg of its directory that that run does not run
-  (another leg, another repeat) then keeps the exclusion, recorded beside it; the legs are listed
-  and looked at as every record, in every repeat the run ran, its stored plan gives or one of
-  several listings of its directory gives (whatever numbers are missing between them), each at its
-  own path (complex, solvent, and for a ligand the legs that confine the receptor; no other
-  directory is written in, no link followed; a leg of it the run did not run is neither analysed
-  again, nor drawn, nor held to the conditions of the run), and where one cannot be told (nothing
-  there only where three looks found nothing) the unit stays in the record as a whole; a ligand
-  without its combined result is counted over every repeat its listings give. The exit code of the
+  one that cannot be read stops the tables); of a unit in that record before the run (as the run
+  found it; a set gives each of its compounds the record as the set found it, before it wrote in
+  it), each leg of its directory that that run does not run (another leg, another repeat) then
+  keeps the exclusion, recorded beside it; the directories above its legs (the unit, and `edges/`
+  above an edge) are looked at first, then the legs are listed and looked at as every record, in
+  every repeat the run ran, its stored plan gives or one of several listings of its directory gives
+  (whatever numbers are missing between them), each at its own path (complex, solvent, and for a
+  ligand the legs that confine the receptor; no other directory is written in, no link followed; a
+  leg of it the run did not run is neither analysed again, nor drawn, nor held to the conditions of
+  the run), and where one is a link or cannot be told (nothing there only where three looks found
+  nothing) the unit stays in the record as a whole; a ligand without its combined result is
+  combined over the repeats its listings give, by their own numbers. The exit code of the
   run is that of the legs it ran, a leg of any kind that gave no free energy among them (whether or
   not its repeat can be combined), and a leg that confines the receptor by another restraint than
   its complex leg (only where that leg confined it), also for a unit that stays left out. A set
-  keeps a compound not run as soon as it knows it (before it prepares the next), writes every
-  compound in that record ahead of its run (a set stopped in between, also by SIGTERM or SIGKILL,
-  leaves it not run) and takes it out as soon as its run has ended for the set: its run returned,
+  keeps a compound not run as soon as it knows it (those whose files cannot be read before any
+  compound is prepared; one whose preparation failed before it prepares the next; the next one whose
+  preparation could not start, before it stops), writes every compound in that record ahead of its
+  own preparation and run (a set stopped in between, also by SIGTERM or SIGKILL, leaves it not run;
+  one only being prepared ahead is not written) and takes it out as soon as its run has ended for
+  the set: its run returned,
   an error came after its run ended, or its jobs ended with the legs of a compound left out before
   that the run did not run kept out leg by leg (one rule for an error and an interruption; an
   interruption as it is taken out takes it out all the same); a run whose failures no record could hold, not even at the root, keeps
