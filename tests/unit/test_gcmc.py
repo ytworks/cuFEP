@@ -458,8 +458,10 @@ def test_the_walk_back_from_the_decoupled_end_has_the_waters_of_the_md_there(wat
     original = worker_module.stream_seed
     worker_module.stream_seed = lambda *key: streams.append(key) or original(*key)
     try:
-        made, (leg_mover, _steps) = from_both_ends(types.SimpleNamespace(log=lambda line: None), spec, *leg, states,
-                                                   settings, {"windows": 2, "end_md_ps": None})
+        # the leg as it is started (no start in a new process before: start number 0)
+        run = types.SimpleNamespace(log=lambda line: None, job=types.SimpleNamespace(recoveries=[]))
+        made, (leg_mover, _steps) = from_both_ends(run, spec, *leg, states, settings,
+                                                   {"windows": 2, "end_md_ps": None})
     finally:
         worker_module.stream_seed = original
     assert streams == [(5, 0, LEG_PROCESS_WORKER, GCMC_STREAM)]          # no worker of a pool has it
