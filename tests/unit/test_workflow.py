@@ -907,7 +907,8 @@ def test_a_result_that_could_not_be_read_for_a_moment_is_not_deleted(tmp_path, m
     plan["result.json"] = ["unreadable"]
     assert record_ended_job(job, 0)["delta_g_decouple"] == 161.0          # read again: the result
     assert (job.leg_dir / "result.json").exists() and not (job.leg_dir / "error.json").exists()
-    plan["result.json"] = ["unreadable"] * workflow.READ_ATTEMPTS         # unreadable at every read
+    # unreadable at every read (each look three times, three looks at the end of a job: review of 4bdb3df)
+    plan["result.json"] = ["unreadable"] * workflow.READ_ATTEMPTS ** 2
     err = record_ended_job(job, 0)
     assert "could not be read in 3 attempts" in err["error"] and err["result_kept_as"] == "result.unreadable.json"
     assert json.loads((job.leg_dir / "result.unreadable.json").read_text())["delta_g_decouple"] == 161.0
@@ -3308,7 +3309,7 @@ def test_a_record_read_once_wrongly_neither_fails_a_leg_that_ended_well_nor_lets
     job = LegJob(ligand="lig", leg="solvent", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
                  production_ns=5.0)
     begin_leg(job.leg_dir, job)
-    (job.leg_dir / "result.json").write_text(json.dumps(_leg_result(80.0, leg="solvent")))
+    workflow.write_leg_result(job.leg_dir, _leg_result(80.0, leg="solvent"))     # (as a leg writes it: its start)
     plan["solvent.excluded.json"] = ["unreadable"]                      # not there: one read failed
     assert record_ended_job(job, 0)["delta_g_decouple"] == 80.0
     assert not (job.leg_dir / "error.json").exists() and not failure_record(job.leg_dir).exists()

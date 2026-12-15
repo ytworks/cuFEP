@@ -3912,12 +3912,20 @@ def begin_leg(leg_dir: Path, job=None, start_id: str | None = None) -> None:
     import uuid
 
     leg_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        (leg_dir / "result.json").replace(leg_dir / "result.previous.json")
-    except FileNotFoundError:
-        # none, or one not seen for a moment: a result of another start never counts while this start runs (the
-        # result names its start; leg_state), so one left here is never taken for this start's (review of 180eaec)
-        pass
+    result = leg_dir / "result.json"
+
+    def set_aside() -> None:
+        try:
+            result.replace(leg_dir / "result.previous.json")
+        except FileNotFoundError:
+            # none, or one not seen for a moment: only none goes on (review of 4bdb3df: a result not seen once was
+            # left, and the run wrote over it or, failing, deleted it)
+            if _confirmed_look(result)[0] != "absent":
+                raise OSError(f"{result} is there and could not be set aside") from None
+
+    # tried as every record is; a result that cannot be set aside keeps the leg from starting, and stays (the start
+    # that fails is recorded with the result where it is: the scheduler, run_safely)
+    tried(set_aside, f"the setting aside of {result}", lambda line: None)
     (leg_dir / "error.json").unlink(missing_ok=True)
     # the record of a failure before goes with the earlier result: set aside above, or this raised and it stays
     _remove(failure_record(leg_dir))
@@ -4044,10 +4052,17 @@ def write_leg_error(leg_dir: Path, message: str, job=None, trace: str | None = N
         if _look_at(leg_dir / "result.unreadable.json")[0] != "absent":
             err["result_kept_as"] = "result.unreadable.json"
     if drop_result:
-        try:
-            (leg_dir / "result.json").unlink(missing_ok=True)   # no result of a run that failed
-        except OSError as exc:
-            not_done["result.json removed"] = str(exc)[:300]   # (the records below say the leg failed)
+        # no result of a run that failed: one of this start (it wrote its result and then failed) goes; one of another
+        # start is never removed here (review of 4bdb3df: a result of a start before was deleted)
+        mine = getattr(job, "start_id", None)
+        state, there = _look_at(leg_dir / "result.json")
+        if state == "read" and (mine is None or there.get("start_id") == mine):
+            try:
+                (leg_dir / "result.json").unlink(missing_ok=True)
+            except OSError as exc:
+                not_done["result.json removed"] = str(exc)[:300]   # (the records below say the leg failed)
+        elif state != "absent":
+            not_done["result.json removed"] = "not of this start, or not read: left where it is"
     if not_done:
         err["not_done"] = not_done
     # both records of the failure: the error in the directory of the leg and its copy beside it, which holds where the
@@ -4263,8 +4278,9 @@ def record_ended_job(job: LegJob, exit_code: int | None, log=print) -> dict:
         or seen.get("unreadable") in ("error.json", failure_record(job.leg_dir).name)
     if state == "failed" and of_this_start and not data.get("interrupted") \
             and data.get("unreadable") != "result.json":
-        if "error" not in data:
-            data = {"error": f"error.json of this leg is no record of an error ({str(data)[:200]})"}
+        if not isinstance(data.get("error"), str) or not data["error"].strip():
+            # an error that says nothing is said to be one (review of 4bdb3df: an error of null stopped every job)
+            data = dict(data, error=f"error.json of this leg holds no error ({str(data.get('error'))[:200]})")
         return dict(_leg_identity(job.leg_dir, job), **data)
     # (an error read and of a start before is written over; one that was not seen is never: only_if_absent)
     stale = state == "failed" and not of_this_start and "start_id" in seen
@@ -4297,22 +4313,21 @@ def units_not_run(out_dir: Path, summary: dict | None = None) -> dict[str, str]:
     the reader read it (``summary``), or read as this record is (review of 180eaec: a second read of it that failed
     gave the ddG of an earlier run again)."""
     path = Path(out_dir) / NOT_RUN_FILE
-    for attempt in range(1, READ_ATTEMPTS + 1):
-        state, data = _look_at(path)
-        if state == "read":
-            units = data.get("units")
-            if not isinstance(units, dict):
-                raise WorkflowError(f"{path} is no record of the units that did not run")
-            return {str(unit): str(why) for unit, why in units.items()}
-        if state == "absent" and attempt >= 2:          # not there in two looks
-            if summary is None:
-                # read as every record is; one that cannot be read is no record (the tables of the directory hold,
-                # cufep.rbfe.run.read_summary)
-                summary = _record_of_the_directory(Path(out_dir) / "summary.json")
-            earlier = summary.get("not_run") if isinstance(summary, dict) else None
-            return {str(u): str(w) for u, w in earlier.items()} if isinstance(earlier, dict) else {}
-        if state == "unreadable" and attempt < READ_ATTEMPTS:
-            time.sleep(1.0)
+    # read as every record is (_confirmed_look; review of 4bdb3df: a failed read and then one look that did not see it
+    # were taken for no record)
+    state, data = _confirmed_look(path)
+    if state == "read":
+        units = data.get("units")
+        if not isinstance(units, dict):
+            raise WorkflowError(f"{path} is no record of the units that did not run")
+        return {str(unit): str(why) for unit, why in units.items()}
+    if state == "absent":
+        if summary is None:
+            # read as every record is; one that cannot be read is no record (the tables of the directory hold,
+            # cufep.rbfe.run.read_summary)
+            summary = _record_of_the_directory(Path(out_dir) / "summary.json")
+        earlier = summary.get("not_run") if isinstance(summary, dict) else None
+        return {str(u): str(w) for u, w in earlier.items()} if isinstance(earlier, dict) else {}
     raise WorkflowError(f"{path} cannot be read: the units it records as not run would be combined from what their "
                         "directories hold. Put the file back, or run them again")
 
@@ -7000,7 +7015,15 @@ def stored_ligand_result(lig_dir: Path, name: str) -> dict:
         return dict(out, not_part_of_this_run=True, combined_again_from_legs=True)
     if isinstance(stored.get("repeats_planned"), int) and isinstance(stored.get("leg_digests"), dict):
         repeats, recorded = int(stored["repeats_planned"]), stored["leg_digests"]
-        changed = [(r, leg) for r in range(repeats) for leg in legs_with_a_result(lig_dir, r)
+        # the legs it was combined from and the legs there now: a leg set aside with its directory is a change too
+        # (review of 4bdb3df: the legs of the receptor, gone, were not looked at)
+        now = {(r, leg) for r in range(repeats) for leg in legs_with_a_result(lig_dir, r)}
+        before = set()
+        for key in recorded:
+            r, _, leg = str(key).partition("/")
+            if r.isdigit() and int(r) < repeats and leg:
+                before.add((int(r), leg))
+        changed = [(r, leg) for r, leg in sorted(now | before)
                    if recorded.get(f"{r}/{leg}") != leg_digest(lig_dir / f"repeat_{r}" / leg)]
         if not changed and verdicts_current(stored):
             return dict(stored, not_part_of_this_run=True)

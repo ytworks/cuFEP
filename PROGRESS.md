@@ -106,14 +106,14 @@ Open items:
 
 ## Change Log
 
-### 2026-12-15 — [amendment] The recovery after the owner's reviews of 16f5af5 to 180eaec
+### 2026-12-15 — [amendment] The recovery after the owner's reviews of 16f5af5 to 4bdb3df
 - What: one reader of the state of a leg (leg_state: direct reads, absence only in three looks) and one runner of
   every kind of leg (run_safely); every error is written with a copy beside the leg (`<leg>.excluded.json`), read
   first and removed only by a new start or a new result; one start id from the scheduler, kept by the job process
   and named by the result; the end of a job reads its own start only;
   the scheduler handles one failing start and one ended job per pass; units of a set that did not run are kept in
   `not_run.json` until a run runs them (ABFE and RBFE); the MD for a restraint keeps its attempts beside it.
-- Why: eight reviews of the owner on PR #36 and an independent review (2026-12-15); the owner: fix the cause.
+- Why: nine reviews of the owner on PR #36 and two independent reviews (2026-12-15); the owner: fix the cause.
 - Verified: each finding is a unit test that fails on the reviewed commit and passes on the fix; the whole unit
   suite: see Current Status. GPU tests not run.
 - Refs: PR #36 (00ed004 to the fixes of the review of d78e2a8); `docs/protocol.md` (failures during a run).

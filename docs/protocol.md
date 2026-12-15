@@ -1525,8 +1525,13 @@ belong together:
   there only where three looks find none. A start has one id, given by the scheduler as it begins
   the leg and kept by its job process; the result of a leg names it, a result of another start
   does not count while a start is in the directory, and the end of a job reads the records of its
-  own start only. A start that fails leaves an earlier result where it is. A combination reads
-  each leg once, for what it combines and for the digests it records. The scheduler writes
+  own start only. A start sets an earlier result aside and sees it gone (tried three times); one
+  it cannot set aside keeps the leg from starting and stays, and a run that fails removes a result
+  of its own start only. A combination reads each leg once, for what it combines and for the
+  digests it records, and the stored result of a ligand is compared with every leg it was combined
+  from and every leg there now. Whatever fails in the handling of the end of one job (its
+  records, an error without text) is the end of that job alone. The record of where the time went
+  (`timing.json`) never fails a run. The scheduler writes
   the error of a leg it could not start, and leaves an earlier result where it is; it handles one
   start whose records it tried again, and one ended job, per pass, and reads the requests of the
   jobs that run in between. Every leg that failed in a run is a failed leg of it (its exit code),

@@ -412,3 +412,15 @@ def fault_with_one_failed_start_write(job):
         return {}
 
     return run_safely(job, run)
+
+
+def leaves_an_error_of_null(job):
+    """'null-...': a leg begun as the real runner begins it (the start of the scheduler kept) that leaves an error of
+    its own start whose text is null; 'fault-<k>' as :func:`faulting_job`."""
+    from cufep.workflow import _write_json, begin_leg
+
+    if not job.ligand.startswith("null-"):
+        return faulting_job(job)
+    begin_leg(Path(job.leg_dir), job, start_id=job.start_id)
+    _write_json(Path(job.leg_dir) / "error.json", {"error": None, "start_id": job.start_id})
+    return {}

@@ -36,31 +36,66 @@ def test_restart_decision_of_a_fault_through_run_safely(tmp_path, monkeypatch):
     assert "error" not in results[0]
 
 
-# ---- invariant 1: begin_leg's look for result.json fails once (FileNotFoundError), the process is killed --------
+# ---- invariant 1: the setting aside of an earlier result fails once (FileNotFoundError), the process is killed --
 def test_old_result_taken_as_finished_after_one_failed_look_in_begin_leg(tmp_path, monkeypatch):
+    """Reviews of 180eaec and 4bdb3df: the earlier result of a leg was not set aside where its move reported no file
+    once, and the leg, whose process was then killed, was taken as finished with it. The move is tried again until
+    the result is seen to be gone; the fault is injected into that move, and the test checks it was."""
     monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.ends_or_waits)
     jobs = [_job(tmp_path, "dies-a")]
     leg = jobs[0].leg_dir
     leg.mkdir(parents=True)
     write_leg_result(leg, {"ligand": "dies-a", "leg": "solvent", "repeat": 0, "OLD": True, "delta_g": -99.0})
-    real_stat = pathlib.Path.stat
+    real_replace = pathlib.Path.replace
     failed = []
 
-    def stat(self, *args, **kwargs):
-        if self.name == "result.json" and str(self).startswith(str(leg)) and not failed:
+    def replace(self, target):
+        if self.name == "result.json" and self.parent == leg and not failed:
             failed.append(str(self))
             raise FileNotFoundError(errno.ENOENT, "injected: not seen for a moment", str(self))
-        return real_stat(self, *args, **kwargs)
+        return real_replace(self, target)
 
-    monkeypatch.setattr(pathlib.Path, "stat", stat)
+    monkeypatch.setattr(pathlib.Path, "replace", replace)
     monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
     results = scheduler.run_jobs(jobs, [0], log=lambda m: None, mps=False)
-    monkeypatch.setattr(pathlib.Path, "stat", real_stat)
-    print("\nINJECTED:", failed)
-    print("RESULT OF THE RUN:", results[0])
-    print("LEG_STATE AFTERWARDS:", leg_state(leg))
-    print("FILES:", sorted(p.name for p in leg.iterdir()))
-    assert "error" in results[0], "a leg whose process was killed was taken as finished with its OLD result"
+    monkeypatch.setattr(pathlib.Path, "replace", real_replace)
+    assert failed, "the fault was not injected"
+    assert "error" in results[0] and leg_state(leg)[0] == "failed"
+    assert json.loads((leg / "result.previous.json").read_text())["OLD"] is True     # set aside, not lost
+
+
+def test_an_earlier_result_not_seen_once_as_it_is_set_aside_is_kept_on_the_cpu(tmp_path, monkeypatch):
+    """Review of 4bdb3df (P1): on the CPU, the move of an earlier result reported no file once; the run went on, and
+    its failure deleted that result. It is set aside once it is seen to be there; one that cannot be set aside keeps
+    the leg from starting, and stays."""
+    job = _job(tmp_path, "lig", leg="complex")
+    job.leg_dir.mkdir(parents=True)
+    write_leg_result(job.leg_dir, {"leg": "complex", "OLD": True, "delta_g_decouple": 160.0})
+    real_replace = pathlib.Path.replace
+    failures = {"left": 1}
+
+    def replace(self, target):
+        if self.name == "result.json" and failures["left"] > 0:
+            failures["left"] -= 1
+            raise FileNotFoundError(errno.ENOENT, "injected: not seen for a moment", str(self))
+        return real_replace(self, target)
+
+    monkeypatch.setattr(pathlib.Path, "replace", replace)
+    monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
+
+    def run(job):
+        raise ValueError("the MD failed")
+
+    out = run_safely(job, run)
+    assert failures["left"] == 0 and "the MD failed" in out["error"]
+    assert json.loads((job.leg_dir / "result.previous.json").read_text())["OLD"] is True
+    # a result that is there and can never be moved: the leg does not start, and the result stays
+    (job.leg_dir / "result.json").write_text(json.dumps({"leg": "complex", "OLD": 2}))
+    failures["left"] = 99
+    ran = []
+    out = run_safely(job, lambda job: ran.append(job) or {})
+    assert ran == [] and "could not be recorded" in out["error"]
+    assert json.loads((job.leg_dir / "result.json").read_text())["OLD"] == 2
 
 
 # ---- invariant 2: one read of result.json fails once (FileNotFoundError) while the combination reads it ----------
@@ -121,37 +156,29 @@ def test_rbfe_analyze_write_erases_a_ddg_after_one_unseen_read(tmp_path, monkeyp
     assert written["edges"][0].get("ddg") is not None
 
 
-# ---- invariant 3: one stat (exists) of started.json fails with EIO at the end of a killed job --------------------
+# ---- invariant 3: one read of started.json fails with EIO at the end of a killed job ---------------------------------
 def test_one_failed_exists_stops_the_other_jobs(tmp_path, monkeypatch):
+    """Reviews of 180eaec and 4bdb3df: one failed look at the marker of the start of a job that was killed stopped
+    every other job. The fault is injected into the read the end of the job makes, and the test checks it was."""
     monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.ends_or_waits)
     monkeypatch.setattr(scheduler, "STOP_GRACE_SECONDS", 5.0)
     jobs = [_job(tmp_path, "dies-a"), _job(tmp_path, "waits-dies-a")]
     target = jobs[0].leg_dir / workflow.STARTED_FILE
-    real_exists = pathlib.Path.exists
+    real_read = pathlib.Path.read_text
     failed = []
 
-    def exists(self, *args, **kwargs):
+    def read_text(self, *args, **kwargs):
         if str(self) == str(target) and not failed:
             failed.append(str(self))
             raise OSError(errno.EIO, "Input/output error (injected)", str(self))
-        return real_exists(self, *args, **kwargs)
+        return real_read(self, *args, **kwargs)
 
-    monkeypatch.setattr(pathlib.Path, "exists", exists)
-    lines = []
-    outcome = None
-    try:
-        results = scheduler.run_jobs(jobs, [0, 1], log=lines.append, mps=False)
-        outcome = results
-    except BaseException as exc:  # noqa: BLE001
-        outcome = f"run_jobs raised {type(exc).__name__}: {exc}"
-    monkeypatch.setattr(pathlib.Path, "exists", real_exists)
-    other = jobs[1].leg_dir
-    print("\nINJECTED:", failed)
-    print("OUTCOME:", outcome)
-    print("OTHER JOB error.json:", (other / "error.json").read_text() if (other / "error.json").exists() else None)
-    print("OTHER JOB result.json:", (other / "result.json").read_text() if (other / "result.json").exists() else None)
-    print("LOG:", lines[-4:])
-    assert not isinstance(outcome, str), "one failed stat of one job's record stopped every other job"
+    monkeypatch.setattr(pathlib.Path, "read_text", read_text)
+    results = scheduler.run_jobs(jobs, [0, 1], log=lambda line: None, mps=False)
+    monkeypatch.setattr(pathlib.Path, "read_text", real_read)
+    assert failed, "the fault was not injected"
+    assert "ended without a result (exit code 3)" in results[0]["error"]
+    assert "error" not in results[1] and "ended without a result (exit code 3)" in results[1]["told"]
 
 
 # ---- invariant 2: the unlink of started.json fails once after the result was written ----------------------------
@@ -415,3 +442,49 @@ def test_a_compound_whose_timing_could_not_be_written_is_not_recorded_as_not_run
     print("not_run.json:", (out / "not_run.json").read_text() if (out / "not_run.json").exists() else None)
     assert names[0] not in json.loads((out / "not_run.json").read_text()).get("units", {}) \
         if (out / "not_run.json").exists() else True
+
+
+# ======== the review of the owner of 4bdb3df ========
+def test_an_error_of_null_is_the_end_of_that_job_alone(tmp_path, monkeypatch):
+    """Review of 4bdb3df (P2): an error of the current start whose text was null broke the log of the scheduler
+    outside the guard of the read, and every job of the run stopped (exit code 143). The error of an ended job is a
+    text, and the whole end of one job is that job's alone."""
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.leaves_an_error_of_null)
+    jobs = [_job(tmp_path, "null-a"), _job(tmp_path, "fault-0")]
+    results = scheduler.run_jobs(jobs, [0, 1], log=lambda line: None, mps=False)
+    assert "holds no error" in results[0]["error"] and "error" not in results[1]
+
+
+def test_the_record_of_the_units_not_run_is_read_as_every_record_is(tmp_path, monkeypatch):
+    """Review of 4bdb3df (P1): a failed read of not_run.json and then one look that did not see it were taken for no
+    record, and a ligand left out came back (-2.000 kcal/mol). It is read as every record is."""
+    import test_workflow as tw
+
+    from cufep.workflow import record_units_not_run, units_not_run
+
+    record_units_not_run(tmp_path, ["jmc_23"], {"jmc_23": "its file could not be read"})
+    plan: dict = {}
+    tw._looks_that_fail(monkeypatch, workflow, plan)
+    plan["not_run.json"] = ["unreadable", "absent"]
+    assert units_not_run(tmp_path) == {"jmc_23": "its file could not be read"} and plan["not_run.json"] == []
+
+
+def test_a_leg_set_aside_with_its_directory_is_a_change_of_the_stored_result(tmp_path):
+    """Review of 4bdb3df (P2): a leg that confines the receptor, set aside with its directory after the ligand was
+    combined, was no longer looked at, and a run of another ligand showed the stored result (-9.560 kcal/mol). Every
+    leg the stored result was combined from is looked at."""
+    import shutil
+
+    from cufep.workflow import stored_ligand_result
+
+    lig = tmp_path / "lig"
+    for leg, dg in (("complex", 160.0), ("solvent", 80.0), ("receptor_apo", 3.0)):
+        d = lig / "repeat_0" / leg
+        d.mkdir(parents=True)
+        write_leg_result(d, dict(_abfe_leg(dg, "complex" if leg == "receptor_apo" else leg), leg=leg))
+    stored = combine_ligand(lig, "lig", 1)
+    assert "0/receptor_apo" in stored["leg_digests"]
+    assert not stored_ligand_result(lig, "lig").get("combined_again_from_legs")
+    shutil.move(str(lig / "repeat_0" / "receptor_apo"), str(tmp_path / "set_aside"))
+    later = stored_ligand_result(lig, "lig")
+    assert later.get("combined_again_from_legs") and any("receptor_apo" in w for w in later["warnings"])

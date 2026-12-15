@@ -513,6 +513,38 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                 r["waiting_for_devices"] = False
             r["devices"] = devices
 
+    def ended(i: int, exit_code) -> None:
+        """What the job ``i``, whose process has ended, left: started again in a new process, or decided."""
+        # a process that was killed wrote nothing: record that in the leg's files
+        res = record_ended_job(jobs[i], exit_code, log)
+        if starts_again(res) and len(jobs[i].recoveries) < JOB_ATTEMPTS - 1:
+            note = (f"the process of the leg ended with an error after which it could not use the GPU "
+                    f"again ({str(res['error']).splitlines()[0][:300]}); the leg was started again in a "
+                    f"new process (start {len(jobs[i].recoveries) + 2} of at most {JOB_ATTEMPTS}) and went "
+                    "on from what it had stored, on the same backend")
+            jobs[i].recoveries.append(note)
+            # the windows a user asked to be determined again were determined in the first start: the
+            # new process goes on from them (review of 8309f92: --reschedule set them aside again)
+            jobs[i].reschedule = False
+            log(f"{jobs[i].tag}: {note}")
+            waiting.insert(0, i)
+            if running:
+                rebalance(f"{jobs[i].tag} is started again")
+            return
+        if "error" in res and res.get("new_process"):
+            # its record says it is started again, and the scheduler does not (no start left by its own
+            # count): the record says so for good, also to a leg that waits for it (the complex leg of an
+            # edge waits for the windows of its solvent leg; reviews of a0b838d and 2f195c1). The leg
+            # recorded the reason itself in every other case (write_leg_error)
+            res = error_for_good(jobs[i], res, "no start of the leg is left", log)
+        decided[i] = res
+        if "error" in res:
+            ended_for_good[os.path.realpath(str(jobs[i].leg_dir))] = str(res["error"])[:1000]
+        state = f"FAILED: {res['error']}" if "error" in res else "finished"
+        log(f"{jobs[i].tag} {state} ({(time.time() - t0) / 60:.1f} min since start)")
+        if running:
+            rebalance(f"{jobs[i].tag} ended")
+
     def first_worker_fits(i: int) -> bool:
         """Whether job ``i`` can start now: its first worker and the first worker of every
         running job fit on the GPUs (without MPS: one per GPU)."""
@@ -597,51 +629,23 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                             rebalance(f"{jobs[i].tag} goes on with one worker")
                 except (EOFError, OSError):
                     pass
-            # finished jobs
+            # finished jobs: one per pass (the reads of its records, and the writes, are tried again a second apart,
+            # and the requests of the jobs that run are read before the next; review of 498d0eb). Whatever fails in the
+            # handling of the end of one job is the end of that job alone (reviews of 180eaec and 4bdb3df: an I/O error,
+            # and an error of null, stopped every job of the run)
             for i in list(running):
                 proc = running[i]["proc"]
                 if not proc.is_alive():
                     proc.join()
                     running[i]["conn"].close()
                     del running[i]
-                    # a process that was killed wrote nothing: record that in the leg's files. Whatever fails in the
-                    # handling of the records of one job is the end of that job alone (review of 180eaec: one I/O
-                    # error stopped every job of the run)
                     try:
-                        res = record_ended_job(jobs[i], proc.exitcode, log)
+                        ended(i, proc.exitcode)
                     except Exception as exc:  # noqa: BLE001
-                        log(f"{jobs[i].tag}: what it left could not be read ({type(exc).__name__}: {exc})")
-                        res = {**jobs[i].identity(), "error": f"what the job process left could not be read "
-                                                              f"({type(exc).__name__}: {exc})"}
-                    if starts_again(res) and len(jobs[i].recoveries) < JOB_ATTEMPTS - 1:
-                        note = (f"the process of the leg ended with an error after which it could not use the GPU "
-                                f"again ({str(res['error']).splitlines()[0][:300]}); the leg was started again in a "
-                                f"new process (start {len(jobs[i].recoveries) + 2} of at most {JOB_ATTEMPTS}) and went "
-                                "on from what it had stored, on the same backend")
-                        jobs[i].recoveries.append(note)
-                        # the windows a user asked to be determined again were determined in the first start: the
-                        # new process goes on from them (review of 8309f92: --reschedule set them aside again)
-                        jobs[i].reschedule = False
-                        log(f"{jobs[i].tag}: {note}")
-                        waiting.insert(0, i)
-                        if running:
-                            rebalance(f"{jobs[i].tag} is started again")
-                        break                   # one ended job per pass (its records may be read again: see above)
-                    if "error" in res and res.get("new_process"):
-                        # its record says it is started again, and the scheduler does not (no start left by its own
-                        # count): the record says so for good, also to a leg that waits for it (the complex leg of an
-                        # edge waits for the windows of its solvent leg; reviews of a0b838d and 2f195c1). The leg
-                        # recorded the reason itself in every other case (write_leg_error)
-                        res = error_for_good(jobs[i], res, "no start of the leg is left", log)
-                    decided[i] = res
-                    if "error" in res:
-                        ended_for_good[os.path.realpath(str(jobs[i].leg_dir))] = str(res["error"])[:1000]
-                    state = "FAILED: " + res["error"] if "error" in res else "finished"
-                    log(f"{jobs[i].tag} {state} ({(time.time() - t0) / 60:.1f} min since start)")
-                    if running:
-                        rebalance(f"{jobs[i].tag} ended")
-                    # one ended job per pass: the reads of its records, and the writes, are tried again a second
-                    # apart, and the requests of the jobs that run are read before the next (review of 498d0eb)
+                        error = f"the end of the job could not be handled ({type(exc).__name__}: {exc})"
+                        log(f"{jobs[i].tag} FAILED: {error}")
+                        decided[i] = {**jobs[i].identity(), "error": error}
+                        ended_for_good[os.path.realpath(str(jobs[i].leg_dir))] = error
                     break
             time.sleep(poll_seconds)
     except BaseException:
