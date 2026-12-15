@@ -584,7 +584,7 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
     makes before it writes made for every compound, the records of the set written; then the compounds in the order of
     the set, each prepared ahead by the worker process while the one before it runs (nothing of one that is prepared
     already), run with the one configuration both stages get; then the results and the timing of the set."""
-    from cufep.workflow import as_diagnostic, never_raising
+    from cufep.workflow import as_diagnostic, never_raising, record_units_not_run
 
     log = never_raising(log)              # (no decision depends on a line of the log)
     protocol = index["protocol"]
@@ -630,6 +630,9 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                 reason = row["error"] if name not in config else f"the preparation failed: {row['error']}"
                 failed.append(f"{name}: {reason}")
                 not_run[name] = reason
+                # kept at once, with those of the runs before, under the lock of the set: an interruption later in
+                # the set does not lose it (review of d32b816)
+                record_units_not_run(out_dir, [], {name: reason}, log)
                 continue
             stale = out_dir / "timing" / f"{name}.json"
             # the timing of an earlier run is not this run's (a diagnostic: what fails of it fails nothing; review of
@@ -651,11 +654,22 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                 # a run that raised before its jobs ended did not run: what its directory holds is not of this run
                 # (review of cba59d4); one that raised after them ran, and its legs are combined as they are (the run
                 # marks such an error: jobs_ended; review of 180eaec and an independent review of 4bdb3df)
-                if not getattr(exc, "jobs_ended", False):
-                    not_run[name] = f"its run ended with {type(exc).__name__}: {str(exc)[:300]}"
-                # a unit whose legs its run could not all look at stays not run as it was (review of 537b7a5)
-                not_run.update(getattr(exc, "kept_not_run", None) or {})
+                added = {} if getattr(exc, "jobs_ended", False) else {
+                    name: f"its run ended with {type(exc).__name__}: {str(exc)[:300]}"}
+                # a unit whose legs its run could not all look at, or whose failure no record could hold, stays not
+                # run (reviews of 537b7a5 and 7d6831a); kept at once, under the lock of the set (review of d32b816)
+                added.update(getattr(exc, "kept_not_run", None) or {})
+                not_run.update(added)
+                if added:
+                    record_units_not_run(out_dir, [], added, log)
                 log(f"benchmark {index['benchmark']}: {name} FAILED: {type(exc).__name__}: {exc}")
+            except BaseException as exc:
+                # an interruption: what its run handed over to be kept not run is kept before it goes on (review of
+                # d32b816: it was lost, and a later analysis combined an earlier leg)
+                kept = getattr(exc, "kept_not_run", None) or {}
+                if kept:
+                    record_units_not_run(out_dir, [], kept, log)
+                raise
             row["run_seconds"] = time.time() - t_run
             row["run"] = as_diagnostic(lambda stale=stale: json.loads(stale.read_text()) if stale.exists() else None,
                                        f"the timing of {name}", log)

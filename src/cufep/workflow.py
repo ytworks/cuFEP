@@ -4347,7 +4347,7 @@ def _unlink_as_it_can(path: Path) -> None:
         pass
 
 
-def leg_state(leg_dir: Path, expect_record: bool = False) -> tuple[str, dict | None]:
+def leg_state(leg_dir: Path, expect_record: bool = False, root: bool = True) -> tuple[str, dict | None]:
     """What a leg directory holds: ("finished", result), ("failed", error) or ("missing", None). The one reader of
     the state of a leg: the end of its job (:func:`record_ended_job`), the combinations of ABFE and RBFE, the digests
     of a stored result, the analysis again of a stored result, the figures and the checks before a run all read it
@@ -4400,8 +4400,15 @@ def leg_state(leg_dir: Path, expect_record: bool = False) -> tuple[str, dict | N
                     unreadable=name)
 
     there = [key for key in records if read[key] is not None or last[key] == "unreadable"]
-    # the record at the root of the output directory, of a failure no record under the ligand or edge could hold
-    at_root, rooted = _root_exclusion(leg_dir)
+    # the record at the root of the output directory, of a failure no record under the ligand or edge could hold. A
+    # record there that cannot be read, or is no record of failures, stops the reader (WorkflowError), never a leg
+    # taken as failed (review of d32b816: every edge lost its ddG to one record not read); the end of a job reads the
+    # records of its own start alone (``root``: False; review of d32b816: a finished leg was failed when the record
+    # at the root could not be read)
+    at_root, rooted = _root_exclusion(leg_dir) if root else ("absent", None)
+    if at_root == "unreadable":
+        raise WorkflowError(f"{output_root_of(leg_dir) / ROOT_EXCLUSIONS} cannot be read, or is no record of the "
+                            "failures of legs: the legs it records would be combined from what their directories hold")
     if there or at_root != "absent":
         if read["error"] is not None:
             return "failed", read["error"]
@@ -4449,7 +4456,7 @@ def window_stage(lambda_windows: dict, k: int) -> tuple[str, float, float] | Non
 
 def read_result(job: LegJob) -> dict:
     """The result of a finished job, or its error."""
-    state, data = leg_state(job.leg_dir)
+    state, data = leg_state(job.leg_dir, root=False)        # (the end of a job: its own records)
     if data is not None:
         return dict(_leg_identity(job.leg_dir, job), **data) if state == "failed" else data
     return {**job.identity(), "error": "the job process ended without writing a result (killed?)"}
@@ -4512,7 +4519,7 @@ def record_ended_job(job: LegJob, exit_code: int | None, log=print, message: str
     2f195c1), and a leg that waits for this one asks the scheduler (:meth:`JobControl.leg_ended`). ``message``: what
     is written where nothing of this start is there (by default that its process ended without a result)."""
     log = never_raising(log)            # (no decision depends on a line of the log)
-    state, data = leg_state(job.leg_dir, expect_record=True)
+    state, data = leg_state(job.leg_dir, expect_record=True, root=False)    # (its own records: review of d32b816)
     if state == "finished":
         return data
     # an error, or its copy beside the leg, of this start (begin_leg gives it its id) is the end of this job; one of
@@ -6972,33 +6979,56 @@ def _kind_of(path: Path) -> str:
 
 
 
-def keep_out_the_legs_not_run(unit_dir: Path, ran, why: str, log=print) -> dict | None:
+def _names_listed(path: Path) -> list[str] | None:
+    """The names in a directory, listed as every record is looked at (:func:`presence`): [] only where READ_ATTEMPTS
+    listings find no directory, None where READ_ATTEMPTS listings fail otherwise, a second apart."""
+    absent, failed = 0, 0
+    while True:
+        try:
+            return os.listdir(path)
+        except FileNotFoundError:
+            absent += 1
+            if absent >= READ_ATTEMPTS:
+                return []
+        except OSError:
+            failed += 1
+            if failed >= READ_ATTEMPTS:
+                return None
+            time.sleep(1.0)
+
+
+def keep_out_the_legs_not_run(unit_dir: Path, ran, why: str, log=print, planned: int = 0) -> dict | None:
     """A unit (a ligand, an edge) that leaves the record of the units not run because a run runs some of its legs:
     each of its legs that this run does not run (``ran``: (repeat, leg)) keeps the exclusion, recorded beside it
     (:func:`record_not_run`): an earlier result of it is never combined with the legs of this run (review of 14d4095:
     a run of one repeat, or of one leg, took the unit out of the record, and its other repeats of a run before were
-    combined with the new one). Only its legs are looked at, each at its own path: the repeats ``repeat_<n>`` from 0,
-    and in each the legs of the unit (complex and solvent, and for a ligand the legs that confine the receptor); no
-    other directory is written in (review of 7d6831a: a directory ``backup`` in a repeat was written as a leg, and a
-    leg missing once from a listing was left to be combined). Where one cannot be told, or is a link, None is
-    returned and the unit stays in the record as a whole; else the legs whose exclusion could not be recorded beside
-    them (leg directory -> error), for the record at the root."""
+    combined with the new one). The repeats looked at are those this run ran, those of ``planned``, and every
+    ``repeat_<n>`` its directory lists, whatever numbers are missing between them (review of d32b816: the look stopped
+    at the first number missing, and a repeat beyond it was combined); in each, only the legs of the unit (complex and
+    solvent, and for a ligand the legs that confine the receptor), each at its own path; no other directory is written
+    in (review of 7d6831a). Where one cannot be told, or is a link, or the directory cannot be listed, None is returned
+    and the unit stays in the record as a whole; else the legs whose exclusion could not be recorded beside them (leg
+    directory -> error), for the record at the root."""
     from cufep.receptor_cycle import LEGS as RECEPTOR_LEGS
 
     unit_dir = Path(unit_dir)
     edge = unit_dir.parent.name == "edges" and "~" in unit_dir.name
     names = ("complex", "solvent") if edge else ("complex", "solvent", *RECEPTOR_LEGS)
     ran = {(int(r), str(leg)) for r, leg in ran}
-    last = max((r for r, _ in ran), default=-1)
+    listed = _names_listed(unit_dir)
+    if listed is None:
+        return None
+    repeats = {r for r, _ in ran} | set(range(int(planned or 0))) | {
+        int(name[len("repeat_"):]) for name in listed
+        if name.startswith("repeat_") and name[len("repeat_"):].isdigit()}
     unrecorded = {}
-    repeat = 0
-    while True:
+    for repeat in sorted(repeats):
         kind = _kind_of(unit_dir / f"repeat_{repeat}")
-        if kind == "absent" and repeat > last:
-            return unrecorded
-        if kind not in ("directory", "absent"):
+        if kind == "absent":
+            continue
+        if kind != "directory":
             return None
-        for leg in names if kind == "directory" else ():
+        for leg in names:
             if (repeat, leg) in ran:
                 continue
             leg_dir = unit_dir / f"repeat_{repeat}" / leg
@@ -7011,7 +7041,19 @@ def keep_out_the_legs_not_run(unit_dir: Path, ran, why: str, log=print) -> dict 
                                  f"not run since a run did not run its {'edge' if edge else 'ligand'}: {why}", log)
             if err is not None:
                 unrecorded[leg_dir] = err
-        repeat += 1
+    return unrecorded
+
+
+def leg_gives_no_free_energy(leg: str, data: dict) -> bool:
+    """Whether a finished leg of any kind gives no free energy: a complex or a solvent leg by
+    :func:`leg_without_a_free_energy`, a leg that confines the receptor by
+    :func:`cufep.receptor_cycle.receptor_leg_problem` (review of d32b816)."""
+    from cufep.receptor_cycle import LEGS as RECEPTOR_LEGS
+    from cufep.receptor_cycle import receptor_leg_problem
+
+    if leg in RECEPTOR_LEGS:
+        return receptor_leg_problem(data) == "no free energy"
+    return leg_without_a_free_energy(data)
 
 
 def leg_without_a_free_energy(data: dict) -> bool:
@@ -7129,6 +7171,13 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
                 failed_leg_ids.append([r, leg])
                 warnings.append(f"repeat {r} {leg}: FAILED: the analysis gave no free energy for this leg")
                 states[leg] = ("failed", data)
+        # a leg that confines the receptor and gave no free energy is a failed leg whether or not its repeat can be
+        # combined (review of d32b816: with the solvent leg not there, a run of the complex leg ended with 0)
+        for (n, leg), (state, data) in sorted(seen.items()):
+            if n == r and leg not in states and state == "finished" and leg_gives_no_free_energy(leg, data) \
+                    and [r, leg] not in failed_leg_ids:
+                failed_legs.append(f"{leg} leg" + (f" of repeat {r}" if repeats > 1 else ""))
+                failed_leg_ids.append([r, leg])
         if not all(state == "finished" for state, _ in states.values()):
             warnings.append(f"repeat {r} is incomplete")
             continue

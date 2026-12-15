@@ -443,6 +443,20 @@ def receptor_leg_result(leg_dir: Path, analysis, run_record: dict, samples=None,
 
 
 # --------------------------------------------------------------------------------------- the terms of a repeat
+def receptor_leg_problem(data: dict, wanted=None) -> str | None:
+    """Why the result of a finished leg that confines the receptor gives no term: "no free energy" (its free energy
+    or its standard error is no finite number), "another restraint" (``wanted``: the restraint of the complex leg it
+    is combined with, where one is), else None. The one check of these legs, in a combination and at the end of a run
+    that ran them (review of d32b816: a leg without a standard error ended a run with 0 where the repeat could not be
+    combined)."""
+    value, error = data.get("delta_g"), data.get("delta_g_error")
+    if not all(isinstance(x, int | float) and not isinstance(x, bool) and np.isfinite(x) for x in (value, error)):
+        return "no free energy"
+    if wanted is not None and data.get("receptor_restraint_sha256") != wanted:
+        return "another restraint"
+    return None
+
+
 def receptor_terms(lig_dir: Path, repeat: int, complex_result: dict,
                    state_of=None) -> tuple[dict | None, list[tuple[str, str]]]:
     """The two terms that a confined complex leg needs for a binding free energy, from the results of the two
@@ -462,14 +476,11 @@ def receptor_terms(lig_dir: Path, repeat: int, complex_result: dict,
         if state != "finished":
             problems.append((leg, "failed" if state == "failed" else "no result"))
             continue
-        value, error = data.get("delta_g"), data.get("delta_g_error")
-        if not all(isinstance(x, (int, float)) and np.isfinite(x) for x in (value, error)):
-            problems.append((leg, "no free energy"))
+        problem = receptor_leg_problem(data, wanted)
+        if problem is not None:
+            problems.append((leg, problem))
             continue
-        if data.get("receptor_restraint_sha256") != wanted:
-            problems.append((leg, "another restraint"))
-            continue
-        out[key], out[f"{key}_error"] = float(value), float(error)
+        out[key], out[f"{key}_error"] = float(data["delta_g"]), float(data["delta_g_error"])
         out.setdefault("results", {})[leg] = data
     return (None, problems) if problems else (out, [])
 

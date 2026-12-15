@@ -2610,6 +2610,43 @@ def test_the_legs_of_a_ligand_are_kept_out_and_nothing_else_in_its_repeats(tmp_p
     assert workflow.leg_state(out / a.name / "repeat_0" / "complex")[0] == "failed"
 
 
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_the_legs_of_a_ligand_beyond_a_missing_repeat_are_kept_out(tmp_path, monkeypatch, ligands):
+    """Review of d32b816 (P1, ABFE): A, left out by a set, had repeat_0 and repeat_2 of a run before (repeat_1 set
+    aside); a run of one repeat took it out of the record and kept out the legs up to the first missing number only,
+    and a set of three repeats then combined the new repeat with repeat_2 (-7 for -1 kcal/mol)."""
+    import shutil
+
+    from cufep import workflow
+
+    driver, cfg, out, a = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1)
+    _write_ligand_legs(out / a.name, [-5.0, -12.0, -13.0])              # A's three repeats of a run before
+    shutil.rmtree(out / a.name / "repeat_1")                            # repeat_1 set aside
+    workflow.record_units_not_run(out, [], {a.name: "its file could not be read"})
+    driver._run(cfg, out, False, lambda m: None, only_ligands=[a.name])
+    again = workflow.combine_ligand(out / a.name, a.name, 3, cfg)       # as a set of three repeats combines A
+    assert again["dg_bind"] == pytest.approx(-1.0) and again["n_repeats"] == 1
+    assert sorted(map(tuple, again["failed_leg_ids"])) == [(2, "complex"), (2, "solvent")]
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_a_leg_of_a_ligand_left_out_that_the_run_did_not_run_is_not_analysed_again(tmp_path, monkeypatch, ligands):
+    """Review of d32b816 (P2): A, left out by a set, run again with ``--leg solvent``: its complex leg, a link to a
+    result kept elsewhere, was analysed again before anything else and its result replaced there. A leg of a ligand
+    left out that this run did not run is not analysed again; the legs it ran are."""
+    import cufep.run as driver_module
+    from cufep import workflow
+
+    driver, cfg, out, a = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1)
+    _write_ligand_legs(out / a.name, [-2.0])
+    workflow.record_units_not_run(out, [], {a.name: "its file could not be read"})
+    analysed = []
+    monkeypatch.setattr(driver_module, "refresh_leg_result",
+                        lambda leg_dir, *args, **kwargs: analysed.append(leg_dir.name) or "current")
+    driver._run(cfg, out, False, lambda m: None, only_ligands=[a.name], only_legs=["solvent"])
+    assert analysed == ["solvent"]
+
+
 def test_a_ligand_not_part_of_a_run_keeps_its_own_repeats_and_analysis_settings(tmp_path):
     """The read-only combination of a ligand that a run does not include uses the repeats and the analysis record
     of the run that combined it, not those of the run in progress; one without a result of its own is combined over

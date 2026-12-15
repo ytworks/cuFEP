@@ -35,6 +35,7 @@ from cufep.workflow import (
     is_there,
     keep_out_the_legs_not_run,
     never_raising,
+    read_root_exclusions,
     record_exclusions_at_root,
     record_units_not_run,
     select_ligands,
@@ -562,7 +563,7 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
         for name, why in units_not_run(out_dir).items():
             if name in {edge_name(a, b) for a, b in selected}:
                 ran = {(job.repeat, job.leg) for job in jobs if job.edge == name}
-                unrecorded = keep_out_the_legs_not_run(out_dir / "edges" / name, ran, why, log)
+                unrecorded = keep_out_the_legs_not_run(out_dir / "edges" / name, ran, why, log, planned=repeats)
                 if unrecorded is None:
                     kept_in[name] = why
                 else:
@@ -1257,6 +1258,9 @@ def analyse_directory(out_dir: Path, failures=None, not_run: dict[str, str] | No
     number of repeats): the checks of a configuration are for a run that simulates, and a directory that an
     earlier version wrote under other checks is analysed all the same (review of PR #18)."""
     out_dir = Path(out_dir)
+    # the record of the failures at the root checked first, also where nothing is written (`cufep rbfe analyze`): one
+    # that cannot be read or is no such record stops the analysis (review of d32b816: every edge was given no ddG)
+    read_root_exclusions(out_dir)
     if not_run is None:
         # the edges the runs of the directory could not run (from ``summary``, as read already, in a directory of the
         # versions that kept them there)

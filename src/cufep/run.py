@@ -33,8 +33,8 @@ from cufep.workflow import (
     ended_unseen,
     ended_well,
     keep_out_the_legs_not_run,
+    leg_gives_no_free_energy,
     leg_state,
-    leg_without_a_free_energy,
     legs_that_did_not_end_well,
     legs_with_a_result,
     ligand_directories,
@@ -317,11 +317,18 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         # samples. Ligands that are not part of this run (--ligand) are not touched at all: they keep the
         # result they have, combined with the repeats and the settings of the run that made it (review of
         # PR 1: a run of one ligand with one repeat recombined another ligand of three repeats as one)
+        # A ligand left out (the record of the units not run) has only the legs this run ran made again: the others
+        # stay out, and nothing of them is written (review of d32b816: a leg of it this run did not run, a link to
+        # another place, had its result replaced there)
+        left_out = units_not_run(out_dir)
         for lig in ligands:
             if lig.name not in to_run:
                 continue
+            ran_here = {(r, leg) for n, r, leg in planned if n == lig.name}
             for r in range(repeats):
                 for leg in legs_with_a_result(lig_dirs[lig.name], r):
+                    if lig.name in left_out and (r, leg) not in ran_here:
+                        continue
                     refresh_leg_result(lig_dirs[lig.name] / f"repeat_{r}" / leg, resolved, log)
         # a ligand a run of the set did not run and this run did not run either gives no result (the record of the
         # directory, carried until a run runs it; review of d78e2a8: its earlier result came back in a run of another)
@@ -334,7 +341,7 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         for name, why in units_not_run(out_dir).items():
             if name in to_run:
                 unrecorded = keep_out_the_legs_not_run(lig_dirs[name], {(r, leg) for n, r, leg in planned if n == name},
-                                                       why, log)
+                                                       why, log, planned=repeats)
                 if unrecorded is None:
                     kept_in[name] = why
                 else:
@@ -352,9 +359,9 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
             # 7d6831a: such a leg ended the run with 0)
             ids = set(failed_ids.get(name, {}))
             for n, r, leg in planned:
-                if n == name and (r, leg) not in ids and leg in ("complex", "solvent"):
+                if n == name and (r, leg) not in ids:
                     state, data = leg_state(lig_dirs[name] / f"repeat_{r}" / leg)
-                    if state != "finished" or leg_without_a_free_energy(data):
+                    if state != "finished" or leg_gives_no_free_energy(leg, data):
                         ids.add((r, leg))
             return sorted([int(r), leg] for r, leg in ids)
 

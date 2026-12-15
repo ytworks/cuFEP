@@ -1636,7 +1636,7 @@ def _finished_leg(leg, dg):
 def test_one_failed_look_past_the_last_repeat_keeps_a_ligand_that_ran_in_full_not_run(tmp_path, monkeypatch, fault):
     """`cufep run` (not a set) of a ligand that a run before left in not_run.json (a failure of one of its legs that
     no record could hold, _failed_lines). This run runs both legs of its one repeat; both finish. One EIO on the
-    lstat of <lig>/repeat_1 (not there: the look past the last repeat of the run) makes _kind_of say "unknown"
+    lstat of a leg that is not there (<lig>/repeat_0/receptor_apo; first <lig>/repeat_1) made _kind_of say "unknown"
     (one failed look and two that found nothing), keep_out_the_legs_not_run returns None, and the ligand stays not run
     as a whole: no binding free energy, 'not run in this run', and failed_legs() is empty (exit code 0)."""
     import os
@@ -1667,7 +1667,7 @@ def test_one_failed_look_past_the_last_repeat_keeps_a_ligand_that_ran_in_full_no
         monkeypatch.setattr(driver, name, lambda *args, **kwargs: None)
     monkeypatch.setattr(driver, "execute_jobs", execute_jobs)
     monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
-    target = lig_dir / "repeat_1"                       # not there: the look past the last repeat of this run
+    target = lig_dir / "repeat_0" / "receptor_apo"      # not there (the receptor is not confined), and looked at
     real_lstat = os.lstat
     injected = []
 
@@ -1689,3 +1689,153 @@ def test_one_failed_look_past_the_last_repeat_keeps_a_ligand_that_ran_in_full_no
     assert [workflow.leg_state(lig_dir / "repeat_0" / leg)[0] for leg in ("complex", "solvent")] == ["finished"] * 2
     assert entry.get("dg_bind") == pytest.approx(-40.0 / 4.184, abs=1e-6), entry
     assert "lig" not in units_not_run(out_dir) and driver.failed_legs(summary) == []
+
+
+# ======== the review of the owner of d32b816 ========
+def test_the_legs_of_an_edge_beyond_a_missing_repeat_are_kept_out(tmp_path, monkeypatch):
+    """Review of d32b816 (P1, RBFE): the release of an edge stopped at the first repeat number missing; with repeat_0
+    and repeat_2 left and repeat_1 set aside, the legs of repeat_2 of a run before were not kept out, and a later
+    analysis of three repeats combined them (7.5 for 5 kcal/mol). Every repeat its directory lists is looked at."""
+    import test_rbfe_network as rn
+
+    run = tmp_path / "run"
+    rn._run_directory(run, {"a~b": (-12.0, -10.5)})
+    rn._write_legs(run, "a~b", 2, rn._with_moves(-12.0, rn._moves()), rn._with_moves(-10.5, rn.NO_MOVES))
+    edge = run / "edges" / "a~b"
+    monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
+    unrecorded = workflow.keep_out_the_legs_not_run(edge, {(0, "complex"), (0, "solvent")}, "not run (injected)",
+                                                    planned=1)
+    assert unrecorded == {}
+    assert [leg_state(edge / "repeat_2" / leg)[0] for leg in ("complex", "solvent")] == ["failed", "failed"]
+    assert [leg_state(edge / "repeat_0" / leg)[0] for leg in ("complex", "solvent")] == ["finished", "finished"]
+
+
+def test_a_record_at_the_root_not_read_after_the_lock_stops_the_analysis(tmp_path, monkeypatch):
+    """Review of d32b816 (P1): the record at the root was read as the lock was taken, and then could not be read
+    (EIO three times): `cufep rbfe analyze --write` gave both edges no ddG and wrote that over the tables, ending with
+    0; and `cufep rbfe analyze` gave no ddG for a record of another shape. The reader stops (WorkflowError) where it
+    cannot read it, before anything is written; one failed read is read again."""
+    import test_rbfe_network as rn
+
+    from cufep.rbfe.run import analyse_directory, rewrite_results
+
+    run = tmp_path / "run"
+    rn._run_directory(run, {"a~b": (-12.0, -10.5), "b~c": (-8.0, -9.0)})
+    first = rewrite_results(run)
+    workflow.record_exclusions_at_root(run, {run / "edges" / "x~y" / "repeat_0" / "solvent": {"error": "of x~y"}},
+                                       [])
+    target = run / workflow.ROOT_EXCLUSIONS
+    files = {p: p.read_bytes() for p in sorted(run.rglob("*")) if p.is_file() and p.name != ".cufep.lock"}
+    real_read = pathlib.Path.read_text
+    plan = {"left": 0, "skip": 1, "injected": 0}
+
+    def read_text(self, *args, **kwargs):
+        if str(self) == str(target):
+            if plan["skip"] > 0:
+                plan["skip"] -= 1                       # (the read of the lock)
+            elif plan["left"] > 0:
+                plan["left"] -= 1
+                plan["injected"] += 1
+                raise OSError(errno.EIO, "Input/output error (injected)", str(self))
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", read_text)
+    monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
+    plan.update(left=10**6, skip=1)
+    with pytest.raises(workflow.WorkflowError, match="cannot be read"):
+        rewrite_results(run)
+    assert plan["injected"] >= 3, "the fault was not injected"
+    assert {p: p.read_bytes() for p in sorted(run.rglob("*")) if p.is_file() and p.name != ".cufep.lock"} == files
+    plan.update(left=1, skip=1, injected=0)                 # one failed read: read again
+    again = rewrite_results(run)
+    assert plan["injected"] == 1 and [e.get("ddg") for e in again["edges"]] == [e.get("ddg") for e in first["edges"]]
+    monkeypatch.setattr(pathlib.Path, "read_text", real_read)
+    target.write_text('{"legs": null}')
+    with pytest.raises(workflow.WorkflowError, match="is no record of the failures of legs"):
+        analyse_directory(run)                              # `cufep rbfe analyze`, which writes nothing
+
+
+def test_the_end_of_a_job_reads_the_records_of_its_own_start_alone(tmp_path, monkeypatch):
+    """Review of d32b816 (P1): a job wrote its result with the id of its start; as the scheduler read what it left,
+    the record at the root of the directory (of another leg) could not be read three times, and the leg was recorded
+    as one that ended without a result. The end of a job reads the records of its own start alone."""
+    import sys
+
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.safely_faulting)
+    jobs = [_job(tmp_path, "fault-0")]
+    workflow.record_exclusions_at_root(tmp_path, {tmp_path / "other" / "repeat_0" / "solvent": {"error": "x"}}, [])
+    target = tmp_path / workflow.ROOT_EXCLUSIONS
+    real_read = pathlib.Path.read_text
+    injected = []
+
+    def read_text(self, *args, **kwargs):
+        if str(self) == str(target):
+            frame = sys._getframe(1)
+            while frame is not None and frame.f_code.co_name != "record_ended_job":
+                frame = frame.f_back
+            if frame is not None:
+                injected.append(1)
+                raise OSError(errno.EIO, "Input/output error (injected)", str(self))
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", read_text)
+    monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
+    results = scheduler.run_jobs(jobs, [0], log=lambda m: None, mps=False)
+    monkeypatch.setattr(pathlib.Path, "read_text", real_read)
+    leg = jobs[0].leg_dir
+    assert "error" not in results[0] and leg_state(leg, root=False)[0] == "finished"
+    assert not (leg / "error.json").exists() and not any(r.exists() for r in workflow.failure_records(leg))
+
+
+@pytest.mark.parametrize("where", ["in the next compound", "in the compound itself"])
+def test_a_compound_kept_not_run_is_kept_before_an_interruption(tmp_path, monkeypatch, where):
+    """Review of d32b816 (P1): what a compound's run handed over to be kept not run (a failure no record could hold)
+    lived in the memory of the set until its end; an interruption in the next compound lost it, and a later analysis
+    combined the earlier leg (5.0 for none). It is kept at once, and before an interruption goes on."""
+    import test_benchmarks as tb
+
+    from cufep.benchmarks import configs
+    from cufep.workflow import units_not_run
+
+    assert tb._subset_files(tmp_path).exit_code == 0
+    out = (tmp_path / "out").resolve()
+    first, second = [c["name"] for c in configs.read_index(out)["compounds"]][:2]
+
+    def run_compound(protocol, name, cfg, out_dir, experiment, log, planned=None):
+        if name == first and where == "in the next compound":
+            exc = RuntimeError("no record of a failure could be written (injected)")
+        elif name == first or name == second:
+            exc = KeyboardInterrupt()
+        exc.jobs_ended, exc.failed_legs = True, []
+        if name == first:
+            exc.kept_not_run = {first: "a failure of one of its legs could not be recorded (injected)"}
+        raise exc
+
+    monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)
+    monkeypatch.setattr(configs, "RUN_COMPOUND", run_compound)
+    with pytest.raises(KeyboardInterrupt):
+        configs.run_files(out, only=[first, second], log=lambda line: None)
+    assert units_not_run(out) == {first: "a failure of one of its legs could not be recorded (injected)"}
+
+
+def test_a_leg_that_confines_the_receptor_without_a_free_energy_fails_a_run_of_the_complex_leg(tmp_path):
+    """Review of d32b816 (P1): with receptor_reorganization.mode confine_release, a run of the complex leg alone (the
+    solvent leg not there) whose leg receptor_apo gave no standard error ended with 0: its repeat could not be
+    combined, and the legs that confine the receptor were not checked. They are, whether or not it can be."""
+    import test_receptor_cycle as rc
+
+    from cufep.receptor_cycle import APO, HOLO
+    from cufep.run import failed_legs
+
+    lig = tmp_path / "lig"
+    rc._other_legs(lig, 0, "w")
+    (lig / "repeat_0" / "solvent" / "result.json").unlink()            # the solvent leg not there
+    for name in (APO, HOLO):
+        d = lig / "repeat_0" / name
+        d.mkdir(parents=True)
+        write_leg_result(d, {"leg": name, "delta_g": 3.0, "delta_g_error": None if name == APO else 0.2,
+                             "receptor_restraint_sha256": "w", "units": "kJ/mol"})
+    out = combine_ligand(lig, "lig", 1, publish=False)
+    assert [0, APO] in out["failed_leg_ids"]
+    out["selected_legs"], out["n_repeats_planned"] = [[0, "complex"], [0, APO], [0, HOLO]], 1
+    assert failed_legs([out]) == [f"lig: {APO} leg failed or has no free energy"]
