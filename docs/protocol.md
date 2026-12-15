@@ -1526,10 +1526,10 @@ belong together:
   taken and as `cufep rbfe analyze` begins, and one that cannot be read or is no record of failures
   stops the command (and any reader of a leg later) before anything is set aside, combined or
   written, never taken as a failure of a leg (a start reads it once, before it touches anything of
-  its leg, and takes the leg out of the record as it read it); a run it stops keeps every ligand or
-  edge whose legs it began to change and did not settle, or whose failure no record holds, not run
-  as a whole (`not_run.json`) before it raises, and a unit none of whose legs began keeps what it
-  has; a set stops there. The end of a job reads the records of its own start alone. The reader takes the copies first: the leg failed, whatever
+  its leg, and takes the leg out of the record as it read it); a run it stops before what its
+  batches left is all recorded keeps every ligand or edge whose legs it began to change and did not
+  settle, or whose failure no record holds, not run as a whole (`not_run.json`) before it raises,
+  and a unit none of whose legs began keeps what it has; a set stops there. The end of a job reads the records of its own start alone. The reader takes the copies first: the leg failed, whatever
   its directory holds (an earlier result its run could not set aside, an error not written, of the
   same time or not seen for a moment), until a new start of the leg (after its earlier result is
   set aside) or a new result removes them; a result made again from the samples does not. Every
