@@ -718,3 +718,31 @@ def test_a_leg_the_scheduler_could_not_start_is_failed_for_every_reader(tmp_path
     assert (jobs[0].leg_dir / "result.json").exists() and not (jobs[0].leg_dir / "starts").exists()
     state, data = leg_state(jobs[0].leg_dir)
     assert state == "failed" and "the start of this leg could not be recorded" in data["error"]
+
+
+def test_a_request_for_gpus_is_answered_between_starts_that_fail(tmp_path, monkeypatch):
+    """Review of 498d0eb (P2): starts whose records could not be written were each tried again a second apart, all in
+    one pass of the scheduler; with 80 in a row a request for GPUs of a job that ran was not answered within its limit.
+    A pass handles one such start, and the requests of the jobs that run are read before the next."""
+    from cufep import workflow
+
+    counter = tmp_path / "failed_starts"
+    real = workflow.begin_leg
+
+    def begin_leg(leg_dir, job=None):
+        if job is not None and job.ligand.startswith("never-"):
+            # (the first fails once the job that asks has asked: whatever the time its process takes to start)
+            end = time.time() + 60.0
+            while not (tmp_path / "asked").exists() and time.time() < end:
+                time.sleep(0.05)
+            counter.write_text(str(int(counter.read_text()) + 1 if counter.exists() else 1))
+            raise OSError(5, "Input/output error (injected)")
+        return real(leg_dir, job)
+
+    monkeypatch.setattr(scheduler, "begin_leg", begin_leg)
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.asks_for_devices)
+    jobs = _jobs(tmp_path, ["asks", *(f"never-{k}" for k in range(4))])
+    results = scheduler.run_jobs(jobs, [0, 1], log=lambda line: None, mps=False)
+    assert results[0]["granted"] and all("could not be recorded" in r["error"] for r in results[1:])
+    # (three attempts of each start; four starts: 12 before the answer where they were all in one pass)
+    assert results[0]["failed_before_reply"] < 3 * 4

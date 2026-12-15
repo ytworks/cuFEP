@@ -106,8 +106,16 @@ def publish_new(path: Path | str, text: str) -> bool:
                 while left:
                     left = left[os.write(fd, left):]
                 os.fsync(fd)
-            finally:
+            except BaseException:
+                # the file this call created and could not complete goes: no half record is left to be taken as
+                # one that is there (review of 498d0eb: an empty error.json stopped every later attempt)
                 os.close(fd)
+                fd = None
+                path.unlink(missing_ok=True)
+                raise
+            finally:
+                if fd is not None:
+                    os.close(fd)
     finally:
         tmp.unlink(missing_ok=True)
     fsync_path(path.parent)

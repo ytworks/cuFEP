@@ -317,3 +317,17 @@ def trajectory_process_dies_refused_dies(conn, task, device, parent_pid: int) ->
             conn.close()
             return
     restraint_md._trajectory_process(conn, task, device, parent_pid)
+
+
+def asks_for_devices(job):
+    """A leg as the scheduler runs it that asks for GPUs at once (``JobControl.request_devices``) and writes, as its
+    result, how many starts of other legs had failed when it was answered (the number the file 'failed_starts' beside
+    the legs holds then)."""
+    from cufep.workflow import write_leg_result
+
+    (Path(job.lig_dir).parent / "asked").write_text("")      # (just before it asks)
+    granted = job.control.request_devices(1, 1.0, timeout=120.0)
+    counter = Path(job.lig_dir).parent / "failed_starts"
+    failed = int(counter.read_text()) if counter.exists() else 0
+    write_leg_result(Path(job.leg_dir), {"ligand": job.ligand, "granted": granted, "failed_before_reply": failed})
+    return {}

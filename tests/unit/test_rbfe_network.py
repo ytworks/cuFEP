@@ -2,6 +2,7 @@
 truth and against cinnabar's estimate."""
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 
@@ -1198,3 +1199,24 @@ def test_an_edge_without_a_standard_error_leaves_the_edges_of_the_run(tmp_path):
     summary = combine_network(tmp_path, ["a", "b"], [("a", "b")], 2, {})
     assert summary["edges"][0]["ddg"] == pytest.approx(5.0) and summary["dg"] is None
     assert any("the estimate of the network could not be made" in note for note in summary["notes"])
+
+
+def test_the_edges_that_did_not_run_stay_on_every_way_out_and_through_runs_of_other_edges(tmp_path):
+    """Review of 498d0eb (P1): with two measured edges of other temperatures the network returned early without the
+    edges that did not run, and an analysis again gave the ddG of an earlier run of a~c (3.000); a later run of b~c
+    alone dropped the record of a~b, whose earlier ddG came back. The record is in what every way out returns, and a
+    run carries the edges it did not run; an edge it runs is no longer one."""
+    from cufep.rbfe.run import carried_not_run, combine_network
+
+    _write_legs(tmp_path, "a~b", 0, _leg_result(1.0), _leg_result(0.0))
+    _write_legs(tmp_path, "b~c", 0, _leg_result(2.0, temperature=310.0), _leg_result(0.0, temperature=310.0))
+    _write_legs(tmp_path, "a~c", 0, _leg_result(3.0), _leg_result(0.0))
+    edges = [("a", "b"), ("b", "c"), ("a", "c")]
+    summary = combine_network(tmp_path, ["a", "b", "c"], edges, 1, {}, not_run={"a~c": "its file could not be read"})
+    assert summary["not_run"] == {"a~c": "its file could not be read"} and summary.get("inconsistent_edges")
+    (tmp_path / "summary.json").write_text(json.dumps(summary))
+    # a later run of b~c alone: a~c stays one that did not run; a run of a~c ends it
+    assert carried_not_run(tmp_path, ["b~c"], {}) == {"a~c": "its file could not be read"}
+    assert carried_not_run(tmp_path, ["a~c"], {}) == {}
+    assert carried_not_run(tmp_path, ["b~c"], {"a~b": "its run ended with WorkflowError"}) == {
+        "a~c": "its file could not be read", "a~b": "its run ended with WorkflowError"}

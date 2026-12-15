@@ -868,7 +868,7 @@ def test_a_leg_whose_process_was_killed_is_a_failed_leg(tmp_path):
     # a result file that is cut off is a failed leg, not an exception while the legs are combined
     (job.leg_dir / "result.json").write_text('{"leg": "complex", "delta_g_dec')
     state, data = leg_state(job.leg_dir)
-    assert state == "failed" and "cannot be read" in data["error"]
+    assert state == "failed" and data["unreadable"] == "result.json"
     assert combine_ligand(lig, "lig", 2)["failed_legs"] == ["complex leg of repeat 1"]
 
     # a leg that never started is still only missing
@@ -3221,3 +3221,75 @@ def test_a_leg_added_to_the_run_that_failed_is_a_failed_leg_whether_or_not_its_r
     assert [0, "receptor_apo"] in out["failed_leg_ids"] and "receptor_apo leg" in out["failed_legs"]
     out["selected_legs"], out["n_repeats_planned"] = [[0, "complex"], [0, "receptor_apo"], [0, "receptor_holo"]], 1
     assert driver.failed_legs([out]) == ["lig: receptor_apo leg failed or has no free energy"]
+
+
+def test_a_record_of_a_failure_beside_a_leg_decides_its_state_for_every_reader(tmp_path, monkeypatch):
+    """Review of 498d0eb (P1): a leg whose run failed and whose error could not be written, or was written with the
+    time of the result, or whose time could not be read, or which was not seen at the first read, was taken as the
+    result of its earlier run (3.000 kcal/mol in `cufep rbfe analyze --write`). The record of the failure beside the
+    directory of the leg comes first: the leg failed until a new result of it is written; a result written after it
+    (its digest differs) is finished. A record of a version before (P2: the records of left-out legs of 5448010 to
+    cba59d4) is read as such."""
+    import hashlib
+    import os
+
+    from cufep import workflow
+    from cufep.workflow import failure_record, leg_state, write_leg_error, write_leg_result
+
+    leg = tmp_path / "lig" / "repeat_0" / "complex"
+    leg.mkdir(parents=True)
+    old = json.dumps(_leg_result(160.0))
+    (leg / "result.json").write_text(old)
+    real = workflow._write_json
+
+    def no_error_written(path, data):
+        if str(path).endswith("/error.json"):
+            raise OSError(5, "Input/output error (injected)")
+        return real(path, data)
+
+    monkeypatch.setattr(workflow, "_write_json", no_error_written)
+    with pytest.raises(OSError):
+        write_leg_error(leg, "the start of this leg could not be recorded (injected)", drop_result=False)
+    monkeypatch.setattr(workflow, "_write_json", real)
+    assert not (leg / "error.json").exists() and failure_record(leg).exists()
+    assert leg_state(leg)[0] == "failed"
+    # with an error of the same time as the result, and a time that cannot be read: the record decides
+    write_leg_error(leg, "it failed", drop_result=False)
+    stamp = os.stat(leg / "result.json").st_mtime
+    os.utime(leg / "error.json", (stamp, stamp))
+    assert leg_state(leg)[0] == "failed"
+    monkeypatch.setattr(workflow, "_newer", lambda a, b: True)           # as a stat that failed: "the result"
+    assert leg_state(leg)[0] == "failed"
+    monkeypatch.undo()
+    # a record of a version before, with the digest of the result it left out, or none
+    failure_record(leg).write_text(json.dumps({"leg": "complex", "repeat": 0, "error": "left out by 5448010",
+                                               "result_sha256": hashlib.sha256(old.encode()).hexdigest()}))
+    (leg / "error.json").unlink()
+    assert leg_state(leg) == ("failed", leg_state(leg)[1]) and "left out by 5448010" in leg_state(leg)[1]["error"]
+    failure_record(leg).write_text(json.dumps({"leg": "complex", "error": "left out", "result_sha256": None}))
+    assert leg_state(leg)[0] == "failed"
+    # a result written after the failure whose record could not go: its digest differs
+    failure_record(leg).write_text(json.dumps({"leg": "complex", "error": "x",
+                                               "result_sha256": hashlib.sha256(old.encode()).hexdigest()}))
+    (leg / "result.json").write_text(json.dumps(_leg_result(161.0)))
+    assert leg_state(leg)[0] == "finished"
+    # a new result of the leg ends the record
+    (leg / "result.json").write_text(old)
+    assert leg_state(leg)[0] == "failed"
+    write_leg_result(leg, _leg_result(162.0))
+    assert not failure_record(leg).exists() and leg_state(leg)[1]["delta_g_decouple"] == 162.0
+
+
+def test_a_process_that_left_nothing_is_recorded_so_whatever_a_record_before_says(tmp_path):
+    """The record of a failure of a start before does not stand for the end of this process: one that left neither
+    a result nor an error ended without a result (not the fault the record names, which would start it again)."""
+    from cufep.workflow import begin_leg, failure_record, record_ended_job
+
+    job = LegJob(ligand="lig", leg="complex", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
+                 production_ns=5.0)
+    begin_leg(job.leg_dir, job)
+    failure_record(job.leg_dir).write_text(json.dumps({"leg": "complex", "result_sha256": "unknown",
+                                                       "error": "Exception: CUDA_ERROR_LAUNCH_FAILED (719)"}))
+    ended = record_ended_job(job, -9, lambda line: None)
+    assert ended["error"] == "the job process ended without a result (exit code -9, killed by signal 9)"
+    assert "719" not in json.loads(failure_record(job.leg_dir).read_text())["error"]

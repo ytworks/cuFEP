@@ -148,3 +148,33 @@ def test_a_file_written_only_where_there_is_none_never_writes_over_one(tmp_path,
     other = tmp_path / "result.json"
     assert files.publish_new(other, "made") is True and other.read_text() == "made"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["error.json", "result.json"]
+
+
+def test_a_file_created_only_where_there_is_none_leaves_nothing_where_its_write_fails(tmp_path, monkeypatch):
+    """Review of 498d0eb (P2): on a file system without hard links, the first write into the file just created
+    failed (EIO), an empty error.json stayed, and every later attempt took it for one that is there. The file the
+    call created and could not complete goes."""
+    import errno
+    import os
+
+    from cufep import files
+
+    def no_links(src, dst):
+        raise OSError(errno.EPERM, "hard links are not supported here")
+
+    real_write = os.write
+    failures = {"left": 1}
+
+    def write(fd, data):
+        if failures["left"] > 0:
+            failures["left"] -= 1
+            raise OSError(errno.EIO, "Input/output error (injected)")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "link", no_links)
+    monkeypatch.setattr(os, "write", write)
+    target = tmp_path / "error.json"
+    with pytest.raises(OSError):
+        files.publish_new(target, "the error")
+    assert not target.exists() and list(tmp_path.iterdir()) == []
+    assert files.publish_new(target, "the error") is True and target.read_text() == "the error"

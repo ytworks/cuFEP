@@ -644,7 +644,7 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
             row["run"] = json.loads(stale.read_text()) if stale.exists() else None
     finally:
         ahead.stop()
-    summary = combine_set(out_dir, index, failed, not_run)
+    summary = combine_set(out_dir, index, failed, not_run, ran=chosen)
     write_set_timing(out_dir, t0, timings)
     return summary, failed
 
@@ -661,7 +661,7 @@ def write_set_timing(out_dir: Path, t0: float, timings: list[dict]) -> None:
          "runs_seconds": sum(t["run_seconds"] or 0.0 for t in timings), "compounds": timings}, indent=1))
 
 
-def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str] | None = None):
+def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str] | None = None, ran=None):
     """The results of the set from the results its compounds have, written as a run of the whole set writes them.
     A ligand of this run that did not run (its file could not be read, its preparation failed: ``not_run``) or has no
     directory is a row with the reason and without a binding free energy: a result its directory holds from an earlier
@@ -706,9 +706,11 @@ def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str]
             summary.append(s)
         write_summary(out_dir, summary, ligands)
         return summary
-    from cufep.rbfe.run import analyse_directory, write_results
+    from cufep.rbfe.run import analyse_directory, carried_not_run, write_results
 
-    summary = analyse_directory(out_dir, failed, not_run)
+    # the edges this run did not run, and those runs before did not run and this run did not run either (``ran``: the
+    # compounds of this run; review of 498d0eb)
+    summary = analyse_directory(out_dir, failed, carried_not_run(out_dir, ran or [], not_run))
     summary["failed_in_this_run"] = list(failed)
     write_results(out_dir, summary)
     return summary

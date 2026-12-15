@@ -557,7 +557,10 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                         decided[i] = {**job.identity(), "error": error, "not_written": str(again)[:300]}
                     ended_for_good[os.path.realpath(str(job.leg_dir))] = error
                     log(f"{job.tag} FAILED: {error}")
-                    continue
+                    # one start whose records were tried again per pass: the requests of the jobs that run are read
+                    # before the next (review of 498d0eb: 80 such starts in a row kept a request for GPUs unanswered
+                    # longer than its limit)
+                    break
                 running[i] = {"phase": "serial", "max_workers": 1, "work": 1.0, "devices": [device],
                               "waiting_for_devices": False, "proc": None, "conn": None}
                 parent, child = ctx.Pipe()
@@ -617,7 +620,7 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                         waiting.insert(0, i)
                         if running:
                             rebalance(f"{jobs[i].tag} is started again")
-                        continue
+                        break                   # one ended job per pass (its records may be read again: see above)
                     if "error" in res and res.get("new_process"):
                         # its record says it is started again, and the scheduler does not (no start left by its own
                         # count): the record says so for good, also to a leg that waits for it (the complex leg of an
@@ -631,6 +634,9 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                     log(f"{jobs[i].tag} {state} ({(time.time() - t0) / 60:.1f} min since start)")
                     if running:
                         rebalance(f"{jobs[i].tag} ended")
+                    # one ended job per pass: the reads of its records, and the writes, are tried again a second
+                    # apart, and the requests of the jobs that run are read before the next (review of 498d0eb)
+                    break
             time.sleep(poll_seconds)
     except BaseException:
         stop_jobs(running, jobs, log)

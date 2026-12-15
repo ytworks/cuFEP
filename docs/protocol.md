@@ -1513,19 +1513,26 @@ belong together:
   three times a second apart; one it cannot write ends that leg alone (it is logged), and a leg
   that failed in a run is failed for every reader: the state of a leg has one reader, which the
   end of its job, the combinations of ABFE and RBFE, the stored result of a ligand and the
-  analysis again from the samples all use, and its error is newer than any result an earlier run
-  left in its directory (the scheduler writes the error of a leg it could not start, and leaves
-  such a result where it is). Every leg that failed in a run is a failed leg of it (its exit
-  code), also a leg the run added by itself and whose repeat cannot be combined. In a set of
-  edges, an edge that did not run in this run (its file could not be read, or its run raised)
-  gives no ddG, says why, and is kept so in the summary of the run, which `cufep rbfe analyze`
-  follows; where the estimate of the network cannot be made, the edges are given with the reason.
+  analysis again from the samples all use. Every error of a leg is written with a record of the
+  failure beside its directory (`repeat_<n>/<leg>.excluded.json`, also where the directory of the
+  leg cannot be written), and the reader takes that record first: the leg failed, whatever its
+  directory holds (an earlier result its run could not set aside, an error of the same time as
+  that result or not seen for a moment), until a new result of the leg is written, which removes
+  the record (a result whose digest differs from the one the record holds is such a result). The
+  scheduler writes the error of a leg it could not start, and leaves an earlier result where it
+  is; it handles one start whose records it tried again, and one ended job, per pass, and reads
+  the requests of the jobs that run in between. Every leg that failed in a run is a failed leg of
+  it (its exit code), also a leg the run added by itself and whose repeat cannot be combined. In
+  a set of edges, an edge that did not run (its file could not be read, or its run raised) gives
+  no ddG, says why, and stays so in the summary of the directory, on every way the network is
+  combined and through runs of other edges, until a run runs it; `cufep rbfe analyze` follows the
+  summary. Where the estimate of the network cannot be made, the edges are given with the reason.
   The reader reads `result.json` and `error.json` directly (bytes that are no UTF-8 are a record
   that cannot be read), three times in all a second apart while one is there and cannot be read,
   and keeps what it read of each; a result that could not be read in every attempt is kept as
   `result.unreadable.json`, one that was never read is neither set aside nor deleted, and an
   error that is there is never written over (a file written only where there is none is created
-  exclusively).
+  exclusively, and one this write created and could not complete is removed).
   The scheduler returns what it decided of each leg. The complex leg of an edge, which waits for
   the windows of its solvent leg, asks the scheduler whether that leg ended for good (it is
   answered alone; nothing is sent to a job that did not ask) and then stops for good, whatever

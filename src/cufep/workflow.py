@@ -16,6 +16,7 @@ the decoupled ligand into the standard-state volume.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -3918,9 +3919,37 @@ def begin_leg(leg_dir: Path, job=None) -> None:
 
 
 def write_leg_result(leg_dir: Path, result: dict) -> None:
-    """The result of a leg that has finished."""
+    """The result of a leg that has finished. The record of a failure of the leg (:func:`failure_record`) goes
+    once the result is written: the leg is finished again. A record that cannot be removed is raised, and the leg
+    ends with that error: it is never taken as finished while its record says it failed."""
     _write_json(leg_dir / "result.json", result)
     (leg_dir / STARTED_FILE).unlink(missing_ok=True)
+    tried(lambda: failure_record(leg_dir).unlink(missing_ok=True), f"the removal of {failure_record(leg_dir).name}",
+          lambda line: None)
+
+
+def failure_record(leg_dir: Path) -> Path:
+    """The record that a leg failed, beside its directory (``repeat_<n>/<leg>.excluded.json``): written with its
+    error (:func:`write_leg_error`), also where the directory of the leg cannot be written, and read first by
+    :func:`leg_state`, whatever else the directory holds; it goes with a new result of the leg
+    (:func:`write_leg_result`). Its name and its fields are those of the records of the left-out legs of the
+    versions 5448010 to cba59d4, which are read as such (review of 498d0eb)."""
+    return Path(leg_dir).with_name(Path(leg_dir).name + ".excluded.json")
+
+
+def _result_digest(leg_dir: Path) -> str | None:
+    """The sha256 of the ``result.json`` of a leg as it is read now; None where it is not there or not read."""
+    try:
+        return hashlib.sha256((Path(leg_dir) / "result.json").read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _record_failure(leg_dir: Path, error: str) -> None:
+    """Write the record that a leg failed (:func:`failure_record`), with the digest of the result its directory
+    holds now ("unknown" where it is not read: such a record holds until a new result of the leg is written)."""
+    _write_json(failure_record(leg_dir), {"leg": Path(leg_dir).name, "error": str(error)[:1000],
+                                          "result_sha256": _result_digest(leg_dir) or "unknown"})
 
 
 def write_leg_error(leg_dir: Path, message: str, job=None, trace: str | None = None, exc=None,
@@ -3969,14 +3998,25 @@ def write_leg_error(leg_dir: Path, message: str, job=None, trace: str | None = N
             err["result_kept_as"] = "result.unreadable.json"
     if drop_result:
         (leg_dir / "result.json").unlink(missing_ok=True)   # no result of a run that failed
-    if only_if_absent:
-        if not _write_json_if_absent(leg_dir / "error.json", err):
+    # the record of the failure beside the directory of the leg first: it holds where the directory cannot be written
+    # (review of 498d0eb), and the error after it; a failure of either is raised once both were tried
+    failed: OSError | None = None
+    try:
+        _record_failure(leg_dir, message)
+    except OSError as exc:
+        failed = exc
+    try:
+        if only_if_absent and not _write_json_if_absent(leg_dir / "error.json", err):
             # an error the process wrote is there: it is the record of the leg
             there = _read_json(leg_dir / "error.json")
-            return dict(_leg_identity(leg_dir, job), **there) if there is not None else \
+            err = dict(_leg_identity(leg_dir, job), **there) if there is not None else \
                 dict(err, error=f"{message}; an error.json is there and could not be read")
-    else:
-        _write_json(leg_dir / "error.json", err)
+        elif not only_if_absent:
+            _write_json(leg_dir / "error.json", err)
+    except OSError as exc:
+        failed = failed or exc
+    if failed is not None:
+        raise failed
     (leg_dir / STARTED_FILE).unlink(missing_ok=True)
     return err
 
@@ -3990,27 +4030,43 @@ def leg_state(leg_dir: Path, expect_record: bool = False) -> tuple[str, dict | N
     ``result.json`` and ``error.json`` are read directly, not looked for first. While one is there and cannot be read
     (an I/O error, damaged JSON, bytes that are no UTF-8), or, with ``expect_record`` (a job that has just ended),
     while neither could be read, both are read again, :data:`READ_ATTEMPTS` times in all a second apart, and what
-    was read of each is kept (reviews of 2f195c1 to 32bf6ba). Of a result and an error, the later counts: a leg
-    whose run failed has an error newer than any result an earlier run left in its directory, also where that
-    result could not be set aside (:func:`begin_leg`; the scheduler writes the error of a leg it could not start).
-    One that could not be read is a failed leg that says so (``unreadable``). A leg that has started and written
-    neither was interrupted and is "failed"."""
+    was read of each is kept (reviews of 2f195c1 to 32bf6ba). The record of a failure beside the directory
+    (:func:`failure_record`) is read with them and comes first: the leg failed, whatever its directory holds (an
+    earlier result its run could not set aside, an error that could not be written, files of one time or not seen
+    for a moment: review of 498d0eb), until a new result of the leg is written; a result whose digest differs from
+    the one the record holds is such a result (its record could not be removed). Without a record, of a result and
+    an error the later counts (directories of earlier versions). One that could not be read is a failed leg that
+    says so (``unreadable``). A leg that has started and written neither was interrupted and is "failed"."""
     leg_dir = Path(leg_dir)
-    result_file, error_file = leg_dir / "result.json", leg_dir / "error.json"
-    unreadable = {"result": 0, "error": 0}             # attempts in which the file was there and could not be read
-    result = error = None                              # what was read of each, kept over the attempts
+    result_file, error_file, record_file = leg_dir / "result.json", leg_dir / "error.json", failure_record(leg_dir)
+    unreadable = {"result": 0, "error": 0, "record": 0}  # attempts in which the file was there and not read
+    result = error = record = None                       # what was read of each, kept over the attempts
     for attempt in range(1, READ_ATTEMPTS + 1):
         (r_state, r_data), (e_state, e_data) = _look_at(result_file), _look_at(error_file)
+        f_state, f_data = _look_at(record_file)
         result = r_data if r_state == "read" else result
         error = e_data if e_state == "read" else error
+        record = f_data if f_state == "read" else record
         unreadable["result"] += r_state == "unreadable"
         unreadable["error"] += e_state == "unreadable"
-        settled = ((result is not None or r_state == "absent") and (error is not None or e_state == "absent"))
+        unreadable["record"] += f_state == "unreadable"
+        settled = ((result is not None or r_state == "absent") and (error is not None or e_state == "absent")
+                   and (record is not None or f_state == "absent"))
         if settled and (not expect_record or result is not None or error is not None):
             break
         if attempt < READ_ATTEMPTS:
             time.sleep(1.0)
     identity = _leg_identity(leg_dir)
+    if record is not None or unreadable["record"]:
+        recorded = (record or {}).get("result_sha256")
+        if result is not None and isinstance(recorded, str) and len(recorded) == 64:
+            now = _result_digest(leg_dir)
+            if now is not None and now != recorded:
+                return "finished", result               # written after the failure; its record could not go
+        if error is not None:
+            return "failed", error                      # the error of the leg is its full record
+        why = (record or {}).get("error") or f"{record_file.name} could not be read"
+        return "failed", dict(identity, error=f"{why} ({record_file.name})", failed_by_record=True)
 
     def cannot_be_read(name: str) -> dict:
         return dict(identity, error=f"{name} of this leg could not be read in {unreadable[name.split('.')[0]]} "
@@ -4115,7 +4171,9 @@ def record_ended_job(job: LegJob, exit_code: int | None, log=print) -> dict:
     state, data = leg_state(job.leg_dir, expect_record=True)
     if state == "finished":
         return data
-    if state == "failed" and not data.get("interrupted") and data.get("unreadable") != "result.json":
+    # (a record of a failure without an error is of a run before: this process left nothing, and it says so)
+    if state == "failed" and not data.get("interrupted") and not data.get("failed_by_record") \
+            and data.get("unreadable") != "result.json":
         if "error" not in data:
             data = {"error": f"error.json of this leg is no record of an error ({str(data)[:200]})"}
         return dict(_leg_identity(job.leg_dir, job), **data)

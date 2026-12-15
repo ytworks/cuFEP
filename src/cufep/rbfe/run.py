@@ -528,7 +528,8 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
     write_timing(out_dir, jobs, t_run, t_prepared, monitor, mps_used, log,
                  file_name="timing.json" if part_of_set is None else f"timing/{part_of_set}.json")
     # the legs of this run that failed are failed whatever their directories hold (review of 7703a82)
-    summary = combine_network(out_dir, [lig.name for lig in ligands], edges, repeats, experiment, failures=failed_now)
+    summary = combine_network(out_dir, [lig.name for lig in ligands], edges, repeats, experiment, failures=failed_now,
+                              not_run=carried_not_run(out_dir, [edge_name(a, b) for a, b in selected], {}))
     # what the exit code of `cufep rbfe run` says: whether a job of this run failed (review of PR #17)
     summary["failed_in_this_run"] = failed_now
     if part_of_set is None:
@@ -815,6 +816,30 @@ def network_differences(out_dir: Path, results: list[dict]) -> list[str]:
 
 def combine_network(out_dir: Path, ligands: list[str], edges: list[tuple[str, str]], repeats: int,
                     experiment: dict[str, float], failures=None, not_run: dict[str, str] | None = None) -> dict:
+    """:func:`_network`, with the edges that did not run (``not_run``) in what it returns on every way it returns:
+    they are the record of the run with its results, which an analysis of the directory again follows (reviews of
+    cba59d4 and 498d0eb: `cufep rbfe analyze --write` gave the ddG of an earlier run of such an edge again, also
+    where the network ended early for legs of other conditions)."""
+    not_run = dict(not_run or {})
+    summary = _network(out_dir, ligands, edges, repeats, experiment, failures, not_run)
+    if not_run:
+        summary["not_run"] = not_run
+    return summary
+
+
+def carried_not_run(out_dir: Path, ran, now: dict[str, str] | None) -> dict[str, str]:
+    """The edges of a directory that did not run: those of this run (``now``), and those its summary records of the
+    runs before, but for the edges this run ran (``ran``), which are no longer such edges (review of 498d0eb: a run of
+    other edges dropped the record, and the ddG of an earlier run of the edge came back)."""
+    kept = read_summary(Path(out_dir) / "summary.json") or {}
+    before = kept.get("not_run") if isinstance(kept.get("not_run"), dict) else {}
+    out = {str(e): str(r) for e, r in before.items() if e not in set(ran or [])}
+    out.update(now or {})
+    return out
+
+
+def _network(out_dir: Path, ligands: list[str], edges: list[tuple[str, str]], repeats: int,
+             experiment: dict[str, float], failures=None, not_run: dict[str, str] | None = None) -> dict:
     """The results of the edges, the cycle closures and the dG of every ligand from the edges alone
     (:func:`cufep.rbfe.network.ligand_dg`). ``failures``: the lines of the legs that failed in this run
     (:class:`cufep.workflow.FailedLeg` among them), which give nothing whatever their directories hold. ``not_run``:
@@ -875,10 +900,6 @@ def combine_network(out_dir: Path, ligands: list[str], edges: list[tuple[str, st
     measured = [Edge(r["ligand_a"], r["ligand_b"], r["ddg"], r["se"]) for r in results if "ddg" in r]
     summary = {"ligands": ligands, "edges": results, "experiment_kcal_mol": experiment,
                "cycle_closures": cycle_closures(measured), "dg": None, "notes": list(water_notes)}
-    if not_run:
-        # the edges of the run that did not run, kept with its results: an analysis of the directory again gives
-        # them as the run did (review of cba59d4: `cufep rbfe analyze --write` gave the ddG of an earlier run again)
-        summary["not_run"] = not_run
     import networkx as nx
 
     graph = nx.Graph([(e.ligand_a, e.ligand_b) for e in measured])
