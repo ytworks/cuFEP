@@ -1986,3 +1986,79 @@ def test_the_legs_that_confine_the_receptor_are_held_to_the_restraint_of_their_c
     write_leg_result(d, {"leg": APO, "delta_g": 3.0, "delta_g_error": None, "units": "kJ/mol"})
     out = combine_ligand(plain, "lig", 1, publish=False)
     assert out["failed_leg_ids"] == [] and out.get("dg_bind") is not None
+
+
+# ======== an independent review of d9d4dc2 ========
+@pytest.mark.parametrize("fault", [None, "as it is taken out of the record", "as its run returns"])
+def test_an_interruption_after_a_compound_ran_does_not_drop_it(tmp_path, monkeypatch, fault):
+    """An independent review of d9d4dc2: the first compound of a clean set (never left out) runs every leg of its 3
+    repeats to the end, and its run returns; a Ctrl-C arrives as the set takes it out of its record of the units not
+    run (reading that record), or as the run of the compound finishes (failed_legs). The interruption was read as one
+    before its jobs ended, and the compound was recorded as not run: a later combination of the set gave it no dG.
+    It must give its legs' dG: the mean of (80 - (160 + r)) kJ/mol over r = 0, 1, 2 = -81 kJ/mol = -19.359 kcal/mol."""
+    import test_benchmarks as tb
+
+    from cufep import run as driver
+    from cufep.benchmarks import configs
+    from cufep.workflow import KCAL, ligand_directories, units_not_run
+
+    assert tb._subset_files(tmp_path).exit_code == 0
+    out = (tmp_path / "out").resolve()
+    first, second = [c["name"] for c in configs.read_index(out)["compounds"]][:2]
+    record = out / "not_run.json"
+    assert first not in units_not_run(out)              # a clean set: the compound was never left out
+    armed, injected = [], []
+    real_read = pathlib.Path.read_text
+
+    def read_text(self, *args, **kwargs):
+        if fault == "as it is taken out of the record" and armed and not injected and str(self) == str(record):
+            injected.append(str(self))
+            raise KeyboardInterrupt()                   # Ctrl-C as the set reads its record
+        return real_read(self, *args, **kwargs)
+
+    def legs_of(name, cfg, out_dir):
+        if name == first:
+            lig_dir = ligand_directories(out_dir, [name])[name]
+            for r in range(cfg.sampling.repeats):
+                for leg, dg in (("complex", 160.0 + r), ("solvent", 80.0)):
+                    job = LegJob(ligand=name, leg=leg, repeat=r, lig_dir=str(lig_dir), devices=[], config={},
+                                 production_ns=1.0)
+                    assert "error" not in run_safely(job, lambda job, dg=dg, leg=leg: write_leg_result(
+                        job.leg_dir, _abfe_leg(dg, leg)) or {})
+            armed.append(1)                             # the run of the compound has ended, every leg finished
+
+    def run_compound(protocol, name, cfg, out_dir, experiment, log, planned=None):
+        legs_of(name, cfg, out_dir)
+        return []
+
+    def ended_run(cfg, out_dir, reschedule, log, part_of_set=None, planned=None):
+        legs_of(part_of_set, cfg, out_dir)              # (the run of a compound of the set, its jobs ended)
+        return [{"ligand": part_of_set}]
+
+    def failed_legs(summary):
+        if fault == "as its run returns" and summary[0]["ligand"] == first and not injected:
+            injected.append("failed_legs")
+            raise KeyboardInterrupt()                   # Ctrl-C as the run of the compound finishes
+        return []
+
+    monkeypatch.setattr(pathlib.Path, "read_text", read_text)
+    monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)
+    monkeypatch.setattr(configs, "prepared_already", lambda *args, **kwargs: False)
+    if fault == "as its run returns":
+        monkeypatch.setattr(configs, "RUN_COMPOUND", configs._run_compound)
+        monkeypatch.setattr(driver, "_run", ended_run)
+        monkeypatch.setattr(driver, "failed_legs", failed_legs)
+    else:
+        monkeypatch.setattr(configs, "RUN_COMPOUND", run_compound)
+    if fault is None:
+        configs.run_files(out, only=[first], log=lambda line: None)
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            configs.run_files(out, only=[first], log=lambda line: None)
+        assert injected, "the fault was not injected"
+    assert first not in units_not_run(out)
+    # a later run of the set (another compound) combines the set again
+    summary, _failed = configs.run_files(out, only=[second], log=lambda line: None)
+    row = {s["ligand"]: s for s in summary}[first]
+    assert row.get("n_repeats") == 3
+    assert row.get("dg_bind") == pytest.approx(-81.0 / KCAL, abs=1e-6)

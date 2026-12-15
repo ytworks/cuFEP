@@ -516,11 +516,19 @@ def _run_compound(protocol: str, name: str, cfg, out_dir: Path, experiment_value
         from cufep import run as driver
 
         summary = driver._run(cfg, out_dir, False, log, part_of_set=name, planned=planned)
-        return driver.failed_legs(summary)
-    from cufep.rbfe.run import _run
+        finish = lambda: driver.failed_legs(summary)                   # noqa: E731
+    else:
+        from cufep.rbfe.run import _run
 
-    summary = _run(cfg, out_dir, False, log, experiment=experiment_values, part_of_set=name, planned=planned)
-    return list(summary.get("failed_in_this_run") or [])
+        summary = _run(cfg, out_dir, False, log, experiment=experiment_values, part_of_set=name, planned=planned)
+        finish = lambda: list(summary.get("failed_in_this_run") or [])  # noqa: E731
+    try:
+        return finish()
+    except BaseException as exc:
+        # the run ended (its legs settled, its legs not run kept out): what raises now, an interruption among it, is
+        # no run that did not end (an independent review of d9d4dc2: such a compound was recorded as not run)
+        exc.run_ended = True
+        raise
 
 
 #: what runs a compound on the GPUs (tests put a stand-in here)
@@ -643,13 +651,10 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
             planned = ((config[name], report, protein, [lig for lig in ligands if lig.name == name])
                        if protocol == "abfe" else (config[name], report, protein))
             t_run = time.time()
+            returned = False
             try:
                 failed += RUN_COMPOUND(protocol, name, config[name], out_dir, experiment_values, log, planned=planned)
-                # a compound leaves the record of the units not run only where its run ended, its legs not run kept
-                # out leg by leg (review of 7d6831a: one whose run raised before that was taken out as well); at once,
-                # under the lock of the set (review of 3a6c3ed: an interruption in the next compound kept it out)
-                ran.append(name)
-                record_units_not_run(out_dir, [name], {}, log)
+                returned = True
             except Exception as exc:  # noqa: BLE001  one compound does not stop the others
                 failed.append(f"{name}: {type(exc).__name__}: {exc}")
                 # the legs of its run that did not end well, as the run settled them before it raised: the combination
@@ -670,12 +675,22 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
             except BaseException as exc:
                 # an interruption: what its run handed over to be kept not run, and the compound itself where it was
                 # interrupted before its jobs ended, is kept before it goes on (reviews of d32b816 and 3a6c3ed: it was
-                # lost, and a later analysis combined an earlier leg)
+                # lost, and a later analysis combined an earlier leg); a compound whose run had ended is taken out of
+                # that record instead, as below (an independent review of d9d4dc2: it was recorded as not run)
                 kept = dict(getattr(exc, "kept_not_run", None) or {})
-                if not getattr(exc, "jobs_ended", False):
+                ended = bool(getattr(exc, "run_ended", False))
+                if not ended and not getattr(exc, "jobs_ended", False):
                     kept[name] = f"its run was interrupted ({type(exc).__name__}) before its jobs ended"
-                record_units_not_run(out_dir, [], kept, log)
+                record_units_not_run(out_dir, [name] if ended else [], kept, log)
                 raise
+            if returned:
+                # a compound leaves the record of the units not run only where its run ended, its legs not run kept
+                # out leg by leg (review of 7d6831a: one whose run raised before that was taken out as well); at once,
+                # under the lock of the set (review of 3a6c3ed: an interruption in the next compound kept it out). The
+                # set knows it returned (an independent review of d9d4dc2: an interruption as it was taken out was
+                # read as one before its jobs ended, and the compound was recorded as not run)
+                ran.append(name)
+                record_units_not_run(out_dir, [name], {}, log)
             row["run_seconds"] = time.time() - t_run
             row["run"] = as_diagnostic(lambda stale=stale: json.loads(stale.read_text()) if stale.exists() else None,
                                        f"the timing of {name}", log)
