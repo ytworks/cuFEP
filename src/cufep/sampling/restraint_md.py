@@ -464,16 +464,24 @@ def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inli
                 again = answer(task, ended, devices[slot])
                 if again is not None:
                     pending.insert(0, again)
-    except BaseException:
+    except BaseException as ending:
         # the stage ends here: what the other processes have said already counts first (review of 16f5af5: a
-        # trajectory whose process had reported the fault began at 4 fs again in the new process of the leg)
+        # trajectory whose process had reported the fault began at 4 fs again in the new process of the leg), and a
+        # trajectory given up among them is what ends the stage, before an error that would start the leg again
+        # (review of 00ed004: a second fault of a trajectory was dropped for a refusal of the MPS server of another)
+        given_up = None
         for slot, (_process, pipe, task) in running.items():
             try:
                 word = last_word(pipe, 0.0)
                 if word is not None and word[0] != "died":
                     answer(task, word, devices[slot])
+            except TrajectoryError as exc:
+                if given_up is None and GIVEN_UP in str(exc):
+                    given_up = exc
             except Exception:  # noqa: BLE001  the error that ends the stage is the one raised
                 pass
+        if given_up is not None and isinstance(ending, Exception) and GIVEN_UP not in str(ending):
+            raise given_up from ending
         raise
     finally:
         for process, pipe, _task in running.values():

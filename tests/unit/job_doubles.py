@@ -113,14 +113,28 @@ def trajectory_process_double(conn, task, device, parent_pid: int) -> None:
 
 
 def ends_or_waits(job):
-    """A leg as the scheduler runs it. Named 'dies': its process ends at once and writes nothing (killed). Named
+    """A leg as the scheduler runs it. Named 'dies...': its process ends at once and writes nothing (killed). Named
     'waits-<name>': it waits, up to 60 s, until the scheduler tells it that the leg <name> (the solvent leg of
     repeat 0 of <name>) ended for good (``JobControl.leg_ended``), as the complex leg of an edge waits for its solvent
     leg, and writes what it was told as its result; it fails if it is not told."""
     from cufep.workflow import write_leg_error, write_leg_result
 
-    if job.ligand == "dies":
+    if job.ligand.startswith("dies"):
         os._exit(3)
+    if job.ligand.startswith("listens-"):
+        # 'listens-<k>': waits until k legs named 'dies-...' have their error, then counts what the scheduler sent it
+        # without being asked
+        k, out = int(job.ligand.split("-")[1]), Path(job.lig_dir).parent
+        end = time.time() + 60.0
+        while len(list(out.glob("dies-*/repeat_0/solvent/error.json"))) < k and time.time() < end:
+            time.sleep(0.1)
+        time.sleep(2.0)
+        received = 0
+        while job.control.conn.poll():
+            job.control.conn.recv()
+            received += 1
+        write_leg_result(Path(job.leg_dir), {"ligand": job.ligand, "received": received})
+        return {}
     other = Path(job.lig_dir).parent / job.ligand.removeprefix("waits-") / "repeat_0" / "solvent"
     end = time.time() + 60.0
     while time.time() < end:

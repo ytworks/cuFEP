@@ -542,3 +542,26 @@ def test_the_process_of_a_trajectory_keeps_its_one_new_process_after_a_fault_as_
     assert again.timestep_fs == 2.0 and any("made again in a new process at 2 fs" in note for note in again.notes)
     with pytest.raises(restraint_md.TrajectoryError, match=GIVEN_UP.replace("(", r"\(")):
         restraint_md.run_trajectory(again, None, lambda line: None)
+
+
+def test_a_trajectory_given_up_among_the_answers_ends_the_stage_before_a_refusal_of_the_mps_server(
+        tmp_path, monkeypatch):
+    """Review of 00ed004 (P2): a trajectory made again once after a fault (719) reported the fault again, and another
+    reported that the MPS server took no Context of it (807); the 807 was read first, the answers of the others were
+    read but the trajectory given up was dropped, and the leg was started again in a new process. A trajectory given
+    up is what ends the stage."""
+    import job_doubles
+
+    from cufep.backends.base import GIVEN_UP, starts_the_leg_again
+
+    monkeypatch.setattr(restraint_md, "_trajectory_process", job_doubles.trajectory_process_fault_and_refused)
+    tasks = tasks_in(tmp_path, n=2, production_ns=0.004)
+    # trajectory 1 was made again in a new process once already (in a process of the leg before)
+    restraint_md._at_the_lowered_step(tasks[1], "Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+    here = restraint_md.trajectory_file(tmp_path, 0).parent
+    (here / "both").write_text("")
+    with pytest.raises(restraint_md.TrajectoryError) as caught:
+        restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lambda line: None,
+                                      poll_seconds=30.0)
+    assert GIVEN_UP in str(caught.value) and "MD 1 for the restraint" in str(caught.value)
+    assert not starts_the_leg_again(caught.value)

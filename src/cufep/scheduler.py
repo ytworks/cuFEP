@@ -38,7 +38,7 @@ import time
 from dataclasses import dataclass, field
 
 from cufep.engine.jobs import Job
-from cufep.workflow import JobControl, begin_leg, error_for_good, read_result, record_ended_job
+from cufep.workflow import JobControl, begin_leg, error_for_good, read_result, record_ended_job, tried
 
 
 @dataclass(frozen=True)
@@ -481,17 +481,11 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
     # what was decided of every job that ended (its result or its error), returned as it was decided: a read of its
     # files at the end that fails does not turn a result into a failure (review of 16f5af5)
     decided: dict[int, dict] = {}
-    # the ends of legs not started again, told to every job that runs and that starts later: a leg that waits for
-    # another (the complex leg of an edge for the windows of its solvent leg) learns of its end even where its files
-    # could not say it (JobControl.leg_ended; review of 16f5af5)
-    ends: list[dict] = []
-
-    def tell(message: dict, conns) -> None:
-        for conn in conns:
-            try:
-                conn.send(message)
-            except (BrokenPipeError, OSError):
-                pass
+    # the legs not started again (leg directory -> error), answered to a leg that asks for one it waits for (the
+    # complex leg of an edge for the windows of its solvent leg), which learns of its end even where its files could
+    # not say it (JobControl.leg_ended; review of 16f5af5); sent to no job that did not ask (review of 00ed004: sent
+    # to every job, the ends filled the pipes of jobs that did not read them and the scheduler waited on a send)
+    ended_for_good: dict[str, str] = {}
 
     def demands() -> list[Demand]:
         return [Demand(job=i, phase=r["phase"], factor=jobs[i].oversubscription, max_workers=r["max_workers"],
@@ -535,19 +529,25 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                 plan = allocate(gpus, demands() + [Demand(job=i, phase="serial", factor=job.oversubscription)],
                                 strict=True) or allocate(gpus, demands() + [Demand(job=i, factor=job.oversubscription)])
                 device = plan[i][0]
-                running[i] = {"phase": "serial", "max_workers": 1, "work": 1.0, "devices": [device],
-                              "waiting_for_devices": False, "proc": None, "conn": None}
                 job.devices, job.inline = [device], False
                 # set the leg's earlier result aside here, before the process starts: if the process
-                # dies at once, the leg must not be read as finished
-                begin_leg(job.leg_dir, job)
+                # dies at once, the leg must not be read as finished. A record that cannot be written ends this leg
+                # alone (review of 00ed004: it stopped every job of the run)
+                try:
+                    tried(lambda job=job: begin_leg(job.leg_dir, job), f"{job.tag}: the record of its start", log)
+                except OSError as exc:
+                    error = f"the start of this leg could not be recorded ({exc}); it was not started"
+                    decided[i] = {**job.identity(), "error": error}
+                    ended_for_good[os.path.realpath(str(job.leg_dir))] = error
+                    log(f"{job.tag} FAILED: {error}")
+                    continue
+                running[i] = {"phase": "serial", "max_workers": 1, "work": 1.0, "devices": [device],
+                              "waiting_for_devices": False, "proc": None, "conn": None}
                 parent, child = ctx.Pipe()
                 proc = ctx.Process(target=_entry, args=(job, child, os.getpid(), JOB_FUNCTION))
                 running[i].update(proc=proc, conn=parent)       # known before it starts: stopped on any failure
                 proc.start()
                 child.close()
-                for message in ends:                            # the legs that ended for good before it started
-                    tell(message, [parent])
                 log(f"started {job.tag} on GPU {device} ({len(running)} running, {len(waiting)} waiting)")
                 rebalance(f"{job.tag} started")
             # messages from the jobs
@@ -567,6 +567,10 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                             if msg.get("pinned"):
                                 # it cannot move them: they stay its own until it asks again (review of PR 1)
                                 r["phase"] = "pinned"
+                        elif msg.get("event") == "ended?":
+                            # a leg that waits for another asks whether it ended for good: it alone is answered
+                            key = os.path.realpath(str(msg.get("leg_dir")))
+                            r["conn"].send({"ended": {"leg_dir": key, "error": ended_for_good.get(key)}})
                         elif msg.get("event") == "progress":
                             r["work"] = float(msg["work"])
                         elif msg.get("event") == "serial":
@@ -605,9 +609,7 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                         res = error_for_good(jobs[i], res, "no start of the leg is left", log)
                     decided[i] = res
                     if "error" in res:
-                        message = {"ended": {"leg_dir": str(jobs[i].leg_dir), "error": str(res["error"])[:1000]}}
-                        ends.append(message)
-                        tell(message, [r["conn"] for r in running.values()])
+                        ended_for_good[os.path.realpath(str(jobs[i].leg_dir))] = str(res["error"])[:1000]
                     state = "FAILED: " + res["error"] if "error" in res else "finished"
                     log(f"{jobs[i].tag} {state} ({(time.time() - t0) / 60:.1f} min since start)")
                     if running:

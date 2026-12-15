@@ -906,6 +906,32 @@ def test_a_result_that_could_not_be_read_for_a_moment_is_not_deleted(tmp_path, m
     assert not (job.leg_dir / "result.json").exists()
 
 
+def test_a_result_that_appears_while_the_end_of_a_leg_is_looked_at_is_read(tmp_path, monkeypatch):
+    """Review of 00ed004 (P2): a valid result.json that was not there at the first look and was at the decision was
+    set aside as unreadable after no read at all ('could not be read in 3 attempts'), and the leg failed. A result
+    that appears is read before anything is decided of it."""
+    from cufep import workflow
+    from cufep.workflow import begin_leg, record_ended_job, write_leg_result
+
+    job = LegJob(ligand="lig", leg="complex", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
+                 production_ns=5.0)
+    begin_leg(job.leg_dir, job)
+    real = workflow.leg_state
+    looks = []
+
+    def leg_state(leg_dir):
+        state = real(leg_dir)
+        looks.append(state[0])
+        if len(looks) == 1:                    # the result becomes visible right after the first look
+            write_leg_result(leg_dir, _leg_result(161.0))
+        return state
+
+    monkeypatch.setattr(workflow, "leg_state", leg_state)
+    assert record_ended_job(job, 0)["delta_g_decouple"] == 161.0
+    assert looks == ["failed", "finished"] and (job.leg_dir / "result.json").exists()
+    assert not (job.leg_dir / "result.unreadable.json").exists() and not (job.leg_dir / "error.json").exists()
+
+
 def test_commands_end_with_an_error_when_a_leg_failed(tmp_path, monkeypatch):
     import yaml
     from click.testing import CliRunner

@@ -3616,15 +3616,16 @@ def prepare_ligand(cfg: Config, ligand, protein, lig_dir: Path, membrane: bool, 
 
 # =============================================================================== one leg
 class JobControl:
-    """A job's end of the pipe to the scheduler (cufep.scheduler.run_jobs). The scheduler sends device lists and the
-    ends of legs it does not start again (``{"ended": {"leg_dir", "error"}}``), which a leg that waits for another
-    reads here (:meth:`leg_ended`; review of 16f5af5: a solvent leg whose end could not be written was waited for for
-    ever)."""
+    """A job's end of the pipe to the scheduler (cufep.scheduler.run_jobs). The scheduler sends device lists, and
+    answers a leg that waits for another whether the scheduler has ended that one for good (:meth:`leg_ended`; review
+    of 16f5af5: a solvent leg whose end could not be written was waited for for ever). It sends nothing that was not
+    asked for but device lists (review of 00ed004: ends sent to every job filled the pipes of jobs that did not read
+    them, and the scheduler waited on a send)."""
 
     def __init__(self, conn) -> None:
         self.conn = conn
         self._devices: list | None = None          # a device list read while the pipe was read for something else
-        self._ended: dict[str, str] = {}           # leg directory -> error, of the legs ended for good
+        self._answers: dict[str, str | None] = {}  # leg directory -> its error if ended for good, as answered
 
     def _send(self, message: dict) -> None:
         try:
@@ -3638,7 +3639,8 @@ class JobControl:
             return None
         ended = message.get("ended")
         if isinstance(ended, dict) and ended.get("leg_dir"):
-            self._ended[os.path.realpath(str(ended["leg_dir"]))] = str(ended.get("error"))
+            error = ended.get("error")
+            self._answers[os.path.realpath(str(ended["leg_dir"]))] = None if error is None else str(error)
         return message.get("devices")
 
     def _drain(self) -> None:
@@ -3679,11 +3681,22 @@ class JobControl:
         latest, self._devices = self._devices, None
         return list(latest) if latest else None
 
-    def leg_ended(self, leg_dir) -> str | None:
+    def leg_ended(self, leg_dir, timeout: float = 60.0) -> str | None:
         """The error of the leg in ``leg_dir`` if the scheduler has ended it for good (not started again), else
-        None: what the files of that leg say may not have been written."""
-        self._drain()
-        return self._ended.get(os.path.realpath(str(leg_dir)))
+        None (also where the scheduler does not answer within ``timeout`` seconds): what the files of that leg say
+        may not have been written. The scheduler is asked, and answers this job alone."""
+        key = os.path.realpath(str(leg_dir))
+        self._answers.pop(key, None)
+        self._send({"event": "ended?", "leg_dir": key})
+        deadline = time.monotonic() + timeout
+        try:
+            while key not in self._answers and self.conn.poll(max(0.0, deadline - time.monotonic())):
+                devices = self._take(self.conn.recv())
+                if devices is not None:
+                    self._devices = devices
+        except (EOFError, OSError):
+            pass
+        return self._answers.pop(key, None)
 
     def progress(self, work: float) -> None:
         self._send({"event": "progress", "work": float(work)})
@@ -4004,7 +4017,7 @@ def read_result(job: LegJob) -> dict:
 READ_ATTEMPTS = 3
 
 
-def _tried(action, what: str, log):
+def tried(action, what: str, log):
     """``action()``, tried :data:`READ_ATTEMPTS` times a second apart while it fails with an OSError; the last
     failure is raised."""
     for attempt in range(1, READ_ATTEMPTS + 1):
@@ -4028,23 +4041,31 @@ def record_ended_job(job: LegJob, exit_code: int | None, log=print) -> dict:
     same as the scheduler that saw it; the write is tried :data:`READ_ATTEMPTS` times, and one that fails is told to
     ``log`` and the error is returned as decided: it stops no other leg (review of 2f195c1), and the scheduler tells
     the end of the leg to the legs that wait for it (:meth:`JobControl.leg_ended`; review of 16f5af5)."""
-    state, data = leg_state(job.leg_dir)
-    for _attempt in range(READ_ATTEMPTS - 1):
-        if state == "finished" or not (isinstance(data, dict) and data.get("unreadable")):
-            break
-        time.sleep(1.0)
+    failed_reads = 0                                     # reads of a file that is there and could not be read
+    for _look in range(2 * READ_ATTEMPTS):
         state, data = leg_state(job.leg_dir)
-    if state == "finished":
-        return data
+        if state == "finished":
+            return data
+        if isinstance(data, dict) and data.get("unreadable"):
+            failed_reads += 1
+            if failed_reads >= READ_ATTEMPTS:
+                break
+            time.sleep(1.0)
+            continue
+        if not (job.leg_dir / "error.json").exists() and (job.leg_dir / "result.json").exists():
+            # a result that became visible after the look: it is read before anything is decided of it (review of
+            # 00ed004: it was set aside as unreadable without a read)
+            continue
+        break
     if not (job.leg_dir / "error.json").exists():
         if (job.leg_dir / "result.json").exists():
-            message, keep = (f"result.json of this leg could not be read in {READ_ATTEMPTS} attempts; it is kept as "
+            message, keep = (f"result.json of this leg could not be read in {failed_reads} attempts; it is kept as "
                              "result.unreadable.json"), True
         else:
             signal = "" if exit_code is None or exit_code >= 0 else f", killed by signal {-exit_code}"
             message, keep = f"the job process ended without a result (exit code {exit_code}{signal})", False
         try:
-            return _tried(lambda: write_leg_error(job.leg_dir, message, job, keep_result=keep),
+            return tried(lambda: write_leg_error(job.leg_dir, message, job, keep_result=keep),
                           f"{getattr(job, 'tag', job.leg_dir)}: the write of its error", log)
         except OSError as exc:
             log(f"{getattr(job, 'tag', job.leg_dir)}: its error could not be written ({exc})")
@@ -4069,7 +4090,7 @@ def error_for_good(job: LegJob, ended: dict, why: str, log=print) -> dict:
     err["new_process"] = False
     err["not_started_again"] = why
     try:
-        _tried(lambda: _write_json(job.leg_dir / "error.json", err),
+        tried(lambda: _write_json(job.leg_dir / "error.json", err),
                f"{getattr(job, 'tag', job.leg_dir)}: the write of its error", log)
     except OSError as exc:
         log(f"{getattr(job, 'tag', job.leg_dir)}: its error could not be written again ({exc}); the scheduler tells "

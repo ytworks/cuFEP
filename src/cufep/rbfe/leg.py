@@ -463,6 +463,14 @@ def leg_reuse_problem(config: dict, edge_dir: str, leg: str, repeat: int) -> str
     return None
 
 
+class SolventLegEnded(WorkflowError):
+    """The solvent leg of an edge, whose windows the complex leg waits for, ended for good without them. It stops the
+    complex leg and does not start it again in a new process, whatever the error of the solvent leg it names (review
+    of 00ed004: the text of a fault of the solvent leg, 719 or 807, started the complex leg again three times)."""
+
+    stops_the_leg = True
+
+
 def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None):
     """The windows of the solvent leg of the edge, when it has them; waits for them."""
     from cufep.alchemy.schedule import Schedule
@@ -478,7 +486,7 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
         # (review of 16f5af5: an error that could not be written left this leg waiting for ever)
         ended_for_good = control.leg_ended(solvent) if control is not None else None
         if ended_for_good is not None:
-            raise WorkflowError("the solvent leg of this edge failed before it had its windows, and is not started "
+            raise SolventLegEnded("the solvent leg of this edge failed before it had its windows, and is not started "
                                 f"again (the scheduler: {ended_for_good[:300]})")
         if (solvent / "error.json").exists():
             # a solvent leg that the scheduler starts again in a new process goes on: its error says so
@@ -492,18 +500,18 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
                 ended = None
                 unreadable += 1
                 if unreadable >= UNREADABLE_LOOKS:
-                    raise WorkflowError(f"the error of the solvent leg of this edge ({solvent / 'error.json'}) "
+                    raise SolventLegEnded(f"the error of the solvent leg of this edge ({solvent / 'error.json'}) "
                                         f"cannot be read in {unreadable} looks {WAIT_SECONDS:g} s apart: whether "
                                         "that leg goes on in a new process is not known") from None
             else:
                 unreadable = 0
             if ended is not None and not ended.get("new_process"):
-                raise WorkflowError("the solvent leg of this edge failed before it had its windows "
+                raise SolventLegEnded("the solvent leg of this edge failed before it had its windows "
                                     f"({solvent / 'error.json'})")
             if ended is not None and ended.get("new_process"):
                 restarting += 1
                 if restarting >= RESTART_LOOKS:
-                    raise WorkflowError(f"the solvent leg of this edge says it is started again in a new process "
+                    raise SolventLegEnded(f"the solvent leg of this edge says it is started again in a new process "
                                         f"({solvent / 'error.json'}), and no new process began in {restarting} looks "
                                         f"{WAIT_SECONDS:g} s apart")
         else:

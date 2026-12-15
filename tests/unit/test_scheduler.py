@@ -290,6 +290,41 @@ def test_a_leg_that_waits_is_told_the_end_of_a_leg_whose_error_could_not_be_writ
     assert sum("the write of its error failed" in line for line in lines) == workflow.READ_ATTEMPTS - 1
 
 
+def test_the_scheduler_sends_no_job_the_ends_of_other_legs_unasked(tmp_path, monkeypatch):
+    """Review of 00ed004 (P1): the end of every leg not started again was sent to every job that ran and to every job
+    started later; a job that does not read its pipe (serial work) filled it, and the scheduler waited on a send (the
+    94th of 200 ends), so no job got GPUs or ended. Only a leg that asks for one it waits for is answered."""
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.ends_or_waits)
+    jobs = _jobs(tmp_path, ["listens-4", "dies-1", "dies-2", "dies-3", "dies-4"])
+    results = scheduler.run_jobs(jobs, [0, 1], log=lambda line: None, mps=False)
+    assert results[0]["received"] == 0 and all("error" in r for r in results[1:])
+
+
+def test_a_start_record_that_cannot_be_written_ends_that_leg_alone(tmp_path, monkeypatch):
+    """Review of 00ed004 (P1): one write of the record of the start of a leg that failed (an I/O error) stopped every
+    job of the run, a leg that ran well among them (exit code 143). The write is tried three times; a leg whose
+    record cannot be written is not started and fails, and the others go on."""
+    from cufep import workflow
+
+    real = workflow._write_json
+    failures = {"once-fault-0": 1, "never-fault-0": 99}
+
+    def write(path, data):
+        name = Path(path).parents[2].name if len(Path(path).parents) > 2 else ""
+        if Path(path).name == workflow.STARTED_FILE and failures.get(name, 0) > 0:
+            failures[name] -= 1
+            raise OSError(5, "Input/output error (injected)")
+        return real(path, data)
+
+    monkeypatch.setattr(workflow, "_write_json", write)
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.faulting_job)
+    jobs = _jobs(tmp_path, ["fault-0", "once-fault-0", "never-fault-0"])
+    results = scheduler.run_jobs(jobs, [0, 1], log=lambda line: None, mps=False)
+    assert "error" not in results[0] and "error" not in results[1]
+    assert "the start of this leg could not be recorded" in results[2]["error"]
+    assert not (jobs[2].leg_dir / "starts").exists()                          # never started
+
+
 def test_a_write_of_an_error_that_fails_once_is_tried_again(tmp_path, monkeypatch):
     """Review of 16f5af5 (P1): one I/O error in the first write of the error of a leg whose process ended without a
     record left no record at all."""

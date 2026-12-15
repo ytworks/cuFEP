@@ -765,6 +765,8 @@ def test_a_leg_that_waits_for_its_solvent_leg_ends_when_the_scheduler_tells_its_
     """Review of 16f5af5 (P1): the solvent leg ended without a record and its error could not be written; the
     complex leg found no file and waited for ever. It ends when the scheduler tells it that the solvent leg ended for
     good, and waits while it is not told and the solvent leg computes its windows (no file)."""
+    import types
+
     import cufep.rbfe.leg as rbfe_leg
     from cufep.workflow import WorkflowError
 
@@ -778,16 +780,33 @@ def test_a_leg_that_waits_for_its_solvent_leg_ends_when_the_scheduler_tells_its_
         def leg_ended(self, leg_dir):
             assert leg_dir == solvent
             self.looks += 1
-            return "the job process ended without a result (exit code 3)" if self.looks > self.told_after else None
+            return self.told if self.looks > self.told_after else None
 
         def serial(self):
             pass
 
+    from cufep.backends.base import starts_the_leg_again
+    from cufep.workflow import write_leg_error
+
     monkeypatch.setattr(rbfe_leg.time, "sleep", lambda seconds: None)
     control = Control(told_after=200)                      # longer than every limit of the files
+    control.told = "the job process ended without a result (exit code 3)"
     with pytest.raises(WorkflowError, match="is not started again .the scheduler: the job process ended without"):
         rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lambda line: None, control)
     assert control.looks == 201
+    # review of 00ed004 (P2): the error of the solvent leg it names (a fault, a refusal of the MPS server) does not
+    # start the complex leg again in a new process
+    for told in ("Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)",
+                 "WorkerError: worker 4 failed to start: CUDA_ERROR_MPS_SERVER_NOT_READY (807)"):
+        control = Control(told_after=0)
+        control.told = told
+        with pytest.raises(WorkflowError) as caught:
+            rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lambda line: None, control)
+        assert not starts_the_leg_again(caught.value)
+        job = types.SimpleNamespace(control=object(), inline=False, recoveries=[],
+                                    identity=lambda: {"edge": "a~b", "leg": "complex", "repeat": 0})
+        err = write_leg_error(tmp_path / "edge" / "repeat_0" / "complex", str(caught.value), job, exc=caught.value)
+        assert err["new_process"] is False
 
 
 def test_a_leg_that_waits_for_its_solvent_leg_fails_when_the_error_of_that_leg_cannot_be_read(tmp_path, monkeypatch):
