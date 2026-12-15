@@ -717,9 +717,11 @@ def test_a_leg_that_waits_for_its_solvent_leg_waits_while_that_leg_is_started_ag
     error says whether the leg goes on (``new_process``: the error calls for it, a scheduler runs the leg and it has
     starts left), and the complex leg waits while it does."""
     import json
+    import os
     import types
 
     import cufep.rbfe.leg as rbfe_leg
+    from cufep import workflow
     from cufep.alchemy.schedule import schedule_from_windows
     from cufep.scheduler import JOB_ATTEMPTS
     from cufep.workflow import WorkflowError, write_leg_error
@@ -742,14 +744,28 @@ def test_a_leg_that_waits_for_its_solvent_leg_waits_while_that_leg_is_started_ag
     stages = ["discharge", "vanish"]
 
     def sleep(seconds):
-        (solvent / "error.json").unlink(missing_ok=True)
+        if seconds != rbfe_leg.WAIT_SECONDS:
+            return
+        # the new process starts the solvent leg again (begin_leg removes its error and the records of it), and the leg
+        # writes its windows after its start
+        workflow.begin_leg(solvent)
         schedule_from_windows(stages, {"discharge": 2, "vanish": 2}, {"discharge": 2, "vanish": 2}).save(
             solvent / "schedule.yaml")
         (solvent / "start_configs.npz").write_bytes(b"")
+        later = (solvent / workflow.STARTED_FILE).stat().st_mtime_ns + 1_000_000
+        for name in ("schedule.yaml", "start_configs.npz"):
+            os.utime(solvent / name, ns=(later, later))
+
+    class Scheduler:                                    # it starts the solvent leg again, and tells no end of it
+        def leg_ended(self, leg_dir):
+            return None
+
+        def serial(self):
+            pass
 
     monkeypatch.setattr(rbfe_leg.time, "sleep", sleep)
     lines = []
-    schedule = rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lines.append)
+    schedule = rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lines.append, Scheduler())
     assert len(schedule.states) == 3 and lines[0].startswith("waiting for the lambda windows of the solvent leg")
 
     # failed for good: the complex leg fails with it
@@ -759,6 +775,16 @@ def test_a_leg_that_waits_for_its_solvent_leg_waits_while_that_leg_is_started_ag
     assert json.loads((solvent / "error.json").read_text())["new_process"] is False
     with pytest.raises(WorkflowError, match="the solvent leg of this edge failed before it had its windows"):
         rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lines.append)
+
+    # on the CPU (no scheduler) nothing starts the solvent leg again in a new process: the same record ends the wait at
+    # once (review of 97b74b9: a complex leg on the CPU waited for ever)
+    write_leg_error(solvent, "RuntimeError: ...", job([]), exc=fault)
+    assert json.loads((solvent / "error.json").read_text())["new_process"] is True
+    slept = []
+    monkeypatch.setattr(rbfe_leg.time, "sleep", slept.append)
+    with pytest.raises(WorkflowError, match="the solvent leg of this edge failed before it had its windows"):
+        rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lines.append)
+    assert slept == []
 
 
 def test_a_leg_that_waits_for_its_solvent_leg_ends_when_the_scheduler_tells_its_end(tmp_path, monkeypatch):
@@ -825,4 +851,6 @@ def test_a_leg_that_waits_for_its_solvent_leg_fails_when_the_error_of_that_leg_c
         monkeypatch.setattr(rbfe_leg.time, "sleep", lambda seconds, looks=looks: looks.append(seconds))
         with pytest.raises(WorkflowError, match="cannot be read in 3 looks"):
             rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lambda line: None)
-        assert len(looks) == rbfe_leg.UNREADABLE_LOOKS - 1
+        # (the waits between the looks; each look reads a record that cannot be read again a second apart, as the one
+        # reader of the state of a leg reads every record)
+        assert looks.count(rbfe_leg.WAIT_SECONDS) == rbfe_leg.UNREADABLE_LOOKS - 1

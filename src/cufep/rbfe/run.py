@@ -602,11 +602,15 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
             batches.append(decided)
             raise
         except BaseException as exc:
-            settled = [ended_unseen(job, f"its batch did not return ({type(exc).__name__}: {exc})", log)
-                       for job in jobs]
-            batches.append((jobs, settled))
+            # the jobs the scheduler decided before it was stopped (an interrupt) or failed count as a batch that
+            # returned, and only the others are read from the records of their start (review of 97b74b9: a Ctrl-C
+            # read again the legs that had ended well, and a read that failed set their results aside)
+            decided, undecided = split_at_a_stop(exc, jobs)
+            unseen = [ended_unseen(job, f"its batch did not return ({type(exc).__name__}: {exc})", log)
+                      for job in undecided]
+            batches.extend([decided, (undecided, unseen)])
             current = []
-            failed_now = failed_jobs(settled)
+            failed_now = failed_jobs(decided[1] + unseen)
             raise
         batches.append((jobs, results))
         current = []

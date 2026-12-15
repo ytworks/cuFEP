@@ -3079,3 +3079,71 @@ def test_a_ligand_result_of_an_earlier_version_is_combined_over_the_numbers_it_n
     out = stored_ligand_result(lig, "lig")
     assert looked == {0, 1000}
     assert out["n_repeats"] == 2 and out["dg_bind"] == pytest.approx(-7.0) and out["repeats_planned"] == 2
+
+
+# ======== the review of 97b74b9: what a stop hands over is not read again ========
+@pytest.mark.parametrize("gpus", [[None], [0]])
+def test_what_the_scheduler_decided_goes_with_an_interrupt(tmp_path, monkeypatch, gpus):
+    """Review of 97b74b9 (item 34): Ctrl-C as the second job of a batch began (on the CPU, and in a job process): what
+    the scheduler had decided of the first (it ended well) did not go with the interrupt, and the run read that leg
+    again. It goes with the KeyboardInterrupt (``settled``), as with the record at the root; the job that was to begin
+    is not in it."""
+    out = tmp_path / "run"
+    jobs = [LegJob(ligand=name, leg="solvent", repeat=0, lig_dir=str(out / name), devices=[], config={},
+                   production_ns=1.0) for name in ("fault-0", "other-0")]
+    real_begin = workflow.begin_leg
+
+    def begin(leg_dir, job=None, start_id=None):
+        if job is not None and job.ligand == "other-0":
+            raise KeyboardInterrupt()
+        return real_begin(leg_dir, job, start_id)
+
+    for module in (workflow, scheduler):                # (the start on the CPU, run_safely; that of a job process)
+        monkeypatch.setattr(module, "begin_leg", begin)
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.safely_faulting)
+    monkeypatch.setattr(LegJob, "runner", lambda self: job_doubles.safely_faulting)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        scheduler.run_jobs(jobs, gpus, log=lambda line: None, mps=False, max_running=1)
+    settled = raised.value.settled
+    assert [job.ligand for job, _result in settled] == ["fault-0"]
+    assert "error" not in settled[0][1]
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+@pytest.mark.parametrize("count", [1, 12])
+def test_a_leg_that_ended_well_before_an_interrupt_is_not_read_again(tmp_path, monkeypatch, ligands,  # noqa: F811
+                                                                    count):
+    """Review of 97b74b9 (item 34), `cufep run` on the CPU: Ctrl-C as the second leg of a ligand ran; the first had
+    ended well in this run. The run read it again as it stopped, and reads that failed (``count`` times) set its
+    result aside: the leg was lost. What the scheduler decided goes with the interrupt and is not read again."""
+    import cufep.run as driver_module
+
+    real_run_jobs = driver_module.run_jobs
+    driver, cfg, out, a = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1)
+    monkeypatch.setattr(driver, "run_jobs", real_run_jobs)
+    ran, stopped, hits = [], [], []
+
+    def run(job):
+        if ran:
+            stopped.append(1)
+            raise KeyboardInterrupt()
+        result = {"leg": job.leg, "delta_g_decouple": 0.0, "delta_g_mbar_error": 0.1, **job.identity()}
+        write_leg_result(job.leg_dir, result)
+        ran.append(Path(job.leg_dir))
+        return result
+
+    original = Path.read_text
+
+    def read_text(path, *args, **kwargs):
+        if stopped and ran and path == ran[0] / "result.json" and len(hits) < count:
+            hits.append(1)
+            raise OSError(errno.EIO, "Input/output error (injected)", str(path))
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(workflow, "run_leg", run)
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_text", read_text)
+        with pytest.raises(KeyboardInterrupt):
+            driver._run(cfg, out, False, lambda line: None)
+    assert ran and stopped
+    assert leg_state(ran[0])[0] == "finished", (count, len(hits), sorted(p.name for p in ran[0].iterdir()))

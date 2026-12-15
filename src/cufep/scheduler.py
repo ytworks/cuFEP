@@ -48,6 +48,7 @@ from cufep.workflow import (
     never_raising,
     read_result,
     record_ended_job,
+    settled_with,
     tried,
     write_leg_error,
 )
@@ -519,13 +520,19 @@ def run_jobs(jobs: list[Job], gpus: list, log=print, oversubscription="auto", mp
             except RootRecordError as exc:
                 # the record at the root stops the run (review of 3a6c3ed); what was decided of the jobs before goes
                 # with it, so that the run keeps out only what it began and did not settle (review of f73730c)
-                exc.settled = list(zip(jobs, results))
+                settled_with(exc, list(zip(jobs, results)))
                 raise
             except Exception as exc:  # noqa: BLE001
                 # the end of a job is its own: what an exception that left its runner leaves is read from the records
                 # of its start, and the jobs after it run (an independent review of 4b61933: a line of a failed leg
                 # that could not be printed stopped every leg after it)
                 results.append(ended_unseen(job, f"its runner raised {type(exc).__name__}: {exc}", log))
+            except BaseException as exc:
+                # an interrupt stops the run: the results of the jobs before go with it, and are not read again
+                # (review of 97b74b9: a Ctrl-C read again a leg that had ended well, and a read that failed set its
+                # result aside)
+                settled_with(exc, list(zip(jobs, results)))
+                raise
         return results
     gpus = list(gpus)
     max_running = max_running or max(2, len(gpus))
@@ -743,21 +750,22 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
             time.sleep(poll_seconds)
     except BaseException as exc:
         stopped = stop_jobs(running, jobs, log)
-        if isinstance(exc, RootRecordError):
-            # what was decided of each job before the record at the root stopped the run goes with it, and of the jobs
-            # whose processes had ended by themselves before the stop (their ends not yet handled) what the one decision
-            # of an end makes of them (decided_end: a result of its start, or a failure for good); not a job that is to
-            # start again, was stopped, or was not started: the run keeps out only what it began and did not settle
-            # (review of f73730c: a ligand whose legs had all ended well was kept out, and a failure no record could
-            # hold was lost; an independent review of 9a2e7aa, reviews of 5c7d93b and 97b74b9: a leg that had ended
-            # before the stop, well or for good, its end not yet handled, was not among it)
-            ended = {}
-            for i, (was_stopped, _code, left) in stopped.items():
-                end = None if was_stopped else decided_end(jobs[i], left, log)
-                if end is not None:
-                    ended[i] = end
-            exc.settled = [(jobs[i], decided[i] if i in decided else ended[i])
-                           for i in sorted(set(decided) | set(ended))]
+        # whatever stops the run (the record at the root, an interrupt, a failure of the scheduler): what was decided
+        # of each job before goes with it, and of the jobs whose processes had ended by themselves before the stop
+        # (their ends not yet handled) what the one decision of an end makes of them (decided_end: a result of its
+        # start, or a failure for good); not a job that is to start again, was stopped, or was not started: the run
+        # keeps out, or reads from the records of its start, only what it began and did not settle (review of f73730c:
+        # a ligand whose legs had all ended well was kept out, and a failure no record could hold was lost; an
+        # independent review of 9a2e7aa, reviews of 5c7d93b and 97b74b9: a leg that had ended before the stop, well or
+        # for good, its end not yet handled, was not among it; review of 97b74b9: a Ctrl-C read again the legs that
+        # had ended well, and a read that failed set their results aside)
+        ended = {}
+        for i, (was_stopped, _code, left) in stopped.items():
+            end = None if was_stopped else decided_end(jobs[i], left, log)
+            if end is not None:
+                ended[i] = end
+        settled_with(exc, [(jobs[i], decided[i] if i in decided else ended[i])
+                           for i in sorted(set(decided) | set(ended))])
         raise
     finally:
         for sig, handler in previous.items():

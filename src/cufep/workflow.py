@@ -4234,9 +4234,22 @@ def split_at_a_stop(exc, batch) -> tuple[tuple[list, list], list]:
     """What the scheduler decided of the jobs of ``batch`` before the record at the root stopped it (``settled`` of the
     RootRecordError, :mod:`cufep.scheduler`), as a batch that returned ((jobs, results)), and the jobs of it it did not
     decide (the batch being run, for :func:`units_a_stop_leaves_mixed`; review of f73730c)."""
-    settled = list(getattr(exc, "settled", None) or [])
+    settled = [(job, result) for job, result in (getattr(exc, "settled", None) or [])
+               if any(job is b for b in batch)]
     done = [job for job, _result in settled]
     return (done, [result for _job, result in settled]), [job for job in batch if not any(job is d for d in done)]
+
+
+def settled_with(exc: BaseException, pairs) -> None:
+    """``exc`` carries what was decided of the jobs before it stopped their run, (job, result) pairs
+    (:func:`split_at_a_stop`): the record at the root, an interrupt, a failure of the scheduler. The first decision
+    stands; an exception that takes no attribute carries nothing, and its jobs are read from the records of their
+    start."""
+    if getattr(exc, "settled", None) is None:
+        try:
+            exc.settled = list(pairs)
+        except (AttributeError, TypeError):
+            pass
 
 
 def units_a_stop_leaves_mixed(planned, batches, current=(), recorded=()) -> dict[str, str]:

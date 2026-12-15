@@ -54,6 +54,7 @@ from cufep.workflow import (
     refuse_links_on_the_way,
     select_names,
     settings_differences,
+    settled_with,
     split_at_a_stop,
     stored_ligand_result,
     unit_directory_problem,
@@ -332,8 +333,13 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
             batches.append(decided)
             raise
         except BaseException as exc:
-            batches.append((list(batch), [ended_unseen(job, f"its batch did not return ({type(exc).__name__}: {exc})",
-                                                       log) for job in batch]))
+            # the jobs the scheduler decided before it was stopped (an interrupt) or failed count as a batch that
+            # returned, and only the others are read from the records of their start (review of 97b74b9: a Ctrl-C
+            # read again the legs that had ended well, and a read that failed set their results aside)
+            decided, undecided = split_at_a_stop(exc, batch)
+            batches.append(decided)
+            batches.append((undecided, [ended_unseen(job, f"its batch did not return ({type(exc).__name__}: {exc})",
+                                                     log) for job in undecided]))
             current.clear()
             raise
         batches.append((list(batch), list(out[0])))
@@ -540,12 +546,26 @@ def execute_jobs(jobs: list, gpus: list, factor, log) -> tuple[list, object, boo
     monitor = GpuMonitor(real_gpus)              # maps the run's devices to nvidia-smi's before MPS starts
     daemon = mps.start(log) if real_gpus and factor != 1 else None
     monitor.start()
+    results = None
     try:
         results = run_jobs(jobs, gpus, log, oversubscription=factor, mps=daemon is not None)
     finally:
-        monitor.stop()
-        if daemon is not None:
-            daemon.stop()
+        try:
+            try:
+                monitor.stop()
+            finally:
+                if daemon is not None:
+                    daemon.stop()
+        except BaseException as exc:
+            if results is None:
+                # the scheduler raises already: what it raises goes on, with what it decided of the jobs
+                never_raising(log)(f"the monitor of the GPUs or the MPS daemon could not be stopped "
+                                   f"({type(exc).__name__}: {exc})")
+            else:
+                # the jobs returned: their results go with what stops the run, and are not read again (review of
+                # 97b74b9)
+                settled_with(exc, list(zip(jobs, results)))
+                raise
     return results, monitor, daemon is not None
 
 
