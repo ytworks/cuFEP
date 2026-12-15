@@ -390,13 +390,15 @@ def with_time_step_recovery(run, first_fs: float, log, what: str = "pre-equilibr
     MPS server did not take (it takes no new client while it clears a device after a fatal error
     there) is no unstable run: no step was made. It is made again at the same time step after
     ``START_WAIT_S`` seconds, ``START_ATTEMPTS`` times at most (those of
-    :mod:`cufep.sampling.hrex`), and the last refusal is raised (review of 502b183: one refusal
+    :mod:`cufep.sampling.hrex`); the last refusal is raised as :class:`NewProcessNeeded` with the
+    time step it was asked at, so that a time step lowered after an unstable run stays lowered in the
+    new process (review of a0b838d), and the leg goes on in a new process (review of 502b183: one refusal
     lowered the pre-equilibration and the MD for the restraint to 2 fs)."""
     from cufep.sampling import hrex
 
     first = float(first_fs)
     attempts = [first] + ([LOWERED_TIMESTEP_FS] if first > LOWERED_TIMESTEP_FS else [])
-    last: Exception | None = None
+    last: str | None = None
     for i, dt in enumerate(attempts):
         refusals = 0
         while True:
@@ -415,8 +417,9 @@ def with_time_step_recovery(run, first_fs: float, log, what: str = "pre-equilibr
                 if refused_by_the_mps_server(exc) and not needs_a_new_process(exc):
                     refusals += 1
                     if refusals >= hrex.START_ATTEMPTS:
-                        raise EquilibrationError(f"{what} at {dt:g} fs: the MPS server took no Context of it in "
-                                                 f"{refusals} attempts ({str(exc)[:300]})") from exc
+                        raise NewProcessNeeded(f"{what} at {dt:g} fs: the MPS server took no Context of it in "
+                                               f"{refusals} attempts ({str(exc)[:300]}); it is made again in a new "
+                                               f"process at {dt:g} fs", float(dt)) from exc
                     log(f"{what} at {dt:g} fs: the MPS server did not take its Context (it takes no new client "
                         f"while it clears a device); it is made again at {dt:g} fs in {hrex.START_WAIT_S:.0f} s "
                         f"(attempt {refusals + 1} of at most {hrex.START_ATTEMPTS})")
@@ -428,6 +431,6 @@ def with_time_step_recovery(run, first_fs: float, log, what: str = "pre-equilibr
                     raise NewProcessNeeded(f"{what} at {dt:g} fs failed with an error after which this process "
                                            f"cannot use the GPU again ({str(exc)[:300]}); it is made again in a new "
                                            f"process at {lowered:g} fs", lowered) from exc
-                last = exc
+                last = f"{type(exc).__name__}: {str(exc)[:500]}"   # the text: the exception holds the Context
                 break
     raise EquilibrationError(f"{what} failed at every time step tried ({attempts}): {last}")

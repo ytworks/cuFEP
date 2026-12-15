@@ -38,7 +38,7 @@ import time
 from dataclasses import dataclass, field
 
 from cufep.engine.jobs import Job
-from cufep.workflow import JobControl, begin_leg, read_result, record_ended_job
+from cufep.workflow import JobControl, begin_leg, error_for_good, read_result, record_ended_job
 
 
 @dataclass(frozen=True)
@@ -581,6 +581,11 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                         if running:
                             rebalance(f"{jobs[i].tag} is started again")
                         continue
+                    if "error" in res:
+                        # not started again: its error says so for good, also to a leg that waits for it (the
+                        # complex leg of an edge waits for the windows of its solvent leg; review of a0b838d)
+                        res = error_for_good(jobs[i], "no start of the leg is left" if starts_again(res) else
+                                             "its error does not call for a new process")
                     state = "FAILED: " + res["error"] if "error" in res else "finished"
                     log(f"{jobs[i].tag} {state} ({(time.time() - t0) / 60:.1f} min since start)")
                     if running:

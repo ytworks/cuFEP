@@ -3948,9 +3948,10 @@ def read_result(job: LegJob) -> dict:
 
 
 def record_ended_job(job: LegJob, exit_code: int | None) -> dict:
-    """What a job process that has ended left behind; if it left neither a result nor an error,
-    that it died is written to ``error.json`` (with its exit code), so that the files of the leg
-    say the same as the scheduler that saw it."""
+    """What a job process that has ended left behind, read once (review of a0b838d: a second read that failed made
+    the scheduler skip a start the first read had called for); if it left neither a result nor an error, that it
+    died is written to ``error.json`` (with its exit code), so that the files of the leg say the same as the
+    scheduler that saw it."""
     state, data = leg_state(job.leg_dir)
     if state == "finished":
         return data
@@ -3958,7 +3959,23 @@ def record_ended_job(job: LegJob, exit_code: int | None) -> dict:
         signal = "" if exit_code is None or exit_code >= 0 else f", killed by signal {-exit_code}"
         return write_leg_error(job.leg_dir, f"the job process ended without a result (exit code {exit_code}{signal})",
                                job)
-    return read_result(job)
+    if not isinstance(data, dict) or "error" not in data:
+        data = {"error": f"error.json of this leg is no record of an error ({str(data)[:200]})"}
+    return dict(_leg_identity(job.leg_dir, job), **data)
+
+
+def error_for_good(job: LegJob, why: str) -> dict:
+    """The error of a leg that the scheduler does not start again (:mod:`cufep.scheduler`): ``new_process`` false in
+    its ``error.json``, with the reason, so that a leg that waits for this one (the complex leg of an edge) ends
+    instead of waiting for a start that does not come (review of a0b838d). An error that cannot be read is written
+    anew with what is known."""
+    current = _read_json(job.leg_dir / "error.json") if (job.leg_dir / "error.json").exists() else None
+    err = dict(current) if isinstance(current, dict) and "error" in current else dict(
+        _leg_identity(job.leg_dir, job), error=f"the error of this leg could not be read ({str(current)[:200]})")
+    err["new_process"] = False
+    err["not_started_again"] = why
+    _write_json(job.leg_dir / "error.json", err)
+    return err
 
 
 def _choose_backend(cfg: Config, system, log) -> tuple[str, list[str]]:
@@ -4136,8 +4153,12 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
         eq = pre_equilibrate(system, prep["positions"], prep["box"], prep["solute"], settings, device, log)
     except NewProcessNeeded as exc:
         # for the new process of the leg (cufep.scheduler.execute_jobs): the time step it begins with
-        _write_json(record, {"what": what, "made_with": made_with, "asked_fs": asked_first,
-                             "timestep_fs": exc.timestep_fs, "error": str(exc)[:1000]})
+        # a time step lowered after an unstable run (or after the fault, which is how a blow-up shows on the
+        # plugin) stays lowered, also where the process then could not go on for a refusal of the MPS server
+        # (review of a0b838d); a refusal at the time step asked lowers nothing
+        if exc.timestep_fs < asked_first:
+            _write_json(record, {"what": what, "made_with": made_with, "asked_fs": asked_first,
+                                 "timestep_fs": exc.timestep_fs, "error": str(exc)[:1000]})
         raise
     if lowered_in_a_new_process:
         eq.notes.append(f"{what} made at {first:g} fs in a new process: the process before ended with an error after "

@@ -2519,6 +2519,91 @@ def test_a_worker_of_the_same_start_that_connected_first_does_not_keep_the_serve
     assert sum("was not taken by the MPS server" in line for line in lines) == 1
 
 
+def test_two_workers_of_a_device_that_stop_each_other_reach_the_limit_of_the_start(monkeypatch):
+    """Review of a0b838d (P1): the server took no new client while another client of the device lived; of two new
+    workers of one device each, refused, stopped the other, which then was refused in turn, for ever (500 starts
+    when the test stopped). The refusals of a device are counted over the whole start, and the last is raised with
+    every worker of the start stopped."""
+    import cufep.sampling.hrex as hrex
+    from cufep.sampling.hrex import start_workers
+
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    monkeypatch.setattr(hrex, "START_ATTEMPTS", 5)
+    made: list = []
+
+    class Fake:
+        def __init__(self, device, worker_id):
+            self.device, self.worker_id, self.stopped, self.ready = device, worker_id, False, False
+            made.append(self)
+
+        def wait_ready(self, timeout):
+            if any(w.ready and not w.stopped and w.device == self.device for w in made):
+                raise WorkerError(f"worker {self.worker_id} failed to start: OpenMMException: Error initializing "
+                                  "CUDA: CUDA_ERROR_MPS_SERVER_NOT_READY (807)")
+            self.ready = True
+            return "ready"
+
+        def stop(self):
+            self.stopped = True
+
+    with pytest.raises(WorkerError, match="refused 5 new workers on device 0 in this start"):
+        start_workers([lambda: Fake(0, 1), lambda: Fake(0, 2)], log=lambda line: None)
+    assert all(w.stopped for w in made) and len(made) < 20
+
+
+def test_a_worker_made_again_before_a_second_refusal_is_stopped_with_the_device(tmp_path, tiny_leg, monkeypatch):
+    """Review of a0b838d (P2): worker 2 replaced a failed worker after the other worker of its device had been
+    stopped for a refusal; then the start of that other one's replacement (worker 3) was refused while worker 2
+    was connected, and worker 2 was left running: worker 3 was refused 61 times. At every refusal the workers of
+    the device that run at that moment are stopped and made again, within one count of refusals."""
+    import cufep.sampling.hrex as hrex
+
+    class Fake:
+        made: list = []
+        faults: set = {3, 4}        # the first start of these meets a device the server clears
+        blockers: dict = {}         # worker number -> the clients the server waits for at its first start
+
+        def __init__(self, ctx, spec, device, names, worker_id, start=0):
+            self.device, self.worker_id, self.start, self.stopped, self.dies = device, worker_id, start, False, False
+            Fake.made.append(self)
+
+        def wait_ready(self, timeout):
+            if self.worker_id in Fake.faults and self.worker_id not in Fake.blockers:
+                Fake.blockers[self.worker_id] = [w for w in Fake.made if w.device == self.device and not w.stopped
+                                                 and w is not self]
+            if any(not w.stopped for w in Fake.blockers.get(self.worker_id, ())):
+                raise WorkerError(f"worker {self.worker_id} failed to start: OpenMMException: Error initializing "
+                                  "CUDA: CUDA_ERROR_MPS_SERVER_NOT_READY (807)")
+            return "ready"
+
+        def submit(self, *args):
+            pass
+
+        def result(self, timeout):
+            if self.dies:
+                raise WorkerError(f"worker {self.worker_id} (device {self.device}): Exception: Error invoking "
+                                  "kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+            return {"recorded": None}
+
+        def stop(self):
+            self.stopped = True
+
+    monkeypatch.setattr(hrex, "_Process", Fake)
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    spec, pos, box = tiny_leg
+    lines: list[str] = []
+    s = ReplicaExchangeSampler(spec, tmp_path / "hrex", devices=[0, 0, 1], inline=False, log=lines.append)
+    s.start()                                     # workers 0 and 1 on device 0, worker 2 on device 1
+    s.workers[0].dies = True
+    assert s._advance(False, None) == [{"recorded": None}] * 3
+    alive = [w for w in s.workers if not w.stopped]
+    assert len(alive) == 3 and sum("was not taken by the MPS server" in line for line in lines) == 2
+    # 3 replaced the failed worker; the start of 4, for the other worker of device 0, was refused while 3 was
+    # connected: 3 was stopped, 4 taken, and the place of 3 made again by 5
+    assert [w.worker_id for w in s.workers] == [5, 4, 2]
+    s.close()
+
+
 def test_workers_that_started_are_stopped_when_another_does_not(tmp_path, tiny_leg, monkeypatch):
     """Review of PR 1: of two workers of the precalculation one failed to start and the other was ready; the
     error left the constructor before anything stopped the ready one, which went on holding its GPU while the

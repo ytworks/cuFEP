@@ -443,3 +443,26 @@ def test_a_trajectory_that_began_at_2_fs_keeps_its_one_new_process_across_proces
     assert restraint_md._at_the_lowered_step(in_a_new_process, "CUDA_ERROR_LAUNCH_FAILED") is None
     other = tasks_in(tmp_path, n=1, timestep_fs=2.0, production_ns=0.001)[0]     # another trajectory: not applied
     assert restraint_md.as_recorded(other).notes == []
+
+
+def test_a_trajectory_lowered_in_its_process_and_then_refused_begins_at_the_lowered_step_in_a_new_process(
+        tmp_path, monkeypatch):
+    """Review of a0b838d (P2): the process of a trajectory lowered it to 2 fs after an unstable run and then had its
+    Context refused in all attempts; the new process of the leg made it at 4 fs again. The process says the time
+    step it reached, and it is kept beside the trajectory."""
+    import job_doubles
+
+    from cufep.backends.base import starts_the_leg_again
+
+    monkeypatch.setattr(restraint_md, "_trajectory_process", job_doubles.trajectory_process_lowered_then_refused)
+    with pytest.raises(restraint_md.TrajectoryError, match="CUDA_ERROR_MPS_SERVER_NOT_READY") as caught:
+        restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lambda line: None)
+    assert starts_the_leg_again(caught.value)
+    here = restraint_md.trajectory_file(tmp_path, 0).parent
+    (here / "asked").unlink()
+    summaries = restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None],
+                                              lambda line: None)
+    asked = (here / "asked").read_text().split("\n")
+    assert "0 2" in asked and "0 4" not in asked                                 # no 4 fs for it in the new process
+    assert summaries[0]["timestep_fs"] == 2.0                                     # trajectory 0 at the step reached
+    assert any("was lowered to 2 fs after an unstable run" in note for note in summaries[0]["notes"])

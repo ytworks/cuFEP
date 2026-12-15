@@ -770,9 +770,11 @@ def test_a_leg_that_waits_for_its_solvent_leg_fails_when_the_error_of_that_leg_c
 
     solvent = tmp_path / "edge" / "repeat_0" / "solvent"
     solvent.mkdir(parents=True)
-    (solvent / "error.json").write_text('{"error": ')
-    looks = []
-    monkeypatch.setattr(rbfe_leg.time, "sleep", lambda seconds: looks.append(seconds))
-    with pytest.raises(WorkflowError, match="cannot be read in 3 looks"):
-        rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lambda line: None)
-    assert len(looks) == rbfe_leg.UNREADABLE_LOOKS - 1
+    # damaged, and JSON that is no record (null: review of a0b838d)
+    for damaged in ('{"error": ', 'null'):
+        (solvent / "error.json").write_text(damaged)
+        looks = []
+        monkeypatch.setattr(rbfe_leg.time, "sleep", lambda seconds, looks=looks: looks.append(seconds))
+        with pytest.raises(WorkflowError, match="cannot be read in 3 looks"):
+            rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lambda line: None)
+        assert len(looks) == rbfe_leg.UNREADABLE_LOOKS - 1

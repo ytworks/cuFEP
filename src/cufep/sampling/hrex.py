@@ -235,15 +235,17 @@ def replace_worker(workers: list, w: int, make, number, tell, before_stopping=No
     """Replace ``workers[w]``, a worker that failed, by a new process on its device, made by ``make(device, n)``
     with a new number ``n = number()`` (and with it a new random stream: with the old one the worker would draw the
     thermal noise of its first iterations again; one number however often its start is refused). If the NVIDIA MPS
-    server refuses the new one, the other workers of ``workers`` on that device are stopped and replaced as well:
-    after a fatal GPU error the server takes no new client until every client of the device has left, and a worker
-    there that had nothing left to compute would stay (review of the fix of issue #37); the error has made their
-    Contexts useless. ``before_stopping(v)`` is called for each of them before it is stopped: what it has answered
-    already still counts (review of b5f706b: a result and a refusal of the water moves were lost). The process
-    that calls this may itself hold a Context on a device (``holder_device``): if the server refuses a new worker
-    there, it waits for that process too, which waits for the new worker; a WorkerError then ends that process at
-    once, and the leg is started again in a new process (:func:`cufep.scheduler.execute_jobs`; review of b5f706b).
-    Returns the positions that were replaced, ``w`` first. The one way a failed worker is replaced: in the exchange
+    server refuses a new worker, the other workers of ``workers`` on that device that run at that moment (those of
+    the leg, and those made again before in this replacement) are stopped and made again after it: after a fatal
+    GPU error the server takes no new client until every client of the device has left (review of the fix of issue
+    #37; review of a0b838d: one made again before a second refusal stayed connected); the error has made their
+    Contexts useless. ``before_stopping(v)`` is called for each before it is stopped: what it has answered already
+    still counts (review of b5f706b: a result and a refusal of the water moves were lost). The refusals on the
+    device are counted over the whole replacement, and the :data:`START_ATTEMPTS`-th is raised with the workers of
+    the device stopped (review of a0b838d: two workers that stopped each other were started again for ever). The
+    process that calls this may itself hold a Context on a device (``holder_device``): a refusal there is raised at
+    once (:func:`started_worker`), and the leg is started again in a new process (:mod:`cufep.scheduler`). Returns
+    the positions that were replaced, ``w`` first. The one way a failed worker is replaced: in the exchange
     (``ReplicaExchangeSampler._restart_worker``) and in the lambda precalculation and the MD of the restraint
     (``WindowPool.run``)."""
     old = workers[w]
@@ -251,37 +253,52 @@ def replace_worker(workers: list, w: int, make, number, tell, before_stopping=No
         old.stop()
     except Exception:  # noqa: BLE001
         pass
-    others: list[int] = []
+    device = old.device
+    stopped = {w}                                  # positions whose worker is stopped and is to be made again
+    queue = [w]
+    replaced = [w]
+    refusals = 0
 
-    def clear_the_device() -> None:
-        # first what the other workers of the device have answered (before_stopping), also where the process
-        # then ends (holder_device, raised by started_worker after this): a refusal of the water moves must not be
-        # hidden by a start of the leg in a new process (review of 8309f92)
-        if others:
-            return
-        others.extend(v for v, other in enumerate(workers) if v != w and other.device == old.device)
-        for v in others:
+    def clear_the_device(current: int) -> None:
+        # first what the other workers of the device have answered (before_stopping), also where the process then
+        # ends (holder_device, raised by started_worker after this): a refusal of the water moves must not be hidden
+        # by a start of the leg in a new process (review of 8309f92)
+        nonlocal refusals
+        refusals += 1
+        running = [v for v, other in enumerate(workers) if v != current and v not in stopped and other.device == device]
+        for v in running:
             if before_stopping is not None:
                 before_stopping(v)
             try:
                 workers[v].stop()
             except Exception:  # noqa: BLE001  stopping as many as can be stopped
                 pass
-        if others:
-            tell(f"the other {len(others)} worker(s) of this leg on device {old.device} are stopped and replaced "
+            stopped.add(v)
+            queue.append(v)
+            if v not in replaced:
+                replaced.append(v)
+        if running:
+            tell(f"the other {len(running)} worker(s) of this leg on device {device} are stopped and replaced "
                  "as well: the MPS server takes no new client until every client of the device has left")
+        if refusals >= START_ATTEMPTS:
+            raise WorkerError(f"the MPS server refused {refusals} new workers of this leg on device {device} "
+                              f"({MPS_NOT_READY}); the workers of the leg there are stopped")
 
-    def replacement(previous):
+    def replacement(v: int):
+        previous = workers[v]
         n = number()
-        worker, described = started_worker(lambda: make(previous.device, n), 600.0, tell, refused=clear_the_device,
-                                           holder_device=holder_device)
+        worker, described = started_worker(lambda: make(device, n), 600.0, tell,
+                                           refused=lambda: clear_the_device(v), holder_device=holder_device)
         tell(f"worker {previous.worker_id} restarted as worker {n}: {described}")
         return worker
 
-    workers[w] = replacement(old)
-    for v in others:
-        workers[v] = replacement(workers[v])
-    return [w, *others]
+    while queue:
+        v = queue.pop(0)
+        if v not in stopped:                       # made again already
+            continue
+        workers[v] = replacement(v)
+        stopped.discard(v)
+    return replaced
 
 
 def start_workers(factories, timeout: float = 600.0, log=None, holder_device=None,
@@ -295,7 +312,8 @@ def start_workers(factories, timeout: float = 600.0, log=None, holder_device=Non
     at every refusal. The other workers of this start on that device, those that are ready and those that may have
     connected and not said so yet, keep the server waiting as any client of the device does: they are stopped
     and made again after the refused one (review of 502b183: one that had connected first made another wait 61
-    starts). The workers come back in the order of ``factories``.
+    starts). The refusals of a device are counted over the whole start, and the :data:`START_ATTEMPTS`-th is raised
+    with every worker of the start stopped (review of a0b838d). The workers come back in the order of ``factories``.
     """
     workers: list = []
     try:
@@ -304,8 +322,10 @@ def start_workers(factories, timeout: float = 600.0, log=None, holder_device=Non
         described: list = [None] * len(factories)
         pending = list(range(len(factories)))
         made_again: set[int] = set()               # stopped for a refusal on their device: made anew at their turn
+        refusals: dict = {}                        # device -> refusals over this whole start
 
         def clear_the_device(i: int, device) -> None:
+            refusals[device] = refusals.get(device, 0) + 1
             if refused_on is not None:
                 refused_on(device)
             for j, other in enumerate(workers):
@@ -318,6 +338,11 @@ def start_workers(factories, timeout: float = 600.0, log=None, holder_device=Non
                 made_again.add(j)
                 if j not in pending:
                     pending.append(j)
+            # two workers of a device that stop each other in turn would be started again for ever: the refusals of
+            # a device are counted over the whole start (review of a0b838d)
+            if refusals[device] >= START_ATTEMPTS:
+                raise WorkerError(f"the MPS server refused {refusals[device]} new workers on device {device} in this "
+                                  f"start ({MPS_NOT_READY}); every worker of the start is stopped")
 
         while pending:
             i = pending.pop(0)

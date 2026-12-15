@@ -209,6 +209,11 @@ def test_a_leg_whose_process_cannot_use_the_gpu_again_is_started_again_in_a_new_
     assert "start 2 of at most 3" in by["fault-2"]["recoveries"][0]
     assert "CUDA_ERROR_LAUNCH_FAILED" in by["fault-9"]["error"] and "a mistake of cuFEP" in by["other-error"]["error"]
     assert "CUDA_ERROR_LAUNCH_FAILED" in by["given-up"]["error"]
+    # a leg not started again says so for good, also to a leg that waits for it (review of a0b838d)
+    ended = {job.ligand: json.loads((job.leg_dir / "error.json").read_text()) for job in jobs[1:]}
+    assert ended["fault-9"]["new_process"] is False
+    assert ended["fault-9"]["not_started_again"] == "no start of the leg is left"
+    assert all(ended[name]["new_process"] is False for name in ("given-up", "other-error"))
     assert sum("was started again in a new process" in line for line in lines) == 4
 
 

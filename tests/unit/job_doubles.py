@@ -166,3 +166,21 @@ def trajectory_process_fault_then_refused(conn, task, device, parent_pid: int) -
         restraint_md._trajectory_process(conn, task, device, parent_pid)
         return
     conn.close()
+
+
+def trajectory_process_lowered_then_refused(conn, task, device, parent_pid: int) -> None:
+    """Stands in for the process of a trajectory of the MD for a restraint that was unstable at 4 fs, lowered itself
+    to 2 fs and then had every Context refused by the MPS server (trajectory 0 above 2 fs), and runs as that process
+    does otherwise. Every time step it was asked for is written to 'asked'."""
+    from cufep.sampling import restraint_md
+
+    here = Path(task.path).parent
+    with open(here / "asked", "a") as asked:
+        asked.write(f"{task.index} {float(task.timestep_fs):g}\n")
+    if task.index == 0 and float(task.timestep_fs) > 2.0:
+        conn.send(("error", "NewProcessNeeded: MD 0 for the restraint at 2 fs: the MPS server took no Context of it "
+                            "in 61 attempts (CUDA_ERROR_MPS_SERVER_NOT_READY (807))\nTraceback ...",
+                   {"timestep_fs": 2.0}))
+        conn.close()
+        return
+    restraint_md._trajectory_process(conn, task, device, parent_pid)

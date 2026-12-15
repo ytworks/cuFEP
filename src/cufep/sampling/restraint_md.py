@@ -235,7 +235,10 @@ def _trajectory_process(conn, task: TrajectoryTask, device, parent_pid: int) -> 
         conn.send(("done", summary))
     except Exception as exc:  # noqa: BLE001 - every failure is reported to the job
         try:
-            conn.send(("error", f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=6)}"))
+            # the time step the MD has reached where it could not go on in this process (lowered after an unstable
+            # run, cufep.sampling.equilibrate.NewProcessNeeded): a new process begins there (review of a0b838d)
+            conn.send(("error", f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=6)}",
+                       {"timestep_fs": getattr(exc, "timestep_fs", None)}))
         except Exception:  # noqa: BLE001
             pass
     finally:
@@ -285,10 +288,17 @@ def _at_the_lowered_step(task: TrajectoryTask, error: str) -> TrajectoryTask | N
     again = replace(task, timestep_fs=lowered, notes=[*task.notes, f"{note} ({error.splitlines()[0][:200]})"])
     # kept beside the file of the trajectory, so that a new process of the leg makes it at that step too and counts
     # this attempt (review of 7da8871: it went back to 4 fs when the leg was started again)
+    keep_the_lowered_step(again)
+    return again
+
+
+def keep_the_lowered_step(task: TrajectoryTask) -> None:
+    """Keep the time step and the notes of ``task`` beside the file of its trajectory (:func:`lowered_step_record`),
+    for a new process of the leg (:func:`as_recorded`)."""
     lowered_step_record(task.path).parent.mkdir(parents=True, exist_ok=True)
     publish_text(lowered_step_record(task.path), json.dumps({"made_with": json.loads(json.dumps(task.made_with)),
-                                                             "timestep_fs": lowered, "notes": again.notes}))
-    return again
+                                                             "timestep_fs": float(task.timestep_fs),
+                                                             "notes": list(task.notes)}))
 
 
 def lowered_step_record(path) -> Path:
@@ -387,6 +397,16 @@ def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inli
                     if again is None:
                         # made again in a new process already: that the leg is not started again for it (review of
                         # ed26a1b: it went back to 4 fs in a new process of the leg, six times in all)
+                        reached = (ended[2] or {}).get("timestep_fs") if len(ended) > 2 else None
+                        if (reached is not None and float(reached) < float(task.timestep_fs)
+                                and not needs_a_new_process(ended[1])):
+                            # the process lowered the time step itself after an unstable run, and then could not go
+                            # on (the MPS server took no Context of it): the new process of the leg begins at that
+                            # step (review of a0b838d: it went back to 4 fs)
+                            keep_the_lowered_step(replace(task, timestep_fs=float(reached), notes=[
+                                *task.notes, f"{task.what} was lowered to {float(reached):g} fs after an unstable run "
+                                             f"at {float(task.timestep_fs):g} fs, and its process could not go on "
+                                             f"({ended[1].splitlines()[0][:200]})"]))
                         given_up = f" ({GIVEN_UP})" if needs_a_new_process(ended[1]) else ""
                         raise TrajectoryError(f"{task.what} failed (device {devices[slot]}){given_up}: {ended[1]}")
                     log(f"{task.what} failed with an error after which its process could not use the GPU again; it is "

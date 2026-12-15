@@ -476,6 +476,8 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
             # 7da8871: a solvent leg started again after a fatal GPU error ended the complex leg that waited)
             try:
                 ended = json.loads((solvent / "error.json").read_text())
+                if not isinstance(ended, dict):            # JSON that is no record (null, a list): as unreadable
+                    raise ValueError(f"{type(ended).__name__} is no record of an error")
             except (OSError, ValueError):
                 ended = None
                 unreadable += 1

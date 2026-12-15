@@ -402,3 +402,26 @@ def mm_exception(message: str):
     import openmm as mm
 
     return mm.OpenMMException(message)
+
+
+def test_a_time_step_lowered_after_an_unstable_run_stays_lowered_when_the_mps_server_then_refuses(monkeypatch):
+    """Review of a0b838d (P2): the MD was unstable at 4 fs and lowered to 2 fs, where the MPS server refused every
+    Context; the last refusal was an ordinary error, the record of the lowered step was not written, and every new
+    process of the leg began at 4 fs again (4, 2, 2, 2 fs three times). The last refusal says the time step reached
+    (2 fs), which a new process begins with."""
+    from cufep.backends.base import starts_the_leg_again
+    from cufep.sampling import hrex
+
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    monkeypatch.setattr(hrex, "START_ATTEMPTS", 3)
+    asked: list[float] = []
+
+    def run(dt):
+        asked.append(dt)
+        if dt > 2.0:
+            raise equilibrate.EquilibrationError("energy became non-finite during the pre-equilibration MD")
+        raise mm_exception("Error initializing CUDA: CUDA_ERROR_MPS_SERVER_NOT_READY (807)")
+
+    with pytest.raises(equilibrate.NewProcessNeeded, match="took no Context of it in 3 attempts") as caught:
+        equilibrate.with_time_step_recovery(run, 4.0, lambda line: None)
+    assert asked == [4.0, 2.0, 2.0, 2.0] and caught.value.timestep_fs == 2.0 and starts_the_leg_again(caught.value)
