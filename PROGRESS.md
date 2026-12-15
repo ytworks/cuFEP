@@ -44,7 +44,7 @@ English and Japanese) are on the GitHub Wiki.
 
 | item | status |
 |---|---|
-| Unit tests (CPU) | 1413 passed, 0 failed (2026-12-16, PR #36 at ba20574, image `cufep:dev`, `scripts/in_docker.sh python -m pytest` in nine groups of the test modules); b260f50: running |
+| Unit tests (CPU) | 1435 passed, 0 failed (2026-12-16, PR #36 at 381593e, image `cufep:dev`, `scripts/in_docker.sh python -m pytest` in nine groups of the test modules); 830e8ff: running |
 | GPU tests | 87 passed (7d9b4eb, one GPU, PR #30); not run on 773cb0f, nor for PR #32, which changes no file of `src/` |
 | CI | `unit` (CPU tests in the conda environment of `docker/environment.yml`); `harness` (PROGRESS.md budget, README pair, names of commercial products, ruff) |
 | TYK2 example (ejm_31, experiment -9.54 kcal/mol) | `config.yaml` sets 5 ns of production per window (PR #4; the default stays 10 ns). With `selection: auto` in the full TYK2 run: -9.84 ± 0.33 kcal/mol; one earlier calculation: -8.94 ± 0.77. With the default `interactions` and the MD for the restraint from the pose that was given, four calculations of the same YAML and seed (4 GPUs each, PR #6): -12.16 ± 0.32 (image of 720cdb1), -12.23 ± 0.64, -8.84 ± 0.91 and -8.33 ± 0.74 (image of 1b770da, the same code of the sampling); mean -10.39, standard deviation 2.09 kcal/mol. Complex leg 42.95, 42.91, 40.19, 39.34 (standard deviation 1.86); solvent leg 20.23, 20.13, 20.77, 20.44 (0.29); release of the restraint -10.55 to -10.57. The four chose the same six anchors (backbone of VAL 981, its hydrogen bond in 764 to 771 of 800 frames) with the same reference angles. Overlap criterion met in every leg (lowest 0.131); a window with fewer than 50 independent samples in five of the eight legs (fewest 6, a solvent leg). The 1 ns blocks of one complex leg range from 38.1 to 43.2 kcal/mol. The first version of the selection (MD for the restraint after 5 ns of free MD), four runs: -10.85, -11.99, -5.83, -9.77, standard deviation 2.7. In the full TYK2 run with the defaults of 2026-11-22 (e77a6c5, PR #8): -10.08 ± 0.37 (complex leg 40.43, solvent leg 19.79; 33 and 18 windows; lowest overlap 0.154 and 0.189; a window with fewer than 50 independent samples in the complex leg). In the full TYK2 run with three calculations (8465a80, the record of `benchmarks/results/`): -9.96 ± 0.33 (calculations -10.31, -9.65, -9.92) |
@@ -105,6 +105,17 @@ Open items:
   ProLIF 2.2.3 and MDAnalysis 2.11 only); a rebuild of the image can change other packages.
 
 ## Change Log
+
+### 2026-12-16 — [amendment] The owner's review of 098f16a: the record of a stopped run, links read, windows
+- What: not_run.json keeps, of a unit a stopped run began, the legs it did not settle (a run of them brings it back);
+  untouched units keep what they had, legs never begun are not changed; the record is kept in memory by the
+  locked process and written whole, written back if the write ahead fails; SIGTERM/SIGHUP end a run as Ctrl-C.
+  Links are looked for in what a combination reads; a run is refused before writing where a stored value would be
+  lost. --reschedule windows are set aside before the leg's process starts (no file-time rule). freeze, charge cache.
+- Why: a stop kept units it never touched out; re-run legs did not recover a unit; a link gave another water.
+- Verified: the reviewer's 39 cases (24 fail on 098f16a; `miss` of test_windows_generations expects the windows
+  there, see its module) pass on 830e8ff, with mine (release, killed run, signals, set-aside); whole suite: running.
+- Refs: PR #36 (02327b6, b260f50, 381593e, 830e8ff); `docs/protocol.md` (running again in the same directory).
 
 ### 2026-12-16 — [amendment] The owner's review of 97b74b9 (36 items): links, stops, waits, archives, GPUs
 - What: one rule refuses links in what a run writes or reads of a unit (repeats, legs, lock, logs, charge cache);

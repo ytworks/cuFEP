@@ -1539,11 +1539,18 @@ belong together:
   ligand or edge it runs, `edges/`, its prepared systems, each repeat and leg it runs, the legs that
   confine the receptor among them, and the legs of those ligands it analyses again), and all they
   hold (the samples among it), is looked at without following a link: one that is a link, no
-  directory, or that cannot be told refuses the run (cuFEP makes no link), as do the repeats and
-  legs of a unit it combines; `timing/` is neither emptied, read nor written through a link (a
-  diagnostic); the lock of the directory and the logs are written only to files of their own, never
-  through a link; a cache of the partial charges of a ligand that is a link is refused, and one whose
-  method, digest, shape or net charge differs from the ligand's is not used. A unit whose directory, or `edges/`, is a
+  directory, or that cannot be told refuses the run (cuFEP makes no link), as does a link in what
+  the combination of a unit reads: its prepared systems, its stored result, the repeats it reads,
+  every leg in them with all it holds (the manifest of the samples among it) and the records
+  beside them, not a note or a repeat outside its plan. This holds for each unit the run runs (not
+  the legs of one left out as a whole that it does not run, which are kept out and never read) and
+  for each it does not run that the tables of the directory give a free energy: the run is refused
+  before it writes anything rather than the tables losing it, and the writer of the tables of a
+  relative run refuses it as well; a unit without a free energy is shown without one. `timing/` is
+  neither emptied, read nor written through a link (a diagnostic); the lock of the directory and the
+  logs are written only to files of their own, never through a link; a cache of the partial charges
+  of a ligand that is a link is refused, and one is used only where it records its method and
+  digest and they, its shape and its net charge are the ligand's. A unit whose directory, or `edges/`, is a
   link, no directory or cannot be looked at is neither combined (by a run, a set or `cufep rbfe
   analyze`) nor written to. The end of a job reads the records of its own start alone. The reader takes the copies first: the leg failed, whatever
   its directory holds (an earlier result its run could not set aside, an error not written, of the
@@ -1580,14 +1587,20 @@ belong together:
   later hands them all to the set, which leaves them out whatever their directories hold. A batch
   that does not return (its scheduler raised, or the run was interrupted), and a job whose runner
   raised on the CPU, are settled from the records of the start of each leg: one that finished in it
-  counts, one that failed or ended without a result is failed, one never begun did not run and is
-  recorded so. What the scheduler had decided before it stopped (on the CPU and in job processes,
-  whatever stopped it: an interrupt, a failure of the scheduler or of the end of the monitor of the
-  GPUs, the record at the root) goes with the stop and is not read again: only the other legs are
-  settled from their records. A run of its own writes the ligands or edges it changes in
-  `not_run.json` ahead of its first job and takes each out as it settles it, so that a run stopped
-  anywhere in between (by SIGTERM after one leg as well) leaves them not run; one that cannot write
-  that record changes no leg. A unit of a set
+  counts, one that failed or ended without a result is failed, one never begun did not run and
+  nothing of it is changed. What the scheduler had decided before it stopped (on the CPU and in job
+  processes, whatever stopped it: an interrupt, a failure of the scheduler or of the end of the
+  monitor of the GPUs, the record at the root) goes with the stop and is not read again: only the
+  other legs are settled from their records. A run of its own writes the ligands or edges it
+  changes in `not_run.json` ahead of its first job, with the legs it is to change, and takes each
+  out as it settles it; a run stopped anywhere in between (by SIGTERM or SIGHUP, which end a run of
+  its own as Ctrl-C does, as well) leaves each unit it began to change with the legs it did not
+  settle, which a later run that settles them takes out while its other legs keep what they have,
+  and a unit none of whose legs began as it was; a run killed outright leaves every unit of it
+  with its legs. A record that cannot be written ahead is written back as it was read, and the run
+  changes no leg. The process that holds the lock of the directory (a run, a set) keeps the
+  record as it read it and what it did, and writes it whole: it is never decided from a read of
+  the file again. A unit of a set
   (ligand or edge) that did not run (its file could not be read, its preparation failed, or its
   run raised) gives no result and says why, also in later runs of other units and in `cufep rbfe
   analyze`, until a run runs it (`not_run.json` in the directory, read as the records of a leg;
@@ -1631,10 +1644,13 @@ belong together:
   answered alone; nothing is sent to a job that did not ask) and then stops for good, whatever
   error the solvent leg had. It reads the solvent leg with the one reader of the state of a leg
   before it takes any window: a failure for good (also one recorded only in the copies of its
-  error) ends it whatever windows the directory holds. Where the windows are determined again in
-  the run (`--reschedule`), only windows written after the start of the solvent leg in the
-  directory count; else the solvent leg goes on from the windows it has, and they count at once.
-  On the CPU no leg is started again:
+  error) ends it whatever windows the directory holds. The windows a run determines again
+  (`--reschedule`) are set aside as the scheduler begins their leg, before its process starts: the
+  windows there are of the run, or those the solvent leg goes on from, and are taken at once (no
+  time of a file decides it). A solvent leg the scheduler does not run in this run gives none, and
+  the complex leg ends at once; a run of complex legs alone reads, before anything is set aside,
+  the windows each would take (no link, a schedule of the solvent leg, of the REST2 scale of the
+  run). On the CPU no leg is started again:
   a record that says so ends the wait at once, and a solvent leg that ran before and left no
   windows ends it after three looks. At the end of the MD for the restraint the answers of the other
   trajectories are read (a process that ended without a word as well), and one that failed for
@@ -1669,7 +1685,9 @@ belong together:
 - A lambda schedule from a file (`lambda_schedule.file`) must be one of the same leg and of the
   REST2 scale of the run: its stages, its two end states and its scale are checked before the
   leg takes it over, and before the run writes anything. Give a directory as written by `cufep
-  benchmark freeze`, or the file of one leg together with `--leg`.
+  benchmark freeze`, or the file of one leg together with `--leg`. `freeze` copies the schedules of
+  the repeats as a run names them (`repeat_<n>`, no other directory), refuses two that would be
+  copied to one file, and writes nothing where its destination, or what leads to it, is a link.
 - A leg whose archive (`--reschedule`) was begun and not completed is not run as it is (ABFE and
   RBFE alike, before any other check of the leg): the run is refused until `--reschedule` is given
   again, which completes the archive. An archive never takes a file of a later run for its own:
