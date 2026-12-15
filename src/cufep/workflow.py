@@ -2628,7 +2628,7 @@ def start_at_the_frame_of_a_well(cfg: Config, job: "LegJob", leg_dir: Path, prep
     return state, record
 
 
-def leg_context_at(spec, system, begin: dict, started_from: dict, device, seed: int):
+def leg_context_at(spec, system, begin: dict, started_from: dict, device, seed: int, start: int = 0):
     """The Context of a leg (:func:`cufep.engine.leg.leg_context`) at a configuration of an MD for its restraint
     (``begin``: positions, cell, velocities). A configuration that was stored without velocities
     (:func:`frame_of_the_well`) gets them drawn as its record says (``started_from["velocities"]``: the temperature
@@ -2638,7 +2638,8 @@ def leg_context_at(spec, system, begin: dict, started_from: dict, device, seed: 
 
     stored = begin["velocities"] is not None
     ctx, integ = leg_context(spec, system, begin["box"], begin["positions"],
-                             begin["velocities"] if stored else np.zeros_like(begin["positions"]), device, seed)
+                             begin["velocities"] if stored else np.zeros_like(begin["positions"]), device, seed,
+                             start=start)
     if not stored:
         import openmm.unit as unit
 
@@ -3869,14 +3870,22 @@ def write_leg_result(leg_dir: Path, result: dict) -> None:
 
 def write_leg_error(leg_dir: Path, message: str, job=None, trace: str | None = None, exc=None) -> dict:
     """Record that a leg has failed; returns what was written to ``error.json``. With the exception ``exc``, the
-    record says whether the leg is started again in a new process (``new_process``,
-    :func:`cufep.backends.base.starts_the_leg_again`), decided from it and the exceptions it was raised from."""
+    record says whether the leg is started again in a new process (``new_process``): where the error calls for it
+    (:func:`cufep.backends.base.starts_the_leg_again`, decided from the exception and those it was raised from), a
+    scheduler runs the leg (``job.control``) and the leg has starts left (``cufep.scheduler.JOB_ATTEMPTS``). The
+    scheduler starts it again exactly then, and a leg that waits for this one (the complex leg of an edge for the
+    windows of its solvent leg) waits on while it says so: true is a leg that goes on, false a failure for good
+    (review of 7da8871)."""
     from cufep.backends.base import starts_the_leg_again
 
     leg_dir.mkdir(parents=True, exist_ok=True)
     err = dict(_leg_identity(leg_dir, job), error=message)
     if exc is not None:
-        err["new_process"] = bool(starts_the_leg_again(exc))
+        from cufep.scheduler import JOB_ATTEMPTS
+
+        scheduled = job is not None and getattr(job, "control", None) is not None and not getattr(job, "inline", False)
+        starts_left = len(getattr(job, "recoveries", None) or []) < JOB_ATTEMPTS - 1
+        err["new_process"] = bool(scheduled and starts_left and starts_the_leg_again(exc))
     if trace:
         err["traceback"] = trace
     before = _read_json(leg_dir / "result.previous.json")
@@ -4271,6 +4280,7 @@ def run_leg(job: LegJob) -> dict:
         pre_equilibrated,
         precalculation_start_record,
         refuse_samples_without_windows,
+        start_of_the_process,
         starts_as_a_precalculation,
     )
     from cufep.mps import thread_percentage
@@ -4580,13 +4590,14 @@ def run_leg(job: LegJob) -> dict:
                 else:
                     begin, started_from = start_at_restraint_md(leg_dir, md_made_with, restraint, log)
                 # (a frame that was stored without velocities gets them drawn, as its record says)
-                ctx, integ = leg_context_at(pool_spec, alch.system, begin, started_from, device0, seed)
+                ctx, integ = leg_context_at(pool_spec, alch.system, begin, started_from, device0, seed,
+                                            start=start_of_the_process(job))
             else:
                 ctx, integ = leg_context(
                     pool_spec, alch.system, start_box,
                     eq["positions"] if np.array_equal(start_box, np.asarray(eq["box"], dtype=float)) else
                     (lambda c: positions_in_cell(eq["positions"], eq["box"], start_box, c.getMolecules())),
-                    eq["velocities"], device0, seed)
+                    eq["velocities"], device0, seed, start=start_of_the_process(job))
                 if job.leg == "solvent" and solvent_starts_with_the_frame(cfg):
                     # the solvent leg starts with the ligand of the representative frame of the complex leg
                     from openff.toolkit import Molecule

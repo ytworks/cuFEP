@@ -27,14 +27,16 @@ import hashlib
 import json
 import multiprocessing as mp
 import os
+import time
 import traceback
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
 
-from cufep.backends.base import GIVEN_UP, needs_a_new_process
-from cufep.files import publish_npz
+from cufep.backends.base import GIVEN_UP, MPS_NOT_READY, needs_a_new_process
+from cufep.files import publish_npz, publish_text
+from cufep.sampling import hrex
 from cufep.sampling.equilibrate import (
     LOWERED_TIMESTEP_FS,
     EquilibrationSettings,
@@ -282,7 +284,34 @@ def _at_the_lowered_step(task: TrajectoryTask, error: str) -> TrajectoryTask | N
             f"which its process could not use the GPU again; it was made again in a new process at {lowered:g} fs")
     if any(n.startswith(f"{task.what} failed on ") and "made again in a new process" in n for n in task.notes):
         return None
-    return replace(task, timestep_fs=lowered, notes=[*task.notes, f"{note} ({error.splitlines()[0][:200]})"])
+    again = replace(task, timestep_fs=lowered, notes=[*task.notes, f"{note} ({error.splitlines()[0][:200]})"])
+    # kept beside the file of the trajectory, so that a new process of the leg makes it at that step too and counts
+    # this attempt (review of 7da8871: it went back to 4 fs when the leg was started again)
+    publish_text(lowered_step_record(task.path), json.dumps({"made_with": json.loads(json.dumps(task.made_with)),
+                                                             "timestep_fs": lowered, "notes": again.notes}))
+    return again
+
+
+def lowered_step_record(path) -> Path:
+    """Where the lowered time step of the trajectory whose file is ``path`` is kept (:func:`_at_the_lowered_step`)."""
+    return Path(path).with_name(Path(path).stem + ".lowered.json")
+
+
+def as_recorded(task: TrajectoryTask) -> TrajectoryTask:
+    """``task`` as a process of the leg before left it: at the time step it was lowered to, with the notes of that,
+    where the record beside its file (:func:`lowered_step_record`) is of the same trajectory (``made_with``); else
+    as it is. A trajectory that was made again so once is not made again for the same error a second time, in this
+    process of the leg or in another."""
+    try:
+        record = json.loads(lowered_step_record(task.path).read_text())
+    except (OSError, ValueError):
+        return task
+    if record.get("made_with") != json.loads(json.dumps(task.made_with)):
+        return task
+    lowered = float(record.get("timestep_fs", task.timestep_fs))
+    if lowered >= float(task.timestep_fs):
+        return task
+    return replace(task, timestep_fs=lowered, notes=list(record.get("notes") or task.notes))
 
 
 def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inline: bool = False,
@@ -299,6 +328,8 @@ def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inli
     process reports, the others are stopped and :class:`TrajectoryError` is raised. There is no limit on the time
     of a trajectory: its length is a setting.
     """
+    # a trajectory that a process of the leg before made again at a lowered time step goes on at it
+    tasks = [as_recorded(task) for task in tasks]
     for task in tasks:
         Path(task.path).parent.mkdir(parents=True, exist_ok=True)
     # on a GPU every trajectory runs in a process of its own, also one alone: an error after which a process cannot
@@ -322,6 +353,7 @@ def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inli
 
     ctx = mp.get_context("spawn")
     pending = list(tasks)
+    refusals: dict[int, int] = {}                      # task index -> starts of its process the MPS server refused
     running: dict[int, tuple] = {}                         # position in devices -> (process, pipe, task)
     done: dict[int, dict] = {}
     try:
@@ -351,8 +383,21 @@ def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inli
                 pipe.close()
                 del running[slot]
                 if ended[0] == "done":
+                    lowered_step_record(task.path).unlink(missing_ok=True)      # it has done its work
                     done[task.index] = ended[1]
                 elif ended[0] == "error":
+                    if (MPS_NOT_READY in ended[1] and not needs_a_new_process(ended[1])
+                            and refusals.get(task.index, 0) < hrex.START_ATTEMPTS - 1):
+                        # its process was not taken by the MPS server (it takes no new client while it clears a
+                        # device): the same task, at its time step, in a new process after a while (review of
+                        # 7da8871: it went back to 4 fs through a new process of the leg)
+                        refusals[task.index] = refusals.get(task.index, 0) + 1
+                        log(f"{task.what}: its process was not taken by the MPS server; it is started again in "
+                            f"{hrex.START_WAIT_S:.0f} s (start {refusals[task.index] + 1} of at most "
+                            f"{hrex.START_ATTEMPTS})")
+                        time.sleep(hrex.START_WAIT_S)
+                        pending.insert(0, task)
+                        continue
                     again = _at_the_lowered_step(task, ended[1]) if needs_a_new_process(ended[1]) else None
                     if again is None:
                         # made again in a new process already: that the leg is not started again for it (review of

@@ -394,3 +394,37 @@ def test_a_trajectory_that_fails_in_its_new_process_too_does_not_start_the_leg_a
         restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lambda line: None)
     assert GIVEN_UP in str(caught.value) and "CUDA_ERROR_LAUNCH_FAILED" in str(caught.value)
     assert not starts_the_leg_again(caught.value)
+
+
+def test_a_trajectory_lowered_to_2_fs_stays_there_when_its_process_is_refused_and_the_leg_starts_again(
+        tmp_path, monkeypatch):
+    """Review of 7da8871 (P2): a trajectory that met the fault at 4 fs was made again at 2 fs in a new process; the
+    MPS server refused that process, the leg was started again in a new process and the trajectory was made at 4 fs
+    again (three pairs of 4 and 2 fs with one seed). A refused process is started again after a while at the same
+    time step, and the lowered time step is kept beside the trajectory for a new process of the leg."""
+    import job_doubles
+
+    from cufep.backends.base import starts_the_leg_again
+    from cufep.sampling import hrex
+
+    monkeypatch.setattr(restraint_md, "_trajectory_process", job_doubles.trajectory_process_fault_then_refused)
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    monkeypatch.setattr(hrex, "START_ATTEMPTS", 3)
+    here = restraint_md.trajectory_file(tmp_path, 0).parent
+    here.mkdir(parents=True, exist_ok=True)
+    (here / "refuse").write_text("")
+    lines = []
+    with pytest.raises(restraint_md.TrajectoryError, match="CUDA_ERROR_MPS_SERVER_NOT_READY") as caught:
+        restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lines.append)
+    assert starts_the_leg_again(caught.value)                  # the leg goes on in a new process
+    assert sum("its process was not taken by the MPS server" in line for line in lines) >= 2
+    first = (here / "asked").read_text().split("\n")
+    (here / "asked").unlink()
+    (here / "refuse").unlink()
+    # the new process of the leg: the same tasks as the leg makes them, at 4 fs; they are made at 2 fs
+    summaries = restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None],
+                                              lines.append)
+    assert [s["timestep_fs"] for s in summaries] == [2.0, 2.0]
+    assert sorted((here / "asked").read_text().split()) == ["0", "1", "2", "2"]      # no 4 fs in the new process
+    assert "0 4" in first and "0 2" in first
+    assert not restraint_md.lowered_step_record(restraint_md.trajectory_file(tmp_path, 0)).exists()

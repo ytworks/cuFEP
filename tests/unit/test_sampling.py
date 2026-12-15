@@ -2293,6 +2293,7 @@ def test_the_answers_of_the_workers_stopped_with_a_failed_one_count(tiny_leg, mo
     its window was given out again, and a refusal of the water moves (MovesError, which stops the leg) was taken
     for a success. What B answered counts now, in either order of A and B."""
     import cufep.sampling.hrex as hrex
+    from cufep.backends.base import starts_the_leg_again
     from cufep.sampling.hrex import MovesError
 
     monkeypatch.setattr(hrex, "_Process", _PoolWorker)
@@ -2314,8 +2315,11 @@ def test_the_answers_of_the_workers_stopped_with_a_failed_one_count(tiny_leg, mo
     # and a refusal on another GPU before the process ends at the refusal on the one it holds (review of ed26a1b)
     for failing, refused, holds in ((0, 1, None), (1, 0, None), (0, 1, 0), (1, 0, 0), (0, 2, 0)):
         pool = _pool(spec, [0, 0, 1], fail={failing: 1}, refuse=1, moves_refused={refused}, holds=holds)
-        with pytest.raises(MovesError, match="no ghost water is left"):
+        with pytest.raises(MovesError, match="no ghost water is left") as caught:
             pool.run(tasks)
+        # and the leg is not started again for it, though it was raised from a fault and a refusal of the MPS
+        # server (review of 7da8871: three starts of the leg)
+        assert not starts_the_leg_again(caught.value)
 
 
 def test_a_worker_that_had_ended_before_it_took_its_window_is_no_failure_of_the_window(tiny_leg, monkeypatch):
@@ -2436,6 +2440,7 @@ def test_more_workers_on_a_device_where_the_leg_keeps_one_do_not_wait_for_it(tmp
     class Fake:
         made: list = []
         waited_for: list = []       # the clients of the device at its fatal error: no new client while one lives
+        broken: set = set()         # numbers of workers whose start fails for another reason
 
         def __init__(self, ctx, spec, device, names, worker_id, start=0):
             self.device, self.worker_id, self.stopped = device, worker_id, False
@@ -2443,6 +2448,8 @@ def test_more_workers_on_a_device_where_the_leg_keeps_one_do_not_wait_for_it(tmp
 
         def wait_ready(self, timeout):
             # the server refuses while a client of the device at its fatal error lives
+            if self.worker_id in Fake.broken:
+                raise WorkerError(f"worker {self.worker_id} failed to start: injected")
             if any(not w.stopped for w in Fake.waited_for):
                 raise WorkerError(f"worker {self.worker_id} failed to start: OpenMMException: Error initializing "
                                   "CUDA: CUDA_ERROR_MPS_SERVER_NOT_READY (807)")
@@ -2462,8 +2469,21 @@ def test_more_workers_on_a_device_where_the_leg_keeps_one_do_not_wait_for_it(tmp
     assert s.set_devices([0, 0])
     assert first.stopped and len(s.workers) == 2 and all(not w.stopped for w in s.workers)
     assert s.devices == [0, 0] and sum("was not taken by the MPS server" in line for line in lines) == 1
-    assert sum("worker(s) this leg keeps on device 0 are stopped and started again" in line for line in lines) == 1
+    assert sum("worker(s) of this leg on device 0 are stopped and started again" in line for line in lines) == 1
     s.close()
+
+    # review of 7da8871: the start of the worker the leg kept, again, fails; the one that was started before it is
+    # the sampler's, and stops when the sampler closes (it was left running)
+    s = ReplicaExchangeSampler(spec, tmp_path / "hrex2", devices=[0], inline=False, log=lines.append)
+    s.start()
+    first, before = s.workers[0], len(Fake.made)
+    Fake.waited_for, Fake.broken = [first], {s._next_worker_id + 1}
+    with pytest.raises(WorkerError, match="injected"):
+        s.set_devices([0, 0])
+    made = Fake.made[before:]
+    assert all(w.stopped or w in s.workers for w in made) and first.stopped
+    s.close()
+    assert all(w.stopped for w in Fake.made)
 
 
 def test_workers_that_started_are_stopped_when_another_does_not(tmp_path, tiny_leg, monkeypatch):

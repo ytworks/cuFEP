@@ -146,3 +146,23 @@ def trajectory_process_always_faults(conn, task, device, parent_pid: int) -> Non
     plugin at every time step."""
     conn.send(("error", "Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)\nTraceback ..."))
     conn.close()
+
+
+def trajectory_process_fault_then_refused(conn, task, device, parent_pid: int) -> None:
+    """Stands in for the process of a trajectory of the MD for a restraint: above 2 fs it meets the fault of a kernel
+    of the plugin; at 2 fs the MPS server does not take it while the file 'refuse' is beside the trajectories, and it
+    runs as that process does once it is gone. Every time step it was asked for is written to 'asked'."""
+    from cufep.sampling import restraint_md
+
+    here = Path(task.path).parent
+    with open(here / "asked", "a") as asked:
+        asked.write(f"{task.index} {float(task.timestep_fs):g}\n")
+    if float(task.timestep_fs) > 2.0:
+        conn.send(("error", "Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)\nTraceback ..."))
+    elif (here / "refuse").exists():
+        conn.send(("error", "EquilibrationError: OpenMMException: Error initializing CUDA: "
+                            "CUDA_ERROR_MPS_SERVER_NOT_READY (807)\nTraceback ..."))
+    else:
+        restraint_md._trajectory_process(conn, task, device, parent_pid)
+        return
+    conn.close()

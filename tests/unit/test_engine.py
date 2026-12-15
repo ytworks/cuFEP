@@ -570,6 +570,7 @@ def test_the_md_at_the_decoupled_end_runs_before_workers_are_taken_with_the_one_
     starts with. The Context of the leg has one mover, which knows which waters interact in it: the one made for the
     MD at the end, with a random stream no worker of a pool has, is the one the windows are run or walked with,
     inline or beside a pool."""
+    import itertools
     import types
 
     import cufep.alchemy.schedule as schedule_module
@@ -582,8 +583,12 @@ def test_the_md_at_the_decoupled_end_runs_before_workers_are_taken_with_the_one_
     order, handed = [], {}
     mover = object()
 
-    def window_mover_on(spec, ctx, worker_id=0):
+    starts: list = []                  # the start of the process of the leg the mover was given
+    pools: list = []                   # (the device the process holds, the start) each pool was given
+
+    def window_mover_on(spec, ctx, worker_id=0, start=0):
         order.append(("mover", worker_id))
+        starts.append(start)
         return mover, 7
 
     def starts_from_both_ends(ctx, integ, states, *rest):
@@ -595,7 +600,8 @@ def test_the_md_at_the_decoupled_end_runs_before_workers_are_taken_with_the_one_
         return devices
 
     class Pool:
-        def __init__(self, spec, devices, log):
+        def __init__(self, spec, devices, log, holds=None, start=0):
+            pools.append((holds, start))
             order.append("pool")
 
         def __enter__(self):
@@ -622,8 +628,12 @@ def test_the_md_at_the_decoupled_end_runs_before_workers_are_taken_with_the_one_
     schedule = schedule_from_windows(stages, {"restrain": 2, "discharge": 2, "vanish": 3},
                                      {"restrain": 2, "discharge": 2, "vanish": 3})
     end = {"sterics_at_most": 0.5, "end_md_ps": None}
-    for inline, devices in ((True, [0]), (False, [0, 1])):
-        run = types.SimpleNamespace(job=types.SimpleNamespace(inline=inline, devices=devices, control=None),
+    # the start of the process of the leg (review of 7da8871): 0 as it is started, the count of its starts in a new
+    # process after a failure; the mover of the process and the pool take it, and the pool the device the process
+    # holds (none here: the Context is a stand-in)
+    for (inline, devices), recoveries in itertools.product(((True, [0]), (False, [0, 1])), ([], ["a fault"])):
+        job = types.SimpleNamespace(inline=inline, devices=devices, control=None, recoveries=recoveries)
+        run = types.SimpleNamespace(job=job,
                                     cfg=types.SimpleNamespace(sampling=types.SimpleNamespace(time_per_iteration_ps=1.0)),
                                     log=lambda line: None)
         for call in (lambda leg: leg_module.starts_as_a_precalculation(leg, spec, None, None, schedule, als, 10,
@@ -638,6 +648,9 @@ def test_the_md_at_the_decoupled_end_runs_before_workers_are_taken_with_the_one_
             kwargs = next(iter(handed.values()))
             assert kwargs["mover"] is mover and kwargs["decoupled_end"]["windows"] == 2
             assert ("pool" in kwargs) is not inline
+            assert set(starts) == {len(recoveries)} and pools == ([] if inline else [(None, len(recoveries))])
+            starts.clear()
+            pools.clear()
 
 
 def test_samples_of_an_earlier_version_are_checked_against_the_windows_the_leg_is_given(tmp_path):
@@ -680,3 +693,69 @@ def test_samples_of_an_earlier_version_are_checked_against_the_windows_the_leg_i
     check_leg_reuse(cfg, tmp_path / "lig", "solvent", 0, {"made_from": {}}, production_ns)    # their own windows
     with pytest.raises(ConditionsError, match="the lambda states"):
         check_leg_reuse(config("given.yaml"), tmp_path / "lig", "solvent", 0, {"made_from": {}}, production_ns)
+
+
+def test_the_context_of_a_leg_started_again_draws_new_random_streams():
+    """Review of 7da8871 (P2): the workers of a precalculation drew new random streams in a leg started again after
+    a failure, the Context of the process of the leg (its integrator and barostat, the walk between the windows, its
+    water moves) the same ones. It takes the start of the process too; the first start keeps the seeds it always
+    had."""
+    import types
+
+    from cufep.engine.leg import leg_seeds, start_of_the_process
+
+    assert leg_seeds(100, 0) == (106, 105)                            # as before for a leg as it is started
+    again, third = leg_seeds(100, 1), leg_seeds(100, 2)
+    assert len({(106, 105), again, third}) == 3 and min(again + third) > 0
+    assert start_of_the_process(types.SimpleNamespace()) == 0
+    assert start_of_the_process(types.SimpleNamespace(recoveries=["a fault", "another"])) == 2
+
+
+def test_a_leg_that_waits_for_its_solvent_leg_waits_while_that_leg_is_started_again(tmp_path, monkeypatch):
+    """Review of 7da8871 (P2): the complex leg of an edge waits for the windows of its solvent leg; it took the error
+    of a solvent leg that the scheduler was about to start again in a new process for a failure, and failed. The
+    error says whether the leg goes on (``new_process``: the error calls for it, a scheduler runs the leg and it has
+    starts left), and the complex leg waits while it does."""
+    import json
+    import types
+
+    import cufep.rbfe.leg as rbfe_leg
+    from cufep.alchemy.schedule import schedule_from_windows
+    from cufep.scheduler import JOB_ATTEMPTS
+    from cufep.workflow import WorkflowError, write_leg_error
+
+    fault = RuntimeError("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+    solvent = tmp_path / "edge" / "repeat_0" / "solvent"
+
+    scheduler_control = object()
+
+    def job(recoveries, control=scheduler_control):
+        return types.SimpleNamespace(control=control, inline=False, recoveries=recoveries,
+                                     identity=lambda: {"edge": "a~b", "leg": "solvent", "repeat": 0})
+
+    assert write_leg_error(solvent, "x", job([]), exc=fault)["new_process"] is True
+    assert write_leg_error(solvent, "x", job(["a"] * (JOB_ATTEMPTS - 1)), exc=fault)["new_process"] is False
+    assert write_leg_error(solvent, "x", job([], control=None), exc=fault)["new_process"] is False
+
+    # started again: the complex leg waits, and takes the windows the solvent leg has in its new process
+    write_leg_error(solvent, "RuntimeError: ...", job([]), exc=fault)
+    stages = ["discharge", "vanish"]
+
+    def sleep(seconds):
+        (solvent / "error.json").unlink(missing_ok=True)
+        schedule_from_windows(stages, {"discharge": 2, "vanish": 2}, {"discharge": 2, "vanish": 2}).save(
+            solvent / "schedule.yaml")
+        (solvent / "start_configs.npz").write_bytes(b"")
+
+    monkeypatch.setattr(rbfe_leg.time, "sleep", sleep)
+    lines = []
+    schedule = rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lines.append)
+    assert len(schedule.states) == 3 and lines[0].startswith("waiting for the lambda windows of the solvent leg")
+
+    # failed for good: the complex leg fails with it
+    for name in ("schedule.yaml", "start_configs.npz"):
+        (solvent / name).unlink()
+    write_leg_error(solvent, "RuntimeError: ...", job(["a"] * (JOB_ATTEMPTS - 1)), exc=fault)
+    assert json.loads((solvent / "error.json").read_text())["new_process"] is False
+    with pytest.raises(WorkflowError, match="the solvent leg of this edge failed before it had its windows"):
+        rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lines.append)

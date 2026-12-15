@@ -23,6 +23,7 @@ Grand canonical moves of water (``sampling.gcmc``, on by default in the complex 
 """
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -466,8 +467,16 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
             schedule.notes.append("the windows of the solvent leg (lambda_schedule.adaptive.legs: solvent)")
             return schedule
         if (solvent / "error.json").exists():
-            raise WorkflowError("the solvent leg of this edge failed before it had its windows "
-                                f"({solvent / 'error.json'})")
+            # a solvent leg that the scheduler starts again in a new process goes on: its error says so
+            # (new_process, cufep.workflow.write_leg_error); only one that failed for good ends this leg (review of
+            # 7da8871: a solvent leg started again after a fatal GPU error ended the complex leg that waited)
+            try:
+                ended = json.loads((solvent / "error.json").read_text())
+            except (OSError, ValueError):
+                ended = None                       # being written or removed as the leg starts again: look again
+            if ended is not None and not ended.get("new_process"):
+                raise WorkflowError("the solvent leg of this edge failed before it had its windows "
+                                    f"({solvent / 'error.json'})")
         if not told:
             log("waiting for the lambda windows of the solvent leg (lambda_schedule.adaptive.legs: solvent)")
             told = True
@@ -492,6 +501,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         precalculation_start_record,
         record_of_kept_windows,
         refuse_samples_without_windows,
+        start_of_the_process,
         starts_as_a_precalculation,
         starts_from,
     )
@@ -595,7 +605,8 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
             return from_pre_equilibration(schedule), dict(starting)
         als = als_of_leg()
         pool_spec = spec_of(ends, backend, seed=seed + 23)
-        ctx, integ = leg_context(pool_spec, hybrid.system, start[1], start[0], start[2], run.device0, seed)
+        ctx, integ = leg_context(pool_spec, hybrid.system, start[1], start[0], start[2], run.device0, seed,
+                                 start=start_of_the_process(run.job))
         cfgs = starts_as_a_precalculation(run, pool_spec, ctx, integ, schedule, als, n_atoms)
         del ctx, integ
         return cfgs, precalculation_start_record(als, timestep_fs)
@@ -649,7 +660,8 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                 als = als_of_leg()
                 pool_spec = spec_of(ends, backend, seed=seed + 23)
                 # the Context of this process, which walks through the windows of the first iteration
-                ctx, integ = leg_context(pool_spec, hybrid.system, start[1], start[0], start[2], run.device0, seed)
+                ctx, integ = leg_context(pool_spec, hybrid.system, start[1], start[0], start[2], run.device0, seed,
+                                         start=start_of_the_process(run.job))
                 schedule, cfgs = adaptive_windows(run, pool_spec, ctx, integ, STAGES, als, n_atoms)
                 del ctx, integ
                 how = {"start_configurations": als.start_configurations,

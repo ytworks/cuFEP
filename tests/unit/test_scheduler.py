@@ -6,6 +6,7 @@ import os
 import random
 import signal
 import time
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -230,14 +231,18 @@ def test_whether_a_leg_starts_again_is_decided_from_its_exception_and_recorded_w
     except ValueError as exc:
         outer = exc
     leg = tmp_path / "ejm_31" / "repeat_0" / "complex"
-    err = write_leg_error(leg, f"{type(outer).__name__}: {outer}", exc=outer)
+    # a leg the scheduler runs (its control) with starts left: started again; the same alone (no scheduler) is not
+    job = types.SimpleNamespace(control=object(), inline=False, recoveries=[],
+                                identity=lambda: {"ligand": "ejm_31", "leg": "complex", "repeat": 0})
+    err = write_leg_error(leg, f"{type(outer).__name__}: {outer}", job, exc=outer)
     assert err["new_process"] is True and scheduler.starts_again(err)
     assert json.loads((leg / "error.json").read_text())["new_process"] is True
     assert not scheduler.starts_again({"error": "ValueError: MD failed"})       # its text alone does not say so
     given_up = WorkerError(f"worker 3 failed 5 times ({GIVEN_UP}): Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED")
-    assert write_leg_error(leg, str(given_up), exc=given_up)["new_process"] is False
+    assert write_leg_error(leg, str(given_up), job, exc=given_up)["new_process"] is False
     refused = WorkerError("worker 4 failed to start: CUDA_ERROR_MPS_SERVER_NOT_READY (807)")
-    assert write_leg_error(leg, str(refused), exc=refused)["new_process"] is True
+    assert write_leg_error(leg, str(refused), job, exc=refused)["new_process"] is True
+    assert write_leg_error(leg, str(refused), exc=refused)["new_process"] is False          # no scheduler
 
 
 def _start_run(out, names):

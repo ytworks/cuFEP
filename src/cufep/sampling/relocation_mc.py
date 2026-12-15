@@ -834,6 +834,9 @@ class RelocationMover:
 class RelocationError(ValueError):
     """The moves cannot be made in this system as they are asked for."""
 
+    #: the leg stops for it, whatever it was raised from (:func:`cufep.backends.base.starts_the_leg_again`)
+    stops_the_leg = True
+
 
 def check_cell(box: np.ndarray, radius_nm: float, cutoff_nm: float) -> None:
     """The sphere and the cutoff must be less than half the smallest height of the cell: else the

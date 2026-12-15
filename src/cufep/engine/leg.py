@@ -98,26 +98,49 @@ def chosen_backend(run: LegRun, system) -> str:
     return backend_name
 
 
-def leg_context(spec, system, box, positions, velocities, device, seed: int):
+def start_of_the_process(job) -> int:
+    """The number of the start of the process of a leg: 0 as the leg is started, one more for every time the
+    scheduler started it again in a new process after a failure (``job.recoveries``, :mod:`cufep.scheduler`). The
+    random streams of what this process runs itself (the integrator and barostat of its Context, its water moves)
+    and of the workers of its precalculations take it, so that a leg started again does not draw the noise that
+    went before the failure; 0 leaves them as they always were (review of ed26a1b and of 7da8871)."""
+    return len(getattr(job, "recoveries", None) or [])
+
+
+def leg_seeds(seed: int, start: int = 0) -> tuple[int, int]:
+    """(integrator, barostat) seeds of the Context of the process of a leg: ``seed`` + 6 and + 5 as they always
+    were for the first start (``start`` 0), streams of their own of :data:`cufep.sampling.worker.LEG_PROCESS_WORKER`
+    for every later start (:func:`start_of_the_process`)."""
+    if not start:
+        return seed + 6, seed + 5
+    from cufep.sampling.worker import BAROSTAT_STREAM, INTEGRATOR_STREAM, LEG_PROCESS_WORKER, stream_seed
+
+    return (stream_seed(seed, start, LEG_PROCESS_WORKER, INTEGRATOR_STREAM),
+            stream_seed(seed, start, LEG_PROCESS_WORKER, BAROSTAT_STREAM))
+
+
+def leg_context(spec, system, box, positions, velocities, device, seed: int, start: int = 0):
     """A Context of this process for the windows of a leg: the System prepared by the backend of ``spec``, its
     barostat (none for ``spec.barostat`` none), the integrator, and the configuration (``positions`` may be a
-    function of the Context, for positions that depend on its molecules). ``seed`` is the seed of the leg."""
+    function of the Context, for positions that depend on its molecules). ``seed`` is the seed of the leg, ``start``
+    the start of its process (:func:`leg_seeds`)."""
     import openmm as mm
     import openmm.unit as u
 
     from cufep.sampling.worker import backend_of
 
     backend = backend_of(spec)
+    integrator_seed, barostat_seed = leg_seeds(seed, start)
     prepared = backend.prepare_system(system)
     T = spec.temperature_K * u.kelvin
     if spec.barostat == "membrane":
         prepared.addForce(backend.make_membrane_barostat(spec.pressure_bar * u.bar, T, spec.barostat_frequency,
-                                                         seed=seed + 5))
+                                                         seed=barostat_seed))
     elif spec.barostat != "none":
         prepared.addForce(backend.make_isotropic_barostat(spec.pressure_bar * u.bar, T, spec.barostat_frequency,
-                                                          seed=seed + 5))
+                                                          seed=barostat_seed))
     integ = backend.make_integrator(T, spec.friction_per_ps / u.picosecond, spec.timestep_fs * u.femtoseconds,
-                                    seed=seed + 6)
+                                    seed=integrator_seed)
     ctx = backend.make_context(prepared, integ, device)
     ctx.setPeriodicBoxVectors(*[mm.Vec3(*row) for row in box])
     ctx.setPositions(positions(ctx) if callable(positions) else positions)
@@ -189,7 +212,7 @@ def from_both_ends(run: LegRun, pool_spec, ctx, integ, states, als, decoupled_en
     from cufep.sampling.worker import LEG_PROCESS_WORKER, window_mover_on
 
     # (a random stream of its own: workers of a pool may run the windows of this start afterwards)
-    moves = window_mover_on(pool_spec, ctx, worker_id=LEG_PROCESS_WORKER)
+    moves = window_mover_on(pool_spec, ctx, worker_id=LEG_PROCESS_WORKER, start=start_of_the_process(run.job))
     run.log(f"lambda windows: the walk, the MD at the decoupled end and the walk back in this process, before workers "
             f"are taken for the {len(states)} windows")
     made = starts_from_both_ends(ctx, integ, list(states), pool_spec.temperature_K, pool_spec.timestep_fs, als,
@@ -227,13 +250,14 @@ def window_workers(run: LegRun, pool_spec, ctx, n_windows: int, window_ps: float
     devices = granted_devices(job, n_windows, md_work(window_ps, n_atoms, run.cfg.sampling.time_per_iteration_ps),
                               what)
     if job.inline or len(devices) < 2:
-        mover, interval_steps = moves if moves is not None else window_mover_on(pool_spec, ctx)
+        mover, interval_steps = (moves if moves is not None
+                                 else window_mover_on(pool_spec, ctx, start=start_of_the_process(job)))
         yield {"mover": mover, "interval_steps": interval_steps}
     else:
         # the Context of the leg (ctx), on the GPU it was made on (after the MD for the restraint that need not be
         # run.device0: review of 8309f92): the pool must not wait there for a server that waits for it
         with WindowPool(pool_spec, devices[:n_windows], run.log, holds=context_device(ctx),
-                        start=len(getattr(job, "recoveries", None) or [])) as pool:
+                        start=start_of_the_process(job)) as pool:
             yield pool_workers(pool, pool_spec, ctx, None if moves is None else moves[0])
 
 
@@ -302,11 +326,12 @@ def starts_from(run: LegRun, start_spec, schedule, start: tuple, system, n_atoms
                               f"the start of {len(tasks)} lambda windows")
     if not job.inline and len(devices) >= 2:
         with WindowPool(start_spec, devices[:len(tasks)], run.log,
-                        start=len(getattr(job, "recoveries", None) or [])) as pool:
+                        start=start_of_the_process(job)) as pool:
             done = pool.run(tasks)
     else:
-        ctx, integ = leg_context(start_spec, system, start[1], start[0], start[2], run.device0, run.seed)
-        mover, interval_steps = window_mover_on(start_spec, ctx)
+        ctx, integ = leg_context(start_spec, system, start[1], start[0], start[2], run.device0, run.seed,
+                                 start=start_of_the_process(job))
+        mover, interval_steps = window_mover_on(start_spec, ctx, start=start_of_the_process(job))
         done = [run_window(ctx, integ, task, mover, interval_steps) for task in tasks]
         del ctx, integ, mover
     return [d["config"] for d in done]

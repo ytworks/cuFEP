@@ -66,7 +66,16 @@ def starts_the_leg_again(error) -> bool:
     (:func:`needs_a_new_process`), or a worker the MPS server would not take; not work given up on new workers or
     processes (:data:`GIVEN_UP`), which is no failure of the process of the leg. Decided from the exception where
     it is raised and recorded with the error of the leg (``new_process``), not read back from its text (review of
-    ed26a1b: an error raised from the fault did not name it in its own text)."""
+    ed26a1b: an error raised from the fault did not name it in its own text). An error that stops the leg for good
+    (its class says ``stops_the_leg``: the water moves cannot go on) stops it whatever it was raised from (review
+    of 7da8871: a refusal of the water moves raised while a fault and a refusal of the MPS server were handled
+    started the leg again three times)."""
+    seen, link = set(), error
+    while isinstance(link, BaseException) and id(link) not in seen:
+        if getattr(type(link), "stops_the_leg", False):
+            return False
+        seen.add(id(link))
+        link = link.__cause__ or link.__context__
     texts = _texts(error)
     if any(GIVEN_UP in text for text in texts):
         return False

@@ -34,7 +34,12 @@ class SamplerError(RuntimeError):
 class MovesError(SamplerError):
     """The water moves of the leg cannot go on (no ghost water is left for an insertion, the cell became
     too small for the sphere): the leg stops with the reason. Not a failure of a worker or of the
-    backend: nothing is restarted or repeated for it."""
+    backend: nothing is restarted or repeated for it, also where it was raised while a failure of a worker was
+    handled (review of 7da8871: the fault and the refusal it was raised from started the leg again).
+    """
+
+    #: the leg stops for it, whatever it was raised from (:func:`cufep.backends.base.starts_the_leg_again`)
+    stops_the_leg = True
 
 
 class WorkerError(SamplerError):
@@ -172,6 +177,9 @@ START_WAIT_S = 10.0
 #: cuFEP's own number: a fault of one worker takes the other workers of its device with it (the MPS server clears
 #: the device), so that a second failure was often not one of these configurations.
 WORK_ATTEMPTS = 5
+#: How often the workers of a leg that were stopped on a device whose MPS server refused a new worker there are started
+#: again when the leg is given more workers (``set_devices``), before the leg fails: cuFEP's own number
+START_ROUNDS = 2
 #: the file beside the samples of a leg that holds the last number of a start given out (``_new_start_number``)
 STARTS_FILE = "starts.json"
 
@@ -276,14 +284,15 @@ def replace_worker(workers: list, w: int, make, number, tell, before_stopping=No
     return [w, *others]
 
 
-def start_workers(factories, timeout: float = 600.0, log=None, holder_device=None,
+def start_workers(factories, timeout: float = 600.0, log=None, holder_device=None, on_ready=None,
                   refused_on=None) -> tuple[list, list[str]]:
     """Create workers (each callable of ``factories`` makes one) and wait until every one is ready.
 
     If one cannot be made or does not become ready, every worker that was made is stopped (its
     process joined, or killed) before the error is raised: a failed start leaves no process that
     holds a GPU while the leg goes on, or is repeated on another backend (review of PR 1). A worker
-    that the MPS server refuses is started again first (:func:`started_worker`).
+    that the MPS server refuses is started again first (:func:`started_worker`); ``refused_on(device)`` is called
+    at every refusal, and ``on_ready(worker)`` as each is ready.
     """
     workers: list = []
     try:
@@ -295,6 +304,8 @@ def start_workers(factories, timeout: float = 600.0, log=None, holder_device=Non
             refused = None if refused_on is None else (lambda device=device: refused_on(device))
             workers[i], text = started_worker(make, timeout, log, made=workers[i], refused=refused,
                                               holder_device=holder_device)
+            if on_ready is not None:
+                on_ready(workers[i])
             described.append(text)
     except BaseException:
         for w in workers:
@@ -633,13 +644,22 @@ class ReplicaExchangeSampler:
         self.workers = keep
         self.devices = [w.device for w in keep]
         tell = lambda text: self.log(f"[{self.spec.name}] {text}")  # noqa: E731
-        cleared: list = []
+        make = lambda d, i: _Process(ctx, self.spec, d, self.arrays.names, i, self.start_number)  # noqa: E731
+        cleared: list = []                   # workers stopped on a device whose MPS server refused a new one
+
+        def ready(worker) -> None:
+            """A new worker is ready: it is the sampler's at once, so that a later failure stops it with the others
+            (review of 7da8871: one started before a later start failed was left running after the sampler
+            closed)."""
+            self.workers = self.workers + [worker]
+            self.devices = [w.device for w in self.workers]
 
         def clear(device) -> None:
-            """A new worker on ``device`` was refused by the MPS server: the workers this leg keeps there keep the
-            server waiting (it takes no new client until every client of the device has left), so they are
-            stopped and started again with the new ones (review of ed26a1b: 61 refusals while they lived)."""
-            there = [w for w in self.workers if w.device == device and w not in cleared]
+            """A new worker on ``device`` was refused by the MPS server, which takes no new client until every client
+            of the device has left: the workers of this leg there, those it keeps and those just started, keep it
+            waiting, so they are stopped and started again (reviews of ed26a1b and 7da8871: 61 refusals while they
+            lived)."""
+            there = [w for w in self.workers if w.device == device]
             for w in there:
                 try:
                     w.stop()
@@ -647,25 +667,40 @@ class ReplicaExchangeSampler:
                     pass
             cleared.extend(there)
             # the workers and the devices the sampler names agree whatever happens next (review of PR 1)
-            self.workers = [w for w in self.workers if w not in cleared]
+            self.workers = [w for w in self.workers if w not in there]
             self.devices = [w.device for w in self.workers]
             if there:
-                tell(f"the {len(there)} worker(s) this leg keeps on device {device} are stopped and started again: "
+                tell(f"the {len(there)} worker(s) of this leg on device {device} are stopped and started again: "
                      "the MPS server takes no new client until every client of the device has left")
 
-        make = lambda d, i: _Process(ctx, self.spec, d, self.arrays.names, i, self.start_number)  # noqa: E731
-        new, _ready = start_workers([lambda d=d, i=i: make(d, i) for d, i in ids], log=tell, refused_on=clear)
-        if cleared:
-            keep = [w for w in keep if w not in cleared]
-            self.workers = keep
+        def start(started_ids) -> None:
+            made: list = []                  # those of this call that were ready: start_workers stops them on failure
+
+            def ready_here(worker) -> None:
+                made.append(worker)
+                ready(worker)
+
+            try:
+                start_workers([lambda d=d, i=i: make(d, i) for d, i in started_ids], log=tell, on_ready=ready_here,
+                              refused_on=clear)
+            except BaseException:
+                self.workers = [w for w in self.workers if w not in made]
+                self.devices = [w.device for w in self.workers]
+                raise
+
+        start(ids)
+        for _round in range(START_ROUNDS):
+            if not cleared:
+                break
             again = []
             for w in cleared:
                 again.append((w.device, self._next_worker_id))
                 self._next_worker_id += 1
-            more, _ready = start_workers([lambda d=d, i=i: make(d, i) for d, i in again], log=tell)
-            new = new + more
-        self.workers = keep + new
-        self.devices = [w.device for w in self.workers]
+            cleared.clear()
+            start(again)
+        if cleared:
+            raise WorkerError(f"the workers of this leg on device(s) {sorted({w.device for w in cleared})} were "
+                              f"refused by the MPS server in {START_ROUNDS + 1} rounds of starts ({GIVEN_UP})")
         self.log(f"[{self.spec.name}] iteration {self.iteration}: now {len(self.workers)} worker(s) on "
                  f"{self._device_summary()}")
         self.device_history.append((self.iteration, list(self.devices)))
