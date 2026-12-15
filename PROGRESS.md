@@ -106,6 +106,15 @@ Open items:
 
 ## Change Log
 
+### 2026-12-16 — [amendment] The owner's review of 5c7d93b: no write or read through a link; a stop's record
+- What: a run refuses a link in all it writes or analyses again (legs analysed again, hrex/ among it), timing/ is not
+  touched through one, and no unit whose directory is a link is combined or written; a stop writes its record from
+  the copy read at the start; a stopped job counts only with exit 0 and a result; the RBFE checks read legs as the
+  combination does; a set checks only compounds it can read. Also the independent review of 9a2e7aa (b02321d).
+- Verified: the reviewer's 21 cases are a module of the suite (13 fail on 5c7d93b, all pass on 97b74b9); the modules
+  of recovery, sets and the scheduler, 431 passed; the whole unit suite on 97b74b9: running.
+- Refs: PR #36 (b02321d, 97b74b9); `docs/protocol.md` (failures during a run).
+
 ### 2026-12-16 — [amendment] The owner's review of f73730c: what the scheduler decided goes with a stop; no links
 - What: the scheduler hands what it decided of each job over with a RootRecordError, so a stop keeps out only what
   began and is unsettled (a failure no record holds among it); a run refuses a link, no directory or an unknown kind

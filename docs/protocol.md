@@ -1528,14 +1528,20 @@ belong together:
   written, never taken as a failure of a leg (a start reads it once, before it touches anything of
   its leg, and takes the leg out of the record as it read it); a run it stops before what its
   batches left is all recorded keeps every ligand or edge whose legs it began to change and did not
-  settle, or whose failure no record holds, not run as a whole (`not_run.json`) before it raises
-  (what the scheduler had decided of each job, on the CPU or in a job process, goes with the stop
-  and is settled), and a unit none of whose legs began keeps what it has; a set stops there. Before
-  anything is prepared or set aside, every directory from the output directory down to what a run
-  writes (the directory of each ligand or edge it runs, `edges/`, its prepared systems, each repeat
-  and leg it runs, the legs that confine the receptor among them) is looked at without following a
-  link: one that is a link, no directory, or that cannot be told refuses the run. The end of a job
-  reads the records of its own start alone. The reader takes the copies first: the leg failed, whatever
+  settle, or whose failure no record holds, not run as a whole (`not_run.json`, written from the
+  record as the run read it at its start, not read again) before it raises (what the scheduler had
+  decided of each job, on the CPU or in a job process, goes with the stop and is settled, and so does
+  a job whose process ended by itself with a result of its start before the stop; one to start
+  again, stopped, or whose result is not confirmed does not), and a unit none of whose legs began
+  keeps what it has; a set stops there. Before anything is prepared or set aside, every directory
+  from the output directory down to what a run writes or analyses again (the directory of each
+  ligand or edge it runs, `edges/`, its prepared systems, each repeat and leg it runs, the legs that
+  confine the receptor among them, and the legs of those ligands it analyses again), and all they
+  hold (the samples among it), is looked at without following a link: one that is a link, no
+  directory, or that cannot be told refuses the run (cuFEP makes no link); `timing/` is neither
+  emptied, read nor written through a link (a diagnostic). A unit whose directory, or `edges/`, is a
+  link, no directory or cannot be looked at is neither combined (by a run, a set or `cufep rbfe
+  analyze`) nor written to. The end of a job reads the records of its own start alone. The reader takes the copies first: the leg failed, whatever
   its directory holds (an earlier result its run could not set aside, an error not written, of the
   same time or not seen for a moment), until a new start of the leg (after its earlier result is
   set aside) or a new result removes them; a result made again from the samples does not. Every
@@ -1588,12 +1594,14 @@ belong together:
   nothing) the unit stays in the record as a whole; a ligand without its combined result is
   combined over the repeats its listings give, by their own numbers, and one with a result of an
   earlier version over the repeat numbers that result names. An edge in that record that a run does
-  not run is not held to the checks of the results the run combines. The exit code of the
+  not run is not held to the checks of the results the run combines, and those checks read each leg
+  as the combination does (a leg that failed or is kept out is not read). The exit code of the
   run is that of the legs it ran, a leg of any kind that gave no free energy among them (whether or
   not its repeat can be combined), and a leg that confines the receptor by another restraint than
   its complex leg (only where that leg confined it), also for a unit that stays left out. A set
-  keeps a compound not run as soon as it knows it (those chosen whose files cannot be read as soon as
-  its checks have passed, before it looks whether any compound is prepared; one whose preparation
+  checks before it writes only the compounds whose files can be read, and keeps a compound not run
+  as soon as it knows it (those chosen whose files cannot be read as soon as its checks have passed,
+  before it looks whether any compound is prepared; one whose preparation
   failed before it prepares the next; the next one whose preparation could not start, before it
   stops), writes every compound in that record ahead of its own preparation and run (a set stopped
   in between, also by SIGTERM or SIGKILL, leaves it not run; one only being prepared ahead is not
