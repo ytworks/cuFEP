@@ -428,3 +428,18 @@ def test_a_trajectory_lowered_to_2_fs_stays_there_when_its_process_is_refused_an
     assert sorted((here / "asked").read_text().split()) == ["0", "1", "2", "2"]      # no 4 fs in the new process
     assert "0 4" in first and "0 2" in first
     assert not restraint_md.lowered_step_record(restraint_md.trajectory_file(tmp_path, 0)).exists()
+
+
+def test_a_trajectory_that_began_at_2_fs_keeps_its_one_new_process_across_processes_of_the_leg(tmp_path):
+    """Review of 502b183 (P2): the record of a trajectory made again in a new process was applied only where it
+    lowered the time step, so a trajectory that began at 2 fs lost the note that it had been made again once, and a
+    new process of the leg made it again a second time. The record is applied for the same trajectory whatever the
+    time step."""
+    task = tasks_in(tmp_path, n=1, timestep_fs=2.0)[0]
+    again = restraint_md._at_the_lowered_step(task, "Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+    assert again.timestep_fs == 2.0 and restraint_md.lowered_step_record(task.path).exists()
+    in_a_new_process = restraint_md.as_recorded(tasks_in(tmp_path, n=1, timestep_fs=2.0)[0])
+    assert in_a_new_process.notes == again.notes
+    assert restraint_md._at_the_lowered_step(in_a_new_process, "CUDA_ERROR_LAUNCH_FAILED") is None
+    other = tasks_in(tmp_path, n=1, timestep_fs=2.0, production_ns=0.001)[0]     # another trajectory: not applied
+    assert restraint_md.as_recorded(other).notes == []

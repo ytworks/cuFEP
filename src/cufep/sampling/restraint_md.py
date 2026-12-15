@@ -27,16 +27,14 @@ import hashlib
 import json
 import multiprocessing as mp
 import os
-import time
 import traceback
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
 
-from cufep.backends.base import GIVEN_UP, MPS_NOT_READY, needs_a_new_process
+from cufep.backends.base import GIVEN_UP, needs_a_new_process
 from cufep.files import publish_npz, publish_text
-from cufep.sampling import hrex
 from cufep.sampling.equilibrate import (
     LOWERED_TIMESTEP_FS,
     EquilibrationSettings,
@@ -298,19 +296,18 @@ def lowered_step_record(path) -> Path:
 
 
 def as_recorded(task: TrajectoryTask) -> TrajectoryTask:
-    """``task`` as a process of the leg before left it: at the time step it was lowered to, with the notes of that,
-    where the record beside its file (:func:`lowered_step_record`) is of the same trajectory (``made_with``); else
-    as it is. A trajectory that was made again so once is not made again for the same error a second time, in this
-    process of the leg or in another."""
+    """``task`` as a process of the leg before left it, where the record beside its file (:func:`lowered_step_record`)
+    is of the same trajectory (``made_with``): at the time step it was made again at (never above the one the task
+    begins with) and with the notes of that, also where the time step is the same (a trajectory that began at 2 fs:
+    review of 502b183, the notes that say it was made again once were lost); else as it is. A trajectory that was made
+    again so once is not made again for the same error a second time, in this process of the leg or in another."""
     try:
         record = json.loads(lowered_step_record(task.path).read_text())
     except (OSError, ValueError):
         return task
     if record.get("made_with") != json.loads(json.dumps(task.made_with)):
         return task
-    lowered = float(record.get("timestep_fs", task.timestep_fs))
-    if lowered >= float(task.timestep_fs):
-        return task
+    lowered = min(float(record.get("timestep_fs", task.timestep_fs)), float(task.timestep_fs))
     return replace(task, timestep_fs=lowered, notes=list(record.get("notes") or task.notes))
 
 
@@ -353,7 +350,6 @@ def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inli
 
     ctx = mp.get_context("spawn")
     pending = list(tasks)
-    refusals: dict[int, int] = {}                      # task index -> starts of its process the MPS server refused
     running: dict[int, tuple] = {}                         # position in devices -> (process, pipe, task)
     done: dict[int, dict] = {}
     try:
@@ -386,18 +382,6 @@ def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inli
                     lowered_step_record(task.path).unlink(missing_ok=True)      # it has done its work
                     done[task.index] = ended[1]
                 elif ended[0] == "error":
-                    if (MPS_NOT_READY in ended[1] and not needs_a_new_process(ended[1])
-                            and refusals.get(task.index, 0) < hrex.START_ATTEMPTS - 1):
-                        # its process was not taken by the MPS server (it takes no new client while it clears a
-                        # device): the same task, at its time step, in a new process after a while (review of
-                        # 7da8871: it went back to 4 fs through a new process of the leg)
-                        refusals[task.index] = refusals.get(task.index, 0) + 1
-                        log(f"{task.what}: its process was not taken by the MPS server; it is started again in "
-                            f"{hrex.START_WAIT_S:.0f} s (start {refusals[task.index] + 1} of at most "
-                            f"{hrex.START_ATTEMPTS})")
-                        time.sleep(hrex.START_WAIT_S)
-                        pending.insert(0, task)
-                        continue
                     again = _at_the_lowered_step(task, ended[1]) if needs_a_new_process(ended[1]) else None
                     if again is None:
                         # made again in a new process already: that the leg is not started again for it (review of

@@ -19,6 +19,7 @@ repeat at 2 fs), so that the pre-equilibration and the MD from which a restraint
 """
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -26,7 +27,13 @@ import openmm as mm
 import openmm.unit as u
 
 from cufep.backends import get_backend
-from cufep.backends.base import BackendError, backend_precision, needs_a_new_process, raised_by_a_backend
+from cufep.backends.base import (
+    BackendError,
+    backend_precision,
+    needs_a_new_process,
+    raised_by_a_backend,
+    refused_by_the_mps_server,
+)
 
 
 class EquilibrationError(RuntimeError):
@@ -379,27 +386,48 @@ def with_time_step_recovery(run, first_fs: float, log, what: str = "pre-equilibr
     names the MD in the log and in the error of a run that fails at every time step. A failure
     after which this process cannot use the GPU again (a fault of a kernel of the plugin, which is
     how a blow-up shows there) is not repeated in this process: :class:`NewProcessNeeded` carries
-    the time step the new process begins with (2 fs where it was above)."""
+    the time step the new process begins with (2 fs where it was above). A Context that the NVIDIA
+    MPS server did not take (it takes no new client while it clears a device after a fatal error
+    there) is no unstable run: no step was made. It is made again at the same time step after
+    ``START_WAIT_S`` seconds, ``START_ATTEMPTS`` times at most (those of
+    :mod:`cufep.sampling.hrex`), and the last refusal is raised (review of 502b183: one refusal
+    lowered the pre-equilibration and the MD for the restraint to 2 fs)."""
+    from cufep.sampling import hrex
+
     first = float(first_fs)
     attempts = [first] + ([LOWERED_TIMESTEP_FS] if first > LOWERED_TIMESTEP_FS else [])
     last: Exception | None = None
     for i, dt in enumerate(attempts):
-        try:
-            result = run(float(dt))
-            if i > 0:
-                result.notes.append(f"time step lowered automatically to {dt:g} fs after an unstable run at "
-                                    f"{attempts[0]:g} fs")
-            return result
-        except Exception as exc:  # noqa: BLE001  classified here, as above
-            if isinstance(exc, NewProcessNeeded):
-                raise
-            if not (isinstance(exc, (EquilibrationError, FloatingPointError, ValueError)) or raised_by_a_backend(exc)):
-                raise
-            log(f"{what} at {dt:g} fs failed: {str(exc)[:200]}")
-            if needs_a_new_process(exc):
-                lowered = min(float(dt), LOWERED_TIMESTEP_FS)
-                raise NewProcessNeeded(f"{what} at {dt:g} fs failed with an error after which this process cannot "
-                                       f"use the GPU again ({str(exc)[:300]}); it is made again in a new process at "
-                                       f"{lowered:g} fs", lowered) from exc
-            last = exc
+        refusals = 0
+        while True:
+            try:
+                result = run(float(dt))
+                if i > 0:
+                    result.notes.append(f"time step lowered automatically to {dt:g} fs after an unstable run at "
+                                        f"{attempts[0]:g} fs")
+                return result
+            except Exception as exc:  # noqa: BLE001  classified here, as above
+                if isinstance(exc, NewProcessNeeded):
+                    raise
+                if not (isinstance(exc, (EquilibrationError, FloatingPointError, ValueError))
+                        or raised_by_a_backend(exc)):
+                    raise
+                if refused_by_the_mps_server(exc) and not needs_a_new_process(exc):
+                    refusals += 1
+                    if refusals >= hrex.START_ATTEMPTS:
+                        raise EquilibrationError(f"{what} at {dt:g} fs: the MPS server took no Context of it in "
+                                                 f"{refusals} attempts ({str(exc)[:300]})") from exc
+                    log(f"{what} at {dt:g} fs: the MPS server did not take its Context (it takes no new client "
+                        f"while it clears a device); it is made again at {dt:g} fs in {hrex.START_WAIT_S:.0f} s "
+                        f"(attempt {refusals + 1} of at most {hrex.START_ATTEMPTS})")
+                    time.sleep(hrex.START_WAIT_S)
+                    continue
+                log(f"{what} at {dt:g} fs failed: {str(exc)[:200]}")
+                if needs_a_new_process(exc):
+                    lowered = min(float(dt), LOWERED_TIMESTEP_FS)
+                    raise NewProcessNeeded(f"{what} at {dt:g} fs failed with an error after which this process "
+                                           f"cannot use the GPU again ({str(exc)[:300]}); it is made again in a new "
+                                           f"process at {lowered:g} fs", lowered) from exc
+                last = exc
+                break
     raise EquilibrationError(f"{what} failed at every time step tried ({attempts}): {last}")

@@ -59,6 +59,13 @@ def needs_a_new_process(error) -> bool:
     in a new process (review of b5f706b: a plain MD was repeated at 2 fs in the process whose CUDA had failed)."""
     return any(name in text for text in _texts(error) for name in STICKY_CUDA_ERRORS)
 
+def refused_by_the_mps_server(error) -> bool:
+    """Whether ``error`` (an exception, with those it was raised from, or its text) is a Context the NVIDIA MPS
+    server did not take (:data:`MPS_NOT_READY`): no step was made; the same work is started again after a while
+    (one rule for the workers, the plain MD and the trajectories of the MD for a restraint)."""
+    return any(MPS_NOT_READY in text for text in _texts(error))
+
+
 
 def starts_the_leg_again(error) -> bool:
     """Whether a leg that failed with ``error`` (the exception, with those it was raised from) is started again in a
@@ -79,7 +86,7 @@ def starts_the_leg_again(error) -> bool:
     texts = _texts(error)
     if any(GIVEN_UP in text for text in texts):
         return False
-    return needs_a_new_process(error) or any(MPS_NOT_READY in text for text in texts)
+    return needs_a_new_process(error) or refused_by_the_mps_server(error)
 
 
 def raised_by_a_backend(exc: BaseException) -> bool:

@@ -2486,6 +2486,39 @@ def test_more_workers_on_a_device_where_the_leg_keeps_one_do_not_wait_for_it(tmp
     assert all(w.stopped for w in Fake.made)
 
 
+def test_a_worker_of_the_same_start_that_connected_first_does_not_keep_the_server_waiting(monkeypatch):
+    """Review of 502b183 (P2): workers are made together and their starts read in order. Of two new workers of one
+    device the second had connected first; while it lived the server refused the first, 61 times. The workers of the
+    start on the refused device are stopped and made again after it."""
+    import cufep.sampling.hrex as hrex
+    from cufep.sampling.hrex import start_workers
+
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    made: list = []
+
+    class Fake:
+        def __init__(self, device, worker_id):
+            self.device, self.worker_id, self.stopped = device, worker_id, False
+            # the first process of worker 2 connects at once: a client of the device from then on
+            self.connected = worker_id == 2 and not any(w.worker_id == 2 for w in made)
+            made.append(self)
+
+        def wait_ready(self, timeout):
+            if any(w.connected and not w.stopped and w is not self and w.device == self.device for w in made):
+                raise WorkerError(f"worker {self.worker_id} failed to start: OpenMMException: Error initializing "
+                                  "CUDA: CUDA_ERROR_MPS_SERVER_NOT_READY (807)")
+            return "ready"
+
+        def stop(self):
+            self.stopped = True
+
+    lines: list[str] = []
+    workers, _ready = start_workers([lambda: Fake(0, 1), lambda: Fake(0, 2), lambda: Fake(1, 3)], log=lines.append)
+    assert [w.worker_id for w in workers] == [1, 2, 3] and not any(w.stopped for w in workers)
+    assert made[1].stopped and made[1] not in workers                      # the 2 that had connected, made again
+    assert sum("was not taken by the MPS server" in line for line in lines) == 1
+
+
 def test_workers_that_started_are_stopped_when_another_does_not(tmp_path, tiny_leg, monkeypatch):
     """Review of PR 1: of two workers of the precalculation one failed to start and the other was ready; the
     error left the constructor before anything stopped the ready one, which went on holding its GPU while the

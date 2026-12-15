@@ -38,6 +38,10 @@ from cufep.workflow import DUMMY_TERMS_BEFORE_THE_SETTING, KCAL, WorkflowError
 STAGES = ["morph"]
 #: how long the complex leg waits between two looks for the windows of the solvent leg
 WAIT_SECONDS = 20.0
+#: how many looks in a row the error of the solvent leg may be there and not readable before the complex leg fails:
+#: a file that is published whole (a new process of the leg removes it) is not read half; one that stays unreadable
+#: is damaged (review of 502b183: the complex leg waited for ever)
+UNREADABLE_LOOKS = 3
 #: how the windows that a leg does not choose itself get the configurations of their replicas: from the end of the
 #: pre-equilibration, minimised in their own state (OpenFE's 5000 steps of minimisation) and a short MD in it
 PRE_EQUILIBRATION_START = "the end of the pre-equilibration, minimised in each window"
@@ -460,7 +464,7 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
     from cufep.alchemy.schedule import Schedule
 
     solvent = Path(edge_dir) / f"repeat_{repeat}" / "solvent"
-    told = False
+    told, unreadable = False, 0
     while True:
         if (solvent / "schedule.yaml").exists() and (solvent / "start_configs.npz").exists():
             schedule = Schedule.load(solvent / "schedule.yaml")
@@ -473,10 +477,19 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
             try:
                 ended = json.loads((solvent / "error.json").read_text())
             except (OSError, ValueError):
-                ended = None                       # being written or removed as the leg starts again: look again
+                ended = None
+                unreadable += 1
+                if unreadable >= UNREADABLE_LOOKS:
+                    raise WorkflowError(f"the error of the solvent leg of this edge ({solvent / 'error.json'}) "
+                                        f"cannot be read in {unreadable} looks {WAIT_SECONDS:g} s apart: whether "
+                                        "that leg goes on in a new process is not known") from None
+            else:
+                unreadable = 0
             if ended is not None and not ended.get("new_process"):
                 raise WorkflowError("the solvent leg of this edge failed before it had its windows "
                                     f"({solvent / 'error.json'})")
+        else:
+            unreadable = 0                         # not there: removed as the leg starts again, or not written yet
         if not told:
             log("waiting for the lambda windows of the solvent leg (lambda_schedule.adaptive.legs: solvent)")
             told = True

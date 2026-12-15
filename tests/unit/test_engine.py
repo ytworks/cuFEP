@@ -759,3 +759,20 @@ def test_a_leg_that_waits_for_its_solvent_leg_waits_while_that_leg_is_started_ag
     assert json.loads((solvent / "error.json").read_text())["new_process"] is False
     with pytest.raises(WorkflowError, match="the solvent leg of this edge failed before it had its windows"):
         rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lines.append)
+
+
+def test_a_leg_that_waits_for_its_solvent_leg_fails_when_the_error_of_that_leg_cannot_be_read(tmp_path, monkeypatch):
+    """Review of 502b183 (P2): an error of the solvent leg that cannot be read (damaged) kept the complex leg waiting
+    for ever. A file that is not there (removed as the solvent leg starts again) is waited for; one that is there and
+    cannot be read in a few looks in a row ends the wait."""
+    import cufep.rbfe.leg as rbfe_leg
+    from cufep.workflow import WorkflowError
+
+    solvent = tmp_path / "edge" / "repeat_0" / "solvent"
+    solvent.mkdir(parents=True)
+    (solvent / "error.json").write_text('{"error": ')
+    looks = []
+    monkeypatch.setattr(rbfe_leg.time, "sleep", lambda seconds: looks.append(seconds))
+    with pytest.raises(WorkflowError, match="cannot be read in 3 looks"):
+        rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lambda line: None)
+    assert len(looks) == rbfe_leg.UNREADABLE_LOOKS - 1

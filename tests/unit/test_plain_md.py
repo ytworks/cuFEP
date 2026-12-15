@@ -362,3 +362,43 @@ def test_a_pre_equilibration_begins_at_2_fs_in_a_new_process_only_where_its_reco
     with np.load(equil) as data:
         assert float(data["timestep_fs"]) == 2.0
         assert "made at 2 fs in a new process" in json.loads(str(data["notes"]))[0]
+
+
+def test_a_context_the_mps_server_does_not_take_is_made_again_at_the_same_time_step(other_backend, monkeypatch):
+    """Review of 502b183 (P1): the first Context of the pre-equilibration was refused by the MPS server (807: it takes
+    no new client while it clears a device), before any step; the recovery took it for an unstable run, made the MD
+    at 2 fs, and the leg went on at 2 fs. A refusal is made again at the same time step after a while, a limited
+    number of times; the last one is raised, and the leg is started again in a new process for it."""
+    from cufep.backends.base import starts_the_leg_again
+    from cufep.sampling import hrex
+
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    monkeypatch.setattr(hrex, "START_ATTEMPTS", 3)
+    refused = mm_exception("Error initializing CUDA: CUDA_ERROR_MPS_SERVER_NOT_READY (807)")
+    system, positions, box = lj_particles()
+    run = equilibrate._production
+    asked: list[float] = []
+    refusals = {"left": 1}
+
+    def production(system, backend, start, frame_atoms, settings, dt_fs, *args, **kwargs):
+        asked.append(dt_fs)
+        if refusals["left"] > 0:
+            refusals["left"] -= 1
+            raise refused
+        return run(system, backend, start, frame_atoms, settings, dt_fs, *args, **kwargs)
+
+    monkeypatch.setattr(equilibrate, "_production", production)
+    lines = []
+    result = equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(), None, lines.append)
+    assert asked == [4.0, 4.0] and result.timestep_fs == 4.0 and result.notes == []
+    assert sum("the MPS server did not take its Context" in line for line in lines) == 1
+    refusals["left"], asked[:] = 99, []
+    with pytest.raises(equilibrate.EquilibrationError, match="took no Context of it in 3 attempts") as caught:
+        equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(), None, lines.append)
+    assert asked == [4.0, 4.0, 4.0] and starts_the_leg_again(caught.value)       # never at 2 fs
+
+
+def mm_exception(message: str):
+    import openmm as mm
+
+    return mm.OpenMMException(message)
