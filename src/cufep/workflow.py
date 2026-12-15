@@ -3901,7 +3901,7 @@ def _leg_identity(leg_dir: Path, job=None) -> dict:
     return {"ligand": leg_dir.parent.parent.name, "leg": leg_dir.name, "repeat": int(repeat) if repeat.isdigit() else 0}
 
 
-def begin_leg(leg_dir: Path, job=None) -> None:
+def begin_leg(leg_dir: Path, job=None, start_id: str | None = None) -> None:
     """Called before a leg runs (again): from here on it has a result only if this run finishes.
 
     The result the leg had is kept as ``result.previous.json``: what it gave before this run,
@@ -3912,15 +3912,20 @@ def begin_leg(leg_dir: Path, job=None) -> None:
     import uuid
 
     leg_dir.mkdir(parents=True, exist_ok=True)
-    result = leg_dir / "result.json"
-    if result.exists():
-        result.replace(leg_dir / "result.previous.json")
+    try:
+        (leg_dir / "result.json").replace(leg_dir / "result.previous.json")
+    except FileNotFoundError:
+        # none, or one not seen for a moment: a result of another start never counts while this start runs (the
+        # result names its start; leg_state), so one left here is never taken for this start's (review of 180eaec)
+        pass
     (leg_dir / "error.json").unlink(missing_ok=True)
     # the record of a failure before goes with the earlier result: set aside above, or this raised and it stays
     _remove(failure_record(leg_dir))
     # the id of this start: the error and the record of a failure it writes name it, so that the end of its job is
-    # never read from those of a start before (review of d78e2a8)
-    start_id = uuid.uuid4().hex
+    # never read from those of a start before (review of d78e2a8). One id for one start: the scheduler gives it as it
+    # begins the leg, and the job process it starts, which begins the leg again, keeps it (``start_id``; review of
+    # 180eaec: the job process gave another, and its error of a fault was taken for one of a start before)
+    start_id = start_id or uuid.uuid4().hex
     if job is not None:
         job.start_id = start_id
     _write_json(leg_dir / STARTED_FILE, dict(_leg_identity(leg_dir, job), started=time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -3931,9 +3936,37 @@ def write_leg_result(leg_dir: Path, result: dict) -> None:
     """The result of a leg that has finished. The record of a failure of the leg (:func:`failure_record`) goes
     once the result is written: the leg is finished again. A record that cannot be removed is raised, and the leg
     ends with that error: it is never taken as finished while its record says it failed."""
-    _write_json(leg_dir / "result.json", result)
-    (leg_dir / STARTED_FILE).unlink(missing_ok=True)
+    # the result names the start it is of (the marker of the start, begin_leg): a result of another start does not
+    # count while a start is in its directory (leg_state; review of 180eaec: an earlier result left by a start that
+    # did not see it was taken as finished)
+    state, started = _confirmed_look(leg_dir / STARTED_FILE)
+    start_id = (started or {}).get("start_id") if state == "read" else None
+    _write_json(leg_dir / "result.json", dict(result, start_id=start_id) if start_id else result)
+    try:
+        (leg_dir / STARTED_FILE).unlink(missing_ok=True)
+    except OSError:
+        pass                    # the result names this start: the marker left is no failure (review of 180eaec)
     tried(lambda: _remove(failure_record(leg_dir)), f"the removal of {failure_record(leg_dir).name}", lambda line: None)
+
+
+def _confirmed_look(path: Path) -> tuple[str, dict | None]:
+    """A record read as :func:`leg_state` reads each: directly; a read that fails tried again a second apart; and
+    not there only where READ_ATTEMPTS looks in all find no file (one look that does not see it is not its
+    absence: reviews of d78e2a8 to 180eaec)."""
+    absent, failed = 0, 0
+    while True:
+        state, data = _look_at(path)
+        if state == "read":
+            return state, data
+        if state == "absent":
+            absent += 1
+            if absent >= READ_ATTEMPTS:
+                return state, None
+            continue
+        failed += 1
+        if failed >= READ_ATTEMPTS:
+            return state, None
+        time.sleep(1.0)
 
 
 def _remove(path: Path) -> None:
@@ -4006,13 +4039,16 @@ def write_leg_error(leg_dir: Path, message: str, job=None, trace: str | None = N
     if drop_result:
         (leg_dir / "result.json").unlink(missing_ok=True)   # no result of a run that failed
     # both records of the failure: the error in the directory of the leg and its copy beside it, which holds where the
-    # directory cannot be written (review of 498d0eb). One that cannot be written is said in what is returned, and
-    # the other stands for it; only where neither could be written is the failure raised (review of d78e2a8: a record
-    # that could not be written stopped the legs after it in a run on the CPU)
+    # directory cannot be written (review of 498d0eb). Each write is tried READ_ATTEMPTS times a second apart; one
+    # that still fails is said in what is returned, and the other stands for it; only where neither could be written
+    # is the failure raised (reviews of d78e2a8 and 180eaec: a record that could not be written stopped the legs
+    # after it on the CPU; one write of the error that failed once was not tried again)
     not_written: dict[str, str] = {}
+    quiet = lambda line: None                          # noqa: E731  (what failed is in the record returned)
     if only_if_absent:
         try:
-            created = _write_json_if_absent(leg_dir / "error.json", err)
+            created = tried(lambda: _write_json_if_absent(leg_dir / "error.json", err), "the write of the error",
+                            quiet)
         except OSError as exc:
             created, not_written["error.json"] = True, str(exc)[:300]
         if not created:
@@ -4023,11 +4059,11 @@ def write_leg_error(leg_dir: Path, message: str, job=None, trace: str | None = N
                 dict(err, error=f"{message}; an error.json is there and could not be read")
     else:
         try:
-            _write_json(leg_dir / "error.json", err)
+            tried(lambda: _write_json(leg_dir / "error.json", err), "the write of the error", quiet)
         except OSError as exc:
             not_written["error.json"] = str(exc)[:300]
     try:
-        _write_json(failure_record(leg_dir), err)
+        tried(lambda: _write_json(failure_record(leg_dir), err), "the write of the copy of the error", quiet)
     except OSError as exc:
         not_written[failure_record(leg_dir).name] = str(exc)[:300]
     if len(not_written) == 2:
@@ -4059,23 +4095,28 @@ def leg_state(leg_dir: Path, expect_record: bool = False) -> tuple[str, dict | N
     there that cannot be read is a failed leg that says so (``unreadable``). A leg that has started and written
     nothing was interrupted and is "failed"."""
     leg_dir = Path(leg_dir)
-    files = {"result": leg_dir / "result.json", "error": leg_dir / "error.json", "record": failure_record(leg_dir)}
+    files = {"result": leg_dir / "result.json", "error": leg_dir / "error.json", "record": failure_record(leg_dir),
+             "started": leg_dir / STARTED_FILE}
     read: dict[str, dict | None] = dict.fromkeys(files)
     last = dict.fromkeys(files, "absent")
-    for attempt in range(1, READ_ATTEMPTS + 1):
-        for key, path in files.items():
-            if read[key] is None:
-                last[key], read[key] = _look_at(path)
-        uncertain = any(read[key] is None and last[key] == "unreadable" for key in files)
-        if not uncertain and (not expect_record or any(read[key] is not None for key in files)):
-            break
-        if attempt < READ_ATTEMPTS:
+    for key, path in files.items():
+        # each read as every record is read (_confirmed_look): a file not seen once is no absence, and a read that
+        # failed once is no file that cannot be read (reviews of d78e2a8 to 180eaec: one look gave a finished repeat as
+        # missing, and a damaged record as one not there)
+        last[key], read[key] = _confirmed_look(path)
+    if expect_record and not any(read[key] is not None for key in ("result", "error", "record")):
+        for _attempt in range(READ_ATTEMPTS - 1):       # a job that has just ended: its record may come late
             time.sleep(1.0)
-    if read["result"] is not None and read["record"] is None and last["record"] == "absent":
-        for _look in range(READ_ATTEMPTS - 1):          # its absence lets the result count: seen again
-            last["record"], read["record"] = _look_at(files["record"])
-            if last["record"] != "absent":
+            for key in ("result", "error", "record"):
+                if read[key] is None:
+                    last[key], read[key] = _confirmed_look(files[key])
+            if any(read[key] is not None for key in ("result", "error", "record")):
                 break
+    # a result of another start than the one in the directory (a start that did not set it aside, and was stopped)
+    # does not count (begin_leg, write_leg_result; review of 180eaec)
+    start_id = (read["started"] or {}).get("start_id")
+    if read["result"] is not None and start_id is not None and read["result"].get("start_id") != start_id:
+        read["result"], last["result"] = None, "of another start"
     identity = _leg_identity(leg_dir)
 
     def cannot_be_read(name: str) -> dict:
@@ -4103,9 +4144,9 @@ def leg_state(leg_dir: Path, expect_record: bool = False) -> tuple[str, dict | N
         return "failed", cannot_be_read("error.json")
     if last["result"] == "unreadable":
         return "failed", cannot_be_read("result.json")
-    started = _read_json(leg_dir / STARTED_FILE) if (leg_dir / STARTED_FILE).exists() else None
-    if (leg_dir / STARTED_FILE).exists():
-        when = "" if not started or not started.get("started") else f" (it had started at {started['started']})"
+    if read["started"] is not None or last["started"] == "unreadable":
+        started = read["started"] or {}
+        when = "" if not started.get("started") else f" (it had started at {started['started']})"
         return "failed", dict(identity, interrupted=True,
                               error=f"the run of this leg was interrupted before it wrote a result{when}")
     return "missing", None
@@ -4195,7 +4236,10 @@ def record_ended_job(job: LegJob, exit_code: int | None, log=print) -> dict:
     # the error of a fault was taken for one of a start before, and the leg was not started again)
     mine = getattr(job, "start_id", None)
     seen = data or {}
-    of_this_start = mine is None or seen.get("start_id") == mine or seen.get("unreadable") == "error.json"
+    # (a record there that could not be read in any attempt is returned as it is: what could not be read is never
+    # written as a failure of the leg; review of 180eaec)
+    of_this_start = mine is None or seen.get("start_id") == mine \
+        or seen.get("unreadable") in ("error.json", failure_record(job.leg_dir).name)
     if state == "failed" and of_this_start and not data.get("interrupted") \
             and data.get("unreadable") != "result.json":
         if "error" not in data:
@@ -4211,9 +4255,8 @@ def record_ended_job(job: LegJob, exit_code: int | None, log=print) -> dict:
         signal = "" if exit_code is None or exit_code >= 0 else f", killed by signal {-exit_code}"
         message, keep = f"the job process ended without a result (exit code {exit_code}{signal})", False
     try:
-        return tried(lambda: write_leg_error(job.leg_dir, message, job, keep_result=keep, drop_result=False,
-                                             only_if_absent=not stale),
-                     f"{tag}: the write of its error", log)
+        # (each write tried READ_ATTEMPTS times there)
+        return write_leg_error(job.leg_dir, message, job, keep_result=keep, drop_result=False, only_if_absent=not stale)
     except OSError as exc:
         log(f"{tag}: its error could not be written ({exc})")
         return dict(_leg_identity(job.leg_dir, job), error=message, not_written=str(exc)[:300])
@@ -4224,12 +4267,14 @@ def record_ended_job(job: LegJob, exit_code: int | None, log=print) -> dict:
 NOT_RUN_FILE = "not_run.json"
 
 
-def units_not_run(out_dir: Path) -> dict[str, str]:
+def units_not_run(out_dir: Path, summary: dict | None = None) -> dict[str, str]:
     """The units of a directory that a run was to run and did not (:data:`NOT_RUN_FILE`), and why: those combinations
     give no free energy for, whatever their directories hold. Read as the records of a leg are (:func:`leg_state`):
     again while it is there and cannot be read, three times in all; one that cannot be read raises WorkflowError, and
     no table is made without it (review of d78e2a8: a read that failed once gave the ddG of an earlier run again).
-    The record of the summary of a relative run of the versions ef80fd7 and d78e2a8 is read where there is none."""
+    The record of the summary of a relative run of the versions ef80fd7 and d78e2a8 is read where there is none, as
+    the reader read it (``summary``), or read as this record is (review of 180eaec: a second read of it that failed
+    gave the ddG of an earlier run again)."""
     path = Path(out_dir) / NOT_RUN_FILE
     for attempt in range(1, READ_ATTEMPTS + 1):
         state, data = _look_at(path)
@@ -4239,13 +4284,24 @@ def units_not_run(out_dir: Path) -> dict[str, str]:
                 raise WorkflowError(f"{path} is no record of the units that did not run")
             return {str(unit): str(why) for unit, why in units.items()}
         if state == "absent" and attempt >= 2:          # not there in two looks
-            summary = _read_json(Path(out_dir) / "summary.json")
-            earlier = (summary or {}).get("not_run")
+            if summary is None:
+                # read as every record is; one that cannot be read is no record (the tables of the directory hold,
+                # cufep.rbfe.run.read_summary)
+                summary = _record_of_the_directory(Path(out_dir) / "summary.json")
+            earlier = summary.get("not_run") if isinstance(summary, dict) else None
             return {str(u): str(w) for u, w in earlier.items()} if isinstance(earlier, dict) else {}
         if state == "unreadable" and attempt < READ_ATTEMPTS:
             time.sleep(1.0)
     raise WorkflowError(f"{path} cannot be read: the units it records as not run would be combined from what their "
                         "directories hold. Put the file back, or run them again")
+
+
+def _record_of_the_directory(path: Path) -> dict | None:
+    """A record of a run directory read as the records of a leg are (:func:`_confirmed_look`): again a second apart
+    while it is there and cannot be read, not there only in three looks; None where it is not there or cannot be
+    read."""
+    state, data = _confirmed_look(path)
+    return data if state == "read" else None
 
 
 def record_units_not_run(out_dir: Path, ran, now: dict[str, str] | None, log=print, write: bool = True) -> dict:
@@ -6107,18 +6163,30 @@ def run_safely(job, run) -> dict:
     """``run(job)`` for any leg, ABFE, relative or of the receptor, begun (:func:`begin_leg`) and with its failure
     recorded instead of raised (for the job processes, and the legs run one after the other on the CPU): a record
     that cannot be written is said in what is returned, and the legs after it run (review of d78e2a8: one stopped the
-    legs after it). The one runner of every kind of leg."""
+    legs after it). The one runner of every kind of leg. A leg the scheduler began keeps the id of that start
+    (:func:`begin_leg`); a start that fails leaves an earlier result where it is, as the scheduler does (review of
+    180eaec: it was deleted as the result of a run that failed)."""
+    scheduled = getattr(job, "control", None) is not None and not getattr(job, "inline", False)
     try:
-        begin_leg(job.leg_dir, job)
+        begin_leg(job.leg_dir, job, start_id=getattr(job, "start_id", None) if scheduled else None)
+    except Exception as exc:  # noqa: BLE001
+        return _failed(job, f"the start of this leg could not be recorded ({type(exc).__name__}: {exc}); it was not "
+                            "started", None, drop_result=False)
+    try:
         return run(job)
     except Exception as exc:  # noqa: BLE001
-        message, trace = f"{type(exc).__name__}: {exc}", traceback.format_exc(limit=12)
-        try:
-            err = write_leg_error(job.leg_dir, message, job, trace, exc=exc)
-        except OSError as again:
-            err = dict(job.identity(), error=message, traceback=trace, not_written=str(again)[:300])
-        print(f"[{job.tag}] FAILED: {err['error']}", flush=True)
-        return err
+        return _failed(job, f"{type(exc).__name__}: {exc}", exc, drop_result=True)
+
+
+def _failed(job, message: str, exc, drop_result: bool) -> dict:
+    """The error of a leg recorded (:func:`write_leg_error`) and returned; one that cannot be written is returned."""
+    trace = traceback.format_exc(limit=12)
+    try:
+        err = write_leg_error(job.leg_dir, message, job, trace, exc=exc, drop_result=drop_result)
+    except OSError as again:
+        err = dict(job.identity(), error=message, traceback=trace, not_written=str(again)[:300])
+    print(f"[{job.tag}] FAILED: {err['error']}", flush=True)
+    return err
 
 
 # =============================================================================== combination
@@ -6569,8 +6637,12 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
     """
     failed_now = dict(failed_now or {})
     run_record = record if record is not None else (analysis_record(analysis) if analysis is not None else None)
-    digests = {f"{r}/{leg}": leg_digest(lig_dir / f"repeat_{r}" / leg)
-               for r in range(repeats) for leg in legs_with_a_result(lig_dir, r)}
+    # every leg read once: what is combined and the digests the result records are of the same reads (review of
+    # 180eaec: a read that did not see a result dropped its repeat while the digest, of another read, said it was
+    # there, and the wrong result stayed)
+    seen = {(r, leg): leg_state(lig_dir / f"repeat_{r}" / leg)
+            for r in range(repeats) for leg in legs_with_a_result(lig_dir, r)}
+    digests = {f"{r}/{leg}": record_digest({"state": state, "data": data}) for (r, leg), (state, data) in seen.items()}
     per_repeat = []
     complete: list[tuple[str, dict]] = []      # the legs of the complete repeats
     complete_dirs: list[Path] = []             # ... and their directories, in the same order
@@ -6587,7 +6659,7 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
     failed_legs: list[str] = []
     failed_leg_ids: list[list] = []        # [repeat, leg] of every failed leg and every leg without a free energy
     for r in range(repeats):
-        states = {leg: leg_state(lig_dir / f"repeat_{r}" / leg) if (r, leg) not in failed_now
+        states = {leg: seen[(r, leg)] if (r, leg) not in failed_now
                   else ("failed", {"error": f"failed in this run ({failed_now[(r, leg)][:300]}); what its directory "
                                             "holds is not used"})
                   for leg in ("complex", "solvent")}
@@ -6631,7 +6703,7 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
         if c.get("receptor_restraint_sha256") is not None:
             from cufep.receptor_cycle import receptor_terms
 
-            receptor, why = receptor_terms(lig_dir, r, c)
+            receptor, why = receptor_terms(lig_dir, r, c, state_of=lambda leg, r=r: seen.get((r, leg)))
             # a leg that confines the receptor and failed in this run gives no term, whatever its directory holds
             failed_here = [(leg, "failed") for (n, leg) in failed_now if n == r and leg.startswith("receptor_")]
             if failed_here:

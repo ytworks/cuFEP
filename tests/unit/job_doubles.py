@@ -331,3 +331,22 @@ def asks_for_devices(job):
     failed = int(counter.read_text()) if counter.exists() else 0
     write_leg_result(Path(job.leg_dir), {"ligand": job.ligand, "granted": granted, "failed_before_reply": failed})
     return {}
+
+
+def safely_faulting(job):
+    """'fault-<k>': as :func:`faulting_job`, but run as the real runner of every leg runs it
+    (``cufep.workflow.run_safely``: the leg begun again in the job process, an exception recorded with it), so that
+    the start the scheduler began and the one of the job process are one (review of 180eaec)."""
+    from cufep.workflow import run_safely, write_leg_result
+
+    def run(job):
+        leg = Path(job.leg_dir)
+        starts = leg / "starts"
+        starts.write_text(str(int(starts.read_text()) + 1 if starts.exists() else 1))
+        if len(job.recoveries) < int(job.ligand.rsplit("-", 1)[1]):
+            raise Exception("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+        write_leg_result(leg, {"ligand": job.ligand, "leg": job.leg, "repeat": job.repeat,
+                               "recoveries": list(job.recoveries)})
+        return {}
+
+    return run_safely(job, run)

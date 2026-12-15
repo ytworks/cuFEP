@@ -807,7 +807,8 @@ def test_a_leg_that_fails_while_it_is_continued_does_not_count_with_its_old_resu
     # the leg runs again and finishes: the error is gone and the new result counts
     begin_leg(leg_dir)
     assert leg_state(leg_dir)[0] == "failed" and leg_state(leg_dir)[1]["interrupted"]  # started, nothing written yet
-    (leg_dir / "result.json").write_text(json.dumps(_leg_result(164.184, production_ns=10.0)))
+    # (as a leg writes its result: with the id of its start, write_leg_result)
+    workflow.write_leg_result(leg_dir, _leg_result(164.184, production_ns=10.0))
     out = combine_ligand(lig, "lig", 1)
     assert out["failed_legs"] == [] and out["repeats"][0]["production_ns"] == {"complex": 10.0, "solvent": 5.0}
 
@@ -931,10 +932,9 @@ def test_a_record_that_is_not_seen_at_once_is_read_and_one_never_read_is_not_rem
     write_leg_result(job.leg_dir, _leg_result(161.0))
     plan["result.json"] = ["absent"] * unseen
     ended = record_ended_job(job, 0)
-    if unseen < workflow.READ_ATTEMPTS:
-        assert ended["delta_g_decouple"] == 161.0 and not (job.leg_dir / "error.json").exists()
-    else:                                          # never seen: the leg failed, and its result is left as it is
-        assert "ended without a result" in ended["error"]
+    # a result that is there is found: an absence is three looks, and a job that has just ended is looked at again
+    # (review of 180eaec)
+    assert ended["delta_g_decouple"] == 161.0 and not (job.leg_dir / "error.json").exists()
     assert json.loads((job.leg_dir / "result.json").read_text())["delta_g_decouple"] == 161.0
     assert not (job.leg_dir / "result.unreadable.json").exists()
     # the error of a fault, not seen at the first look
@@ -3248,8 +3248,10 @@ def test_a_record_of_a_failure_beside_a_leg_decides_its_state_for_every_reader(t
         return real(path, data)
 
     monkeypatch.setattr(workflow, "_write_json", no_error_written)
-    with pytest.raises(OSError):
-        write_leg_error(leg, "the start of this leg could not be recorded (injected)", drop_result=False)
+    monkeypatch.setattr(workflow.time, "sleep", lambda seconds: None)
+    # one of the two records written: no failure raised, and the one not written is said (review of 180eaec)
+    err = write_leg_error(leg, "the start of this leg could not be recorded (injected)", drop_result=False)
+    assert "error.json" in err["records_not_written"]
     monkeypatch.setattr(workflow, "_write_json", real)
     assert not (leg / "error.json").exists() and failure_record(leg).exists()
     assert leg_state(leg)[0] == "failed"

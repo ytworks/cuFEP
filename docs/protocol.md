@@ -1515,14 +1515,18 @@ belong together:
   end of its job, the combinations of ABFE and RBFE, the stored result of a ligand, the analysis
   again from the samples and the figures all use, and one runner of every kind of leg, which
   begins it and records its failure. Every error of a leg is written with a copy beside its
-  directory (`repeat_<n>/<leg>.excluded.json`, with the id of its start and `new_process`); one of
-  the two that cannot be written is said in the result and the other stands for it. The reader
-  takes the copy first: the leg failed, whatever its directory holds (an earlier result its run
-  could not set aside, an error not written, of the same time or not seen for a moment), until a
-  new start of the leg (after its earlier result is set aside) or a new result removes it; a
-  result made again from the samples does not. Each record counts as it was last seen (read, not
-  there, or there and not read), and a copy not seen where a result is is looked for again. The
-  end of a job reads the records of its own start only (the id of its start). The scheduler writes
+  directory (`repeat_<n>/<leg>.excluded.json`, with the id of its start and `new_process`); each
+  write is tried three times, and one of the two that still cannot be written is said in the
+  result and the other stands for it. The reader takes the copy first: the leg failed, whatever
+  its directory holds (an earlier result its run could not set aside, an error not written, of the
+  same time or not seen for a moment), until a new start of the leg (after its earlier result is
+  set aside) or a new result removes it; a result made again from the samples does not. Every
+  record is read directly, a read that fails is tried again a second apart, and a file is not
+  there only where three looks find none. A start has one id, given by the scheduler as it begins
+  the leg and kept by its job process; the result of a leg names it, a result of another start
+  does not count while a start is in the directory, and the end of a job reads the records of its
+  own start only. A start that fails leaves an earlier result where it is. A combination reads
+  each leg once, for what it combines and for the digests it records. The scheduler writes
   the error of a leg it could not start, and leaves an earlier result where it is; it handles one
   start whose records it tried again, and one ended job, per pass, and reads the requests of the
   jobs that run in between. Every leg that failed in a run is a failed leg of it (its exit code),

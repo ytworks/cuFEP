@@ -531,8 +531,9 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
                  file_name="timing.json" if part_of_set is None else f"timing/{part_of_set}.json")
     # the legs of this run that failed are failed whatever their directories hold (review of 7703a82)
     summary = combine_network(out_dir, [lig.name for lig in ligands], edges, repeats, experiment, failures=failed_now,
-                              not_run=record_units_not_run(out_dir, [edge_name(a, b) for a, b in selected], {}, log,
-                                                           write=part_of_set is None))
+                              # (an edge of a set: the set carries the edges that did not run, as it combines them)
+                              not_run=record_units_not_run(out_dir, [edge_name(a, b) for a, b in selected], {}, log)
+                              if part_of_set is None else {})
     # what the exit code of `cufep rbfe run` says: whether a job of this run failed (review of PR #17)
     summary["failed_in_this_run"] = failed_now
     if part_of_set is None:
@@ -1151,7 +1152,7 @@ def rewrite_results(out_dir: Path) -> dict:
         gone = [(edge, files) for edge, files in gone if files]
         if gone:
             raise WorkflowError(not_made_again(stored, gone))
-        summary = analyse_directory(out_dir)
+        summary = analyse_directory(out_dir, summary=kept)   # (its record of the edges not run, as read above)
         made = {e["edge"]: e for e in summary["edges"]}
         gone = [(e["edge"], water_record_gone(e, made.get(e["edge"]))) for e in had]
         gone = [(edge, files) for edge, files in gone if files]
@@ -1184,14 +1185,17 @@ def recorded_repeats(out_dir: Path) -> int:
     return repeats
 
 
-def analyse_directory(out_dir: Path, failures=None, not_run: dict[str, str] | None = None) -> dict:
+def analyse_directory(out_dir: Path, failures=None, not_run: dict[str, str] | None = None,
+                      summary: dict | None = None) -> dict:
     """The results of a relative run from the results its legs have, as the run makes
     them; writes nothing. Of the configuration of the run only what combining the results needs is read (the
     number of repeats): the checks of a configuration are for a run that simulates, and a directory that an
     earlier version wrote under other checks is analysed all the same (review of PR #18)."""
     out_dir = Path(out_dir)
     if not_run is None:
-        not_run = units_not_run(out_dir)               # the edges the runs of the directory could not run
+        # the edges the runs of the directory could not run (from ``summary``, as read already, in a directory of the
+        # versions that kept them there)
+        not_run = units_not_run(out_dir, summary=summary)
     repeats = recorded_repeats(out_dir)
     network = json.loads((out_dir / "network.json").read_text())
     return combine_network(out_dir, network["ligands"], [tuple(e) for e in network["edges"]], repeats,

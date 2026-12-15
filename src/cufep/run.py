@@ -270,7 +270,8 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
                 refresh_leg_result(lig_dirs[lig.name] / f"repeat_{r}" / leg, resolved, log)
     # a ligand a run of the set did not run and this run did not run either gives no result (the record of the
     # directory, carried until a run runs it; review of d78e2a8: its earlier result came back in a run of another)
-    not_run = record_units_not_run(out_dir, to_run, {}, log, write=part_of_set is None)
+    # (a compound of a set: the set carries the compounds that did not run, as it combines them)
+    not_run = record_units_not_run(out_dir, to_run, {}, log) if part_of_set is None else {}
     summary = [combine_ligand(lig_dirs[lig.name], lig.name, repeats, resolved, failed_now=failed_ids.get(lig.name))
                if lig.name in to_run
                else {"ligand": lig.name, "n_repeats": 0, "warnings": [], "not_part_of_this_run": True,

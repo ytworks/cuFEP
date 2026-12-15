@@ -277,7 +277,8 @@ def test_a_leg_that_waits_is_told_the_end_of_a_leg_whose_error_could_not_be_writ
 
     def failing(write):
         def written(path, data):
-            if "/dies/" in str(path) and Path(path).name == "error.json":
+            # (the error and its copy beside the leg: neither can be written; review of 180eaec)
+            if "/dies/" in str(path) and Path(path).name in ("error.json", "solvent.excluded.json"):
                 raise OSError(5, "Input/output error (injected)")
             return write(path, data)
         return written
@@ -291,7 +292,7 @@ def test_a_leg_that_waits_is_told_the_end_of_a_leg_whose_error_could_not_be_writ
     results = scheduler.run_jobs(jobs, gpus, log=lines.append, mps=False)
     assert "error" in results[0] and results[0].get("not_written") and not (jobs[0].leg_dir / "error.json").exists()
     assert "error" not in results[1] and "ended without a result (exit code 3)" in results[1]["told"]
-    assert sum("the write of its error failed" in line for line in lines) == workflow.READ_ATTEMPTS - 1
+    assert any("its error could not be written" in line for line in lines)      # (each write tried three times)
 
 
 def test_the_scheduler_sends_no_job_the_ends_of_other_legs_unasked(tmp_path, monkeypatch):

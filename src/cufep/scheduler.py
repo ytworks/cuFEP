@@ -549,9 +549,8 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                     # not be set aside: every reader takes the leg as failed (leg_state; review of cba59d4). The
                     # earlier result is left where it is
                     try:
-                        decided[i] = tried(lambda job=job, error=error: write_leg_error(job.leg_dir, error, job,
-                                                                                        drop_result=False),
-                                           f"{job.tag}: the write of its error", log)
+                        # (each write tried READ_ATTEMPTS times there)
+                        decided[i] = write_leg_error(job.leg_dir, error, job, drop_result=False)
                     except OSError as again:
                         log(f"{job.tag}: its error could not be written ({again})")
                         decided[i] = {**job.identity(), "error": error, "not_written": str(again)[:300]}
@@ -605,8 +604,15 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                     proc.join()
                     running[i]["conn"].close()
                     del running[i]
-                    # a process that was killed wrote nothing: record that in the leg's files
-                    res = record_ended_job(jobs[i], proc.exitcode, log)
+                    # a process that was killed wrote nothing: record that in the leg's files. Whatever fails in the
+                    # handling of the records of one job is the end of that job alone (review of 180eaec: one I/O
+                    # error stopped every job of the run)
+                    try:
+                        res = record_ended_job(jobs[i], proc.exitcode, log)
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"{jobs[i].tag}: what it left could not be read ({type(exc).__name__}: {exc})")
+                        res = {**jobs[i].identity(), "error": f"what the job process left could not be read "
+                                                              f"({type(exc).__name__}: {exc})"}
                     if starts_again(res) and len(jobs[i].recoveries) < JOB_ATTEMPTS - 1:
                         note = (f"the process of the leg ended with an error after which it could not use the GPU "
                                 f"again ({str(res['error']).splitlines()[0][:300]}); the leg was started again in a "

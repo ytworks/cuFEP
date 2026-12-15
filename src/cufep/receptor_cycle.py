@@ -443,7 +443,8 @@ def receptor_leg_result(leg_dir: Path, analysis, run_record: dict, samples=None,
 
 
 # --------------------------------------------------------------------------------------- the terms of a repeat
-def receptor_terms(lig_dir: Path, repeat: int, complex_result: dict) -> tuple[dict | None, list[tuple[str, str]]]:
+def receptor_terms(lig_dir: Path, repeat: int, complex_result: dict,
+                   state_of=None) -> tuple[dict | None, list[tuple[str, str]]]:
     """The two terms that a confined complex leg needs for a binding free energy, from the results of the two
     legs of its repeat: ``({"c_apo", "c_holo" and their errors in kJ/mol, "results": the result of each leg},
     [])``, or ``(None, [(leg, why it gives no term)])``: ``failed``, ``no result`` (the leg has not run),
@@ -455,7 +456,9 @@ def receptor_terms(lig_dir: Path, repeat: int, complex_result: dict) -> tuple[di
     out: dict = {}
     problems: list[tuple[str, str]] = []
     for leg, key in ((APO, "c_apo"), (HOLO, "c_holo")):
-        state, data = leg_state(Path(lig_dir) / f"repeat_{repeat}" / leg)
+        # (as the combination read it, where it gives its reads: cufep.workflow.combine_ligand)
+        state, data = (state_of(leg) if state_of is not None else None) or \
+            leg_state(Path(lig_dir) / f"repeat_{repeat}" / leg)
         if state != "finished":
             problems.append((leg, "failed" if state == "failed" else "no result"))
             continue
