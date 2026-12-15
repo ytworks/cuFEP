@@ -2215,7 +2215,7 @@ class _PoolWorker:
     sent: list = []
 
     def __init__(self, ctx, spec, device, names, worker_id, start=0):
-        self.device, self.worker_id, self.stopped, self.replies = device, worker_id, False, []
+        self.device, self.worker_id, self.stopped, self.replies, self.start = device, worker_id, False, [], start
         self.ended = _PoolWorker.dead > 0
         _PoolWorker.dead -= 1 if self.ended else 0
         self.proc = SimpleNamespace(is_alive=lambda: not self.stopped and not self.ended)
@@ -2311,7 +2311,8 @@ def test_the_answers_of_the_workers_stopped_with_a_failed_one_count(tiny_leg, mo
     # B's water moves cannot go on: that is raised, whether A or B is read first
     # also where the process of the pool holds a Context on that device and ends at the refusal (review of
     # 8309f92: the error that ends the process came before B's answer was read, and the leg was started again)
-    for failing, refused, holds in ((0, 1, None), (1, 0, None), (0, 1, 0), (1, 0, 0)):
+    # and a refusal on another GPU before the process ends at the refusal on the one it holds (review of ed26a1b)
+    for failing, refused, holds in ((0, 1, None), (1, 0, None), (0, 1, 0), (1, 0, 0), (0, 2, 0)):
         pool = _pool(spec, [0, 0, 1], fail={failing: 1}, refuse=1, moves_refused={refused}, holds=holds)
         with pytest.raises(MovesError, match="no ghost water is left"):
             pool.run(tasks)
@@ -2388,6 +2389,81 @@ def test_a_leg_started_again_draws_new_random_streams_though_it_wrote_no_checkpo
     for expected in (1, 2, 3):                     # each ends before it writes a checkpoint of its own
         with ReplicaExchangeSampler(spec, tmp_path / "hrex", devices=[None], inline=True, log=lambda m: None) as s:
             assert s.restore() and s.start_number == expected
+
+
+def test_the_windows_of_a_leg_started_again_draw_new_random_streams(tiny_leg, monkeypatch):
+    """Review of ed26a1b (P2): the workers of a precalculation started from 0 in every process of the leg, so a leg
+    started again after a failure ran its windows with the noise of the start before. The pool takes the number of
+    the start of the leg (0 as it is started, the count of its starts after a failure) for all its workers, its
+    replacements too."""
+    import cufep.sampling.hrex as hrex
+    from cufep.sampling.hrex import WindowPool
+
+    monkeypatch.setattr(hrex, "_Process", _PoolWorker)
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    spec, _pos, _box = tiny_leg
+    _PoolWorker.made, _PoolWorker.sent, _PoolWorker.fail, _PoolWorker.dead, _PoolWorker.refuse = [], [], {}, 0, 0
+    assert [w.start for w in WindowPool(spec, [0, 1], log=lambda m: None).workers] == [0, 0]
+    _PoolWorker.made, _PoolWorker.fail = [], {0: 1}
+    pool = WindowPool(spec, [0, 1], log=lambda m: None, start=2)
+    pool.run([{"window": 0}, {"window": 1}])
+    assert [w.start for w in _PoolWorker.made] == [2, 2, 2]          # the replacement of the failed one too
+
+
+def test_a_record_of_the_starts_that_cannot_be_read_is_refused(tmp_path, tiny_leg):
+    """Review of ed26a1b: a damaged record of the start numbers was taken for none, and a number was given out
+    again. It is refused, with what to do."""
+    from cufep.sampling.hrex import STARTS_FILE
+    from cufep.sampling.storage import StorageError
+
+    spec, pos, box = tiny_leg
+    with ReplicaExchangeSampler(spec, tmp_path / "hrex", devices=[None], inline=True, log=lambda m: None) as s:
+        s.initialize(pos, box)
+    with ReplicaExchangeSampler(spec, tmp_path / "hrex", devices=[None], inline=True, log=lambda m: None) as s:
+        assert s.restore() and s.start_number == 1
+    (tmp_path / "hrex" / STARTS_FILE).write_text('{"last": ')
+    with ReplicaExchangeSampler(spec, tmp_path / "hrex", devices=[None], inline=True, log=lambda m: None) as s:
+        with pytest.raises(StorageError, match="cannot be read.*move the file away"):
+            s.restore()
+
+
+def test_more_workers_on_a_device_where_the_leg_keeps_one_do_not_wait_for_it(tmp_path, tiny_leg, monkeypatch):
+    """Review of ed26a1b: a leg given a second worker on a device after a fatal error there kept its first worker,
+    and the MPS server, which waits for every client of the device to leave, refused the new one 61 times. The
+    worker the leg keeps there is stopped and started again with it."""
+    import cufep.sampling.hrex as hrex
+
+    class Fake:
+        made: list = []
+        waited_for: list = []       # the clients of the device at its fatal error: no new client while one lives
+
+        def __init__(self, ctx, spec, device, names, worker_id, start=0):
+            self.device, self.worker_id, self.stopped = device, worker_id, False
+            Fake.made.append(self)
+
+        def wait_ready(self, timeout):
+            # the server refuses while a client of the device at its fatal error lives
+            if any(not w.stopped for w in Fake.waited_for):
+                raise WorkerError(f"worker {self.worker_id} failed to start: OpenMMException: Error initializing "
+                                  "CUDA: CUDA_ERROR_MPS_SERVER_NOT_READY (807)")
+            return "ready"
+
+        def stop(self):
+            self.stopped = True
+
+    monkeypatch.setattr(hrex, "_Process", Fake)
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    spec, pos, box = tiny_leg
+    lines: list[str] = []
+    s = ReplicaExchangeSampler(spec, tmp_path / "hrex", devices=[0], inline=False, log=lines.append)
+    s.start()
+    first = s.workers[0]
+    Fake.waited_for = [first]                      # a fatal error on device 0, after which more workers are asked
+    assert s.set_devices([0, 0])
+    assert first.stopped and len(s.workers) == 2 and all(not w.stopped for w in s.workers)
+    assert s.devices == [0, 0] and sum("was not taken by the MPS server" in line for line in lines) == 1
+    assert sum("worker(s) this leg keeps on device 0 are stopped and started again" in line for line in lines) == 1
+    s.close()
 
 
 def test_workers_that_started_are_stopped_when_another_does_not(tmp_path, tiny_leg, monkeypatch):

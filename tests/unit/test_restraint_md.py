@@ -378,3 +378,19 @@ def test_a_trajectory_whose_process_cannot_use_the_gpu_again_is_made_in_a_new_pr
     assert sum("made again in a new process at 2 fs" in line for line in lines) == 2
     again = restraint_md._at_the_lowered_step(tasks[0], "CUDA_ERROR_LAUNCH_FAILED")
     assert again.timestep_fs == 2.0 and restraint_md._at_the_lowered_step(again, "CUDA_ERROR_LAUNCH_FAILED") is None
+
+
+def test_a_trajectory_that_fails_in_its_new_process_too_does_not_start_the_leg_again(tmp_path, monkeypatch):
+    """Review of ed26a1b (P2): a trajectory whose process met the fault at 4 fs and, made again in a new process,
+    at 2 fs too ended the stage with an error that named the fault, so the leg was started again in a new process
+    and made it at 4 fs and 2 fs again (six times in all). The error says now that it was given up, and the leg is
+    not started again for it."""
+    import job_doubles
+
+    from cufep.backends.base import GIVEN_UP, starts_the_leg_again
+
+    monkeypatch.setattr(restraint_md, "_trajectory_process", job_doubles.trajectory_process_always_faults)
+    with pytest.raises(restraint_md.TrajectoryError, match="given to new workers as often as it may be") as caught:
+        restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lambda line: None)
+    assert GIVEN_UP in str(caught.value) and "CUDA_ERROR_LAUNCH_FAILED" in str(caught.value)
+    assert not starts_the_leg_again(caught.value)

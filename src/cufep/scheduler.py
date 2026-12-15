@@ -343,21 +343,23 @@ JOB_FUNCTION = None
 JOB_ATTEMPTS = 3
 
 
-def starts_again(error) -> bool:
-    """Whether a leg that ended with ``error`` is started again in a new process (:data:`JOB_ATTEMPTS`): an error
-    after which its process cannot use the GPU again (:func:`cufep.backends.base.needs_a_new_process`), or a worker
-    the MPS server would not take; not work that failed on as many new workers as it may be given
-    (:data:`cufep.sampling.hrex.GIVEN_UP`, review of 8309f92): that is no failure of the process of the leg. So one
-    piece of work is tried at most :data:`cufep.sampling.hrex.WORK_ATTEMPTS` times in one process of the leg, and
-    more only where processes of the leg before ended for a reason of their own: at most WORK_ATTEMPTS x
-    JOB_ATTEMPTS times in all. A leg started again gets a start number never given out before, and with it new
-    random streams of its workers (``ReplicaExchangeSampler._new_start_number``)."""
-    from cufep.backends.base import needs_a_new_process
-    from cufep.sampling.hrex import GIVEN_UP, MPS_NOT_READY
+def starts_again(ended: dict) -> bool:
+    """Whether a leg that ended as ``ended`` (what its ``error.json`` holds) is started again in a new process
+    (:data:`JOB_ATTEMPTS`): as the leg decided from its exception where it was raised (``new_process``,
+    :func:`cufep.backends.base.starts_the_leg_again`: an error after which its process cannot use the GPU again, or
+    a worker the MPS server would not take; not work given up on new workers, :data:`cufep.backends.base.GIVEN_UP`).
+    A record without that decision is read from its text. So one piece of work is tried at most
+    :data:`cufep.sampling.hrex.WORK_ATTEMPTS` times in one process of the leg, and more only where processes of the
+    leg before ended for a reason of their own: at most WORK_ATTEMPTS x JOB_ATTEMPTS times in all. A leg started
+    again gets a start number never given out before, and with it new random streams of its workers
+    (``ReplicaExchangeSampler._new_start_number``, and the start of its lambda precalculation)."""
+    from cufep.backends.base import starts_the_leg_again
 
-    if GIVEN_UP in str(error):
+    if "error" not in ended:
         return False
-    return needs_a_new_process(error) or MPS_NOT_READY in str(error)
+    if "new_process" in ended:
+        return bool(ended["new_process"])
+    return starts_the_leg_again(str(ended["error"]))
 
 
 def _entry(job: Job, conn, scheduler_pid: int | None = None, function=None) -> None:
@@ -565,7 +567,7 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                     del running[i]
                     # a process that was killed wrote nothing: record that in the leg's files
                     res = record_ended_job(jobs[i], proc.exitcode)
-                    if "error" in res and starts_again(res["error"]) and len(jobs[i].recoveries) < JOB_ATTEMPTS - 1:
+                    if starts_again(res) and len(jobs[i].recoveries) < JOB_ATTEMPTS - 1:
                         note = (f"the process of the leg ended with an error after which it could not use the GPU "
                                 f"again ({str(res['error']).splitlines()[0][:300]}); the leg was started again in a "
                                 f"new process (start {len(jobs[i].recoveries) + 2} of at most {JOB_ATTEMPTS}) and went "

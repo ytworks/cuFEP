@@ -33,7 +33,7 @@ from pathlib import Path
 
 import numpy as np
 
-from cufep.backends.base import needs_a_new_process
+from cufep.backends.base import GIVEN_UP, needs_a_new_process
 from cufep.files import publish_npz
 from cufep.sampling.equilibrate import (
     LOWERED_TIMESTEP_FS,
@@ -355,7 +355,10 @@ def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inli
                 elif ended[0] == "error":
                     again = _at_the_lowered_step(task, ended[1]) if needs_a_new_process(ended[1]) else None
                     if again is None:
-                        raise TrajectoryError(f"{task.what} failed (device {devices[slot]}): {ended[1]}")
+                        # made again in a new process already: that the leg is not started again for it (review of
+                        # ed26a1b: it went back to 4 fs in a new process of the leg, six times in all)
+                        given_up = f" ({GIVEN_UP})" if needs_a_new_process(ended[1]) else ""
+                        raise TrajectoryError(f"{task.what} failed (device {devices[slot]}){given_up}: {ended[1]}")
                     log(f"{task.what} failed with an error after which its process could not use the GPU again; it is "
                         f"made again in a new process at {again.timestep_fs:g} fs")
                     pending.insert(0, again)

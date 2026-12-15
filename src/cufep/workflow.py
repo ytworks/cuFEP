@@ -3867,10 +3867,16 @@ def write_leg_result(leg_dir: Path, result: dict) -> None:
     (leg_dir / STARTED_FILE).unlink(missing_ok=True)
 
 
-def write_leg_error(leg_dir: Path, message: str, job=None, trace: str | None = None) -> dict:
-    """Record that a leg has failed; returns what was written to ``error.json``."""
+def write_leg_error(leg_dir: Path, message: str, job=None, trace: str | None = None, exc=None) -> dict:
+    """Record that a leg has failed; returns what was written to ``error.json``. With the exception ``exc``, the
+    record says whether the leg is started again in a new process (``new_process``,
+    :func:`cufep.backends.base.starts_the_leg_again`), decided from it and the exceptions it was raised from."""
+    from cufep.backends.base import starts_the_leg_again
+
     leg_dir.mkdir(parents=True, exist_ok=True)
     err = dict(_leg_identity(leg_dir, job), error=message)
+    if exc is not None:
+        err["new_process"] = bool(starts_the_leg_again(exc))
     if trace:
         err["traceback"] = trace
     before = _read_json(leg_dir / "result.previous.json")
@@ -5739,7 +5745,8 @@ def run_leg_safe(job: LegJob) -> dict:
     try:
         return run_leg(job)
     except Exception as exc:  # noqa: BLE001
-        err = write_leg_error(job.leg_dir, f"{type(exc).__name__}: {exc}", job, traceback.format_exc(limit=12))
+        err = write_leg_error(job.leg_dir, f"{type(exc).__name__}: {exc}", job, traceback.format_exc(limit=12),
+                              exc=exc)
         print(f"[{job.tag}] FAILED: {err['error']}", flush=True)
         return err
 

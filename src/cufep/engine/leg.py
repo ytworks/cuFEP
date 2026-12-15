@@ -232,7 +232,8 @@ def window_workers(run: LegRun, pool_spec, ctx, n_windows: int, window_ps: float
     else:
         # the Context of the leg (ctx), on the GPU it was made on (after the MD for the restraint that need not be
         # run.device0: review of 8309f92): the pool must not wait there for a server that waits for it
-        with WindowPool(pool_spec, devices[:n_windows], run.log, holds=context_device(ctx)) as pool:
+        with WindowPool(pool_spec, devices[:n_windows], run.log, holds=context_device(ctx),
+                        start=len(getattr(job, "recoveries", None) or [])) as pool:
             yield pool_workers(pool, pool_spec, ctx, None if moves is None else moves[0])
 
 
@@ -300,7 +301,8 @@ def starts_from(run: LegRun, start_spec, schedule, start: tuple, system, n_atoms
     devices = granted_devices(job, len(tasks), md_work(md_ps, n_atoms, run.cfg.sampling.time_per_iteration_ps),
                               f"the start of {len(tasks)} lambda windows")
     if not job.inline and len(devices) >= 2:
-        with WindowPool(start_spec, devices[:len(tasks)], run.log) as pool:
+        with WindowPool(start_spec, devices[:len(tasks)], run.log,
+                        start=len(getattr(job, "recoveries", None) or [])) as pool:
             done = pool.run(tasks)
     else:
         ctx, integ = leg_context(start_spec, system, start[1], start[0], start[2], run.device0, run.seed)

@@ -31,10 +31,18 @@ STICKY_CUDA_ERRORS = ("CUDA_ERROR_ILLEGAL_ADDRESS", "CUDA_ERROR_HARDWARE_STACK_E
                       "CUDA_ERROR_LAUNCH_FAILED")
 
 
-def needs_a_new_process(error) -> bool:
-    """Whether ``error`` (an exception, with the exceptions it was raised from, or its text) is one of
-    :data:`STICKY_CUDA_ERRORS`: the process that met it cannot go on on the GPU, and what it was doing is done again
-    in a new process (review of b5f706b: a plain MD was repeated at 2 fs in the process whose CUDA had failed)."""
+#: what a worker says when the NVIDIA MPS server of the run does not take it as a client (after a fatal GPU error
+#: on its device the server takes no new client until every client of that device has left)
+MPS_NOT_READY = "CUDA_ERROR_MPS_SERVER_NOT_READY"
+
+#: what the error says of work that was given to new processes as often as it may be (a worker's iteration or
+#: window, a trajectory of the MD for a restraint): the leg is not started again for it
+#: (:func:`starts_the_leg_again`; reviews of 8309f92 and ed26a1b)
+GIVEN_UP = "it was given to new workers as often as it may be"
+
+
+def _texts(error) -> list[str]:
+    """The text of ``error`` and of every exception it was raised from (or its text alone)."""
     texts, seen = [], set()
     while isinstance(error, BaseException) and id(error) not in seen:
         seen.add(id(error))
@@ -42,7 +50,27 @@ def needs_a_new_process(error) -> bool:
         error = error.__cause__ or error.__context__
     if not isinstance(error, BaseException) and error is not None:
         texts.append(str(error))
-    return any(name in text for text in texts for name in STICKY_CUDA_ERRORS)
+    return texts
+
+
+def needs_a_new_process(error) -> bool:
+    """Whether ``error`` (an exception, with the exceptions it was raised from, or its text) is one of
+    :data:`STICKY_CUDA_ERRORS`: the process that met it cannot go on on the GPU, and what it was doing is done again
+    in a new process (review of b5f706b: a plain MD was repeated at 2 fs in the process whose CUDA had failed)."""
+    return any(name in text for text in _texts(error) for name in STICKY_CUDA_ERRORS)
+
+
+def starts_the_leg_again(error) -> bool:
+    """Whether a leg that failed with ``error`` (the exception, with those it was raised from) is started again in a
+    new process (:mod:`cufep.scheduler`): an error after which its process cannot use the GPU again
+    (:func:`needs_a_new_process`), or a worker the MPS server would not take; not work given up on new workers or
+    processes (:data:`GIVEN_UP`), which is no failure of the process of the leg. Decided from the exception where
+    it is raised and recorded with the error of the leg (``new_process``), not read back from its text (review of
+    ed26a1b: an error raised from the fault did not name it in its own text)."""
+    texts = _texts(error)
+    if any(GIVEN_UP in text for text in texts):
+        return False
+    return needs_a_new_process(error) or any(MPS_NOT_READY in text for text in texts)
 
 
 def raised_by_a_backend(exc: BaseException) -> bool:

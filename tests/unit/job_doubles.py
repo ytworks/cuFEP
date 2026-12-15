@@ -139,3 +139,10 @@ def faulting_job(job):
         write_leg_result(leg, {"ligand": job.ligand, "leg": job.leg, "repeat": job.repeat,
                                "recoveries": list(job.recoveries)})
     return {}
+
+
+def trajectory_process_always_faults(conn, task, device, parent_pid: int) -> None:
+    """Stands in for the process of a trajectory of the MD for a restraint that meets the fault of a kernel of the
+    plugin at every time step."""
+    conn.send(("error", "Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)\nTraceback ..."))
+    conn.close()

@@ -69,7 +69,8 @@ def run_receptor_leg_safe(job: ReceptorLegJob) -> dict:
     try:
         return run_receptor_leg(job)
     except Exception as exc:  # noqa: BLE001
-        err = write_leg_error(job.leg_dir, f"{type(exc).__name__}: {exc}", job, traceback.format_exc(limit=12))
+        err = write_leg_error(job.leg_dir, f"{type(exc).__name__}: {exc}", job, traceback.format_exc(limit=12),
+                              exc=exc)
         print(f"[{job.tag}] FAILED: {err['error']}", flush=True)
         return err
 

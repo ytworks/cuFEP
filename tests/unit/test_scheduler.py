@@ -213,6 +213,33 @@ def test_a_leg_whose_process_cannot_use_the_gpu_again_is_started_again_in_a_new_
 
 
 
+def test_whether_a_leg_starts_again_is_decided_from_its_exception_and_recorded_with_its_error(tmp_path):
+    """Review of ed26a1b: whether a leg starts again in a new process was read from the text of its error, and an
+    error raised from the fault of a kernel that did not name it in its own text (``ValueError("MD failed") from
+    RuntimeError("... CUDA_ERROR_LAUNCH_FAILED (719)")``) did not start it again. The leg decides it from the
+    exception and what it was raised from, and records it with its error (``new_process``)."""
+    from cufep.backends.base import GIVEN_UP
+    from cufep.sampling.hrex import WorkerError
+    from cufep.workflow import write_leg_error
+
+    try:
+        try:
+            raise RuntimeError("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+        except RuntimeError as inner:
+            raise ValueError("MD failed") from inner
+    except ValueError as exc:
+        outer = exc
+    leg = tmp_path / "ejm_31" / "repeat_0" / "complex"
+    err = write_leg_error(leg, f"{type(outer).__name__}: {outer}", exc=outer)
+    assert err["new_process"] is True and scheduler.starts_again(err)
+    assert json.loads((leg / "error.json").read_text())["new_process"] is True
+    assert not scheduler.starts_again({"error": "ValueError: MD failed"})       # its text alone does not say so
+    given_up = WorkerError(f"worker 3 failed 5 times ({GIVEN_UP}): Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED")
+    assert write_leg_error(leg, str(given_up), exc=given_up)["new_process"] is False
+    refused = WorkerError("worker 4 failed to start: CUDA_ERROR_MPS_SERVER_NOT_READY (807)")
+    assert write_leg_error(leg, str(refused), exc=refused)["new_process"] is True
+
+
 def _start_run(out, names):
     """A run of heartbeat jobs in a process of its own, leader of its own process group, as at a terminal."""
     code = (f"import sys; sys.path.insert(0, {str(TESTS)!r}); import job_doubles; "
