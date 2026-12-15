@@ -35,6 +35,8 @@ from cufep.workflow import (
     ended_well,
     is_there,
     keep_out_the_legs_not_run,
+    keep_out_what_a_stop_leaves_mixed,
+    left_out_by_the_set,
     never_raising,
     read_root_exclusions,
     record_exclusions_at_root,
@@ -492,6 +494,12 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
     ligands = ligands_of(rcfg)
     if len(ligands) < 2:
         raise WorkflowError("a relative calculation needs at least two ligands")
+    # the edges left out before this run (the record of the units not run as the set found it for an edge of a set,
+    # which writes the edge there ahead of its run; else as this run finds it, before it writes anything): only these
+    # have the legs this run does not run kept out leg by leg (review of a75d8a3)
+    left_out = left_out_by_the_set(planned)
+    if left_out is None:
+        left_out = units_not_run(out_dir)
     resolved, report, protein = (planned if planned is not None
                                  else prepare_protein_and_settings(rcfg, rcfg.system.protein, log))
     names = [lig.name for lig in ligands]
@@ -562,9 +570,10 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
                      file_name="timing.json" if part_of_set is None else f"timing/{part_of_set}.json")
         # an edge of that record that this run runs leaves it (an edge of a set: as the set combines it), and each leg
         # of its directory that this run does not run keeps the exclusion, recorded beside it (review of 14d4095)
-        # (one whose legs cannot all be looked at stays in that record as a whole; review of 537b7a5)
+        # (one whose legs cannot all be looked at stays in that record as a whole; review of 537b7a5); an edge that was
+        # not left out before this run (one a set wrote there ahead of its run) has nothing kept out (review of a75d8a3)
         kept_in: dict[str, str] = {}
-        for name, why in units_not_run(out_dir).items():
+        for name, why in left_out.items():
             if name in {edge_name(a, b) for a, b in selected}:
                 ran = {(job.repeat, job.leg) for job in jobs if job.edge == name}
                 unrecorded = keep_out_the_legs_not_run(out_dir / "edges" / name, ran, why, log, planned=repeats)
@@ -593,7 +602,14 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
             log(line)
         return summary
     except RootRecordError:
-        raise                           # (the record at the root stops the run: no leg of it is recorded)
+        # the record at the root stops the run: nothing more of it is settled, combined or written, but the edges whose
+        # legs it began to change and did not settle are kept not run as a whole first (an edge of a set: the set has it
+        # there ahead of its run); one none of whose legs began keeps what it has (review of a75d8a3: the complex leg
+        # of an earlier run was combined with the solvent leg of this run)
+        if part_of_set is None:
+            keep_out_what_a_stop_leaves_mixed(out_dir, [(job.edge, job.repeat, job.leg) for job in jobs], batches,
+                                              [] if batches else jobs, log)
+        raise
     except BaseException as exc:
         # what raises once the jobs have ended is no unit that did not run (cufep.benchmarks.configs: an
         # independent review of 4bdb3df: a compound whose timing could not be written was taken as not run), and the

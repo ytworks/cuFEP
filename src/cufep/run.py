@@ -34,6 +34,8 @@ from cufep.workflow import (
     ended_unseen,
     ended_well,
     keep_out_the_legs_not_run,
+    keep_out_what_a_stop_leaves_mixed,
+    left_out_by_the_set,
     leg_gives_no_free_energy,
     leg_state,
     legs_that_did_not_end_well,
@@ -164,12 +166,14 @@ def run(cfg: Config, reschedule: bool = False, log=None, only_ligands=None, only
         lock.close()
 
 
-def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, reschedule: bool, log) -> None:
+def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, reschedule: bool, log,
+                         left_out: dict[str, str] | None = None) -> None:
     """Before anything is written or sampled, for all legs of a run (``selected``: (ligand, repeat, leg)): what the
     output directory holds must be usable under this configuration, and the finished legs that are not part of the
     run must be legs of the same calculation. A run that is refused here leaves the directory, and its record of the
     configuration that made its results, as they were. A benchmark set makes them for all its compounds before its
-    first compound runs (:mod:`cufep.benchmarks.configs`)."""
+    first compound runs (:mod:`cufep.benchmarks.configs`). ``left_out``: the ligands left out before the run, as the
+    run read them, else the record of the directory as it is."""
     membrane = bool(resolved.membrane.enabled)
     lig_dirs = ligand_directories(out_dir, [lig.name for lig in ligands])
     to_run = {name for name, _, _ in selected}
@@ -178,7 +182,7 @@ def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, res
         # a ligand left out (the record of the units not run) combines none of the legs a run before left: they are
         # not held to this run (the prepared systems and what this run uses still are; review of 3a6c3ed: a solvent
         # leg at 298.15 K was refused because of a complex leg at 315 K that was never to be combined)
-        left_out = units_not_run(out_dir)
+        left_out = units_not_run(out_dir) if left_out is None else left_out
         for lig in ligands:
             if lig.name not in to_run:
                 continue
@@ -218,6 +222,10 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
     (:func:`plan`), so that a compound does not prepare the protein again between its preparation and its jobs."""
     log = never_raising(log or _Log(out_dir / "cufep.log"))   # (no decision depends on a line of the log)
     t_run = time.time()
+    # the ligands left out before this run: those of the record of the units not run as the set found it, for a
+    # compound of a set (which writes the compound there ahead of its run), else as this run finds it, read by the
+    # checks before it writes; only these have the legs this run does not run kept out leg by leg (review of a75d8a3)
+    left_out = left_out_by_the_set(planned)
     resolved, report, protein, ligands = planned if planned is not None else plan(cfg, log, ligands)
     selected = select_jobs([lig.name for lig in ligands], resolved.sampling.repeats, only_ligands, only_legs)
     partial = bool(only_ligands or only_legs)
@@ -237,7 +245,9 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
     to_run = {name for name, _, _ in selected}
     repeats = resolved.sampling.repeats
     confine = resolved.receptor_reorganization.mode != "off"
-    check_before_writing(resolved, ligands, selected, out_dir, reschedule, log)
+    if left_out is None:
+        left_out = units_not_run(out_dir)           # (as this run finds it, before it writes anything)
+    check_before_writing(resolved, ligands, selected, out_dir, reschedule, log, left_out=left_out)
     if part_of_set is None:
         write_run_record(out_dir, resolved, report, protein, log)
     apo_sizes: dict[str, object] = {}
@@ -271,6 +281,7 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
     # each of its legs (review of 4b61933: the legs that had finished in it were recorded as not run)
     planned = [*selected, *receptor_legs_of(resolved, selected)]
     batches: list[tuple[list, list]] = []
+    current: list = []                 # the batch being run, until it returns or is settled
     kept_out = False                   # (the legs of a left-out ligand that this run does not run are kept out)
 
     def not_ended_well() -> list[tuple[str, int, str, str]]:
@@ -278,6 +289,7 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
                                           [r for _, rs in batches for r in rs])
 
     def run_batch(batch: list) -> tuple[list, object, bool]:
+        current[:] = list(batch)
         try:
             out = execute_jobs(batch, gpus, resolved.resources.oversubscription_factor, log)
         except RootRecordError:
@@ -285,8 +297,10 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         except BaseException as exc:
             batches.append((list(batch), [ended_unseen(job, f"its batch did not return ({type(exc).__name__}: {exc})",
                                                        log) for job in batch]))
+            current.clear()
             raise
         batches.append((list(batch), list(out[0])))
+        current.clear()
         return out
 
     try:
@@ -326,10 +340,9 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         # samples. Ligands that are not part of this run (--ligand) are not touched at all: they keep the
         # result they have, combined with the repeats and the settings of the run that made it (review of
         # PR 1: a run of one ligand with one repeat recombined another ligand of three repeats as one)
-        # A ligand left out (the record of the units not run) has only the legs this run ran made again: the others
-        # stay out, and nothing of them is written (review of d32b816: a leg of it this run did not run, a link to
-        # another place, had its result replaced there)
-        left_out = units_not_run(out_dir)
+        # A ligand left out (the record of the units not run, before this run) has only the legs this run ran made
+        # again: the others stay out, and nothing of them is written (review of d32b816: a leg of it this run did not
+        # run, a link to another place, had its result replaced there)
         for lig in ligands:
             if lig.name not in to_run:
                 continue
@@ -345,9 +358,10 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         # a ligand of that record that this run runs leaves it (a compound of a set: as the set combines it), and each
         # leg of its directory that this run does not run keeps the exclusion, recorded beside it (review of 14d4095: a
         # run of one repeat or one leg took it out, and its other repeats of a run before were combined with the new)
-        # one whose legs cannot all be looked at stays in that record as a whole (review of 537b7a5)
+        # one whose legs cannot all be looked at stays in that record as a whole (review of 537b7a5); a ligand that was
+        # not left out before this run (one a set wrote there ahead of its run) has nothing kept out (review of a75d8a3)
         kept_in: dict[str, str] = {}
-        for name, why in units_not_run(out_dir).items():
+        for name, why in left_out.items():
             if name in to_run:
                 unrecorded = keep_out_the_legs_not_run(lig_dirs[name], {(r, leg) for n, r, leg in planned if n == name},
                                                        why, log, planned=repeats)
@@ -422,7 +436,13 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
                 log(f"  warning: {w}")
         return summary
     except RootRecordError:
-        raise                           # (the record at the root stops the run: no leg of it is recorded)
+        # the record at the root stops the run: nothing more of it is settled, combined or written, but the ligands
+        # whose legs it began to change and did not settle are kept not run as a whole first (a compound of a set: the
+        # set has it there ahead of its run); one none of whose legs began keeps what it has (review of a75d8a3: the
+        # complex leg of this run was combined with the solvent leg of a run before)
+        if part_of_set is None:
+            keep_out_what_a_stop_leaves_mixed(out_dir, planned, batches, current, log)
+        raise
     except BaseException as exc:
         # what raises once the jobs have ended is no unit that did not run (cufep.benchmarks.configs: an
         # independent review of 4bdb3df: a compound whose timing could not be written was taken as not run), and the

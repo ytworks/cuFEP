@@ -2215,6 +2215,405 @@ def test_a_sigterm_before_the_jobs_of_a_compound_keeps_it_not_run_as_a_ctrl_c_do
     proc.join(300)
     assert (out / "sigterm_sent").read_text() == first and proc.exitcode == -signal.SIGTERM, \
         "the fault was not injected"
+    # the stand-in that sends SIGTERM is taken back before the later run of the set in this process (review of a75d8a3:
+    # left in place, it sent SIGTERM to pytest itself as the later run ran the second compound)
+    monkeypatch.setattr(configs, "RUN_COMPOUND", ran_in_full)
     row = _later_row(out, first, second)
     assert first in units_not_run(out)
     assert row.get("dg_bind") is None
+
+
+# ======== the review of a75d8a3 ========
+class _Protein:
+    """The prepared protein a run writes beside its results."""
+
+    def write_pdb(self, path):
+        Path(path).write_text("ATOM")
+
+
+def _root_record_unreadable_when(monkeypatch, record, armed: list, injected: list) -> None:
+    """Every read of the record at the root (``record``) fails with EIO while ``armed`` holds anything."""
+    real_read = pathlib.Path.read_text
+
+    def read_text(self, *args, **kwargs):
+        if armed and str(self) == str(record):
+            injected.append(str(self))
+            raise OSError(errno.EIO, "Input/output error (injected)", str(self))
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", read_text)
+    monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_a_run_stopped_by_the_record_at_its_root_keeps_the_ligand_it_began_out_whole(tmp_path, monkeypatch,
+                                                                                    ligands):  # noqa: F811
+    """Review of a75d8a3 (P1): `cufep run` of A and B; the complex leg of A ended well, and the record at the root of
+    the directory could not be read three times as the solvent leg of A began. The run stopped (RootRecordError) with
+    nothing recorded, and a later run of C combined A from this run's complex leg (1.0) and the solvent leg of the run
+    before (2.0): +1.0 kcal/mol, of no one run. A is kept not run as a whole before the run raises; B, none of whose
+    legs began, keeps its legs of the run before (-4.0)."""
+    from cufep.workflow import KCAL, RootRecordError, units_not_run
+
+    driver, cfg, out, a = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1)
+    b, c = ligands[1], ligands[2]
+    planned = driver.plan
+    monkeypatch.setattr(driver, "plan", lambda cfg, log, ligands=None: (*planned(cfg, log)[:3], [a, b, c]))
+    for lig in (b, c):
+        (out / lig.name / "prep").mkdir(parents=True)
+        (out / lig.name / "prep" / "prep.json").write_text(json.dumps({"n_atoms_complex": 10, "n_atoms_solvent": 5}))
+    for lig, legs in ((a, {"complex": 5.0, "solvent": 2.0}), (b, {"complex": 4.0, "solvent": 0.0})):   # a run before
+        for leg, kcal in legs.items():
+            (out / lig.name / "repeat_0" / leg).mkdir(parents=True)
+            write_leg_result(out / lig.name / "repeat_0" / leg, _abfe_leg(kcal * KCAL, leg))
+    armed, injected = [], []
+    _root_record_unreadable_when(monkeypatch, out / workflow.ROOT_EXCLUSIONS, armed, injected)
+
+    def jobs_of_the_run(jobs, *args, **kwargs):
+        results = []
+        for job in jobs:
+            armed[:] = [1] if (job.ligand, job.leg) == (a.name, "solvent") else []
+            workflow.begin_leg(job.leg_dir, job)                        # as the scheduler begins a leg
+            write_leg_result(job.leg_dir, _abfe_leg(KCAL if job.leg == "complex" else 0.0, job.leg))
+            results.append(job.identity())
+        return results
+
+    monkeypatch.setattr(driver, "run_jobs", jobs_of_the_run)
+    with pytest.raises(RootRecordError):
+        driver._run(cfg, out, False, lambda line: None, only_ligands=[a.name, b.name])
+    assert injected, "the fault was not injected"
+    armed.clear()
+    assert a.name in units_not_run(out) and b.name not in units_not_run(out)
+    rows = {s["ligand"]: s for s in driver._run(cfg, out, False, lambda line: None, only_ligands=[c.name])}
+    assert rows[a.name].get("dg_bind") is None
+    assert rows[b.name]["dg_bind"] == pytest.approx(-4.0) and rows[c.name]["dg_bind"] == pytest.approx(-1.0)
+
+
+@pytest.mark.parametrize("where", ["as its complex leg begins", "as its batch returns"])
+def test_an_rbfe_run_stopped_by_the_record_at_its_root_keeps_the_edge_it_began_out_whole(tmp_path, monkeypatch,
+                                                                                       where):
+    """Review of a75d8a3 (P1): `cufep rbfe run` of an edge whose legs of a run before give -12.0 - (-10.5) = -1.5. Its
+    solvent leg ended well (1.0), and the record at the root could not be read three times as its complex leg began:
+    the run stopped (RootRecordError) with nothing recorded, and `cufep rbfe analyze --write` gave -12.0 - 1.0 = -13.0.
+    Or its solvent leg could not start (its earlier result neither set aside nor any record of the failure written),
+    its complex leg ended well (-7.0), and the record could not be read as the batch returned: +3.5, where 3a6c3ed left
+    the edge out. The edge is kept not run as a whole before the run raises."""
+    import test_rbfe_network as rn
+    import test_rbfe_run as rr
+
+    from cufep import run as run_module
+    from cufep.config.auto import AutoReport
+    from cufep.rbfe import run as rbfe_run
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.run import rewrite_results
+    from cufep.workflow import RootRecordError, units_not_run
+
+    out_dir = tmp_path / "run"
+    rr._ligands(tmp_path, out_dir)
+    rcfg = RbfeConfig.model_validate({**rr._config(tmp_path, out_dir, "fixed").model_dump(mode="json"),
+                                      "network": {"edges": [["toluene", "phenol"]]}})
+    edge = "toluene~phenol"
+    rn._write_legs(out_dir, edge, 0, rn._with_moves(-12.0, rn._moves()), rn._with_moves(-10.5, rn.NO_MOVES))
+    rn._prepared(out_dir, edge, "toluene", "phenol")
+    rbfe_run.write_run_files(out_dir, rcfg, ["toluene", "phenol"], [("toluene", "phenol")], "given", {})
+    assert rewrite_results(out_dir)["edges"][0]["ddg"] == pytest.approx(-1.5)
+    armed, injected = [], []
+    _root_record_unreadable_when(monkeypatch, out_dir / workflow.ROOT_EXCLUSIONS, armed, injected)
+
+    def jobs_of_the_run(jobs, gpus, factor, log):
+        results = []
+        for job in jobs:                                # the solvent leg first, as the run orders them
+            identity = {"edge": job.edge, "leg": job.leg, "repeat": job.repeat}
+            if job.leg == "solvent" and where == "as its batch returns":
+                results.append({**identity, "error": "the start of this leg could not be recorded (injected)",
+                                "not_written": "Permission denied (injected)"})
+                continue
+            armed[:] = [1] if job.leg == "complex" and where == "as its complex leg begins" else []
+            workflow.begin_leg(job.leg_dir, job)
+            value = -7.0 if job.leg == "complex" else 1.0
+            write_leg_result(job.leg_dir, rn._with_moves(value, rn._moves() if job.leg == "complex" else rn.NO_MOVES))
+            results.append({**identity, "delta_g": value * 4.184})
+        armed[:] = [1]                                  # the record cannot be read as the batch returns
+        return results, _Monitor(), False
+
+    monkeypatch.setattr(rbfe_run, "check_before_writing", lambda *args, **kwargs: None)
+    monkeypatch.setattr(rbfe_run, "check_windows_of_the_solvent_leg", lambda *args, **kwargs: None)
+    monkeypatch.setattr("cufep.rbfe.prep.prepare_edge", lambda *args, **kwargs: {
+        "legs": {leg: {"n_atoms_a": 100} for leg in ("complex", "solvent")}})
+    monkeypatch.setattr(run_module, "execute_jobs", jobs_of_the_run)
+    with pytest.raises(RootRecordError):
+        rbfe_run._run(rcfg, out_dir, False, lambda line: None, planned=(rcfg, AutoReport(), _Protein()))
+    assert injected, "the fault was not injected"
+    armed.clear()
+    assert edge in units_not_run(out_dir)
+    assert "ddg" not in rewrite_results(out_dir)["edges"][0]          # `cufep rbfe analyze --write`, later
+
+
+def test_a_set_stops_where_the_record_at_its_root_cannot_be_read(tmp_path, monkeypatch):
+    """Review of a75d8a3 (P1): the record at the root of the directory of a set could not be read in the run of its
+    first compound (RootRecordError): the set went on to run the second and wrote its summary. It stops there, and the
+    first stays in the record of the units not run, where it was written ahead of its run."""
+    from cufep.benchmarks import configs
+    from cufep.workflow import RootRecordError, units_not_run
+
+    out, first, second = _set(tmp_path)
+    monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)
+    monkeypatch.setattr(configs, "prepared_already", lambda *args, **kwargs: False)
+    ran = []
+
+    def run_compound(protocol, name, cfg, out_dir, experiment, log, planned=None):
+        ran.append(name)
+        if name == first:
+            raise RootRecordError(f"{out_dir / workflow.ROOT_EXCLUSIONS} cannot be read (injected)")
+        return []
+
+    monkeypatch.setattr(configs, "RUN_COMPOUND", run_compound)
+    with pytest.raises(RootRecordError):
+        configs.run_files(out, only=[first, second], log=lambda line: None)
+    assert ran == [first] and not (out / "summary.json").exists()
+    assert first in units_not_run(out)
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+@pytest.mark.parametrize("before", ["three repeats of a run before", "a repeat outside the plan is a link"])
+def test_a_compound_never_left_out_keeps_what_its_run_in_a_set_does_not_run(tmp_path, monkeypatch, before):
+    """Review of a75d8a3 (P1): the run of a compound read the record the set writes ahead of it as the record of a run
+    before. A compound never left out, with three repeats of a run before, ran its one repeat in full: its repeats 1
+    and 2 got the record of a failure, 'the set was stopped'. With repeat_1 a link (outside the plan of one repeat),
+    the compound stayed not run after both its legs ended well, and its dG of this run, (80 - 100) kJ/mol, was not
+    shown. Only a compound left out before the set has the legs its run does not run kept out."""
+    import test_benchmarks as tb
+
+    from cufep import run as driver
+    from cufep.benchmarks import configs
+    from cufep.workflow import KCAL, ligand_directories, units_not_run
+
+    assert tb._subset_files(tmp_path, "sampling: {repeats: 1}\n").exit_code == 0
+    out = (tmp_path / "out").resolve()
+    first = configs.read_index(out)["compounds"][0]["name"]
+    lig_dir = ligand_directories(out, [first])[first]
+    _legs_in_full(first, SimpleNamespace(sampling=SimpleNamespace(repeats=3)), out)       # a run before
+    elsewhere = tmp_path / "elsewhere"
+    if before == "a repeat outside the plan is a link":
+        (lig_dir / "repeat_1").rename(elsewhere)
+        (lig_dir / "repeat_1").symlink_to(elsewhere, target_is_directory=True)
+    (lig_dir / "prep").mkdir(parents=True, exist_ok=True)
+    (lig_dir / "prep" / "prep.json").write_text(json.dumps({"n_atoms_complex": 10, "n_atoms_solvent": 5}))
+
+    def execute_jobs(jobs, gpus, factor, log):
+        results = []
+        for job in jobs:
+            workflow.begin_leg(job.leg_dir, job)
+            write_leg_result(job.leg_dir, _abfe_leg(100.0 if job.leg == "complex" else 80.0, job.leg))
+            results.append(job.identity())
+        return results, _Monitor(), False
+
+    for name in ("prepare_ligand", "write_timing", "plot_repeat", "plot_interactions"):
+        monkeypatch.setattr(driver, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(driver, "refresh_leg_result", lambda *args, **kwargs: "current")
+    monkeypatch.setattr(driver, "execute_jobs", execute_jobs)
+    monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)
+    monkeypatch.setattr(configs, "prepared_already", lambda *args, **kwargs: False)
+    monkeypatch.setattr(configs, "RUN_COMPOUND", configs._run_compound)
+    shown = {p: p.read_bytes() for p in elsewhere.rglob("*") if p.is_file()}
+    summary, failed = configs.run_files(out, only=[first], log=lambda line: None)
+    row = {s["ligand"]: s for s in summary}[first]
+    assert failed == [] and first not in units_not_run(out)
+    assert row["n_repeats"] == 1 and row["dg_bind"] == pytest.approx(-20.0 / KCAL, abs=1e-6)
+    for r in (1, 2):                                    # the repeats of the run before, as they were
+        assert [leg_state(lig_dir / f"repeat_{r}" / leg)[0] for leg in ("complex", "solvent")] == ["finished"] * 2
+    assert {p: p.read_bytes() for p in elsewhere.rglob("*") if p.is_file()} == shown
+
+
+@pytest.mark.parametrize("before", ["three repeats of a run before", "a repeat outside the plan is a link"])
+def test_an_edge_never_left_out_keeps_what_its_run_in_a_set_does_not_run(tmp_path, monkeypatch, before):
+    """Review of a75d8a3 (P1, RBFE): as test_a_compound_never_left_out_keeps_what_its_run_in_a_set_does_not_run, for
+    the run of an edge of a relative set, given the record of the units not run as the set found it (empty) while the
+    set has written the edge there ahead of its run: its repeats 1 and 2 of a run before got the record of a failure;
+    with repeat_1 a link, the edge stayed not run and its ddG of this run (5.0) was not shown."""
+    import test_rbfe_network as rn
+    import test_rbfe_run as rr
+
+    from cufep import run as run_module
+    from cufep.benchmarks.configs import STOPPED_IN_ITS_RUN
+    from cufep.config.auto import AutoReport
+    from cufep.rbfe import run as rbfe_run
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.workflow import SetPlan
+
+    out_dir = tmp_path / "run"
+    rr._ligands(tmp_path, out_dir)
+    rcfg = RbfeConfig.model_validate({**rr._config(tmp_path, out_dir, "fixed").model_dump(mode="json"),
+                                      "network": {"edges": [["toluene", "phenol"]]}})
+    assert rcfg.sampling.repeats == 1
+    edge = "toluene~phenol"
+    elsewhere = tmp_path / "elsewhere"
+    for r in range(3):                                  # three repeats of a run before: -12.0 - (-10.5) = -1.5
+        rn._write_legs(out_dir, edge, r, rn._with_moves(-12.0, rn._moves()), rn._with_moves(-10.5, rn.NO_MOVES))
+    if before == "a repeat outside the plan is a link":
+        (out_dir / "edges" / edge / "repeat_1").rename(elsewhere)
+        (out_dir / "edges" / edge / "repeat_1").symlink_to(elsewhere, target_is_directory=True)
+    rn._prepared(out_dir, edge, "toluene", "phenol")
+    rbfe_run.write_run_files(out_dir, rcfg, ["toluene", "phenol"], [("toluene", "phenol")], "given", {})
+    workflow.record_units_not_run(out_dir, [], {edge: STOPPED_IN_ITS_RUN})    # the set, ahead of the run of the edge
+
+    def jobs_of_the_run(jobs, gpus, factor, log):
+        results = []
+        for job in jobs:
+            workflow.begin_leg(job.leg_dir, job)
+            value = -2.0 if job.leg == "complex" else -7.0
+            write_leg_result(job.leg_dir, rn._with_moves(value, rn._moves() if job.leg == "complex" else rn.NO_MOVES))
+            results.append({"edge": job.edge, "leg": job.leg, "repeat": job.repeat, "delta_g": value * 4.184})
+        return results, _Monitor(), False
+
+    monkeypatch.setattr(rbfe_run, "check_before_writing", lambda *args, **kwargs: None)
+    monkeypatch.setattr(rbfe_run, "check_windows_of_the_solvent_leg", lambda *args, **kwargs: None)
+    monkeypatch.setattr("cufep.rbfe.prep.prepare_edge", lambda *args, **kwargs: {
+        "legs": {leg: {"n_atoms_a": 100} for leg in ("complex", "solvent")}})
+    monkeypatch.setattr(run_module, "execute_jobs", jobs_of_the_run)
+    shown = {p: p.read_bytes() for p in elsewhere.rglob("*") if p.is_file()}
+    summary = rbfe_run._run(rcfg, out_dir, False, lambda line: None, part_of_set=edge,
+                            planned=SetPlan((rcfg, AutoReport(), None), {}))
+    assert summary["edges"][0]["ddg"] == pytest.approx(5.0)
+    for r in (1, 2):                                    # the repeats of the run before, as they were
+        legs = out_dir / "edges" / edge / f"repeat_{r}"
+        assert [leg_state(legs / leg)[0] for leg in ("complex", "solvent")] == ["finished"] * 2
+    assert {p: p.read_bytes() for p in elsewhere.rglob("*") if p.is_file()} == shown
+
+
+@pytest.mark.parametrize("where", ["the file of the next cannot be read, the first is interrupted",
+                                   "the start of its preparation fails", "it is interrupted as its preparation ends",
+                                   "the start of the preparation of the next fails"])
+def test_a_set_keeps_a_compound_not_run_before_its_preparation_and_one_it_knows_cannot_run(tmp_path, monkeypatch,
+                                                                                         where):
+    """Review of a75d8a3 (P1): a compound whose file could not be read was kept not run only as the set came to it,
+    and a set interrupted in the compound before left its earlier result to be combined; a compound was written in the
+    record of the units not run only after its preparation, and one whose preparation could not start, or that was
+    interrupted while it was awaited, was combined from its earlier result; the start of the preparation of the next
+    that failed left it as it was. Each is kept not run before anything of it is prepared; a compound only being
+    prepared ahead is not (test_a_compound_kept_not_run_is_kept_before_an_interruption)."""
+    from cufep.benchmarks import configs
+    from cufep.workflow import units_not_run
+
+    out, first, second = _set(tmp_path)
+    kept = second if where in ("the file of the next cannot be read, the first is interrupted",
+                               "the start of the preparation of the next fails") else first
+    later = first if kept == second else second
+    _legs_in_full(kept, SimpleNamespace(sampling=SimpleNamespace(repeats=3)), out)    # a run before
+    if where == "the file of the next cannot be read, the first is interrupted":
+        (out / "configs" / f"{second}.yaml").unlink()
+
+    class Ahead(configs._Ahead):
+        def start(self, name, data):
+            if (where == "the start of its preparation fails" and name == first) or (
+                    where == "the start of the preparation of the next fails" and name == second):
+                raise OSError(errno.EIO, "Input/output error (injected)")
+            return super().start(name, data)
+
+        def wait(self):
+            out = super().wait()
+            if where == "it is interrupted as its preparation ends":
+                raise KeyboardInterrupt()
+            return out
+
+    def run_compound(protocol, name, cfg, out_dir, experiment, log, planned=None):
+        if where == "the file of the next cannot be read, the first is interrupted":
+            raise KeyboardInterrupt()
+        return []
+
+    monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)
+    monkeypatch.setattr(configs, "prepared_already", lambda *args, **kwargs: False)
+    monkeypatch.setattr(configs, "RUN_COMPOUND", run_compound)
+    real_ahead = configs._Ahead
+    monkeypatch.setattr(configs, "_Ahead", Ahead)
+    with pytest.raises((KeyboardInterrupt, OSError)):
+        configs.run_files(out, only=[first, second], log=lambda line: None)
+    assert kept in units_not_run(out)
+    monkeypatch.setattr(configs, "_Ahead", real_ahead)
+    monkeypatch.setattr(configs, "RUN_COMPOUND", lambda *args, **kwargs: [])
+    summary, _failed = configs.run_files(out, only=[later], log=lambda line: None)
+    assert {s["ligand"]: s for s in summary}[kept].get("dg_bind") is None
+
+
+def test_a_start_reads_the_record_at_the_root_once_and_takes_its_key_out_of_that_read(tmp_path, monkeypatch):
+    """Review of a75d8a3 (P2): a leg kept at the root began again; the record was read and checked first, and read
+    again after the earlier result had been set aside, and that read failed three times: the start stopped
+    (RootRecordError) with result.previous.json written over and result.json gone from its place. The key is taken
+    out of the record as it was read first: one read."""
+    job = _job(tmp_path, "lig", leg="complex")
+    job.leg_dir.mkdir(parents=True)
+    write_leg_result(job.leg_dir, _abfe_leg(160.0, "complex"))
+    workflow.record_exclusions_at_root(tmp_path, {job.leg_dir: {"error": "kept at the root (a run before)"},
+                                                  tmp_path / "other" / "repeat_0" / "solvent": {"error": "x"}}, [])
+    target = tmp_path / workflow.ROOT_EXCLUSIONS
+    real_read = pathlib.Path.read_text
+    reads = []
+
+    def read_text(self, *args, **kwargs):
+        if str(self) == str(target):
+            reads.append(str(self))
+            if len(reads) > 1:
+                raise OSError(errno.EIO, "Input/output error (injected)", str(self))
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", read_text)
+    monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
+    workflow.begin_leg(job.leg_dir, job)
+    monkeypatch.setattr(pathlib.Path, "read_text", real_read)
+    assert len(reads) == 1
+    assert list(json.loads(target.read_text())["legs"]) == ["other/repeat_0/solvent"]
+    assert json.loads((job.leg_dir / "result.previous.json").read_text())["delta_g_decouple"] == 160.0
+    assert job.start_id and (job.leg_dir / workflow.STARTED_FILE).exists()
+
+
+def test_a_stored_ligand_without_its_combination_is_combined_over_the_numbers_of_its_repeats(tmp_path,
+                                                                                            monkeypatch):
+    """Review of a75d8a3 (P2): a ligand not part of a run, without its combined result, was combined over every number
+    up to its highest repeat: with repeat_0 and repeat_2 it said 'the 3 repeat(s) it has', and with repeat_0 and
+    repeat_1000 every number between was read. Its repeats are those its directory holds, by their numbers."""
+    from cufep.workflow import KCAL, stored_ligand_result
+
+    lig = tmp_path / "lig"
+    for r, dg_bind in ((0, -1.0), (1000, -13.0)):
+        for leg, value in (("complex", -dg_bind * KCAL), ("solvent", 0.0)):
+            d = lig / f"repeat_{r}" / leg
+            d.mkdir(parents=True)
+            write_leg_result(d, _abfe_leg(value, leg))
+    looked = set()
+    real = workflow.legs_with_a_result
+
+    def legs_with_a_result(lig_dir, repeat):
+        looked.add(int(repeat))
+        return real(lig_dir, repeat)
+
+    monkeypatch.setattr(workflow, "legs_with_a_result", legs_with_a_result)
+    out = stored_ligand_result(lig, "lig")
+    assert looked == {0, 1000}
+    assert out["n_repeats"] == 2 and out["dg_bind"] == pytest.approx(-7.0) and out["repeats_planned"] == 2
+    assert "over the 2 repeat(s) (repeat_0, repeat_1000) it has" in out["warnings"][0]
+
+
+@pytest.mark.parametrize("link", ["the ligand", "the edge", "edges/"])
+def test_the_legs_of_a_unit_under_a_link_stay_out_whole_and_nothing_is_written_through_it(tmp_path, monkeypatch,
+                                                                                          link):
+    """Review of a75d8a3 (P2): with the directory of the ligand, of the edge or edges/ a link to another place, the
+    release of a unit left out before wrote error.json and the two records of the failure of its legs where the link
+    led. The directories above its legs are looked at first: a link keeps the unit out as a whole, and nothing is
+    written."""
+    out, elsewhere = tmp_path / "run", tmp_path / "elsewhere"
+    unit = out / "lig" if link == "the ligand" else out / "edges" / "a~b"
+    legs = elsewhere / ("edges/a~b" if link == "edges/" else "unit")
+    for r in range(2):                                  # the legs of a run before, where the link leads
+        for leg in ("complex", "solvent"):
+            (legs / f"repeat_{r}" / leg).mkdir(parents=True)
+            write_leg_result(legs / f"repeat_{r}" / leg, _abfe_leg(160.0, leg))
+    unit.parent.mkdir(parents=True) if link != "edges/" else out.mkdir()
+    if link == "edges/":
+        (out / "edges").symlink_to(elsewhere / "edges", target_is_directory=True)
+    else:
+        unit.symlink_to(legs, target_is_directory=True)
+    shown = {p: p.read_bytes() for p in elsewhere.rglob("*") if p.is_file()}
+    monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
+    assert workflow.keep_out_the_legs_not_run(unit, {(0, "complex"), (0, "solvent")}, "a run before (injected)",
+                                              planned=1) is None
+    assert {p: p.read_bytes() for p in elsewhere.rglob("*") if p.is_file()} == shown

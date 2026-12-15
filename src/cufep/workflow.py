@@ -3957,7 +3957,11 @@ def begin_leg(leg_dir: Path, job=None, start_id: str | None = None) -> None:
     # it), before anything of the leg is touched: one that cannot be read stops the run (RootRecordError), and is never
     # a failure of this leg (review of 3a6c3ed: the start was recorded as failed after its result had been set aside)
     in_the_run = getattr(job, "control", None) is None or getattr(job, "inline", False)
-    at_the_root = in_the_run and _root_exclusion(leg_dir, strict=True)[0] == "read"
+    root = output_root_of(leg_dir) if in_the_run and len(Path(leg_dir).parents) >= 3 else None
+    # (the record as it was read and checked here is the one its key is removed from: never read again after the
+    # earlier result is set aside; review of a75d8a3: a read that failed then left the leg without its records)
+    root_legs = read_root_exclusions(root) if root is not None else {}
+    key = Path(leg_dir).relative_to(root).as_posix() if root is not None else None
     # every operation of a start is tried as every record is, each once at this level (review of 4b61933: the making
     # of the directory and the removal of the record of an earlier failure were not, and one fault in them ended a leg
     # that was to start again)
@@ -3982,8 +3986,10 @@ def begin_leg(leg_dir: Path, job=None, start_id: str | None = None) -> None:
     # one at the root of the directory too, in the process of the run, which alone writes it (review of 537b7a5)
     for record in failure_records(leg_dir):
         _remove(record)
-    if at_the_root:                     # (its key alone, once the earlier result is set aside)
-        _drop_root_exclusion(leg_dir)
+    if key is not None and key in root_legs:        # (its key alone, once the earlier result is set aside)
+        del root_legs[key]
+        tried(lambda: _write_json(root / ROOT_EXCLUSIONS, {"legs": root_legs}), f"the write of {ROOT_EXCLUSIONS}",
+              lambda line: None)
     # the id of this start: the error and the record of a failure it writes name it, so that the end of its job is
     # never read from those of a start before (review of d78e2a8). One id for one start: the scheduler gives it as it
     # begins the leg, and the job process it starts, which begins the leg again, keeps it (``start_id``; review of
@@ -4183,21 +4189,6 @@ def _root_exclusion(leg_dir: Path, strict: bool = False) -> tuple[str, dict | No
     return ("read", entry) if entry is not None else ("absent", None)
 
 
-def _drop_root_exclusion(leg_dir: Path) -> None:
-    """Remove ``leg_dir`` from the record at the root of its output directory, as a new start removes the other
-    records of an earlier failure (begin_leg, in the process of the run, which alone writes that record; review of
-    537b7a5: the leg could never end well again). Tried as every record; one that cannot be read or checked stops the
-    run (RootRecordError: review of 3a6c3ed), one that cannot be written raises OSError, and the leg does not start."""
-    leg_dir = Path(leg_dir)
-    root = output_root_of(leg_dir)
-    legs = read_root_exclusions(root)
-    key = leg_dir.relative_to(root).as_posix()
-    if key in legs:
-        del legs[key]
-        tried(lambda: _write_json(root / ROOT_EXCLUSIONS, {"legs": legs}), f"the write of {ROOT_EXCLUSIONS}",
-              lambda line: None)
-
-
 def record_exclusions_at_root(out_dir: Path, failed: dict, ended_well, log=print) -> None:
     """The record at the root of ``out_dir`` (:data:`ROOT_EXCLUSIONS`): the legs whose failure no record of their own
     holds are added (``failed``: leg directory -> error), the legs a run has ended well are removed (``ended_well``);
@@ -4229,6 +4220,49 @@ def ended_well(batches) -> list[Path]:
     """The legs of the batches of a run that ended with a result: they leave the record at the root."""
     return [Path(job.leg_dir) for jobs, results in batches for job, result in zip(jobs, results)
             if "error" not in result]
+
+
+def units_a_stop_leaves_mixed(planned, batches, current=()) -> dict[str, str]:
+    """The units (ligands, edges) of a run that the record at the root of its directory stopped
+    (:class:`RootRecordError`, raised before anything more of the run is settled) that are kept not run as a whole
+    (:func:`record_units_not_run`), unit -> why: each whose legs the run began to change (a job of it begun:
+    ``start_id``) and of which a leg the run was to run (``planned``: (unit, repeat, leg)) was settled by no batch that
+    returned (``batches``: (jobs, results); the batch being run, ``current``, settled nothing); and each with a failure
+    that no record holds (``not_written``). What their directories hold would else be combined from the legs of two
+    runs, or with an earlier result whose failure no record holds (review of a75d8a3). A unit none of whose legs began
+    keeps what it has."""
+    begun = {str(job.name) for job in current if getattr(job, "start_id", None)}
+    settled: dict[tuple[str, int, str], bool] = {}
+    out: dict[str, str] = {}
+    for jobs, results in batches:
+        for job, result in zip(jobs, results):
+            if getattr(job, "start_id", None):
+                begun.add(str(job.name))
+            lost = "error" in result and bool(result.get("not_written"))
+            settled[(str(job.name), int(job.repeat), str(job.leg))] = not lost
+            if lost:
+                out[str(job.name)] = f"a failure of one of its legs could not be recorded: {result.get('error')}"[:300]
+    for unit, repeat, leg in planned:
+        if str(unit) in begun and str(unit) not in out and not settled.get((str(unit), int(repeat), str(leg))):
+            out[str(unit)] = (f"its run was stopped by the record at the root of the directory after legs of it had "
+                              f"begun, and before its {leg} leg of repeat {int(repeat)} ended")
+    return out
+
+
+def keep_out_what_a_stop_leaves_mixed(out_dir: Path, planned, batches, current=(), log=print) -> dict[str, str]:
+    """The units of :func:`units_a_stop_leaves_mixed`, kept in the record of the units not run before the run that the
+    record at its root stopped goes on raising (a run of its own; a set has its compound there ahead of its run). What
+    fails of it is told to ``log``: the run raises already."""
+    log = never_raising(log)
+    kept = units_a_stop_leaves_mixed(planned, batches, current)
+    if kept:
+        try:
+            record_units_not_run(out_dir, [], kept, log)
+            log(f"kept not run, as the run was stopped: {', '.join(sorted(kept))}")
+        except Exception as exc:  # noqa: BLE001  (the run raises already)
+            log(f"{', '.join(sorted(kept))} could not be kept not run ({type(exc).__name__}: {exc}): the legs of "
+                "this run and of the runs before are in their directories")
+    return kept
 
 
 def failure_records(leg_dir: Path) -> tuple[Path, Path]:
@@ -4568,6 +4602,28 @@ def record_ended_job(job: LegJob, exit_code: int | None, log=print, message: str
 #: the record of the units of a directory (ligands, edges) that a run was to run and did not: a set of compounds
 #: whose file could not be read, whose preparation failed or whose run raised (cufep.benchmarks.configs)
 NOT_RUN_FILE = "not_run.json"
+
+
+class SetPlan(tuple):
+    """``planned`` of the run of a compound of a set (:func:`cufep.run._run`, :func:`cufep.rbfe.run._run`): what the
+    process of the set made once for all its compounds, and the record of the units not run as the set found it before
+    it wrote in it (``left_out``, :func:`units_not_run`). A run takes out of that record, leg by leg, only the units
+    left out before: one the set wrote there ahead of its run is not (review of a75d8a3: it was taken for one, and the
+    other repeats of a compound that ran in full were kept out)."""
+
+    left_out: dict[str, str]
+
+    def __new__(cls, items, left_out: dict[str, str] | None = None):
+        plan = super().__new__(cls, items)
+        plan.left_out = dict(left_out or {})
+        return plan
+
+
+def left_out_by_the_set(planned) -> dict[str, str] | None:
+    """The units of a directory left out before the run of a compound of a set, as the set found them
+    (:class:`SetPlan`); None for a run of its own, which reads the record of the units not run as it finds it
+    (:func:`units_not_run`) before it writes anything."""
+    return dict(planned.left_out) if isinstance(planned, SetPlan) else None
 
 
 def units_not_run(out_dir: Path, summary: dict | None = None) -> dict[str, str]:
@@ -7033,8 +7089,9 @@ def keep_out_the_legs_not_run(unit_dir: Path, ran, why: str, log=print, planned:
     ``repeat_<n>`` its directory lists, whatever numbers are missing between them (review of d32b816: the look stopped
     at the first number missing, and a repeat beyond it was combined); in each, only the legs of the unit (complex and
     solvent, and for a ligand the legs that confine the receptor), each at its own path; no other directory is written
-    in (review of 7d6831a). Where one cannot be told, or is a link, or the directory cannot be listed, None is returned
-    and the unit stays in the record as a whole; else the legs whose exclusion could not be recorded beside them (leg
+    in (review of 7d6831a). Where one cannot be told, or is a link, or the directory cannot be listed, or a directory
+    above the legs (that of the unit, and edges/ above an edge) is a link or cannot be told, None is returned and the
+    unit stays in the record as a whole; else the legs whose exclusion could not be recorded beside them (leg
     directory -> error), for the record at the root."""
     from cufep.receptor_cycle import LEGS as RECEPTOR_LEGS
 
@@ -7042,6 +7099,16 @@ def keep_out_the_legs_not_run(unit_dir: Path, ran, why: str, log=print, planned:
     edge = unit_dir.parent.name == "edges" and "~" in unit_dir.name
     names = ("complex", "solvent") if edge else ("complex", "solvent", *RECEPTOR_LEGS)
     ran = {(int(r), str(leg)) for r, leg in ran}
+    # the directories from the output directory down to the unit, before anything of it is listed or written: one that
+    # is a link, no directory, or one that cannot be told keeps the unit out as a whole, and nothing is written through
+    # it (review of a75d8a3: with the directory of the ligand, of the edge or edges/ a link, the records of the legs
+    # were written where it led); a unit without a directory has nothing to keep out
+    for above in ((unit_dir.parent, unit_dir) if edge else (unit_dir,)):
+        kind = _kind_of(above)
+        if kind == "absent":
+            return {}
+        if kind != "directory":
+            return None
     listed = repeat_numbers_listed(unit_dir)
     if listed is None:
         return None
@@ -7127,7 +7194,8 @@ def failed_in_this_run(failures, unit: str) -> dict[tuple[int, str], str]:
 
 
 def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None, publish: bool = True,
-                   record: dict | None = None, failed_now: dict | None = None) -> dict:
+                   record: dict | None = None, failed_now: dict | None = None,
+                   repeat_numbers=None) -> dict:
     """Binding free energy from the finished legs of one ligand.
 
     The legs of all complete repeats must have been made under the same conditions
@@ -7145,14 +7213,23 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
     written to ``<ligand>/result.json`` unless ``publish`` is False (a ligand that is not part of
     a run is combined again without being written to). ``failed_now``: the legs that failed in the run that
     combines (``{(repeat, leg): why}``, :func:`failed_in_this_run`), failed whatever their directories hold.
+    ``repeat_numbers``: the repeats combined, by their own numbers, in place of 0 to ``repeats`` - 1 (those the
+    directory of a ligand not part of a run holds, :func:`stored_ligand_result`); such a combination is never written,
+    since a written result records its repeats as a count.
     """
+    if repeat_numbers is not None and publish:
+        raise ValueError("a combination over the numbers a directory holds is not written (publish=False)")
     failed_now = dict(failed_now or {})
+    # the repeats combined: 0 to repeats - 1, or the numbers given (those a directory holds, kept as they are: review of
+    # a75d8a3, where the repeats 0 and 2 were counted as three, and 0 and 1000 read every number between)
+    numbers = sorted({int(r) for r in repeat_numbers}) if repeat_numbers is not None else list(range(int(repeats)))
+    labelled = numbers != [0]                   # a leg is named with its repeat unless repeat 0 is the only one
     run_record = record if record is not None else (analysis_record(analysis) if analysis is not None else None)
     # every leg read once: what is combined and the digests the result records are of the same reads (review of
     # 180eaec: a read that did not see a result dropped its repeat while the digest, of another read, said it was
     # there, and the wrong result stayed)
     seen = {(r, leg): leg_state(lig_dir / f"repeat_{r}" / leg)
-            for r in range(repeats) for leg in legs_with_a_result(lig_dir, r)}
+            for r in numbers for leg in legs_with_a_result(lig_dir, r)}
     digests = {f"{r}/{leg}": record_digest({"state": state, "data": data}) for (r, leg), (state, data) in seen.items()}
     per_repeat = []
     complete: list[tuple[str, dict]] = []      # the legs of the complete repeats
@@ -7170,14 +7247,14 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
     overlap_places: list[dict] = []            # where the legs flagged NOT RELIABLE are below the level
     failed_legs: list[str] = []
     failed_leg_ids: list[list] = []        # [repeat, leg] of every failed leg and every leg without a free energy
-    for r in range(repeats):
+    for r in numbers:
         states = {leg: seen[(r, leg)] if (r, leg) not in failed_now
                   else ("failed", {"error": f"failed in this run ({failed_now[(r, leg)][:300]}); what its directory "
                                             "holds is not used"})
                   for leg in ("complex", "solvent")}
         for leg, (state, data) in states.items():
             if state == "failed":
-                where = f"{leg} leg" + (f" of repeat {r}" if repeats > 1 else "")
+                where = f"{leg} leg" + (f" of repeat {r}" if labelled else "")
                 failed_legs.append(where)
                 failed_leg_ids.append([r, leg])
                 kept = " The result this leg had before is kept in result.previous.json and is not used." \
@@ -7188,7 +7265,7 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
         # leg not yet there it was not counted, and the run ended with 0)
         for (n, leg), why in sorted(failed_now.items()):
             if n == r and leg not in states:
-                failed_legs.append(f"{leg} leg" + (f" of repeat {r}" if repeats > 1 else ""))
+                failed_legs.append(f"{leg} leg" + (f" of repeat {r}" if labelled else ""))
                 failed_leg_ids.append([r, leg])
                 warnings.append(f"repeat {r} {leg}: FAILED: failed in this run ({why[:300]})")
         for leg, (state, data) in states.items():
@@ -7197,7 +7274,7 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
             # a finished leg whose analysis gave no number (windows without any overlap), or no standard
             # error of the number it reports (version 5 on: delta_g_error)
             if leg_without_a_free_energy(data):
-                where = f"{leg} leg" + (f" of repeat {r}" if repeats > 1 else "")
+                where = f"{leg} leg" + (f" of repeat {r}" if labelled else "")
                 failed_legs.append(where)
                 failed_leg_ids.append([r, leg])
                 warnings.append(f"repeat {r} {leg}: FAILED: the analysis gave no free energy for this leg")
@@ -7213,7 +7290,7 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
             for (n, leg), (state, data) in sorted(seen.items()):
                 if n == r and leg not in states and wanted is not None and state == "finished" \
                         and receptor_leg_problem(data, wanted) is not None and [r, leg] not in failed_leg_ids:
-                    failed_legs.append(f"{leg} leg" + (f" of repeat {r}" if repeats > 1 else ""))
+                    failed_legs.append(f"{leg} leg" + (f" of repeat {r}" if labelled else ""))
                     failed_leg_ids.append([r, leg])
             warnings.append(f"repeat {r} is incomplete")
             continue
@@ -7239,10 +7316,10 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
                     if what != "no result" and [r, leg] not in failed_leg_ids:
                         # a leg that ran and gives no term is a failed leg, as a complex or a solvent leg without
                         # a free energy is: the command that ran it ends with an error (review of 8266aef)
-                        failed_legs.append(f"{leg} leg" + (f" of repeat {r}" if repeats > 1 else ""))
+                        failed_legs.append(f"{leg} leg" + (f" of repeat {r}" if labelled else ""))
                         failed_leg_ids.append([r, leg])
                 continue
-        complete += [(f"{leg} leg" + (f" of repeat {r}" if repeats > 1 else ""),
+        complete += [(f"{leg} leg" + (f" of repeat {r}" if labelled else ""),
                       with_cycle_conditions(lig_dir / f"repeat_{r}" / leg, states[leg][1]))
                      for leg in ("complex", "solvent")]
         complete_dirs += [lig_dir / f"repeat_{r}" / leg for leg in ("complex", "solvent")]
@@ -7293,7 +7370,7 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
         confining = []
         if receptor is not None:
             confining = [receptor["results"][leg] for leg in sorted(receptor["results"])]
-            confining_legs += [(f"{leg['leg']} leg" + (f" of repeat {r}" if repeats > 1 else ""), leg)
+            confining_legs += [(f"{leg['leg']} leg" + (f" of repeat {r}" if labelled else ""), leg)
                                for leg in confining]
             entry = per_repeat[-1]
             entry.update(
@@ -7314,7 +7391,7 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
             notes = [n for n in leg_result.get("notes", []) if not str(n).startswith(_ANALYSIS_NOTES)]
             notes += quality_warnings(leg_result, levels)
             warnings += [f"repeat {r} {leg_result['leg']}: {n}" for n in notes]
-            where = f"{leg_result['leg']} leg" + (f" of repeat {r}" if repeats > 1 else "")
+            where = f"{leg_result['leg']} leg" + (f" of repeat {r}" if labelled else "")
             quality = leg_quality(leg_result["analysis"], levels)
             for check, legs in flagged.items():
                 if (quality.get(check) or {}).get("ok") is False:
@@ -7404,7 +7481,7 @@ def combine_ligand(lig_dir: Path, ligand_name: str, repeats: int, analysis=None,
         "not_reliable": flagged["overlap"],
         "overlap_below_level": overlap_places,
         "few_samples": flagged["samples"],
-        "repeats_planned": int(repeats),
+        "repeats_planned": len(numbers),
         "analysis_record": run_record,
         "leg_digests": digests,
         # the conditions of the cycle that this combination compared among its legs, and what else it compared
@@ -7482,23 +7559,27 @@ def stored_ligand_result(lig_dir: Path, name: str) -> dict:
     # read as every record is (review of 499b243: one failed read combined the ligand over every repeat it has)
     state, stored = _confirmed_look(path)
 
-    def repeats_there() -> tuple[int, str | None]:
-        # the repeats its directory holds, counted only where the result does not name them: every repeat_<n> its
-        # listings give, whatever numbers are missing between them (review of 3a6c3ed: the count stopped at the first
-        # number missing, and a repeat beyond it was left out), each looked at as every record; a directory that
-        # cannot be listed, or a repeat that cannot be looked at, gives no result (review of 4b61933: a path through a
-        # file was taken as there for every number, and the count never ended)
+    def repeats_there() -> tuple[list[int], str | None]:
+        # the repeats its directory holds, taken only where the result does not name them: the numbers of every
+        # repeat_<n> its listings give, as they are (review of 3a6c3ed: the count stopped at the first number missing,
+        # and a repeat beyond it was left out; review of a75d8a3: the repeats 0 and 2 were shown as three, and of 0 and
+        # 1000 every number between was read), each looked at as every record; a directory that cannot be listed, or a
+        # repeat that cannot be looked at, gives no result (review of 4b61933: a path through a file was taken as there
+        # for every number, and the count never ended)
         listed = repeat_numbers_listed(lig_dir)
         if listed is None:
-            return 0, "its directory could not be listed"
+            return [], "its directory could not be listed"
         there = []
         for n in sorted(listed):
             kind = _kind_of(lig_dir / f"repeat_{n}")
             if kind == "directory":
                 there.append(n)
             elif kind != "absent":
-                return 0, f"repeat_{n} of its directory could not be looked at ({kind})"
-        return (max(there) + 1 if there else 0), None
+                return [], f"repeat_{n} of its directory could not be looked at ({kind})"
+        return there, None
+
+    def numbered(numbers: list[int]) -> str:
+        return f"{len(numbers)} repeat(s) ({', '.join(f'repeat_{n}' for n in numbers)})"
 
     def cannot_be_told(why: str) -> dict:
         return {"ligand": name, "units": "kcal/mol", "n_repeats": 0, "not_part_of_this_run": True,
@@ -7511,15 +7592,15 @@ def stored_ligand_result(lig_dir: Path, name: str) -> dict:
         present, why = repeats_there()
         if why is not None:
             return cannot_be_told(why)
-        if present == 0:
+        if not present:
             return {"ligand": name, "units": "kcal/mol", "n_repeats": 0, "not_part_of_this_run": True,
                     "repeats_planned": 0,
                     "warnings": ["not part of this run, and no result of an earlier run"]}
         why = ("its result.json cannot be read" if state == "unreadable" else
                "the run that made its legs did not combine them (no result.json of the ligand)")
-        out = combine_ligand(lig_dir, name, present, publish=False)
+        out = combine_ligand(lig_dir, name, len(present), publish=False, repeat_numbers=present)
         out["warnings"].insert(0, f"not part of this run; {why}: shown as its legs give it now, over the "
-                                  f"{present} repeat(s) it has")
+                                  f"{numbered(present)} it has")
         return dict(out, not_part_of_this_run=True, combined_again_from_legs=True)
     if isinstance(stored.get("repeats_planned"), int) and isinstance(stored.get("leg_digests"), dict):
         repeats, recorded = int(stored["repeats_planned"]), stored["leg_digests"]
@@ -7543,19 +7624,23 @@ def stored_ligand_result(lig_dir: Path, name: str) -> dict:
                                   "shown as its legs give it now, with the repeats and the analysis settings of the "
                                   "run that combined it; its result.json is unchanged")
         return dict(out, not_part_of_this_run=True, combined_again_from_legs=True)
-    # a result of an earlier version: its repeats are those it names
-    repeats = _repeats_named(stored)
-    if repeats is None:
-        repeats, why = repeats_there()
+    # a result of an earlier version: its repeats are those it names, else those its directory holds
+    named = _repeats_named(stored)
+    if named is not None:
+        numbers, whose = list(range(named)), "its result names"
+    else:
+        numbers, why = repeats_there()
         if why is not None:
             return cannot_be_told(why)
-    out = combine_ligand(lig_dir, name, repeats, publish=False)
+        whose = "its directory holds"
+    out = combine_ligand(lig_dir, name, len(numbers), publish=False, repeat_numbers=numbers)
     if _same_combination(stored, out):
         # the same numbers: the stored result, unless its verdicts are of another version
-        return dict(stored if verdicts_current(stored) else out, not_part_of_this_run=True, repeats_planned=repeats)
+        return dict(stored if verdicts_current(stored) else out, not_part_of_this_run=True,
+                    repeats_planned=len(numbers))
     out["warnings"].insert(0, f"not part of this run; its legs no longer give the result it has (made by an earlier "
-                              f"version of cuFEP): shown as its legs give it now, over the {repeats} repeat(s) its "
-                              "result names; its result.json is unchanged")
+                              f"version of cuFEP): shown as its legs give it now, over the {numbered(numbers)} "
+                              f"{whose}; its result.json is unchanged")
     return dict(out, not_part_of_this_run=True, combined_again_from_legs=True)
 
 

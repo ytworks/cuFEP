@@ -596,7 +596,14 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
     makes before it writes made for every compound, the records of the set written; then the compounds in the order of
     the set, each prepared ahead by the worker process while the one before it runs (nothing of one that is prepared
     already), run with the one configuration both stages get; then the results and the timing of the set."""
-    from cufep.workflow import as_diagnostic, never_raising, record_units_not_run, units_not_run
+    from cufep.workflow import (
+        RootRecordError,
+        SetPlan,
+        as_diagnostic,
+        never_raising,
+        record_units_not_run,
+        units_not_run,
+    )
 
     log = never_raising(log)              # (no decision depends on a line of the log)
     protocol = index["protocol"]
@@ -622,12 +629,28 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
     not_run: dict[str, str] = {}                     # compounds of this run that did not run, and why
     ran: list[str] = []                              # compounds whose run ended
     timings: list[dict] = []
+    # the record of the units not run as the set finds it, before it writes in it: the compounds left out before. The
+    # run of a compound takes only these out of it leg by leg (cufep.workflow.SetPlan; review of a75d8a3: one the set
+    # wrote there ahead of its run was taken for one, and the other repeats of a compound that ran in full were kept
+    # out), and one of them whose run does not end keeps its reason
+    left_out = units_not_run(out_dir)
+    # the compounds whose files cannot be read are kept not run first, before any compound is prepared or run: a set
+    # stopped before it comes to them leaves no earlier result of theirs to be combined (review of a75d8a3)
+    record_units_not_run(out_dir, [], {n: unreadable[n] for n in chosen if n not in config and n in unreadable}, log)
     try:
         for k, name in enumerate(chosen):
             row = {"compound": name, "prepared_ahead": None, "prepared_ahead_seconds": None, "error": None,
                    "run_seconds": None, "run": None}
             timings.append(row)
             message = {"done": "prepared already"} if name in config else {"error": unreadable.get(name)}
+            if name in config and name not in left_out:
+                # the compound is written in the record of the units not run ahead of its preparation and its run, and
+                # taken out of it as its run ends: a set stopped anywhere in between (a kill, a timeout, the machine,
+                # the start of its preparation that fails) leaves it not run, whatever its directory holds (an
+                # independent review of 7963da0; review of a75d8a3: written after its preparation, it was combined
+                # from its earlier result where the set stopped as it was prepared). One left out before keeps its
+                # reason; a compound the worker only began to prepare ahead is not written (its own turn does)
+                record_units_not_run(out_dir, [], {name: STOPPED_IN_ITS_RUN}, log)
             if ahead_needed[name]:
                 if ahead.name != name:                 # not started while the one before ran
                     ahead.start(name, config[name].model_dump(mode="json"))
@@ -645,25 +668,27 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                 record_units_not_run(out_dir, [], {name: reason}, log)
             following = next((n for n in chosen[k + 1:] if ahead_needed[n]), None)
             if following is not None and ahead.name is None:   # prepared while this one runs
-                ahead.start(following, config[following].model_dump(mode="json"))
+                try:
+                    ahead.start(following, config[following].model_dump(mode="json"))
+                except BaseException as exc:
+                    # the start of its preparation failed, and the set stops: what it began to write in its directory
+                    # is not combined with its earlier legs; it is kept not run first (review of a75d8a3)
+                    record_units_not_run(out_dir, [], {following: left_out.get(following) or
+                                                       f"the start of its preparation ahead failed "
+                                                       f"({type(exc).__name__}: {exc})"[:300]}, log)
+                    raise
             if row["error"]:
                 continue
             stale = out_dir / "timing" / f"{name}.json"
             # the timing of an earlier run is not this run's (a diagnostic: what fails of it fails nothing; review of
             # 499b243: a failed read of it stopped the set)
             as_diagnostic(lambda stale=stale: stale.unlink(missing_ok=True), f"the timing of {name}", log)
-            planned = ((config[name], report, protein, [lig for lig in ligands if lig.name == name])
-                       if protocol == "abfe" else (config[name], report, protein))
+            # (with the record of the units not run as the set found it: cufep.workflow.SetPlan)
+            planned = SetPlan((config[name], report, protein, [lig for lig in ligands if lig.name == name])
+                              if protocol == "abfe" else (config[name], report, protein), left_out)
             t_run = time.time()
-            # the compound is written in the record of the units not run ahead of its run, and taken out of it as its
-            # run ends: a set stopped anywhere in between (a kill, a timeout, the machine) leaves it not run, whatever
-            # its directory holds (an independent review of 7963da0: a SIGTERM before its jobs left the earlier
-            # result of a compound to be combined). One left out before keeps its reason
-            before = units_not_run(out_dir)
-            if name not in before:
-                record_units_not_run(out_dir, [], {name: STOPPED_IN_ITS_RUN}, log)
 
-            def settled(exc, name=name, before=before) -> bool:
+            def settled(exc, name=name) -> bool:
                 # whether the run of the compound ended for the set: it returned (run_ended: an error after it), or its
                 # jobs ended with what it did not run of a compound left out before kept out leg by leg, and no unit of
                 # it is to be kept not run (an independent review of 7963da0: an error raised after the run ended
@@ -671,12 +696,17 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                 kept = getattr(exc, "kept_not_run", None) or {}
                 return bool(getattr(exc, "run_ended", False)) or (
                     bool(getattr(exc, "jobs_ended", False)) and name not in kept
-                    and (bool(getattr(exc, "kept_out", False)) or name not in before))
+                    and (bool(getattr(exc, "kept_out", False)) or name not in left_out))
 
             returned = False
             try:
                 failed += RUN_COMPOUND(protocol, name, config[name], out_dir, experiment_values, log, planned=planned)
                 returned = True
+            except RootRecordError:
+                # the record at the root of the directory stops the set: no other compound runs and nothing of the set
+                # is combined or written; the compound stays in the record of the units not run, where it was written
+                # ahead of its run (review of a75d8a3: the set went on to the next and wrote its summary)
+                raise
             except Exception as exc:  # noqa: BLE001  one compound does not stop the others
                 failed.append(f"{name}: {type(exc).__name__}: {exc}")
                 # the legs of its run that did not end well, as the run settled them before it raised: the combination
@@ -690,7 +720,7 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                 kept = dict(getattr(exc, "kept_not_run", None) or {})
                 ended = settled(exc)
                 if not ended:
-                    kept.setdefault(name, before.get(name) or
+                    kept.setdefault(name, left_out.get(name) or
                                     f"its run ended with {type(exc).__name__}: {str(exc)[:300]}")
                 not_run.update(kept)
                 record_units_not_run(out_dir, [name] if ended else [], kept, log)
@@ -704,7 +734,7 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                 kept = dict(getattr(exc, "kept_not_run", None) or {})
                 ended = settled(exc)
                 if not ended:
-                    kept.setdefault(name, before.get(name) or
+                    kept.setdefault(name, left_out.get(name) or
                                     f"its run was interrupted ({type(exc).__name__}) before it ended")
                 record_units_not_run(out_dir, [name] if ended else [], kept, log)
                 raise
