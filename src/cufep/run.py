@@ -230,77 +230,81 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         f"{resolved.sampling.equilibration('complex'):g} ns equilibration and "
         f"{resolved.sampling.production('complex'):g} ns production (complex leg)")
     results, monitor, mps_used = execute_jobs(jobs, gpus, resolved.resources.oversubscription_factor, log)
-    # receptor_reorganization.mode: confine_release: the two legs of every repeat that confine the receptor, after
-    # the complex legs, which make the restraint they switch on (cufep.receptor_cycle)
-    confining = receptor_jobs(resolved, selected, lig_dirs, cfg_dict, reschedule)
-    if confining:
-        log(f"{len(confining)} job(s) that confine the receptor, with and without the ligand: "
-            f"{resolved.receptor_reorganization.windows} lambda windows each")
-        more, _monitor, more_mps = execute_jobs(confining, gpus, resolved.resources.oversubscription_factor, log)
-        results, jobs, mps_used = results + more, jobs + confining, mps_used or more_mps
-    # the legs this command ran, the legs that confine the receptor among them
-    ran = list(selected) + [(job.ligand, job.repeat, job.leg) for job in confining]
-    failed_now: dict[str, list[str]] = {}
-    # the legs of this run that failed, by ligand: failed whatever their directories hold (an earlier result their
-    # process could not set aside is not combined; review of 7703a82)
-    failed_ids: dict[str, dict] = {}
-    for r in results:
-        if "error" in r:
-            log(f"FAILED {r['ligand']}/r{r['repeat']}/{r['leg']}: {r['error']}")
-            failed_now.setdefault(r["ligand"], []).append(f"{r['leg']} leg" + (f" of repeat {r['repeat']}"
-                                                                              if repeats > 1 else ""))
-            failed_ids.setdefault(r["ligand"], {})[(int(r["repeat"]), r["leg"])] = str(r["error"])
-    # a run of some legs only leaves the timing of the whole run in place; a compound of a set leaves that of the set
-    if part_of_set is not None:
-        (out_dir / "timing").mkdir(exist_ok=True)
-    write_timing(out_dir, jobs, t_run, t_prepared, monitor, mps_used, log,
-                 file_name=(f"timing/{part_of_set}.json" if part_of_set is not None
-                            else "timing_rerun.json" if partial else "timing.json"))
+    try:
+        # receptor_reorganization.mode: confine_release: the two legs of every repeat that confine the receptor, after
+        # the complex legs, which make the restraint they switch on (cufep.receptor_cycle)
+        confining = receptor_jobs(resolved, selected, lig_dirs, cfg_dict, reschedule)
+        if confining:
+            log(f"{len(confining)} job(s) that confine the receptor, with and without the ligand: "
+                f"{resolved.receptor_reorganization.windows} lambda windows each")
+            more, _monitor, more_mps = execute_jobs(confining, gpus, resolved.resources.oversubscription_factor, log)
+            results, jobs, mps_used = results + more, jobs + confining, mps_used or more_mps
+        # the legs this command ran, the legs that confine the receptor among them
+        ran = list(selected) + [(job.ligand, job.repeat, job.leg) for job in confining]
+        failed_now: dict[str, list[str]] = {}
+        # the legs of this run that failed, by ligand: failed whatever their directories hold (an earlier result their
+        # process could not set aside is not combined; review of 7703a82)
+        failed_ids: dict[str, dict] = {}
+        for r in results:
+            if "error" in r:
+                log(f"FAILED {r['ligand']}/r{r['repeat']}/{r['leg']}: {r['error']}")
+                failed_now.setdefault(r["ligand"], []).append(f"{r['leg']} leg" + (f" of repeat {r['repeat']}"
+                                                                                  if repeats > 1 else ""))
+                failed_ids.setdefault(r["ligand"], {})[(int(r["repeat"]), r["leg"])] = str(r["error"])
+        # a run of some legs only leaves the timing of the whole run in place; a compound of a set leaves its own
+        write_timing(out_dir, jobs, t_run, t_prepared, monitor, mps_used, log,
+                     file_name=(f"timing/{part_of_set}.json" if part_of_set is not None
+                                else "timing_rerun.json" if partial else "timing.json"))
 
-    # legs of the ligands of this run that this run did not sample keep the result of an earlier run:
-    # where that is of another analysis (version of the method, settings), it is made again from the
-    # samples. Ligands that are not part of this run (--ligand) are not touched at all: they keep the
-    # result they have, combined with the repeats and the settings of the run that made it (review of
-    # PR 1: a run of one ligand with one repeat recombined another ligand of three repeats as one)
-    for lig in ligands:
-        if lig.name not in to_run:
-            continue
-        for r in range(repeats):
-            for leg in legs_with_a_result(lig_dirs[lig.name], r):
-                refresh_leg_result(lig_dirs[lig.name] / f"repeat_{r}" / leg, resolved, log)
-    # a ligand a run of the set did not run and this run did not run either gives no result (the record of the
-    # directory, carried until a run runs it; review of d78e2a8: its earlier result came back in a run of another)
-    # (a compound of a set: the set carries the compounds that did not run, as it combines them)
-    not_run = record_units_not_run(out_dir, to_run, {}, log) if part_of_set is None else {}
-    summary = [combine_ligand(lig_dirs[lig.name], lig.name, repeats, resolved, failed_now=failed_ids.get(lig.name))
-               if lig.name in to_run
-               else {"ligand": lig.name, "n_repeats": 0, "warnings": [], "not_part_of_this_run": True,
-                     "failed_legs": [f"not run in this run: {not_run[lig.name]}"]} if lig.name in not_run
-               else stored_ligand_result(lig_dirs[lig.name], lig.name) for lig in ligands]
-    for s in summary:
-        # legs that this run was to do and that failed; the command ends with an error because of them
-        s["failed_in_this_run"] = failed_now.get(s["ligand"], [])
-        # the legs this command ran, which decide how it ends (failed_legs)
-        s["selected_legs"] = sorted([r, leg] for name, r, leg in ran if name == s["ligand"])
-        # a ligand that is not part of this run keeps the repeats of the run that combined it
-        s["n_repeats_planned"] = repeats if s["ligand"] in to_run else int(s.get("repeats_planned") or 0)
-    if part_of_set is None:
-        write_summary(out_dir, summary, ligands)
-    for lig in ligands:
-        if lig.name not in to_run:
-            continue
-        for r in range(repeats):
-            try:
-                plot_repeat(lig_dirs[lig.name] / f"repeat_{r}")
-                # what a restraint chosen from interactions rests on (no figure for another selection)
-                plot_interactions(lig_dirs[lig.name] / f"repeat_{r}" / "complex")
-            except Exception as exc:  # noqa: BLE001  a figure never fails a run
-                log(f"WARNING: no analysis figure for {lig.name}, repeat {r}: {type(exc).__name__}: {exc}")
-    for s in summary:
-        log(result_line(s))
-        for w in s.get("warnings", []):
-            log(f"  warning: {w}")
-    return summary
+        # legs of the ligands of this run that this run did not sample keep the result of an earlier run:
+        # where that is of another analysis (version of the method, settings), it is made again from the
+        # samples. Ligands that are not part of this run (--ligand) are not touched at all: they keep the
+        # result they have, combined with the repeats and the settings of the run that made it (review of
+        # PR 1: a run of one ligand with one repeat recombined another ligand of three repeats as one)
+        for lig in ligands:
+            if lig.name not in to_run:
+                continue
+            for r in range(repeats):
+                for leg in legs_with_a_result(lig_dirs[lig.name], r):
+                    refresh_leg_result(lig_dirs[lig.name] / f"repeat_{r}" / leg, resolved, log)
+        # a ligand a run of the set did not run and this run did not run either gives no result (the record of the
+        # directory, carried until a run runs it; review of d78e2a8: its earlier result came back in a run of another)
+        # (a compound of a set: the set carries the compounds that did not run, as it combines them)
+        not_run = record_units_not_run(out_dir, to_run, {}, log) if part_of_set is None else {}
+        summary = [combine_ligand(lig_dirs[lig.name], lig.name, repeats, resolved, failed_now=failed_ids.get(lig.name))
+                   if lig.name in to_run
+                   else {"ligand": lig.name, "n_repeats": 0, "warnings": [], "not_part_of_this_run": True,
+                         "failed_legs": [f"not run in this run: {not_run[lig.name]}"]} if lig.name in not_run
+                   else stored_ligand_result(lig_dirs[lig.name], lig.name) for lig in ligands]
+        for s in summary:
+            # legs that this run was to do and that failed; the command ends with an error because of them
+            s["failed_in_this_run"] = failed_now.get(s["ligand"], [])
+            # the legs this command ran, which decide how it ends (failed_legs)
+            s["selected_legs"] = sorted([r, leg] for name, r, leg in ran if name == s["ligand"])
+            # a ligand that is not part of this run keeps the repeats of the run that combined it
+            s["n_repeats_planned"] = repeats if s["ligand"] in to_run else int(s.get("repeats_planned") or 0)
+        if part_of_set is None:
+            write_summary(out_dir, summary, ligands)
+        for lig in ligands:
+            if lig.name not in to_run:
+                continue
+            for r in range(repeats):
+                try:
+                    plot_repeat(lig_dirs[lig.name] / f"repeat_{r}")
+                    # what a restraint chosen from interactions rests on (no figure for another selection)
+                    plot_interactions(lig_dirs[lig.name] / f"repeat_{r}" / "complex")
+                except Exception as exc:  # noqa: BLE001  a figure never fails a run
+                    log(f"WARNING: no analysis figure for {lig.name}, repeat {r}: {type(exc).__name__}: {exc}")
+        for s in summary:
+            log(result_line(s))
+            for w in s.get("warnings", []):
+                log(f"  warning: {w}")
+        return summary
+    except BaseException as exc:
+        # what raises once the jobs have ended is no unit that did not run (cufep.benchmarks.configs: an
+        # independent review of 4bdb3df: a compound whose timing could not be written was taken as not run)
+        exc.jobs_ended = True
+        raise
 
 
 def execute_jobs(jobs: list, gpus: list, factor, log) -> tuple[list, object, bool]:
@@ -466,7 +470,18 @@ def write_summary(out_dir: Path, summary: list[dict], ligands) -> None:
 
 def write_timing(out_dir: Path, jobs, t_run: float, t_prepared: float, monitor, mps_used: bool, log,
                  file_name: str = "timing.json") -> None:
-    """Where the time went: per phase and per job, and how busy the GPUs were (``file_name``)."""
+    """Where the time went: per phase and per job, and how busy the GPUs were (``file_name``). A record of where the
+    time went and nothing more: one that cannot be made is told to ``log`` and fails no run (the test policy: timing
+    decides nothing; an independent review of 4bdb3df: one write that failed made a finished compound not run)."""
+    try:
+        _write_timing(out_dir, jobs, t_run, t_prepared, monitor, mps_used, log, file_name)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log(f"timing: not written ({type(exc).__name__}: {exc})")
+
+
+def _write_timing(out_dir: Path, jobs, t_run: float, t_prepared: float, monitor, mps_used: bool, log,
+                  file_name: str) -> None:
+    (out_dir / file_name).parent.mkdir(parents=True, exist_ok=True)     # (timing/ of a compound of a set)
     legs, tags = [], []
     for job in jobs:
         f = job.leg_dir / "timing.json"

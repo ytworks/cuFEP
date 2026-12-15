@@ -253,3 +253,165 @@ def test_the_dropped_repeat_stays_in_later_runs_of_other_ligands(tmp_path, monke
     print("\nLATER RUN OF ANOTHER LIGAND SHOWS:", later["n_repeats"], later.get("dg_bind"),
           later.get("combined_again_from_legs"))
     assert later["n_repeats"] == 3
+
+
+# ======== an independent review of 4bdb3df: the records of a failure are written whatever else fails ========
+# ---- A (invariant 4): one failed unlink of result.json in write_leg_error loses the restart decision -------------
+def test_a_failed_unlink_of_the_result_does_not_lose_the_restart_decision(tmp_path, monkeypatch):
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.fault_with_one_failed_unlink)
+    jobs = [_job(tmp_path, "fault-1")]
+    lines = []
+    results = scheduler.run_jobs(jobs, [0], log=lines.append, mps=False)
+    leg = jobs[0].leg_dir
+    print("\nINJECTED:", (leg / "injected_unlink").read_text() if (leg / "injected_unlink").exists() else None)
+    print("RESULT:", {k: v for k, v in results[0].items() if k != "traceback"})
+    print("STARTS:", (leg / "starts").read_text())
+    print("ERROR.JSON:", json.loads((leg / "error.json").read_text()) if (leg / "error.json").exists() else None)
+    print("LOG:", [line for line in lines if "fault-1" in line])
+    assert int((leg / "starts").read_text()) == 2, "the 719 fault of the leg was not started again"
+    assert "error" not in results[0]
+
+
+# ---- A' (invariant 4, CPU-free direct): the same in run_safely alone -----------------------------------------------
+def test_a_failed_unlink_of_the_result_does_not_keep_the_error_from_being_written(tmp_path, monkeypatch):
+    job = _job(tmp_path, "lig")
+    real_unlink = pathlib.Path.unlink
+    failed = []
+
+    def unlink(self, *args, **kwargs):
+        if self.name == "result.json" and not failed:
+            failed.append(str(self))
+            raise OSError(errno.EIO, "Input/output error (injected)", str(self))
+        return real_unlink(self, *args, **kwargs)
+
+    def run(job):
+        monkeypatch.setattr(pathlib.Path, "unlink", unlink)
+        raise ValueError("a mistake")
+
+    out = run_safely(job, run)
+    monkeypatch.setattr(pathlib.Path, "unlink", real_unlink)
+    print("\nRETURNED:", {k: v for k, v in out.items() if k != "traceback"})
+    print("FILES:", sorted(p.name for p in job.leg_dir.iterdir()),
+          "record:", workflow.failure_record(job.leg_dir).exists())
+    print("LEG_STATE:", leg_state(job.leg_dir))
+    assert (job.leg_dir / "error.json").exists() or workflow.failure_record(job.leg_dir).exists()
+
+
+# ---- B (invariant 2): a refreshed result after a marker left by one failed unlink turns the leg into a failure -----
+def test_a_result_made_again_beside_a_left_marker_of_its_start_stays_finished(tmp_path, monkeypatch):
+    from cufep.config.schema import AnalysisConfig
+    from cufep.workflow import combine_ligand, refresh_leg_result
+
+    lig = tmp_path / "lig"
+    real_unlink = pathlib.Path.unlink
+    failed = []
+
+    def unlink(self, *args, **kwargs):
+        if self.name == workflow.STARTED_FILE and "repeat_0/complex" in str(self) and not failed:
+            failed.append(str(self))
+            raise OSError(errno.EIO, "Input/output error (injected)", str(self))
+        return real_unlink(self, *args, **kwargs)
+
+    for leg, dg in (("complex", 160.0), ("solvent", 80.0)):
+        job = LegJob(ligand="lig", leg=leg, repeat=0, lig_dir=str(lig), devices=[], config={}, production_ns=1.0)
+        monkeypatch.setattr(pathlib.Path, "unlink", unlink)
+
+        def run(job, dg=dg, leg=leg):
+            write_leg_result(job.leg_dir, _abfe_leg(dg, leg))
+            return {}
+
+        out = run_safely(job, run)
+        monkeypatch.setattr(pathlib.Path, "unlink", real_unlink)
+        assert "error" not in out
+    complex_dir = lig / "repeat_0" / "complex"
+    before = combine_ligand(lig, "lig", 1, publish=False)
+    print("\nINJECTED:", failed)
+    print("BEFORE REFRESH:", leg_state(complex_dir)[0], before["n_repeats"], before.get("dg_bind"))
+    # the samples, analysed again with this run's analysis: a stand-in for the analysis itself
+    (complex_dir / "hrex").mkdir()
+    (complex_dir / "hrex" / "samples.h5").write_bytes(b"")
+    monkeypatch.setattr(workflow, "result_from_samples",
+                        lambda leg_dir, analysis, run, **kw: dict(_abfe_leg(160.0, "complex"),
+                                                                  analysis_record=workflow.analysis_record(analysis)))
+    how = refresh_leg_result(complex_dir, AnalysisConfig(), log=print)
+    (complex_dir / "hrex" / "samples.h5").unlink()            # (the stand-in samples: not read by the combination)
+    after = combine_ligand(lig, "lig", 1, publish=False)
+    print("REFRESH:", how, "FILES:", sorted(p.name for p in complex_dir.iterdir()))
+    print("AFTER REFRESH:", leg_state(complex_dir), after["n_repeats"], after.get("dg_bind"), after["failed_legs"])
+    assert leg_state(complex_dir)[0] == "finished"
+
+
+# ---- C (invariant 2/3): one failed write of started.json in the job process fails the leg for good -------------
+def test_one_failed_start_write_in_the_job_process_is_tried_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.fault_with_one_failed_start_write)
+    jobs = [_job(tmp_path, "ok-0")]
+    lines = []
+    results = scheduler.run_jobs(jobs, [0], log=lines.append, mps=False)
+    leg = jobs[0].leg_dir
+    print("\nINJECTED:", (leg / "injected_start").exists())
+    print("RESULT:", {k: v for k, v in results[0].items() if k != "traceback"})
+    print("STARTS:", (leg / "starts").read_text() if (leg / "starts").exists() else 0)
+    print("LOG:", [line for line in lines if "ok-0" in line])
+    assert "error" not in results[0]
+
+
+# ---- D (invariant 5/2): a compound whose legs all finished is recorded as not run after one failed timing write ----
+def test_a_compound_whose_timing_could_not_be_written_is_not_recorded_as_not_run(tmp_path, monkeypatch):
+    import errno as _errno
+
+    import job_doubles
+    import test_benchmarks as tb
+
+    from cufep import run as driver
+    from cufep.benchmarks import configs
+    from cufep.workflow import ligand_directories
+
+    assert tb._subset_files(tmp_path).exit_code == 0
+    out = (tmp_path / "out").resolve()
+    names = [c["name"] for c in configs.read_index(out)["compounds"]][:1]
+    real_publish = driver.publish_text
+    failed_once = []
+
+    def publish_text(path, text):
+        if Path(path).parent.name == "timing" and not failed_once:
+            failed_once.append(str(path))
+            raise OSError(_errno.EIO, "Input/output error (injected)", str(path))
+        return real_publish(path, text)
+
+    class Monitor:
+        gpus = [0]
+
+        def mean(self):
+            return {0: None}
+
+        def mean_over(self, intervals):
+            return {0: None}
+
+    def run_compound(protocol, name, cfg, out_dir, experiment, log, planned=None):
+        # what `cufep run` of the compound leaves: every leg of every repeat finished; then, after the jobs, the
+        # timing of the compound is written (run.write_timing) and its one write fails once
+        lig_dir = ligand_directories(out_dir, [name])[name]
+        for r in range(cfg.sampling.repeats):
+            for leg, dg in (("complex", 160.0 + r), ("solvent", 80.0)):
+                job = LegJob(ligand=name, leg=leg, repeat=r, lig_dir=str(lig_dir), devices=[], config={},
+                             production_ns=1.0)
+                assert "error" not in run_safely(job, lambda job, dg=dg, leg=leg: write_leg_result(
+                    job.leg_dir, _abfe_leg(dg, leg)) or {})
+        (Path(out_dir) / "timing").mkdir(exist_ok=True)
+        driver.write_timing(Path(out_dir), [], 0.0, 0.0, Monitor(), False, log, file_name=f"timing/{name}.json")
+        return []
+
+    from pathlib import Path
+
+    monkeypatch.setattr(driver, "publish_text", publish_text)
+    monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)
+    monkeypatch.setattr(configs, "RUN_COMPOUND", run_compound)
+    summary, failed = configs.run_files(out, only=names, log=lambda line: None)
+    monkeypatch.setattr(driver, "publish_text", real_publish)
+    rows = summary if isinstance(summary, list) else summary.get("ligands", summary)
+    print("\nINJECTED:", failed_once)
+    print("FAILED:", failed)
+    print("SET ROW:", [(s["ligand"], s.get("n_repeats"), s.get("dg_bind"), s.get("failed_legs")) for s in rows])
+    print("not_run.json:", (out / "not_run.json").read_text() if (out / "not_run.json").exists() else None)
+    assert names[0] not in json.loads((out / "not_run.json").read_text()).get("units", {}) \
+        if (out / "not_run.json").exists() else True

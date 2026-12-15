@@ -522,25 +522,30 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
         f"{rcfg.sampling.production_text()} ns production")
     gpus = list(rcfg.resources.gpus) if rcfg.resources.gpus else [None]
     results, monitor, mps_used = execute_jobs(jobs, gpus, rcfg.resources.oversubscription_factor, log)
-    failed_now = failed_jobs(results)
-    for line in failed_now:
-        log(f"FAILED {line}")
-    if part_of_set is not None:
-        (out_dir / "timing").mkdir(exist_ok=True)
-    write_timing(out_dir, jobs, t_run, t_prepared, monitor, mps_used, log,
-                 file_name="timing.json" if part_of_set is None else f"timing/{part_of_set}.json")
-    # the legs of this run that failed are failed whatever their directories hold (review of 7703a82)
-    summary = combine_network(out_dir, [lig.name for lig in ligands], edges, repeats, experiment, failures=failed_now,
-                              # (an edge of a set: the set carries the edges that did not run, as it combines them)
-                              not_run=record_units_not_run(out_dir, [edge_name(a, b) for a, b in selected], {}, log)
-                              if part_of_set is None else {})
-    # what the exit code of `cufep rbfe run` says: whether a job of this run failed (review of PR #17)
-    summary["failed_in_this_run"] = failed_now
-    if part_of_set is None:
-        write_results(out_dir, summary)
-    for line in result_lines(summary):
-        log(line)
-    return summary
+    try:
+        failed_now = failed_jobs(results)
+        for line in failed_now:
+            log(f"FAILED {line}")
+        write_timing(out_dir, jobs, t_run, t_prepared, monitor, mps_used, log,
+                     file_name="timing.json" if part_of_set is None else f"timing/{part_of_set}.json")
+        # the legs of this run that failed are failed whatever their directories hold (review of 7703a82)
+        summary = combine_network(out_dir, [lig.name for lig in ligands], edges, repeats, experiment,
+                                  failures=failed_now,
+                                  # (an edge of a set: the set carries the edges that did not run, as it combines them)
+                                  not_run=record_units_not_run(out_dir, [edge_name(a, b) for a, b in selected], {}, log)
+                                  if part_of_set is None else {})
+        # what the exit code of `cufep rbfe run` says: whether a job of this run failed (review of PR #17)
+        summary["failed_in_this_run"] = failed_now
+        if part_of_set is None:
+            write_results(out_dir, summary)
+        for line in result_lines(summary):
+            log(line)
+        return summary
+    except BaseException as exc:
+        # what raises once the jobs have ended is no unit that did not run (cufep.benchmarks.configs: an
+        # independent review of 4bdb3df: a compound whose timing could not be written was taken as not run)
+        exc.jobs_ended = True
+        raise
 
 
 def write_run_files(out_dir: Path, rcfg: RbfeConfig, ligands: list[str], edges, how: str,

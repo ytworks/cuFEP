@@ -3942,10 +3942,7 @@ def write_leg_result(leg_dir: Path, result: dict) -> None:
     state, started = _confirmed_look(leg_dir / STARTED_FILE)
     start_id = (started or {}).get("start_id") if state == "read" else None
     _write_json(leg_dir / "result.json", dict(result, start_id=start_id) if start_id else result)
-    try:
-        (leg_dir / STARTED_FILE).unlink(missing_ok=True)
-    except OSError:
-        pass                    # the result names this start: the marker left is no failure (review of 180eaec)
+    _unlink_as_it_can(leg_dir / STARTED_FILE)   # (the result names this start: the marker left is no failure)
     tried(lambda: _remove(failure_record(leg_dir)), f"the removal of {failure_record(leg_dir).name}", lambda line: None)
 
 
@@ -4005,7 +4002,13 @@ def write_leg_error(leg_dir: Path, message: str, job=None, trace: str | None = N
     never read: review of 7703a82)."""
     from cufep.backends.base import starts_the_leg_again
 
-    leg_dir.mkdir(parents=True, exist_ok=True)
+    # nothing that may fail before the two records stops them (an independent review of 4bdb3df: one failed unlink of
+    # the result left neither, and the leg was not started again); what failed of it is said in the record
+    not_done: dict[str, str] = {}
+    try:
+        leg_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        not_done["mkdir"] = str(exc)[:300]
     err = dict(_leg_identity(leg_dir, job), error=message)
     if getattr(job, "start_id", None):
         err["start_id"] = job.start_id                  # the start this error is of (begin_leg)
@@ -4032,12 +4035,21 @@ def write_leg_error(leg_dir: Path, message: str, job=None, trace: str | None = N
         err["previous_result"] = {"file": "result.previous.json", "production_ns": before.get("production_ns"),
                                   "delta_g_decouple_kJ_mol": before.get("delta_g_decouple")}
     if keep_result:
-        if (leg_dir / "result.json").exists():
+        try:
             (leg_dir / "result.json").replace(leg_dir / "result.unreadable.json")
-        if (leg_dir / "result.unreadable.json").exists():         # also where an attempt before moved it
+        except FileNotFoundError:
+            pass                                       # (moved by an attempt before, or not there)
+        except OSError as exc:
+            not_done["result.json kept aside"] = str(exc)[:300]
+        if _look_at(leg_dir / "result.unreadable.json")[0] != "absent":
             err["result_kept_as"] = "result.unreadable.json"
     if drop_result:
-        (leg_dir / "result.json").unlink(missing_ok=True)   # no result of a run that failed
+        try:
+            (leg_dir / "result.json").unlink(missing_ok=True)   # no result of a run that failed
+        except OSError as exc:
+            not_done["result.json removed"] = str(exc)[:300]   # (the records below say the leg failed)
+    if not_done:
+        err["not_done"] = not_done
     # both records of the failure: the error in the directory of the leg and its copy beside it, which holds where the
     # directory cannot be written (review of 498d0eb). Each write is tried READ_ATTEMPTS times a second apart; one
     # that still fails is said in what is returned, and the other stands for it; only where neither could be written
@@ -4054,7 +4066,7 @@ def write_leg_error(leg_dir: Path, message: str, job=None, trace: str | None = N
         if not created:
             # an error the process wrote is there: it is the record of the leg, and its copy is the process's own
             there = _read_json(leg_dir / "error.json")
-            (leg_dir / STARTED_FILE).unlink(missing_ok=True)
+            _unlink_as_it_can(leg_dir / STARTED_FILE)
             return dict(_leg_identity(leg_dir, job), **there) if there is not None else \
                 dict(err, error=f"{message}; an error.json is there and could not be read")
     else:
@@ -4070,8 +4082,17 @@ def write_leg_error(leg_dir: Path, message: str, job=None, trace: str | None = N
         raise OSError(f"neither record of the failure of {leg_dir} could be written ({not_written})")
     if not_written:
         err = dict(err, records_not_written=not_written)
-    (leg_dir / STARTED_FILE).unlink(missing_ok=True)
+    _unlink_as_it_can(leg_dir / STARTED_FILE)
     return err
+
+
+def _unlink_as_it_can(path: Path) -> None:
+    """Remove a marker that the records of a leg make needless (the start of a leg that ended): one that cannot be
+    removed is no failure, the records saying how the leg ended (leg_state)."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def leg_state(leg_dir: Path, expect_record: bool = False) -> tuple[str, dict | None]:
@@ -6167,8 +6188,11 @@ def run_safely(job, run) -> dict:
     (:func:`begin_leg`); a start that fails leaves an earlier result where it is, as the scheduler does (review of
     180eaec: it was deleted as the result of a run that failed)."""
     scheduled = getattr(job, "control", None) is not None and not getattr(job, "inline", False)
+    keep = getattr(job, "start_id", None) if scheduled else None
     try:
-        begin_leg(job.leg_dir, job, start_id=getattr(job, "start_id", None) if scheduled else None)
+        # tried as the scheduler tries its start (an independent review of 4bdb3df: one failed write failed the leg)
+        tried(lambda: begin_leg(job.leg_dir, job, start_id=keep), f"{job.tag}: the record of its start",
+              lambda line: print(line, flush=True))
     except Exception as exc:  # noqa: BLE001
         return _failed(job, f"the start of this leg could not be recorded ({type(exc).__name__}: {exc}); it was not "
                             "started", None, drop_result=False)
@@ -6256,7 +6280,9 @@ def refresh_leg_result(leg_dir: Path, analysis, log=print) -> str:
     # one replaces it in one step (review of PR 1: moved aside first, a failed write left the leg with
     # no result, and the next run read it as not finished)
     publish(leg_dir / "result.replaced.json", lambda tmp: shutil.copy2(leg_dir / "result.json", tmp))
-    _write_json(leg_dir / "result.json", result)
+    # the result made again is of the start the result it replaces is of (an independent review of 4bdb3df: without
+    # it, a marker of that start left beside it made the leg one interrupted)
+    _write_json(leg_dir / "result.json", dict(result, start_id=data["start_id"]) if data.get("start_id") else result)
     log(f"{where}: the result of this leg was of another analysis ({analysis_differences(data, analysis)}); it has "
         "been made again from the samples, and the one it replaces is kept as result.replaced.json")
     return "reanalysed"

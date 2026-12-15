@@ -3,8 +3,10 @@
 They run in processes of their own (spawned jobs, a scheduler started with subprocess), so they live in a
 module those processes can import.
 """
+import errno
 import json
 import os
+import pathlib
 import sys
 import time
 from pathlib import Path
@@ -347,6 +349,66 @@ def safely_faulting(job):
             raise Exception("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
         write_leg_result(leg, {"ligand": job.ligand, "leg": job.leg, "repeat": job.repeat,
                                "recoveries": list(job.recoveries)})
+        return {}
+
+    return run_safely(job, run)
+
+
+def fault_with_one_failed_unlink(job):
+    """'fault-<k>' as :func:`safely_faulting` (the real runner run_safely), and in its first start one unlink of
+    result.json in the leg directory fails once with EIO (the drop of the result in write_leg_error)."""
+    from cufep.workflow import run_safely, write_leg_result
+
+    leg = Path(job.leg_dir)
+    if not job.recoveries:
+        real_unlink = pathlib.Path.unlink
+        done = []
+
+        def unlink(self, *args, **kwargs):
+            if self.name == "result.json" and self.parent == leg and not done:
+                done.append(1)
+                (leg / "injected_unlink").write_text(str(self))
+                raise OSError(errno.EIO, "Input/output error (injected)", str(self))
+            return real_unlink(self, *args, **kwargs)
+
+        pathlib.Path.unlink = unlink
+
+    def run(job):
+        starts = leg / "starts"
+        starts.write_text(str(int(starts.read_text()) + 1 if starts.exists() else 1))
+        if len(job.recoveries) < int(job.ligand.rsplit("-", 1)[1]):
+            raise Exception("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+        write_leg_result(leg, {"ligand": job.ligand, "leg": job.leg, "repeat": job.repeat,
+                               "recoveries": list(job.recoveries)})
+        return {}
+
+    return run_safely(job, run)
+
+
+def fault_with_one_failed_start_write(job):
+    """'fault-<k>' run by run_safely; in the job process the first write of started.json fails once (EIO)."""
+    from cufep import files
+    from cufep.workflow import run_safely, write_leg_result
+
+    leg = Path(job.leg_dir)
+    real_publish = files.publish
+    done = []
+
+    def publish(path, write):
+        if Path(path).name == "started.json" and not done:
+            done.append(1)
+            (leg / "injected_start").write_text("1")
+            raise OSError(errno.EIO, "Input/output error (injected)", str(path))
+        return real_publish(path, write)
+
+    import cufep.workflow as wf
+    files.publish = publish
+    wf.publish_text = lambda path, text: publish(path, lambda tmp: tmp.write_text(text))
+
+    def run(job):
+        starts = leg / "starts"
+        starts.write_text(str(int(starts.read_text()) + 1 if starts.exists() else 1))
+        write_leg_result(leg, {"ligand": job.ligand, "leg": job.leg, "repeat": job.repeat})
         return {}
 
     return run_safely(job, run)
