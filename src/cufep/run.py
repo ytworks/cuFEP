@@ -16,10 +16,12 @@ from cufep.receptor_cycle import check_before_a_run, prepare_apo, receptor_jobs,
 from cufep.scheduler import GpuMonitor, run_jobs
 from cufep.workflow import (
     KCAL,
+    RUN_NOT_ENDED,
     SETTINGS_ADDED,
     LegJob,
     RootRecordError,
     WorkflowError,
+    _kind_of,
     _Log,
     as_diagnostic,
     atom_count,
@@ -34,7 +36,7 @@ from cufep.workflow import (
     ended_unseen,
     ended_well,
     keep_out_the_legs_not_run,
-    keep_out_what_a_stop_leaves_mixed,
+    keep_record_of_units,
     left_out_by_the_set,
     leg_gives_no_free_energy,
     leg_state,
@@ -55,8 +57,10 @@ from cufep.workflow import (
     split_at_a_stop,
     stored_ligand_result,
     unit_directory_problem,
+    units_a_stop_leaves_mixed,
     units_not_run,
     without_records,
+    write_units_not_run,
 )
 
 
@@ -104,10 +108,23 @@ def lock_output_directory(out_dir: Path):
     returned file is closed or the process ends.
     """
     import fcntl
+    import os
+    import stat
 
     from cufep.processes import legs_still_running
 
-    handle = open(Path(out_dir) / ".cufep.lock", "w")
+    # opened without following a link and without being emptied, and held only where it is a file of the directory
+    # (review of 97b74b9: a lock file that was a link emptied the file it led to)
+    path = Path(out_dir) / ".cufep.lock"
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    except OSError as exc:
+        raise WorkflowError(f"{path} cannot be opened as the lock of the directory ({exc}): it is a link, or cannot "
+                            "be made; remove it and run again") from None
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise WorkflowError(f"{path} is no file: remove it and run again")
+    handle = os.fdopen(fd, "r+")
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
@@ -195,7 +212,8 @@ def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, res
                  for r in range(repeats) for leg in legs_with_a_result(lig_dirs[name], r)}
         refuse_links_on_the_way(out_dir, [*(lig_dirs[name] / "prep" for name in sorted(to_run)),
                                           *(lig_dirs[name] / f"repeat_{r}" / leg
-                                            for name, r, leg in sorted(ran | again))])
+                                            for name, r, leg in sorted(ran | again))],
+                                units=[lig_dirs[name] for name in sorted(to_run)], repeats=repeats)
         for lig in ligands:
             if lig.name not in to_run:
                 continue
@@ -322,6 +340,13 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         current.clear()
         return out
 
+    if part_of_set is None:
+        # the ligands this run changes are written in the record of the units not run ahead of its first job, and
+        # taken out as the run settles them: a run stopped anywhere in between leaves them not run, also where no
+        # record can be read or written then; one that cannot be written stops the run before any leg changes (review
+        # of 97b74b9; a set writes its compound there ahead of its run, cufep.benchmarks.configs)
+        write_units_not_run(out_dir, {**left_out, **{name: RUN_NOT_ENDED for name in sorted(to_run)
+                                                     if name not in left_out}}, log)
     try:
         results, monitor, mps_used = run_batch(jobs)
         confining = receptor_jobs(resolved, selected, lig_dirs, cfg_dict, reschedule, apo_sizes=apo_sizes)
@@ -397,7 +422,7 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
             error.kept_not_run = kept_in
             raise error
         kept_out = True
-        not_run = record_units_not_run(out_dir, to_run - set(kept_in), {}, log) if part_of_set is None else {}
+        not_run = keep_record_of_units(out_dir, to_run - set(kept_in), {}, log) if part_of_set is None else {}
 
         def legs_ran_that_failed(name: str) -> list[list]:
             # the legs of this run of a ligand that stays left out: those that failed, and those that gave no free
@@ -452,11 +477,13 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
             for r in range(repeats):
                 repeat_dir = lig_dirs[lig.name] / f"repeat_{r}"
                 try:
-                    if repeat_dir.is_symlink():
+                    # (looked at as every record, without following a link: one that cannot be told is no directory;
+                    # review of 97b74b9)
+                    if _kind_of(repeat_dir) != "directory":
                         continue
                     plot_repeat(repeat_dir)
                     # what a restraint chosen from interactions rests on (no figure for another selection)
-                    if not (repeat_dir / "complex").is_symlink() and (
+                    if _kind_of(repeat_dir / "complex") == "directory" and (
                             lig.name not in left_out or (r, "complex") in ran_here):
                         plot_interactions(repeat_dir / "complex")
                 except Exception as exc:  # noqa: BLE001  a figure never fails a run
@@ -467,13 +494,15 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
                 log(f"  warning: {w}")
         return summary
     except RootRecordError:
-        # the record at the root stops the run: nothing more of it is settled, combined or written, but, where what its
-        # batches left is not all recorded yet, the ligands whose legs it began to change and did not settle are kept
-        # not run as a whole first (a compound of a set: the set has it there ahead of its run); one none of whose legs
-        # began keeps what it has (review of a75d8a3: the complex leg of this run was combined with the solvent leg of
-        # a run before)
-        if part_of_set is None and not recorded_all:
-            keep_out_what_a_stop_leaves_mixed(out_dir, planned, batches, current, log, recorded, left_out=left_out)
+        # the record at the root stops the run: nothing more of it is settled, combined or written. Its ligands are in
+        # the record of the units not run, written ahead of its first job; where what its batches left is not all
+        # recorded yet, those whose legs it began to change and did not settle stay there, and the others are taken
+        # out (a compound of a set: the set has it there ahead of its run); where that cannot be written, all stay
+        # (reviews of a75d8a3 and 97b74b9: the complex leg of this run was combined with the solvent leg of a run
+        # before)
+        if part_of_set is None and not kept_out:
+            mixed = {} if recorded_all else units_a_stop_leaves_mixed(planned, batches, current, recorded)
+            _settle_the_record(out_dir, left_out, mixed, log)
         raise
     except BaseException as exc:
         # what raises once the jobs have ended is no unit that did not run (cufep.benchmarks.configs: an
@@ -486,7 +515,22 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         exc.failed_legs, kept = _failed_lines(not_ended_well(), lig_dirs, log, out_dir, batches, part_of_set)
         # (the ligands whose failure no record could hold stay out as not run: review of 7d6831a)
         exc.kept_not_run = {**(getattr(exc, "kept_not_run", None) or {}), **kept}
+        if part_of_set is None and not kept_out:
+            # its legs settled, the ligands of the run leave the record it wrote ahead of its first job, but those
+            # whose failure no record could hold, and those left out before (review of 97b74b9)
+            _settle_the_record(out_dir, left_out, exc.kept_not_run, log)
         raise
+
+
+def _settle_the_record(out_dir: Path, left_out: dict[str, str], kept: dict[str, str], log) -> None:
+    """The record of the units not run of a run of its own as a run that raises leaves it: as it read it at its start,
+    with ``kept`` (cufep.workflow.write_units_not_run). What fails of it is told to ``log``: the run raises already, and
+    the record holds every unit of the run as it was written ahead of its first job."""
+    try:
+        write_units_not_run(out_dir, {**left_out, **kept}, log)
+    except Exception as exc:  # noqa: BLE001  (the run raises already)
+        log(f"the record of the units not run could not be written ({type(exc).__name__}: {exc}): every unit of the "
+            "run stays not run")
 
 
 def execute_jobs(jobs: list, gpus: list, factor, log) -> tuple[list, object, bool]:
@@ -597,7 +641,6 @@ def _failed_lines(legs, lig_dirs: dict, log, out_dir: Path, batches, part_of_set
         ended_well,
         record_exclusions_at_root,
         record_not_run,
-        record_units_not_run,
         without_records,
     )
 

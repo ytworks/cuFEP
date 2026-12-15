@@ -105,13 +105,34 @@ def assign_partial_charges(ligand: Ligand, method: str = "am1bcc", cache_dir: st
     from openff.units import unit as off_unit
 
     cache_file = None
+    digest = None
     if cache_dir is not None:
+        from cufep.workflow import WorkflowError, _kind_of
+
         cache_dir = Path(cache_dir)
+        digest = ligand.digest()
+        cache_file = cache_dir / f"charges_{method}_{digest}.json"
+        # the cache is read and written in its own directory alone: a link on the way (the directory, the file) is
+        # refused, and a file of it is used only where it holds the charges of this molecule by this method (its
+        # digest where it records one, its number of atoms, its net charge); else they are computed again (review of
+        # 97b74b9: the cache of one ligand, a link to that of another of as many atoms, gave it the charges of the
+        # other)
+        kinds = {path: _kind_of(path) for path in (cache_dir, cache_file)}
+        bad = [f"{path} ({kind})" for path, kind in kinds.items() if kind in ("link", "unknown")]
+        if bad:
+            raise WorkflowError(f"the cache of the charges is a link, or cannot be looked at: {'; '.join(bad)}; the "
+                                f"charges of {ligand.name} are neither read nor written through it")
         cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_file = cache_dir / f"charges_{method}_{ligand.digest()}.json"
-        if cache_file.exists():
-            q = np.asarray(json.loads(cache_file.read_text())["charges"], dtype=float)
-            if len(q) == ligand.n_atoms:
+        if kinds[cache_file] == "file":
+            try:
+                data = json.loads(cache_file.read_text())
+                q = np.asarray(data["charges"], dtype=float)
+                usable = (data.get("method", method) == method and data.get("digest", digest) == digest
+                          and q.shape == (ligand.n_atoms,) and bool(np.all(np.isfinite(q)))
+                          and abs(float(q.sum()) - float(ligand.formal_charge)) < 1e-3)
+            except (OSError, ValueError, KeyError, TypeError):
+                usable = False
+            if usable:
                 ligand.offmol.partial_charges = q * off_unit.elementary_charge
                 return
 
@@ -133,5 +154,7 @@ def assign_partial_charges(ligand: Ligand, method: str = "am1bcc", cache_dir: st
     if cache_file is not None:
         from cufep.files import publish_text
 
-        # used again whenever it exists, so it is never seen half written
-        publish_text(cache_file, json.dumps({"ligand": ligand.name, "method": method, "charges": q.tolist()}))
+        # used again whenever it exists, so it is never seen half written; with what it is of (the digest of the
+        # molecule), so that it is used for that molecule alone
+        publish_text(cache_file, json.dumps({"ligand": ligand.name, "method": method, "digest": digest,
+                                             "n_atoms": int(ligand.n_atoms), "charges": q.tolist()}))

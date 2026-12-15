@@ -69,8 +69,16 @@ class _Log:
             pass
         if self.path is not None:
             try:
-                with open(self.path, "a") as fh:
-                    fh.write(line + "\n")
+                # appended without following a link, and only to a file of its own: a log that is a link is not
+                # written (review of 97b74b9: the lines of the log were appended to the file it led to)
+                import stat
+
+                fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+                try:
+                    if stat.S_ISREG(os.fstat(fd).st_mode):
+                        os.write(fd, (line + "\n").encode())
+                finally:
+                    os.close(fd)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -4259,29 +4267,40 @@ def units_a_stop_leaves_mixed(planned, batches, current=(), recorded=()) -> dict
     return out
 
 
-def keep_out_what_a_stop_leaves_mixed(out_dir: Path, planned, batches, current=(), log=print,
-                                      recorded=(), left_out: dict[str, str] | None = None) -> dict[str, str]:
-    """The units of :func:`units_a_stop_leaves_mixed`, kept in the record of the units not run before the run that the
-    record at its root stopped goes on raising (a run of its own; a set has its compound there ahead of its run). The
-    record is written from ``left_out``, as the run read it under its lock before it wrote anything (nothing of the run
-    changes it before its batches are recorded), with those units added: it is not read again (review of 5c7d93b: with
-    it unreadable too, the units that mixed two runs were not kept out). What fails of it is told to ``log``: the run
-    raises already."""
+#: first job and taken out as the run settles the unit; what a run stopped in between leaves (review of 97b74b9: with
+#: the record at the root unreadable and this record unwritable as the run stopped, the legs of two runs were combined)
+#: record at the root unreadable and this record unwritable as the run stopped, the legs of two runs were combined)
+RUN_NOT_ENDED = "its run began and did not end (the run was stopped)"
+
+
+def write_units_not_run(out_dir: Path, units: dict[str, str], log=print) -> None:
+    """The record of the units not run of a run of its own written as ``units``: from the record as the run read it
+    under its lock before it wrote anything (nothing else writes it in between), with what the run adds; it is not read
+    again (review of 5c7d93b). Tried as every record; an interruption as it is written writes it all the same before it
+    goes on (reviews of f73730c and 97b74b9); one that cannot be written raises."""
     log = never_raising(log)
-    kept = units_a_stop_leaves_mixed(planned, batches, current, recorded)
-    if kept:
-        try:
-            if left_out is None:
-                record_units_not_run(out_dir, [], kept, log)
-            else:
-                units = {**left_out, **kept}
-                tried(lambda: _write_json(Path(out_dir) / NOT_RUN_FILE, {"units": units}),
-                      f"the write of {NOT_RUN_FILE}", log)
-            log(f"kept not run, as the run was stopped: {', '.join(sorted(kept))}")
-        except Exception as exc:  # noqa: BLE001  (the run raises already)
-            log(f"{', '.join(sorted(kept))} could not be kept not run ({type(exc).__name__}: {exc}): the legs of "
-                "this run and of the runs before are in their directories")
-    return kept
+
+    def once() -> None:
+        tried(lambda: _write_json(Path(out_dir) / NOT_RUN_FILE, {"units": dict(units)}), f"the write of {NOT_RUN_FILE}",
+              log)
+
+    try:
+        once()
+    except BaseException:
+        once()
+        raise
+
+
+def keep_record_of_units(out_dir: Path, ran, now: dict[str, str] | None, log=print) -> dict:
+    """:func:`record_units_not_run` (the units of this run that ran taken out, ``now`` kept), and an interruption as it
+    is read or written records it all the same before it goes on: one rule for the release of a set and of a run of its
+    own (an independent review of 7963da0; review of 97b74b9: an interruption as a run of its own took out what it had
+    ended left it not run)."""
+    try:
+        return record_units_not_run(out_dir, ran, now, log)
+    except BaseException:
+        record_units_not_run(out_dir, ran, now, log)
+        raise
 
 
 def failure_records(leg_dir: Path) -> tuple[Path, Path]:
@@ -4484,12 +4503,24 @@ def leg_state(leg_dir: Path, expect_record: bool = False, root: bool = True) -> 
         return "failed", dict(cannot_be_read(files[there[0]].name if there else ROOT_EXCLUSIONS),
                               failed_by_record=True)
     result, error = read["result"], read["error"]
-    if result is not None and error is not None:      # both: the later counts
-        return ("finished", result) if _newer(files["result"], files["error"]) else ("failed", error)
+    if result is not None and error is not None:
+        # both: the later counts, an error of the start of the result coming after it; of the same time, or of times
+        # that cannot be read, the leg is not taken as finished (review of 97b74b9: an earlier result its run could
+        # not set aside, of the same time as the error, or whose time could not be read once, came back)
+        same_start = error.get("start_id") is not None and error.get("start_id") == result.get("start_id")
+        later = None if same_start else _later(files["result"], files["error"])
+        if later == "result":
+            return "finished", result
+        if same_start or later == "error":
+            return "failed", error
+        return "failed", dict(error, error=f"{error.get('error') or 'the leg failed'} (its result.json is there too, "
+                                           "of the same time, or of a time that could not be read: it is not taken "
+                                           "as finished)")
     if result is not None:
-        # an error that is there and was never read counts where it is the later of the two
+        # an error that is there and was never read counts where the result is not the later of the two
         return ("failed", cannot_be_read("error.json")) \
-            if last["error"] == "unreadable" and not _newer(files["result"], files["error"]) else ("finished", result)
+            if last["error"] == "unreadable" and _later(files["result"], files["error"]) != "result" \
+            else ("finished", result)
     if error is not None:                             # (a result there that was never read stays where it is)
         return "failed", error
     if last["error"] == "unreadable":
@@ -4563,12 +4594,25 @@ def _look_at(path: Path) -> tuple[str, dict | None]:
     return ("read", data) if isinstance(data, dict) else ("unreadable", None)
 
 
-def _newer(a: Path, b: Path) -> bool:
-    """Whether ``a`` was written after ``b`` (as :func:`leg_state` decides); True where that cannot be told."""
-    try:
-        return a.stat().st_mtime >= b.stat().st_mtime
-    except OSError:
-        return True
+def _later(result: Path, error: Path) -> str | None:
+    """Which of the result and the error of a leg was written later ("result" or "error"), by their times to the
+    nanosecond, each read as every record (READ_ATTEMPTS attempts a second apart); None where they are of the same
+    time or a time cannot be read (as :func:`leg_state` decides: then the leg is not taken as finished; review of
+    97b74b9: a time that could not be read once, and two of the same second, gave the result)."""
+    times = []
+    for path in (result, error):
+        for attempt in range(READ_ATTEMPTS):
+            try:
+                times.append(path.stat().st_mtime_ns)
+                break
+            except OSError:
+                if attempt + 1 < READ_ATTEMPTS:
+                    time.sleep(1.0)
+        else:
+            return None
+    if times[0] == times[1]:
+        return None
+    return "result" if times[0] > times[1] else "error"
 
 
 def record_ended_job(job: LegJob, exit_code: int | None, log=print, message: str | None = None) -> dict:
@@ -7099,7 +7143,7 @@ def repeat_numbers_listed(unit_dir: Path) -> set[int] | None:
     return numbers
 
 
-def refuse_links_on_the_way(out_dir: Path, paths, inside: bool = True) -> None:
+def refuse_links_on_the_way(out_dir: Path, paths, inside: bool = True, units=(), repeats: int | None = None) -> None:
     """Every directory from the output directory down to each of ``paths`` (what a run is to write: the directory of a
     unit, its prepared systems, each repeat and leg it runs or analyses again), looked at as every record without
     following a link (:func:`_kind_of`), and with ``inside`` everything in each of them that is there (its samples
@@ -7125,6 +7169,12 @@ def refuse_links_on_the_way(out_dir: Path, paths, inside: bool = True) -> None:
         if reached and inside and here not in walked:
             walked.add(here)
             refused += _links_inside(here)
+    # and of each unit the run works on (``units``), what is read of it at its levels: its records, each repeat, each
+    # leg and the records of each leg, its figures among them (_links_read_in_a_unit; review of 97b74b9)
+    for unit in units:
+        problem = unit_directory_problem(out_dir, unit, repeats)
+        if problem is not None:
+            refused.append(problem)
     if refused:
         raise WorkflowError("a directory the run is to write, or what it holds, is a link, no directory, or cannot be "
                             "looked at: " + "; ".join(refused[:5]) + (" ..." if len(refused) > 5 else "")
@@ -7133,36 +7183,94 @@ def refuse_links_on_the_way(out_dir: Path, paths, inside: bool = True) -> None:
 
 
 def _links_inside(directory: Path) -> list[str]:
-    """What in ``directory`` (at any depth, looked at without following a link) is a link, or cannot be listed in
-    READ_ATTEMPTS walks a second apart; [] where nothing is."""
-    for attempt in range(READ_ATTEMPTS):
-        found, failed = [], []
-        for root, dirs, files in os.walk(directory, onerror=failed.append, followlinks=False):
-            for name in (*dirs, *files):
-                if os.path.islink(os.path.join(root, name)):
-                    found.append(f"{os.path.join(root, name)} (link)")
-        if found or not failed:
-            return found
-        if attempt + 1 < READ_ATTEMPTS:
-            time.sleep(1.0)
-    return [f"{getattr(exc, 'filename', directory)} (cannot be listed: {exc})" for exc in failed]
+    """What in ``directory``, at any depth, is a link or cannot be told: every entry listed (:func:`_names_listed`) and
+    looked at as every record without following a link (:func:`_kind_of`, READ_ATTEMPTS looks), and only a directory
+    gone into; [] where nothing is (review of 97b74b9: a look that failed once was taken for no link, and the samples
+    were written where the link led)."""
+    found: list[str] = []
+    waiting = [Path(directory)]
+    while waiting:
+        here = waiting.pop()
+        names = _names_listed(here)
+        if names is None:
+            found.append(f"{here} (cannot be listed)")
+            continue
+        for name in sorted(names):
+            kind = _kind_of(here / name)
+            if kind == "directory":
+                waiting.append(here / name)
+            elif kind in ("link", "unknown"):
+                found.append(f"{here / name} ({kind})")
+    return found
 
 
-def unit_directory_problem(out_dir: Path, unit_dir: Path) -> str | None:
+def unit_directory_problem(out_dir: Path, unit_dir: Path, repeats: int | None = None) -> str | None:
     """Why what the directory of a unit (a ligand, an edge) holds is not that unit's: it, or a directory above it under
-    the output directory (``edges/``), is a link, no directory, or cannot be looked at (:func:`_kind_of`); None where
-    it is a directory or is not there. Such a unit is neither combined nor written to (review of 5c7d93b: the result
-    of a set wrote a result where the link of an unselected ligand led, and showed the dG of another ligand for it)."""
+    the output directory (``edges/``), is a link, no directory, or cannot be looked at (:func:`_kind_of`); or what a
+    combination of it reads is a link or cannot be looked at: its records, each ``repeat_<n>`` it reads (0 to
+    ``repeats`` - 1, or every one there), each leg in it, and the records of each leg (:func:`_links_read_in_a_unit`).
+    None where none is, or the unit is not there. Such a unit is neither combined nor written to (reviews of 5c7d93b
+    and 97b74b9: the result of a set wrote a result where the link of an unselected ligand, or of its repeats, legs or
+    results, led, and showed the dG of another for it); a repeat it does not read is not looked at (review of
+    a75d8a3: a link at a repeat outside the plan is no reason to leave the unit out)."""
     here = Path(out_dir)
     for part in Path(unit_dir).relative_to(out_dir).parts:
         here = here / part
         kind = _kind_of(here)
         if kind == "absent":
             return None
+        if kind == "unknown":
+            # (one that cannot be told is a read that failed, not a link: the reader stops, and writes nothing;
+            # review of 97b74b9, a path that could not be looked at had the tables of the directory written again)
+            raise WorkflowError(f"{here} cannot be looked at in {READ_ATTEMPTS} attempts: no table is made without it")
         if kind != "directory":
-            what = {"link": "a link", "file": "no directory"}.get(kind, "a path that cannot be looked at")
+            what = {"link": "a link"}.get(kind, "no directory")
             return f"{here} is {what}: what it holds is not of this unit, and is neither combined nor written to"
+    found = _links_read_in_a_unit(here, repeats)
+    unknown = [item for item in found if not item.endswith("(link)")]
+    if unknown:
+        raise WorkflowError(f"{'; '.join(unknown[:3])} in {here}: what cannot be looked at in {READ_ATTEMPTS} attempts "
+                            "stops the reader, and no table is made without it")
+    if found:
+        return (f"{here} holds a link where its legs are read (" + "; ".join(found[:3])
+                + (" ..." if len(found) > 3 else "") + "): what it holds is not of this unit, and is neither combined "
+                "nor written to")
     return None
+
+
+def _links_read_in_a_unit(unit_dir: Path, repeats: int | None = None) -> list[str]:
+    """What a combination of a unit reads that is a link or cannot be told (:func:`_kind_of`, without following a
+    link): every entry of the directory of the unit, of each ``repeat_<n>`` it reads (0 to ``repeats`` - 1, or every
+    one there) and of each leg in those (complex, solvent, the legs that confine the receptor), but a repeat it does
+    not read and its records; nothing below (samples, prepared systems) is gone into."""
+    import re
+
+    from cufep.receptor_cycle import LEGS as RECEPTOR_LEGS
+
+    legs = {"complex", "solvent", *RECEPTOR_LEGS}
+
+    def read(name: str) -> bool:
+        # (a repeat the combination does not read, and the records of its legs beside it, are not looked at)
+        match = re.match(r"repeat_(\d+)(\.|$)", name)
+        return repeats is None or match is None or int(match.group(1)) < int(repeats)
+
+    found: list[str] = []
+    levels = [(Path(unit_dir), 0)]
+    while levels:
+        here, depth = levels.pop()
+        names = _names_listed(here)
+        if names is None:
+            found.append(f"{here} (cannot be listed)")
+            continue
+        for name in sorted(names):
+            if depth == 0 and not read(name):
+                continue
+            kind = _kind_of(here / name)
+            if kind in ("link", "unknown"):
+                found.append(f"{here / name} ({kind})")
+            elif kind == "directory" and ((depth == 0 and name.startswith("repeat_")) or (depth == 1 and name in legs)):
+                levels.append((here / name, depth + 1))
+    return found
 
 
 def keep_out_the_legs_not_run(unit_dir: Path, ran, why: str, log=print, planned: int = 0) -> dict | None:

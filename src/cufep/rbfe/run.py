@@ -24,6 +24,7 @@ from cufep.rbfe.network import Edge, cycle_closures, edge_ddg, ligand_dg
 from cufep.rbfe.prep import edge_name, prep_record
 from cufep.workflow import (
     KCAL,
+    RUN_NOT_ENDED,
     WATER_MOVES,
     WATER_RULE,
     WATER_VALUES,
@@ -35,20 +36,22 @@ from cufep.workflow import (
     ended_well,
     is_there,
     keep_out_the_legs_not_run,
-    keep_out_what_a_stop_leaves_mixed,
+    keep_record_of_units,
     left_out_by_the_set,
+    leg_state,
     never_raising,
     read_root_exclusions,
     record_exclusions_at_root,
-    record_units_not_run,
     refuse_links_on_the_way,
     select_ligands,
     split_at_a_stop,
+    units_a_stop_leaves_mixed,
     units_not_run,
     water_moves_of_leg,
     water_moves_text,
     water_values_recorded,
     without_records,
+    write_units_not_run,
 )
 
 
@@ -424,18 +427,24 @@ def check_results_combined(out_dir: Path, edges, selected, only_legs, repeats: i
                 leg_dir = edge_dir / f"repeat_{repeat}" / leg
                 if sampled(name, leg):
                     continue
-                # each leg read as the combination reads it (finished_leg_result): a leg that failed or is kept out is
-                # not combined, and an earlier result its directory holds is not read (review of 5c7d93b: the damaged
-                # result of a leg kept out stopped a run of another edge); every result the run will combine must be
-                # one it can read then, whatever the summary holds of it
-                try:
-                    result = finished_leg_result(leg_dir)
-                except WorkflowError:
+                # each leg by the one reader of its state (leg_state), as the combination reads it: a leg that failed or
+                # is kept out, by a record beside it, in it or at the root of the directory, is not combined, and an
+                # earlier result its directory holds is not read (reviews of 5c7d93b and 97b74b9: the damaged result
+                # of a leg kept out, and one kept out at the root alone, stopped a run of another edge); every result
+                # the run will combine must be one it can read then, whatever the summary holds of it
+                state, result = leg_state(leg_dir)
+                if state == "failed" and result.get("unreadable") == "result.json":
                     files.append(f"repeat_{repeat}/{leg}/result.json (it cannot be read)")
                     continue
-                if result is None:
+                if state == "failed":
+                    continue
+                if state != "finished":
                     if entry is not None and not leg_being_run(leg_dir):
                         files.append(f"repeat_{repeat}/{leg}/result.json")
+                    continue
+                problem = leg_result_problem(result)
+                if problem:
+                    files.append(f"repeat_{repeat}/{leg}/result.json (it is not the result of a leg: {problem})")
                     continue
                 if leg == "complex" and entry is not None and water_moves_lost(
                         entry.get("water_moves"), water_moves_of_leg(result, leg_dir)):
@@ -486,7 +495,9 @@ def check_before_writing(rcfg: RbfeConfig, out_dir: Path, ligands, edges, select
     refuse_links_on_the_way(out_dir, [*(out_dir / "edges" / edge_name(a, b) / "prep" for a, b in selected),
                                       *(out_dir / "edges" / edge_name(a, b) / f"repeat_{r}" / leg
                                         for a, b in selected for r in range(rcfg.sampling.repeats)
-                                        for leg in ("solvent", "complex") if not only_legs or leg in only_legs)])
+                                        for leg in ("solvent", "complex") if not only_legs or leg in only_legs)],
+                            units=[out_dir / "edges" / edge_name(a, b) for a, b in selected],
+                            repeats=rcfg.sampling.repeats)
     left_out = units_not_run(out_dir) if left_out is None else left_out
     chosen = {edge_name(a, b) for a, b in selected}
     combined = [(a, b) for a, b in edges if edge_name(a, b) in chosen or edge_name(a, b) not in left_out]
@@ -574,6 +585,13 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
     current: list = list(jobs)         # the batch being run, until it returns or is settled
     recorded_all = False               # what the batch left is all recorded (the record at the root written after it)
     kept_out = False                   # (the legs of a left-out edge that this run does not run are kept out)
+    if part_of_set is None:
+        # the edges this run changes are written in the record of the units not run ahead of its first job, and taken
+        # out as the run settles them: a run stopped anywhere in between leaves them not run, also where no record can
+        # be read or written then; one that cannot be written stops the run before any leg changes (review of 97b74b9;
+        # a set writes its edge there ahead of its run, cufep.benchmarks.configs)
+        write_units_not_run(out_dir, {**left_out, **{edge_name(a, b): RUN_NOT_ENDED for a, b in selected
+                                                     if edge_name(a, b) not in left_out}}, log)
     try:
         try:
             results, monitor, mps_used = execute_jobs(jobs, gpus, rcfg.resources.oversubscription_factor, log)
@@ -624,7 +642,7 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
         summary = combine_network(out_dir, [lig.name for lig in ligands], edges, repeats, experiment,
                                   failures=failed_now,
                                   # (an edge of a set: the set carries the edges that did not run, as it combines them)
-                                  not_run=record_units_not_run(out_dir, [edge_name(a, b) for a, b in selected
+                                  not_run=keep_record_of_units(out_dir, [edge_name(a, b) for a, b in selected
                                                                          if edge_name(a, b) not in kept_in], {}, log)
                                   if part_of_set is None else {})
         # what the exit code of `cufep rbfe run` says: whether a job of this run failed (review of PR #17)
@@ -635,14 +653,16 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
             log(line)
         return summary
     except RootRecordError:
-        # the record at the root stops the run: nothing more of it is settled, combined or written, but, where what its
-        # batch left is not all recorded yet, the edges whose legs it began to change and did not settle are kept not
-        # run as a whole first (an edge of a set: the set has it there ahead of its run); one none of whose legs began
-        # keeps what it has (review of a75d8a3: the complex leg of an earlier run was combined with the solvent leg of
-        # this run)
-        if part_of_set is None and not recorded_all:
-            keep_out_what_a_stop_leaves_mixed(out_dir, [(job.edge, job.repeat, job.leg) for job in jobs], batches,
-                                              current, log, left_out=left_out)
+        # the record at the root stops the run: nothing more of it is settled, combined or written. Its edges are in
+        # the record of the units not run, written ahead of its first job; where what its batch left is not all
+        # recorded yet, those whose legs it began to change and did not settle stay there, and the others are taken
+        # out (an edge of a set: the set has it there ahead of its run); where that cannot be written, all stay
+        # (reviews of a75d8a3 and 97b74b9: the complex leg of an earlier run was combined with the solvent leg of this
+        # run)
+        if part_of_set is None and not kept_out:
+            mixed = {} if recorded_all else units_a_stop_leaves_mixed(
+                [(job.edge, job.repeat, job.leg) for job in jobs], batches, current)
+            _settle_the_record(out_dir, left_out, mixed, log)
         raise
     except BaseException as exc:
         # what raises once the jobs have ended is no unit that did not run (cufep.benchmarks.configs: an
@@ -662,9 +682,22 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
                     f"a failure of one of its legs could not be recorded: {err.get('error')}"[:300]
                     for leg_dir, err in without_records(batches).items()}
             exc.kept_not_run = {**(getattr(exc, "kept_not_run", None) or {}), **kept}
-            if kept and part_of_set is None:
-                record_units_not_run(out_dir, [], kept, log)
+        if part_of_set is None and not kept_out:
+            # its legs settled, the edges of the run leave the record it wrote ahead of its first job, but those whose
+            # failure no record could hold, and those left out before (review of 97b74b9)
+            _settle_the_record(out_dir, left_out, getattr(exc, "kept_not_run", None) or {}, log)
         raise
+
+
+def _settle_the_record(out_dir: Path, left_out: dict[str, str], kept: dict[str, str], log) -> None:
+    """The record of the units not run of a run of its own as a run that raises leaves it: as it read it at its start,
+    with ``kept`` (cufep.workflow.write_units_not_run). What fails of it is told to ``log``: the run raises already, and
+    the record holds every edge of the run as it was written ahead of its first job."""
+    try:
+        write_units_not_run(out_dir, {**left_out, **kept}, log)
+    except Exception as exc:  # noqa: BLE001  (the run raises already)
+        log(f"the record of the units not run could not be written ({type(exc).__name__}: {exc}): every edge of the "
+            "run stays not run")
 
 
 def write_run_files(out_dir: Path, rcfg: RbfeConfig, ligands: list[str], edges, how: str,
@@ -754,7 +787,8 @@ def edge_result(edge_dir: Path, a: str, b: str, repeats: int, failed_now: dict |
     # an edge whose directory, or edges/ above it, is a link (or no directory, or cannot be looked at) gives nothing:
     # what it holds is not its own (review of 5c7d93b, for a ligand of a set: the dG of another was shown for it)
     edge_dir = Path(edge_dir)
-    problem = unit_directory_problem(edge_dir.parents[1], edge_dir) if edge_dir.parent.name == "edges" else None
+    problem = (unit_directory_problem(edge_dir.parents[1], edge_dir, repeats) if edge_dir.parent.name == "edges"
+               else None)
     if problem is not None:
         return {"edge": edge_name(a, b), "ligand_a": a, "ligand_b": b, "repeats": [], "not_combined": problem}
 
@@ -1288,6 +1322,15 @@ def rewrite_results(out_dir: Path) -> dict:
         gone = [(edge, files) for edge, files in gone if files]
         if gone:
             raise WorkflowError(not_made_again(stored, gone))
+        # an edge the summary holds a ddG of, or the repeats it read, that its directory cannot give now because a
+        # link is on the way to it (it is not combined): nothing is written, the tables stay as they are (review of
+        # 97b74b9: the summary and both tables were written again without the edge)
+        refused = [(e["edge"], made[e["edge"]]["not_combined"]) for e in had
+                   if (made.get(e["edge"]) or {}).get("not_combined") and (e.get("ddg") is not None or repeats_read(e))]
+        if refused:
+            shown = "; ".join(f"{edge}: {why}" for edge, why in refused[:3]) + (" ..." if len(refused) > 3 else "")
+            raise WorkflowError(f"{stored} holds the results of {len(refused)} edge(s) that their directories cannot "
+                                f"give again ({shown}). Nothing was written. Put the directories back as they were")
         if kept is None:
             # no summary that can be read: the tables say what the directory had
             changed = tables_changed(out_dir, summary["edges"], summary.get("dg"))

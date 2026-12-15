@@ -569,13 +569,27 @@ def freeze_schedules(name: str, run_dir: str | Path, dest: str | Path | None = N
     import shutil
 
     from cufep.files import publish
+    from cufep.workflow import WorkflowError, _kind_of, refuse_links_on_the_way
 
     run_dir = Path(run_dir)
     dest = Path(dest) if dest else run_dir / "frozen_schedules"
+    found = sorted(run_dir.glob("*/repeat_*/*/schedule.yaml"))
+    # every schedule copied is one of the run (its ligand, repeat and leg no link) and every place it is copied to is
+    # one of the destination, before anything is copied (review of 97b74b9: with a ligand of frozen_schedules/ a link,
+    # the schedule where it led was replaced)
+    refuse_links_on_the_way(run_dir, [sched.parent for sched in found], inside=False)
+    targets = {sched: dest / sched.parent.parent.parent.name / f"{sched.parent.name}_r"
+               f"{sched.parent.parent.name.split('_')[1]}.yaml" for sched in found}
+    refuse_links_on_the_way(dest.parent if dest == run_dir / "frozen_schedules" else dest,
+                            [target.parent for target in targets.values()], inside=False)
+    kinds = {sched: _kind_of(sched) for sched in found}
+    not_files = [f"{sched} ({kind})" for sched, kind in kinds.items() if kind != "file"]
+    if not_files:
+        raise WorkflowError("a schedule of the run is a link, or cannot be looked at: " + "; ".join(not_files[:5])
+                            + ". Nothing was copied")
     n = 0
-    for sched in sorted(run_dir.glob("*/repeat_*/*/schedule.yaml")):
-        leg, repeat, ligand = sched.parent.name, sched.parent.parent.name.split("_")[1], sched.parent.parent.parent.name
-        target = dest / ligand / f"{leg}_r{repeat}.yaml"
+    for sched in found:
+        target = targets[sched]
         target.parent.mkdir(parents=True, exist_ok=True)
         publish(target, lambda tmp, sched=sched: shutil.copy(sched, tmp))
         n += 1

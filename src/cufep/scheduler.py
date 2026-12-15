@@ -422,10 +422,10 @@ def stop_jobs(running: dict[int, dict], jobs: list[Job], log=print, grace: float
 
     Each job gets SIGTERM (it stops its workers and closes its files), then SIGKILL for its whole
     process group if it has not ended within ``grace`` seconds. What a job left is recorded in its
-    leg's files (:func:`record_ended_job`) and returned (job index -> (its exit code, what it left: the result of a
-    leg that finished, also one whose end was not handled yet, or the error recorded)). Called when
-    the scheduler itself fails or is interrupted: the output directory's lock must not be released
-    while a job can still write there (review of PR 1).
+    leg's files (:func:`record_ended_job`) and returned (job index -> (whether the stop ended it, its
+    exit code, what it left: the result of a leg that finished, also one whose end was not handled
+    yet, or the error recorded)). Called when the scheduler itself fails or is interrupted: the
+    output directory's lock must not be released while a job can still write there (review of PR 1).
     """
     import signal
 
@@ -455,8 +455,12 @@ def _stop_started(running: dict[int, dict], jobs: list[Job], log, grace: float) 
 
     left: dict[int, tuple] = {}
     started = {i: r for i, r in running.items() if r.get("proc") is not None and r["proc"].pid is not None}
-    for _i, r in started.items():
+    # (which had ended by themselves before the stop, and which it stops: their ends are read alike, and only the end of
+    # the former is the end its leg came to)
+    stopped = set()
+    for i, r in started.items():
         if r["proc"].is_alive():
+            stopped.add(i)
             try:
                 r["proc"].terminate()
             except Exception:  # noqa: BLE001
@@ -477,11 +481,28 @@ def _stop_started(running: dict[int, dict], jobs: list[Job], log, grace: float) 
         except Exception:  # noqa: BLE001
             pass
         try:
-            left[i] = (proc.exitcode, record_ended_job(jobs[i], proc.exitcode))
+            left[i] = (i in stopped, proc.exitcode, record_ended_job(jobs[i], proc.exitcode))
         except Exception as exc:  # noqa: BLE001
             log(f"{jobs[i].tag}: what it left could not be recorded: {exc}")
         log(f"{jobs[i].tag} stopped (exit code {proc.exitcode})")
     return left
+
+
+def decided_end(job: Job, ended: dict, log=print) -> dict | None:
+    """What the scheduler decides of a job whose process ended by itself, from what its start left (``ended``,
+    :func:`record_ended_job`): None where the leg is started again (:func:`starts_again`, a start left by
+    :data:`JOB_ATTEMPTS`); else its end, a failure that would be started again written as one for good where no start
+    is left (:func:`cufep.workflow.error_for_good`). One decision for the end of every job, as the scheduler handles it
+    and as a stop hands it over (review of 97b74b9: a failure for good was taken for a job to start again at a stop)."""
+    if starts_again(ended) and len(job.recoveries) < JOB_ATTEMPTS - 1:
+        return None
+    if "error" in ended and ended.get("new_process"):
+        # its record says it is started again, and the scheduler does not (no start of the leg is left by its own
+        # count): the record says so for good, also to a leg that waits for it (the complex leg of an edge waits for
+        # the windows of its solvent leg; reviews of a0b838d and 2f195c1). The leg recorded the reason itself in every
+        # other case (write_leg_error)
+        return error_for_good(job, ended, "no start of the leg is left", log)
+    return ended
 
 
 def run_jobs(jobs: list[Job], gpus: list, log=print, oversubscription="auto", mps: bool = False,
@@ -553,7 +574,8 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
         499b243: a line of the log that failed ended a leg that was to start again, and failed a finished one)."""
         # a process that was killed wrote nothing: record that in the leg's files
         res = record_ended_job(jobs[i], exit_code, log)
-        if starts_again(res) and len(jobs[i].recoveries) < JOB_ATTEMPTS - 1:
+        end = decided_end(jobs[i], res, log)            # (one decision: also as a stop hands an end over)
+        if end is None:
             note = (f"the process of the leg ended with an error after which it could not use the GPU "
                     f"again ({str(res['error']).splitlines()[0][:300]}); the leg was started again in a "
                     f"new process (start {len(jobs[i].recoveries) + 2} of at most {JOB_ATTEMPTS}) and went "
@@ -566,12 +588,7 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
             log(f"{jobs[i].tag}: {note}")
             after(f"{jobs[i].tag} is started again")
             return
-        if "error" in res and res.get("new_process"):
-            # its record says it is started again, and the scheduler does not (no start left by its own
-            # count): the record says so for good, also to a leg that waits for it (the complex leg of an
-            # edge waits for the windows of its solvent leg; reviews of a0b838d and 2f195c1). The leg
-            # recorded the reason itself in every other case (write_leg_error)
-            res = error_for_good(jobs[i], res, "no start of the leg is left", log)
+        res = end
         decided[i] = res
         if "error" in res:
             ended_for_good[os.path.realpath(str(jobs[i].leg_dir))] = str(res["error"])[:1000]
@@ -728,12 +745,17 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
         stopped = stop_jobs(running, jobs, log)
         if isinstance(exc, RootRecordError):
             # what was decided of each job before the record at the root stopped the run goes with it, and of the jobs
-            # it stops each whose process had ended by itself (exit code 0) with a result of its start (its end not yet
-            # handled); not one that is to start again, was stopped, or whose result is not confirmed: the run keeps
-            # out only what it began and did not settle (review of f73730c: a ligand whose legs had all ended well was
-            # kept out, and a failure no record could hold was lost; an independent review of 9a2e7aa and review of
-            # 5c7d93b: a leg that had ended well before the stop, its end not yet handled, was not among it)
-            ended = {i: left for i, (code, left) in stopped.items() if code == 0 and "error" not in left}
+            # whose processes had ended by themselves before the stop (their ends not yet handled) what the one decision
+            # of an end makes of them (decided_end: a result of its start, or a failure for good); not a job that is to
+            # start again, was stopped, or was not started: the run keeps out only what it began and did not settle
+            # (review of f73730c: a ligand whose legs had all ended well was kept out, and a failure no record could
+            # hold was lost; an independent review of 9a2e7aa, reviews of 5c7d93b and 97b74b9: a leg that had ended
+            # before the stop, well or for good, its end not yet handled, was not among it)
+            ended = {}
+            for i, (was_stopped, _code, left) in stopped.items():
+                end = None if was_stopped else decided_end(jobs[i], left, log)
+                if end is not None:
+                    ended[i] = end
             exc.settled = [(jobs[i], decided[i] if i in decided else ended[i])
                            for i in sorted(set(decided) | set(ended))]
         raise

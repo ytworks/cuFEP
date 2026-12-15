@@ -208,8 +208,12 @@ def _given(protocol: str, settings_file, settings) -> dict:
 
 def _write_files(name: str, protocol: str, tier: str, out_dir: Path, settings_file, given: dict, log) -> Path:
     from cufep.files import publish_text
+    from cufep.workflow import refuse_links_on_the_way
 
     folder = config_dir(out_dir)
+    # (no file of the set written through a link: review of 97b74b9, configs/ a link had the settings where it led
+    # replaced)
+    refuse_links_on_the_way(Path(out_dir), [folder])
     if (folder / INDEX).exists():
         raise BenchmarkFilesError(
             f"{folder} holds the configuration files of a benchmark already; they are run as they are. To write them "
@@ -606,6 +610,7 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
         RootRecordError,
         SetPlan,
         as_diagnostic,
+        keep_record_of_units,
         never_raising,
         record_units_not_run,
         refuse_links_on_the_way,
@@ -613,6 +618,8 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
     )
 
     log = never_raising(log)              # (no decision depends on a line of the log)
+    # (the files of the set read from its own configs/, never through a link: review of 97b74b9)
+    refuse_links_on_the_way(out_dir, [config_dir(out_dir)])
     protocol = index["protocol"]
     whole, compounds, unreadable = load_files(out_dir, index)
     listed = [entry["name"] for entry in index["compounds"]]
@@ -654,12 +661,8 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
         # ended, what is to be kept not run kept), at once under the lock of the set; an interruption as it is written
         # writes it all the same before it goes on: one rule for a run that returned, an error and an interruption
         # (an independent review of 7963da0; review of f73730c: an interruption as the record was read after an error
-        # raised once the run had ended left the compound out)
-        try:
-            record_units_not_run(out_dir, ran_now, kept, log)
-        except BaseException:
-            record_units_not_run(out_dir, ran_now, kept, log)
-            raise
+        # raised once the run had ended left the compound out); the one rule of a run of its own too
+        keep_record_of_units(out_dir, ran_now, kept, log)
 
     try:
         for k, name in enumerate(chosen):
@@ -835,7 +838,7 @@ def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str]
             # a ligand whose directory is a link (or no directory, or cannot be looked at) is neither combined nor
             # written to, and its legs are not looked at: what it holds is not its own (review of 5c7d93b: the result of
             # the set wrote where it led, or showed the dG of the ligand it led to)
-            problem = unit_directory_problem(out_dir, dirs[n])
+            problem = unit_directory_problem(out_dir, dirs[n], repeats)
             if n in not_run:
                 earlier = "; its directory holds an earlier result, not used here" if is_there(dirs[n]) else ""
                 s = {"ligand": n, "n_repeats": 0, "warnings": [],

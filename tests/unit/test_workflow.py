@@ -3504,7 +3504,7 @@ def test_a_record_of_a_failure_beside_a_leg_decides_its_state_for_every_reader(t
     stamp = os.stat(leg / "result.json").st_mtime
     os.utime(leg / "error.json", (stamp, stamp))
     assert leg_state(leg)[0] == "failed"
-    monkeypatch.setattr(workflow, "_newer", lambda a, b: True)           # as a stat that failed: "the result"
+    monkeypatch.setattr(workflow, "_later", lambda a, b: "result")       # as if the times said: "the result"
     assert leg_state(leg)[0] == "failed"
     monkeypatch.undo()
     # a record of a version before, with the digest of the result it left out, or none
