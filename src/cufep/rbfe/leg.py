@@ -82,19 +82,10 @@ class EdgeLegJob(Job):
 
 
 def run_hybrid_leg_safe(job: EdgeLegJob) -> dict:
-    """:func:`run_hybrid_leg` that records a failure instead of raising (for the job processes)."""
-    import traceback
+    """:func:`run_hybrid_leg` that records a failure instead of raising (:func:`cufep.workflow.run_safely`)."""
+    from cufep.workflow import run_safely
 
-    from cufep.workflow import begin_leg, write_leg_error
-
-    begin_leg(job.leg_dir, job)
-    try:
-        return run_hybrid_leg(job)
-    except Exception as exc:  # noqa: BLE001
-        err = write_leg_error(job.leg_dir, f"{type(exc).__name__}: {exc}", job, traceback.format_exc(limit=12),
-                              exc=exc)
-        print(f"[{job.tag}] FAILED: {err['error']}", flush=True)
-        return err
+    return run_safely(job, run_hybrid_leg)
 
 
 def hybrid_topology(top_a, top_b, unique_b: list[int]):

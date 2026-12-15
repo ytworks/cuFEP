@@ -666,9 +666,13 @@ def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str]
     A ligand of this run that did not run (its file could not be read, its preparation failed: ``not_run``) or has no
     directory is a row with the reason and without a binding free energy: a result its directory holds from an earlier
     run is of conditions this run did not check, and the statistics of the set are of this run's conditions (review of
-    36d0dcc)."""
-    not_run = not_run or {}
+    36d0dcc). So is a compound that a run before did not run and this run did not run either (``ran``: the compounds
+    of this run): the record of the directory carries it until a run runs it (:func:`cufep.workflow.units_not_run`;
+    reviews of 498d0eb and d78e2a8: a run of other compounds gave its earlier result again)."""
+    from cufep.workflow import record_units_not_run
+
     out_dir = Path(out_dir)
+    not_run = record_units_not_run(out_dir, ran or [], not_run)
     if index["protocol"] == "abfe":
         from cufep.config.schema import load_config
         from cufep.run import write_summary
@@ -706,11 +710,9 @@ def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str]
             summary.append(s)
         write_summary(out_dir, summary, ligands)
         return summary
-    from cufep.rbfe.run import analyse_directory, carried_not_run, write_results
+    from cufep.rbfe.run import analyse_directory, write_results
 
-    # the edges this run did not run, and those runs before did not run and this run did not run either (``ran``: the
-    # compounds of this run; review of 498d0eb)
-    summary = analyse_directory(out_dir, failed, carried_not_run(out_dir, ran or [], not_run))
+    summary = analyse_directory(out_dir, failed, not_run)
     summary["failed_in_this_run"] = list(failed)
     write_results(out_dir, summary)
     return summary

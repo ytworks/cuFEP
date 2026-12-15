@@ -32,6 +32,7 @@ from cufep.workflow import (
     ligand_directories,
     ligands_of_run,
     prepare_ligand,
+    record_units_not_run,
     refresh_leg_result,
     select_names,
     settings_differences,
@@ -267,8 +268,14 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         for r in range(repeats):
             for leg in legs_with_a_result(lig_dirs[lig.name], r):
                 refresh_leg_result(lig_dirs[lig.name] / f"repeat_{r}" / leg, resolved, log)
+    # a ligand a run of the set did not run and this run did not run either gives no result (the record of the
+    # directory, carried until a run runs it; review of d78e2a8: its earlier result came back in a run of another)
+    not_run = record_units_not_run(out_dir, to_run, {}, log, write=part_of_set is None)
     summary = [combine_ligand(lig_dirs[lig.name], lig.name, repeats, resolved, failed_now=failed_ids.get(lig.name))
-               if lig.name in to_run else stored_ligand_result(lig_dirs[lig.name], lig.name) for lig in ligands]
+               if lig.name in to_run
+               else {"ligand": lig.name, "n_repeats": 0, "warnings": [], "not_part_of_this_run": True,
+                     "failed_legs": [f"not run in this run: {not_run[lig.name]}"]} if lig.name in not_run
+               else stored_ligand_result(lig_dirs[lig.name], lig.name) for lig in ligands]
     for s in summary:
         # legs that this run was to do and that failed; the command ends with an error because of them
         s["failed_in_this_run"] = failed_now.get(s["ligand"], [])

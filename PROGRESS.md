@@ -106,16 +106,16 @@ Open items:
 
 ## Change Log
 
-### 2026-12-15 — [amendment] The recovery after the owner's reviews of 16f5af5 to 498d0eb
-- What: the state of a leg has one reader (leg_state), used by the end of a job, every combination, stored results
-  and the analysis again; every error is written with a failure record beside the leg (`<leg>.excluded.json`), read
-  first, which holds until a new result; the scheduler writes the error of a leg it could not start and handles one
-  such start and one ended job per pass; a set of edges carries the edges that did not run until a run runs them;
-  the attempts of a trajectory of the MD for a restraint are kept beside it before they are made.
-- Why: six reviews of the owner on PR #36 (2026-12-15); the owner: fix the cause, not each path.
+### 2026-12-15 — [amendment] The recovery after the owner's reviews of 16f5af5 to d78e2a8
+- What: one reader of the state of a leg (leg_state) and one runner of every kind of leg (run_safely); every error
+  is written with a copy beside the leg (`<leg>.excluded.json`, with the id of its start), read first and removed
+  only by a new start or a new result; each record counts as last seen; the end of a job reads its own start only;
+  the scheduler handles one failing start and one ended job per pass; units of a set that did not run are kept in
+  `not_run.json` until a run runs them (ABFE and RBFE); the MD for a restraint keeps its attempts beside it.
+- Why: seven reviews of the owner on PR #36 (2026-12-15); the owner: fix the cause, not each path.
 - Verified: each finding is a unit test that fails on the reviewed commit and passes on the fix; the whole unit
   suite: see Current Status. GPU tests not run.
-- Refs: PR #36 (00ed004 to the fixes of the review of 498d0eb); `docs/protocol.md` (failures during a run).
+- Refs: PR #36 (00ed004 to the fixes of the review of d78e2a8); `docs/protocol.md` (failures during a run).
 
 ### 2026-12-15 — [amendment] The recovery on cuPotential after the owner's reviews of ed26a1b to 2f195c1
 - What: a Context the MPS server refuses (807) is made again at the same time step, every 10 s, 61 times, then the leg

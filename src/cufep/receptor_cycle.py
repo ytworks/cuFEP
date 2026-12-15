@@ -22,7 +22,6 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
@@ -62,17 +61,10 @@ class ReceptorLegJob(Job):
 
 
 def run_receptor_leg_safe(job: ReceptorLegJob) -> dict:
-    """``run_receptor_leg`` that records failures instead of raising (for worker processes)."""
-    from cufep.workflow import begin_leg, write_leg_error
+    """``run_receptor_leg`` that records failures instead of raising (:func:`cufep.workflow.run_safely`)."""
+    from cufep.workflow import run_safely
 
-    begin_leg(job.leg_dir, job)
-    try:
-        return run_receptor_leg(job)
-    except Exception as exc:  # noqa: BLE001
-        err = write_leg_error(job.leg_dir, f"{type(exc).__name__}: {exc}", job, traceback.format_exc(limit=12),
-                              exc=exc)
-        print(f"[{job.tag}] FAILED: {err['error']}", flush=True)
-        return err
+    return run_safely(job, run_receptor_leg)
 
 
 # ---------------------------------------------------------------------------------- the restraint of a repeat

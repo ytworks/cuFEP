@@ -3268,13 +3268,9 @@ def test_a_record_of_a_failure_beside_a_leg_decides_its_state_for_every_reader(t
     assert leg_state(leg) == ("failed", leg_state(leg)[1]) and "left out by 5448010" in leg_state(leg)[1]["error"]
     failure_record(leg).write_text(json.dumps({"leg": "complex", "error": "left out", "result_sha256": None}))
     assert leg_state(leg)[0] == "failed"
-    # a result written after the failure whose record could not go: its digest differs
-    failure_record(leg).write_text(json.dumps({"leg": "complex", "error": "x",
-                                               "result_sha256": hashlib.sha256(old.encode()).hexdigest()}))
+    # a result made again from the samples of the earlier run (another file) does not end it (review of d78e2a8:
+    # its digest differed, and the leg was taken as finished); a new result of the leg does
     (leg / "result.json").write_text(json.dumps(_leg_result(161.0)))
-    assert leg_state(leg)[0] == "finished"
-    # a new result of the leg ends the record
-    (leg / "result.json").write_text(old)
     assert leg_state(leg)[0] == "failed"
     write_leg_result(leg, _leg_result(162.0))
     assert not failure_record(leg).exists() and leg_state(leg)[1]["delta_g_decouple"] == 162.0
@@ -3293,3 +3289,113 @@ def test_a_process_that_left_nothing_is_recorded_so_whatever_a_record_before_say
     ended = record_ended_job(job, -9, lambda line: None)
     assert ended["error"] == "the job process ended without a result (exit code -9, killed by signal 9)"
     assert "719" not in json.loads(failure_record(job.leg_dir).read_text())["error"]
+
+
+def test_a_record_read_once_wrongly_neither_fails_a_leg_that_ended_well_nor_lets_an_earlier_result_count(
+        tmp_path, monkeypatch):
+    """Review of d78e2a8 (P1): one failed read of the record of a failure that was not there failed a leg that had
+    ended well (its error and a record were written, and the leg failed in the run after); and a record that was not
+    seen once gave the result of an earlier run (3.000 kcal/mol in `cufep rbfe analyze --write`), which the analysis
+    again from the samples then made a new file of, taken as a new result. Each record counts as it was last seen,
+    and a record not seen where a result is is looked for again."""
+    from cufep import workflow
+    from cufep.workflow import begin_leg, failure_record, leg_state, record_ended_job, refresh_leg_result
+
+    plan: dict = {}
+    _looks_that_fail(monkeypatch, workflow, plan)
+    job = LegJob(ligand="lig", leg="solvent", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
+                 production_ns=5.0)
+    begin_leg(job.leg_dir, job)
+    (job.leg_dir / "result.json").write_text(json.dumps(_leg_result(80.0, leg="solvent")))
+    plan["solvent.excluded.json"] = ["unreadable"]                      # not there: one read failed
+    assert record_ended_job(job, 0)["delta_g_decouple"] == 80.0
+    assert not (job.leg_dir / "error.json").exists() and not failure_record(job.leg_dir).exists()
+    # a record of a failure there, not seen at the first look
+    failure_record(job.leg_dir).write_text(json.dumps({"leg": "solvent", "error": "its start failed"}))
+    plan["solvent.excluded.json"] = ["absent"]
+    assert leg_state(job.leg_dir)[0] == "failed"
+    plan["solvent.excluded.json"] = ["absent"]
+    assert refresh_leg_result(job.leg_dir, None) == "not finished"
+
+
+def test_the_copy_of_the_error_of_a_fault_stands_for_an_error_that_could_not_be_written(tmp_path, monkeypatch):
+    """Review of d78e2a8 (P2): the error of a fault (719) was written beside the leg and not in it (one write that
+    failed); the end of the job took the copy for one of a start before, wrote 'ended without a result' and the leg
+    was not started again. The copy is the error of the leg with the id of its start: the end of the job of that start
+    reads it as its own."""
+    from cufep import workflow
+    from cufep.workflow import begin_leg, failure_record, record_ended_job, write_leg_error
+
+    job = LegJob(ligand="lig", leg="complex", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
+                 production_ns=5.0)
+    begin_leg(job.leg_dir, job)
+    job.control, job.inline = object(), False
+    real = workflow._write_json
+
+    def write(path, data):
+        if str(path).endswith("/error.json"):
+            raise OSError(5, "Input/output error (injected)")
+        return real(path, data)
+
+    monkeypatch.setattr(workflow, "_write_json", write)
+    fault = RuntimeError("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+    err = write_leg_error(job.leg_dir, f"RuntimeError: {fault}", job, exc=fault)
+    assert "error.json" in err["records_not_written"] and failure_record(job.leg_dir).exists()
+    monkeypatch.setattr(workflow, "_write_json", real)
+    ended = record_ended_job(job, 1, lambda line: None)
+    assert ended["new_process"] is True and "CUDA_ERROR_LAUNCH_FAILED" in ended["error"]
+
+
+def test_a_leg_whose_records_cannot_be_written_stops_no_leg_after_it_on_the_cpu(tmp_path, monkeypatch):
+    """Review of d78e2a8 (P2): legs run one after the other (no GPU); the record of the failure of leg A could not be
+    written, the error reached the loop of the legs, and leg B never ran. What could not be written is said in the
+    result of A, and B runs."""
+    from cufep import scheduler, workflow
+
+    real = workflow._write_json
+    ran = []
+
+    def run_leg(job):
+        ran.append(job.ligand)
+        if job.ligand == "a":
+            raise RuntimeError("the MD failed")
+        return {"ligand": job.ligand, "leg": job.leg}
+
+    def write(path, data):
+        if "/a/" in str(path) and (str(path).endswith(".excluded.json") or str(path).endswith("/error.json")):
+            raise OSError(5, "Input/output error (injected)")
+        return real(path, data)
+
+    monkeypatch.setattr(workflow, "run_leg", run_leg)
+    monkeypatch.setattr(workflow, "_write_json", write)
+    jobs = [LegJob(ligand=name, leg="solvent", repeat=0, lig_dir=str(tmp_path / name), devices=[], config={},
+                   production_ns=1.0) for name in ("a", "b")]
+    results = scheduler.run_jobs(jobs, [None], log=lambda line: None)
+    assert ran == ["a", "b"] and "the MD failed" in results[0]["error"] and results[0]["not_written"]
+    assert "error" not in results[1]
+
+
+def test_the_units_that_did_not_run_are_carried_until_a_run_runs_them_and_never_lost_to_a_read(tmp_path, monkeypatch):
+    """Review of d78e2a8 (P1): the record of the units that did not run was lost to a second read that failed, or to a
+    run of other units, and their earlier results came back (RBFE 3.000; ABFE -2.000 for a ligand whose file was not
+    there). One record of the directory (not_run.json), read again where it cannot be read and never dropped: a run
+    carries the units it did not run, a run of a unit ends it, and a record that cannot be read stops the tables."""
+    from cufep import workflow
+    from cufep.workflow import WorkflowError, record_units_not_run, units_not_run
+
+    assert units_not_run(tmp_path) == {}
+    assert record_units_not_run(tmp_path, ["jmc_23", "ejm_31"], {"jmc_23": "its file is not there"}) == {
+        "jmc_23": "its file is not there"}
+    assert record_units_not_run(tmp_path, ["ejm_31"], {}) == {"jmc_23": "its file is not there"}     # carried
+    plan: dict = {}
+    _looks_that_fail(monkeypatch, workflow, plan)
+    plan["not_run.json"] = ["unreadable"]                                 # read again
+    assert units_not_run(tmp_path) == {"jmc_23": "its file is not there"}
+    plan["not_run.json"] = ["absent"]                                     # not seen once: looked for again
+    assert units_not_run(tmp_path) == {"jmc_23": "its file is not there"}
+    plan["not_run.json"] = ["unreadable"] * workflow.READ_ATTEMPTS
+    with pytest.raises(WorkflowError, match="not_run.json cannot be read"):
+        units_not_run(tmp_path)
+    plan.clear()
+    assert record_units_not_run(tmp_path, ["jmc_23"], {}) == {}                                     # run: ended
+    assert json.loads((tmp_path / "not_run.json").read_text()) == {"units": {}}

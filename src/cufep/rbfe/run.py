@@ -30,7 +30,9 @@ from cufep.workflow import (
     WorkflowError,
     _Log,
     any_water_moves_differ,
+    record_units_not_run,
     select_ligands,
+    units_not_run,
     water_moves_of_leg,
     water_moves_text,
     water_values_recorded,
@@ -529,7 +531,8 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
                  file_name="timing.json" if part_of_set is None else f"timing/{part_of_set}.json")
     # the legs of this run that failed are failed whatever their directories hold (review of 7703a82)
     summary = combine_network(out_dir, [lig.name for lig in ligands], edges, repeats, experiment, failures=failed_now,
-                              not_run=carried_not_run(out_dir, [edge_name(a, b) for a, b in selected], {}))
+                              not_run=record_units_not_run(out_dir, [edge_name(a, b) for a, b in selected], {}, log,
+                                                           write=part_of_set is None))
     # what the exit code of `cufep rbfe run` says: whether a job of this run failed (review of PR #17)
     summary["failed_in_this_run"] = failed_now
     if part_of_set is None:
@@ -825,17 +828,6 @@ def combine_network(out_dir: Path, ligands: list[str], edges: list[tuple[str, st
     if not_run:
         summary["not_run"] = not_run
     return summary
-
-
-def carried_not_run(out_dir: Path, ran, now: dict[str, str] | None) -> dict[str, str]:
-    """The edges of a directory that did not run: those of this run (``now``), and those its summary records of the
-    runs before, but for the edges this run ran (``ran``), which are no longer such edges (review of 498d0eb: a run of
-    other edges dropped the record, and the ddG of an earlier run of the edge came back)."""
-    kept = read_summary(Path(out_dir) / "summary.json") or {}
-    before = kept.get("not_run") if isinstance(kept.get("not_run"), dict) else {}
-    out = {str(e): str(r) for e, r in before.items() if e not in set(ran or [])}
-    out.update(now or {})
-    return out
 
 
 def _network(out_dir: Path, ligands: list[str], edges: list[tuple[str, str]], repeats: int,
@@ -1199,9 +1191,7 @@ def analyse_directory(out_dir: Path, failures=None, not_run: dict[str, str] | No
     earlier version wrote under other checks is analysed all the same (review of PR #18)."""
     out_dir = Path(out_dir)
     if not_run is None:
-        # the edges the run of the directory could not run, as its summary records them
-        kept = read_summary(out_dir / "summary.json")
-        not_run = (kept or {}).get("not_run") if isinstance((kept or {}).get("not_run"), dict) else None
+        not_run = units_not_run(out_dir)               # the edges the runs of the directory could not run
     repeats = recorded_repeats(out_dir)
     network = json.loads((out_dir / "network.json").read_text())
     return combine_network(out_dir, network["ligands"], [tuple(e) for e in network["edges"]], repeats,
