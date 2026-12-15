@@ -3915,6 +3915,8 @@ def begin_leg(leg_dir: Path, job=None) -> None:
     if result.exists():
         result.replace(leg_dir / "result.previous.json")
     (leg_dir / "error.json").unlink(missing_ok=True)
+    # the record of a failure before goes with the earlier result: set aside above, or this raised and it stays
+    failure_record(leg_dir).unlink(missing_ok=True)
     _write_json(leg_dir / STARTED_FILE, dict(_leg_identity(leg_dir, job), started=time.strftime("%Y-%m-%d %H:%M:%S")))
 
 
