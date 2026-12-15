@@ -91,9 +91,9 @@ def test_benchmark_run_with_the_relative_protocol_runs_one_edge_after_another_wi
 
     real_check = rbfe_run.check_before_writing
 
-    def check(rcfg, out_dir, ligands, edges, selected, only_legs, reschedule, log):
+    def check(rcfg, out_dir, ligands, edges, selected, only_legs, reschedule, log, left_out=None):
         checked.append(([tuple(e) for e in edges], [tuple(e) for e in selected]))
-        return real_check(rcfg, out_dir, ligands, edges, selected, only_legs, reschedule, log)
+        return real_check(rcfg, out_dir, ligands, edges, selected, only_legs, reschedule, log, left_out=left_out)
 
     monkeypatch.setattr(configs, "RUN_COMPOUND", run_compound)
     monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)

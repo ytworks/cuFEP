@@ -383,7 +383,7 @@ def check_results_combined(out_dir: Path, edges, selected, only_legs, repeats: i
     kept = read_summary(out_dir / "summary.json")
     had = {e["edge"]: e for e in stored_edges(kept)}
     chosen = {edge_name(a, b) for a, b in selected}
-    left_out = dict(left_out or {})
+    left_out = units_not_run(out_dir) if left_out is None else dict(left_out)   # (one reader of the record)
 
     def sampled(name: str, leg: str) -> bool:
         # (or not combined: a leg of an edge left out before that the run does not sample stays out)
@@ -424,15 +424,18 @@ def check_results_combined(out_dir: Path, edges, selected, only_legs, repeats: i
                 leg_dir = edge_dir / f"repeat_{repeat}" / leg
                 if sampled(name, leg):
                     continue
-                if not is_there(leg_dir / "result.json"):          # (looked at as every record)
-                    if entry is not None and not leg_being_run(leg_dir):
-                        files.append(f"repeat_{repeat}/{leg}/result.json")
-                    continue
-                # every result the run will combine must be one it can read then, whatever the summary holds of it
+                # each leg read as the combination reads it (finished_leg_result): a leg that failed or is kept out is
+                # not combined, and an earlier result its directory holds is not read (review of 5c7d93b: the damaged
+                # result of a leg kept out stopped a run of another edge); every result the run will combine must be
+                # one it can read then, whatever the summary holds of it
                 try:
-                    result = read_leg_result(leg_dir / "result.json")
+                    result = finished_leg_result(leg_dir)
                 except WorkflowError:
                     files.append(f"repeat_{repeat}/{leg}/result.json (it cannot be read)")
+                    continue
+                if result is None:
+                    if entry is not None and not leg_being_run(leg_dir):
+                        files.append(f"repeat_{repeat}/{leg}/result.json")
                     continue
                 if leg == "complex" and entry is not None and water_moves_lost(
                         entry.get("water_moves"), water_moves_of_leg(result, leg_dir)):
@@ -639,7 +642,7 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
         # this run)
         if part_of_set is None and not recorded_all:
             keep_out_what_a_stop_leaves_mixed(out_dir, [(job.edge, job.repeat, job.leg) for job in jobs], batches,
-                                              current, log)
+                                              current, log, left_out=left_out)
         raise
     except BaseException as exc:
         # what raises once the jobs have ended is no unit that did not run (cufep.benchmarks.configs: an
@@ -745,9 +748,15 @@ def edge_result(edge_dir: Path, a: str, b: str, repeats: int, failed_now: dict |
     f3559f6): a repeat whose legs differ gives no ddG, and an edge whose repeats differ gives none. A leg that
     failed in the run that combines (``failed_now``: ``{(repeat, leg): why}``) gives nothing, whatever its directory
     holds: an earlier result its process could not set aside is not used (review of 7703a82)."""
-    from cufep.workflow import cycle_differences
+    from cufep.workflow import cycle_differences, unit_directory_problem
 
     failed_now = dict(failed_now or {})
+    # an edge whose directory, or edges/ above it, is a link (or no directory, or cannot be looked at) gives nothing:
+    # what it holds is not its own (review of 5c7d93b, for a ligand of a set: the dG of another was shown for it)
+    edge_dir = Path(edge_dir)
+    problem = unit_directory_problem(edge_dir.parents[1], edge_dir) if edge_dir.parent.name == "edges" else None
+    if problem is not None:
+        return {"edge": edge_name(a, b), "ligand_a": a, "ligand_b": b, "repeats": [], "not_combined": problem}
 
     out = {"edge": edge_name(a, b), "ligand_a": a, "ligand_b": b, "repeats": []}
     prepared = prep_record(edge_dir)

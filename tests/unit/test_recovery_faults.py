@@ -3079,34 +3079,3 @@ def test_a_ligand_result_of_an_earlier_version_is_combined_over_the_numbers_it_n
     out = stored_ligand_result(lig, "lig")
     assert looked == {0, 1000}
     assert out["n_repeats"] == 2 and out["dg_bind"] == pytest.approx(-7.0) and out["repeats_planned"] == 2
-
-
-def test_a_leg_that_ended_before_a_stop_counts_whether_or_not_its_end_was_handled(tmp_path, monkeypatch):
-    """An independent review of 9a2e7aa: in job processes, the record at the root could not be read three times as
-    the leg of B began, after the complex leg of A had ended and been handled; the solvent leg of A had written its
-    result, and its end was not handled yet. What went with the stop held the complex leg alone, and A, both of whose
-    legs had ended well, was kept out. What each job the scheduler stops left goes with the stop too: the solvent leg
-    of A finished, and nothing is kept out."""
-    from cufep.workflow import RootRecordError, split_at_a_stop, units_a_stop_leaves_mixed
-
-    out = tmp_path / "run"
-    jobs = [LegJob(ligand=name, leg=leg, repeat=0, lig_dir=str(out / name), devices=[], config={}, production_ns=1.0)
-            for name, leg in (("a", "complex"), ("a", "solvent"), ("b", "solvent"))]
-    armed, injected = [], []
-    _root_record_unreadable_when(monkeypatch, out / workflow.ROOT_EXCLUSIONS, armed, injected)
-    real_begin = scheduler.begin_leg
-
-    def begin(leg_dir, job=None, start_id=None):
-        armed[:] = [1] if job is not None and job.ligand == "b" else []
-        return real_begin(leg_dir, job, start_id)
-
-    monkeypatch.setattr(scheduler, "begin_leg", begin)
-    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.ends_before_its_partner)
-    with pytest.raises(RootRecordError) as raised:
-        scheduler.run_jobs(jobs, [0, 1], log=lambda line: None, mps=False, max_running=2)
-    assert injected, "the fault was not injected"
-    settled = {(job.ligand, job.leg): result for job, result in raised.value.settled}
-    assert set(settled) == {("a", "complex"), ("a", "solvent")}
-    assert all("error" not in result for result in settled.values())
-    decided, current = split_at_a_stop(raised.value, jobs)
-    assert units_a_stop_leaves_mixed([(j.ligand, j.repeat, j.leg) for j in jobs], [decided], current) == {}

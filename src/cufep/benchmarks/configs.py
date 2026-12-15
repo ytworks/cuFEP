@@ -465,15 +465,20 @@ def for_compound(protocol: str, resolved, cfg):
     return type(resolved).model_validate(data)
 
 
-def _check_and_record(index: dict, resolved, report, protein, ligands, out_dir: Path, chosen: list[str], log) -> None:
-    """The checks a run makes before it writes, for every compound of the set that runs (and, of a relative set, for
-    the whole network whose results are put together); then the records of the set."""
+def _check_and_record(index: dict, resolved, report, protein, ligands, out_dir: Path, chosen: list[str], log,
+                      unreadable: list[str] = ()) -> None:
+    """The checks a run makes before it writes, for every compound of the set that runs (``chosen``: those whose
+    files can be read; and, of a relative set, for the whole network whose results are put together, the compounds
+    whose files cannot be read, ``unreadable``, as left out: review of 5c7d93b, a link in one of them stopped the
+    set); then the records of the set."""
     from cufep.files import publish_text
+    from cufep.workflow import units_not_run
 
     if index["protocol"] == "abfe":
         from cufep.run import check_before_writing, select_jobs, write_run_record
 
-        selected = select_jobs([lig.name for lig in ligands], resolved.sampling.repeats, chosen)
+        # (no compound to run is none, not every compound: select_jobs takes no selection for all)
+        selected = select_jobs([lig.name for lig in ligands], resolved.sampling.repeats, chosen) if chosen else []
         check_before_writing(resolved, ligands, selected, out_dir, False, log)
         write_run_record(out_dir, resolved, report, protein, log)
         return
@@ -483,7 +488,8 @@ def _check_and_record(index: dict, resolved, report, protein, ligands, out_dir: 
 
     edges = [tuple(e) for e in resolved.network.edges]
     selected = [e for e in edges if edge_name(*e) in chosen]
-    check_before_writing(resolved, out_dir, ligands, edges, selected, None, False, log)
+    left_out = {**units_not_run(out_dir), **{name: "its file could not be read" for name in unreadable}}
+    check_before_writing(resolved, out_dir, ligands, edges, selected, None, False, log, left_out=left_out)
     write_run_files(out_dir, resolved, [lig.name for lig in ligands], edges, index["compounds_from"],
                     experiment(index["benchmark"]))
     publish_text(out_dir / "auto_report.md", report.to_markdown())
@@ -602,6 +608,7 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
         as_diagnostic,
         never_raising,
         record_units_not_run,
+        refuse_links_on_the_way,
         units_not_run,
     )
 
@@ -615,7 +622,11 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
     chosen = [n for n in listed if not only or n in only]
     t0 = time.time()
     resolved, report, protein, ligands = _resolved(protocol, whole, out_dir, log)
-    _check_and_record(index, resolved, report, protein, ligands, out_dir, chosen, log)
+    # the checks before anything is written, of the compounds that are to run: one whose file cannot be read does not
+    # run, and is kept not run below (review of 5c7d93b: a link in such a compound stopped every other)
+    files = dict(compounds)
+    _check_and_record(index, resolved, report, protein, ligands, out_dir, [n for n in chosen if n in files], log,
+                      unreadable=[n for n in chosen if n not in files])
     # the record of the units not run as the set finds it, before it writes in it: the compounds left out before. The
     # run of a compound takes only these out of it leg by leg (cufep.workflow.SetPlan; review of a75d8a3: one the set
     # wrote there ahead of its run was taken for one, and the other repeats of a compound that ran in full were kept
@@ -624,7 +635,6 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
     # the compounds chosen whose files cannot be read are kept not run first, as soon as the checks have passed, before
     # anything else of the set is looked at, prepared or run (reviews of a75d8a3 and f73730c: a set stopped before it
     # came to them, or as it looked whether the first was prepared, left their earlier results to be combined)
-    files = dict(compounds)
     record_units_not_run(out_dir, [], {n: unreadable[n] for n in chosen if n not in files and n in unreadable}, log)
     experiment_values = None
     if protocol == "rbfe":
@@ -694,9 +704,16 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
             if row["error"]:
                 continue
             stale = out_dir / "timing" / f"{name}.json"
+
+            def timing_here(stale=stale) -> Path:
+                # (nothing of the timing is removed, read or written through a link: review of 5c7d93b, a link of
+                # timing/ had a file where it led removed)
+                refuse_links_on_the_way(out_dir, [stale.parent], inside=False)
+                return stale
+
             # the timing of an earlier run is not this run's (a diagnostic: what fails of it fails nothing; review of
             # 499b243: a failed read of it stopped the set)
-            as_diagnostic(lambda stale=stale: stale.unlink(missing_ok=True), f"the timing of {name}", log)
+            as_diagnostic(lambda: timing_here().unlink(missing_ok=True), f"the timing of {name}", log)
             # (with the record of the units not run as the set found it: cufep.workflow.SetPlan)
             planned = SetPlan((config[name], report, protein, [lig for lig in ligands if lig.name == name])
                               if protocol == "abfe" else (config[name], report, protein), left_out)
@@ -759,7 +776,8 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                 ran.append(name)
                 keep([name], {})
             row["run_seconds"] = time.time() - t_run
-            row["run"] = as_diagnostic(lambda stale=stale: json.loads(stale.read_text()) if stale.exists() else None,
+            row["run"] = as_diagnostic(lambda here=timing_here: json.loads(here().read_text())
+                                       if here().exists() else None,
                                        f"the timing of {name}", log)
     finally:
         ahead.stop()
@@ -802,6 +820,7 @@ def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str]
             legs_with_a_result,
             ligand_directories,
             ligands_of_run,
+            unit_directory_problem,
         )
 
         cfg = load_config(config_dir(out_dir) / index["set"])
@@ -813,10 +832,16 @@ def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str]
         summary = []
         for n in names:
             reasons = [f for f in failed if f.startswith(f"{n}:")]
+            # a ligand whose directory is a link (or no directory, or cannot be looked at) is neither combined nor
+            # written to, and its legs are not looked at: what it holds is not its own (review of 5c7d93b: the result of
+            # the set wrote where it led, or showed the dG of the ligand it led to)
+            problem = unit_directory_problem(out_dir, dirs[n])
             if n in not_run:
                 earlier = "; its directory holds an earlier result, not used here" if is_there(dirs[n]) else ""
                 s = {"ligand": n, "n_repeats": 0, "warnings": [],
                      "failed_legs": [f"not run in this run: {not_run[n]}{earlier}"]}
+            elif problem is not None:
+                s = {"ligand": n, "n_repeats": 0, "warnings": [], "failed_legs": [*reasons, problem]}
             elif is_there(dirs[n]):                     # (looked at as every record: review of 499b243)
                 # the legs that failed in this run are failed whatever their directories hold (review of 7703a82)
                 s = combine_ligand(dirs[n], n, repeats, cfg, failed_now=failed_in_this_run(failed, n))
@@ -825,7 +850,8 @@ def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str]
                      "failed_legs": reasons or ["no directory: the ligand was not run"]}
             s["failed_in_this_run"] = reasons
             # (the legs that confine the receptor too, where a repeat has them: cufep.receptor_cycle)
-            s["selected_legs"] = sorted([r, leg] for r in range(repeats) for leg in legs_with_a_result(dirs[n], r))
+            s["selected_legs"] = [] if problem is not None else sorted(
+                [r, leg] for r in range(repeats) for leg in legs_with_a_result(dirs[n], r))
             s["n_repeats_planned"] = repeats
             summary.append(s)
         write_summary(out_dir, summary, ligands)

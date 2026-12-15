@@ -417,13 +417,13 @@ def _entry(job: Job, conn, scheduler_pid: int | None = None, function=None) -> N
 STOP_GRACE_SECONDS = 120.0
 
 
-def stop_jobs(running: dict[int, dict], jobs: list[Job], log=print, grace: float | None = None) -> dict[int, dict]:
+def stop_jobs(running: dict[int, dict], jobs: list[Job], log=print, grace: float | None = None) -> dict[int, tuple]:
     """Stop every started job process and everything it started, and wait until they have ended.
 
     Each job gets SIGTERM (it stops its workers and closes its files), then SIGKILL for its whole
     process group if it has not ended within ``grace`` seconds. What a job left is recorded in its
-    leg's files (:func:`record_ended_job`) and returned (job index -> its decision: the result of a
-    leg that finished, also one whose end was not handled yet, or the error recorded). Called when
+    leg's files (:func:`record_ended_job`) and returned (job index -> (its exit code, what it left: the result of a
+    leg that finished, also one whose end was not handled yet, or the error recorded)). Called when
     the scheduler itself fails or is interrupted: the output directory's lock must not be released
     while a job can still write there (review of PR 1).
     """
@@ -450,10 +450,10 @@ def stop_jobs(running: dict[int, dict], jobs: list[Job], log=print, grace: float
             signal.signal(sig, handler)
 
 
-def _stop_started(running: dict[int, dict], jobs: list[Job], log, grace: float) -> dict[int, dict]:
+def _stop_started(running: dict[int, dict], jobs: list[Job], log, grace: float) -> dict[int, tuple]:
     import signal
 
-    left: dict[int, dict] = {}
+    left: dict[int, tuple] = {}
     started = {i: r for i, r in running.items() if r.get("proc") is not None and r["proc"].pid is not None}
     for _i, r in started.items():
         if r["proc"].is_alive():
@@ -477,7 +477,7 @@ def _stop_started(running: dict[int, dict], jobs: list[Job], log, grace: float) 
         except Exception:  # noqa: BLE001
             pass
         try:
-            left[i] = record_ended_job(jobs[i], proc.exitcode)
+            left[i] = (proc.exitcode, record_ended_job(jobs[i], proc.exitcode))
         except Exception as exc:  # noqa: BLE001
             log(f"{jobs[i].tag}: what it left could not be recorded: {exc}")
         log(f"{jobs[i].tag} stopped (exit code {proc.exitcode})")
@@ -727,15 +727,15 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
     except BaseException as exc:
         stopped = stop_jobs(running, jobs, log)
         if isinstance(exc, RootRecordError):
-            # what was decided of each job before the record at the root stopped the run goes with it, and what each job
-            # it stops left, read from the records of its own start as a batch that does not return is (one that
-            # finished counts, also one whose end was not handled yet; one stopped without a result is failed); not a
-            # job that is to start again or was not started: the run keeps out only what it began and did not settle
-            # (review of f73730c: a ligand whose legs had all ended well was kept out, and a failure no record could
-            # hold was lost; an independent review of 9a2e7aa: a leg whose process had ended before the stop, its end
-            # not yet handled, was not among it)
-            exc.settled = [(jobs[i], decided[i] if i in decided else stopped[i])
-                           for i in sorted(set(decided) | set(stopped))]
+            # what was decided of each job before the record at the root stopped the run goes with it, and of the jobs
+            # it stops each whose process had ended by itself (exit code 0) with a result of its start (its end not yet
+            # handled); not one that is to start again, was stopped, or whose result is not confirmed: the run keeps
+            # out only what it began and did not settle (review of f73730c: a ligand whose legs had all ended well was
+            # kept out, and a failure no record could hold was lost; an independent review of 9a2e7aa and review of
+            # 5c7d93b: a leg that had ended well before the stop, its end not yet handled, was not among it)
+            ended = {i: left for i, (code, left) in stopped.items() if code == 0 and "error" not in left}
+            exc.settled = [(jobs[i], decided[i] if i in decided else ended[i])
+                           for i in sorted(set(decided) | set(ended))]
         raise
     finally:
         for sig, handler in previous.items():

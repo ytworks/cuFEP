@@ -54,6 +54,7 @@ from cufep.workflow import (
     settings_differences,
     split_at_a_stop,
     stored_ligand_result,
+    unit_directory_problem,
     units_not_run,
     without_records,
 )
@@ -181,16 +182,20 @@ def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, res
     to_run = {name for name, _, _ in selected}
     repeats = resolved.sampling.repeats
     try:
-        # what the run is to write, from the output directory down (the directory of each ligand it runs, its prepared
-        # systems, each repeat and leg it runs, those that confine the receptor among them): no link, before anything
-        # is prepared or set aside (review of f73730c)
-        refuse_links_on_the_way(out_dir, [*(lig_dirs[name] / "prep" for name in sorted(to_run)),
-                                          *(lig_dirs[name] / f"repeat_{r}" / leg
-                                            for name, r, leg in [*selected, *receptor_legs_of(resolved, selected)])])
         # a ligand left out (the record of the units not run) combines none of the legs a run before left: they are
         # not held to this run (the prepared systems and what this run uses still are; review of 3a6c3ed: a solvent
         # leg at 298.15 K was refused because of a complex leg at 315 K that was never to be combined)
         left_out = units_not_run(out_dir) if left_out is None else left_out
+        # what the run is to write, from the output directory down, and all it holds (the directory of each ligand it
+        # runs, its prepared systems, each repeat and leg it runs, those that confine the receptor among them, and the
+        # legs of those ligands it analyses again: all but those of a ligand left out that it does not run): no link,
+        # before anything is prepared or set aside (reviews of f73730c and 5c7d93b)
+        ran = {(name, int(r), leg) for name, r, leg in [*selected, *receptor_legs_of(resolved, selected)]}
+        again = {(name, r, leg) for name in to_run if name not in left_out
+                 for r in range(repeats) for leg in legs_with_a_result(lig_dirs[name], r)}
+        refuse_links_on_the_way(out_dir, [*(lig_dirs[name] / "prep" for name in sorted(to_run)),
+                                          *(lig_dirs[name] / f"repeat_{r}" / leg
+                                            for name, r, leg in sorted(ran | again))])
         for lig in ligands:
             if lig.name not in to_run:
                 continue
@@ -412,6 +417,15 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
                             ids.add((r, leg))
             return sorted([int(r), leg] for r, leg in ids)
 
+        def not_of_this_run(name: str) -> dict:
+            # a ligand this run does not run, as its legs give it; one whose directory is a link (or no directory, or
+            # cannot be looked at) gives nothing: what it holds is not its own (review of 5c7d93b)
+            problem = unit_directory_problem(out_dir, lig_dirs[name])
+            if problem is not None:
+                return {"ligand": name, "units": "kcal/mol", "n_repeats": 0, "not_part_of_this_run": True,
+                        "repeats_planned": 0, "warnings": [f"not part of this run; {problem}"]}
+            return stored_ligand_result(lig_dirs[name], name)
+
         summary = [combine_ligand(lig_dirs[lig.name], lig.name, repeats, resolved, failed_now=failed_ids.get(lig.name))
                    if lig.name in to_run and lig.name not in not_run
                    else {"ligand": lig.name, "n_repeats": 0, "warnings": [],
@@ -419,7 +433,7 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
                          "failed_legs": [f"not run in this run: {not_run[lig.name]}"],
                          "failed_leg_ids": legs_ran_that_failed(lig.name) if lig.name in to_run else []}
                    if lig.name in not_run
-                   else stored_ligand_result(lig_dirs[lig.name], lig.name) for lig in ligands]
+                   else not_of_this_run(lig.name) for lig in ligands]
         for s in summary:
             # legs that this run was to do and that failed; the command ends with an error because of them
             s["failed_in_this_run"] = failed_now.get(s["ligand"], [])
@@ -459,7 +473,7 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         # began keeps what it has (review of a75d8a3: the complex leg of this run was combined with the solvent leg of
         # a run before)
         if part_of_set is None and not recorded_all:
-            keep_out_what_a_stop_leaves_mixed(out_dir, planned, batches, current, log, recorded)
+            keep_out_what_a_stop_leaves_mixed(out_dir, planned, batches, current, log, recorded, left_out=left_out)
         raise
     except BaseException as exc:
         # what raises once the jobs have ended is no unit that did not run (cufep.benchmarks.configs: an
@@ -688,6 +702,9 @@ def write_timing(out_dir: Path, jobs, t_run: float, t_prepared: float, monitor, 
 
 def _write_timing(out_dir: Path, jobs, t_run: float, t_prepared: float, monitor, mps_used: bool, log,
                   file_name: str) -> None:
+    # (nothing written through a link: review of 5c7d93b, a link of timing/ had a file where it led written over; what
+    # fails of it is a line of the log: write_timing)
+    refuse_links_on_the_way(out_dir, [(out_dir / file_name).parent], inside=False)
     (out_dir / file_name).parent.mkdir(parents=True, exist_ok=True)     # (timing/ of a compound of a set)
     legs, tags = [], []
     for job in jobs:

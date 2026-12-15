@@ -4260,15 +4260,23 @@ def units_a_stop_leaves_mixed(planned, batches, current=(), recorded=()) -> dict
 
 
 def keep_out_what_a_stop_leaves_mixed(out_dir: Path, planned, batches, current=(), log=print,
-                                      recorded=()) -> dict[str, str]:
+                                      recorded=(), left_out: dict[str, str] | None = None) -> dict[str, str]:
     """The units of :func:`units_a_stop_leaves_mixed`, kept in the record of the units not run before the run that the
-    record at its root stopped goes on raising (a run of its own; a set has its compound there ahead of its run). What
-    fails of it is told to ``log``: the run raises already."""
+    record at its root stopped goes on raising (a run of its own; a set has its compound there ahead of its run). The
+    record is written from ``left_out``, as the run read it under its lock before it wrote anything (nothing of the run
+    changes it before its batches are recorded), with those units added: it is not read again (review of 5c7d93b: with
+    it unreadable too, the units that mixed two runs were not kept out). What fails of it is told to ``log``: the run
+    raises already."""
     log = never_raising(log)
     kept = units_a_stop_leaves_mixed(planned, batches, current, recorded)
     if kept:
         try:
-            record_units_not_run(out_dir, [], kept, log)
+            if left_out is None:
+                record_units_not_run(out_dir, [], kept, log)
+            else:
+                units = {**left_out, **kept}
+                tried(lambda: _write_json(Path(out_dir) / NOT_RUN_FILE, {"units": units}),
+                      f"the write of {NOT_RUN_FILE}", log)
             log(f"kept not run, as the run was stopped: {', '.join(sorted(kept))}")
         except Exception as exc:  # noqa: BLE001  (the run raises already)
             log(f"{', '.join(sorted(kept))} could not be kept not run ({type(exc).__name__}: {exc}): the legs of "
@@ -7091,17 +7099,20 @@ def repeat_numbers_listed(unit_dir: Path) -> set[int] | None:
     return numbers
 
 
-def refuse_links_on_the_way(out_dir: Path, paths) -> None:
+def refuse_links_on_the_way(out_dir: Path, paths, inside: bool = True) -> None:
     """Every directory from the output directory down to each of ``paths`` (what a run is to write: the directory of a
-    unit, its prepared systems, each repeat and leg it runs), looked at as every record without following a link
-    (:func:`_kind_of`): one that is a link, no directory, or that cannot be told stops the run before anything is
-    prepared or set aside (WorkflowError); one that is not there is made by the run. Review of f73730c: with the solvent
-    leg of a ligand a link to that of another, the run set aside and replaced the result of the other."""
+    unit, its prepared systems, each repeat and leg it runs or analyses again), looked at as every record without
+    following a link (:func:`_kind_of`), and with ``inside`` everything in each of them that is there (its samples
+    among them, :func:`_links_inside`): one that is a link, no directory, or that cannot be told stops the run before
+    anything is prepared or set aside (WorkflowError); one that is not there is made by the run. cuFEP makes no link.
+    Reviews of f73730c and 5c7d93b: with the solvent leg of a ligand, a complex leg analysed again or the samples of a
+    leg (hrex/) a link to another place, the run set aside, replaced or wrote what was there."""
     out_dir = Path(out_dir)
     looked: dict[Path, str] = {}
+    walked: set[Path] = set()
     refused: list[str] = []
     for path in paths:
-        here = out_dir
+        here, reached = out_dir, True
         for part in Path(path).relative_to(out_dir).parts:
             here = here / part
             if here not in looked:
@@ -7109,12 +7120,49 @@ def refuse_links_on_the_way(out_dir: Path, paths) -> None:
                 if looked[here] not in ("directory", "absent"):
                     refused.append(f"{here} ({looked[here]})")
             if looked[here] != "directory":
-                break                               # (nothing below one that is not there, or refused)
+                reached = False                     # (nothing below one that is not there, or refused)
+                break
+        if reached and inside and here not in walked:
+            walked.add(here)
+            refused += _links_inside(here)
     if refused:
-        raise WorkflowError("a directory the run is to write is a link, no directory, or cannot be looked at: "
-                            + "; ".join(refused[:5]) + (" ..." if len(refused) > 5 else "")
+        raise WorkflowError("a directory the run is to write, or what it holds, is a link, no directory, or cannot be "
+                            "looked at: " + "; ".join(refused[:5]) + (" ..." if len(refused) > 5 else "")
                             + ". Nothing was written: the run writes nothing through a link; make it a directory of "
                             "this output directory, or run in a new output.dir")
+
+
+def _links_inside(directory: Path) -> list[str]:
+    """What in ``directory`` (at any depth, looked at without following a link) is a link, or cannot be listed in
+    READ_ATTEMPTS walks a second apart; [] where nothing is."""
+    for attempt in range(READ_ATTEMPTS):
+        found, failed = [], []
+        for root, dirs, files in os.walk(directory, onerror=failed.append, followlinks=False):
+            for name in (*dirs, *files):
+                if os.path.islink(os.path.join(root, name)):
+                    found.append(f"{os.path.join(root, name)} (link)")
+        if found or not failed:
+            return found
+        if attempt + 1 < READ_ATTEMPTS:
+            time.sleep(1.0)
+    return [f"{getattr(exc, 'filename', directory)} (cannot be listed: {exc})" for exc in failed]
+
+
+def unit_directory_problem(out_dir: Path, unit_dir: Path) -> str | None:
+    """Why what the directory of a unit (a ligand, an edge) holds is not that unit's: it, or a directory above it under
+    the output directory (``edges/``), is a link, no directory, or cannot be looked at (:func:`_kind_of`); None where
+    it is a directory or is not there. Such a unit is neither combined nor written to (review of 5c7d93b: the result
+    of a set wrote a result where the link of an unselected ligand led, and showed the dG of another ligand for it)."""
+    here = Path(out_dir)
+    for part in Path(unit_dir).relative_to(out_dir).parts:
+        here = here / part
+        kind = _kind_of(here)
+        if kind == "absent":
+            return None
+        if kind != "directory":
+            what = {"link": "a link", "file": "no directory"}.get(kind, "a path that cannot be looked at")
+            return f"{here} is {what}: what it holds is not of this unit, and is neither combined nor written to"
+    return None
 
 
 def keep_out_the_legs_not_run(unit_dir: Path, ran, why: str, log=print, planned: int = 0) -> dict | None:
