@@ -106,6 +106,17 @@ Open items:
 
 ## Change Log
 
+### 2026-12-15 — [amendment] The recovery after the owner's review of 7d6831a: one root, a checked record, legs alone
+- What: the record at the root is read and written in the one output directory of a leg (an edge under
+  `edges/<a>~<b>`); it is checked as the lock of every command is taken (a damaged one stops the command, nothing
+  changed); the release looks at the legs of a unit alone, each at its path, nothing there only where every look found
+  nothing, else the unit stays out; an excluded ligand ends the run by the legs it ran, a leg without a free energy
+  among them; a set releases a compound only where its run ended; `not_run.json` and `excluded_legs.json` are
+  reserved names; the figure of a repeat draws finished legs only.
+- Why: the owner's review of 7d6831a (five P1, two P2).
+- Verified: 14 new tests fail on 7d6831a and pass on 9dca64f; the whole unit suite on 9dca64f: running.
+- Refs: PR #36 (9dca64f); `docs/protocol.md` (failures during a run).
+
 ### 2026-12-15 — [amendment] An independent review of 537b7a5: the record at the root, the release, both layouts
 - What: a new start removes a leg's entry at the root (it could never end well again); the release lists and looks at
   the legs of a unit as every record, else the unit stays not run as a whole; the root record is looked for in both
