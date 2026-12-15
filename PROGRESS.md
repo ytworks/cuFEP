@@ -106,6 +106,17 @@ Open items:
 
 ## Change Log
 
+### 2026-12-16 — [amendment] An independent review of 830e8ff: one read set for links, a stop after keep-out
+- What: a leg kept out (its failure recorded beside it) is read for its records alone by the checks and the
+  combination alike; the ABFE summary is read as every record, every ligand counting as one with a value where it
+  cannot be read, and the ABFE tables, like the RBFE ones, are not written without a ligand a link takes out;
+  nothing is written in the legs of a ligand none of whose legs began; a stop settles the record with the units
+  already kept out or kept in, and the record counts as settled only once written.
+- Why: a run was refused after its job; one failed read lost a free energy; a stop kept a released edge out.
+- Verified: the reviewer's 4 cases (2 fail on 830e8ff) and the earlier review modules pass on 6cda217; whole unit
+  suite on 830e8ff: 1 failure (an empty schedule taken as windows, now refused); on 6cda217: running.
+- Refs: PR #36 (6cda217); `docs/protocol.md` (running again in the same output directory).
+
 ### 2026-12-16 — [amendment] The owner's review of 098f16a: the record of a stopped run, links read, windows
 - What: not_run.json keeps, of a unit a stopped run began, the legs it did not settle (a run of them brings it back);
   untouched units keep what they had, legs never begun are not changed; the record is kept in memory by the

@@ -1542,11 +1542,14 @@ belong together:
   directory, or that cannot be told refuses the run (cuFEP makes no link), as does a link in what
   the combination of a unit reads: its prepared systems, its stored result, the repeats it reads,
   every leg in them with all it holds (the manifest of the samples among it) and the records
-  beside them, not a note or a repeat outside its plan. This holds for each unit the run runs (not
-  the legs of one left out as a whole that it does not run, which are kept out and never read) and
-  for each it does not run that the tables of the directory give a free energy: the run is refused
-  before it writes anything rather than the tables losing it, and the writer of the tables of a
-  relative run refuses it as well; a unit without a free energy is shown without one. `timing/` is
+  beside them, not a note or a repeat outside its plan; a leg kept out (the record of its failure
+  beside it) is read for its records alone, by the checks and the combination alike. This holds
+  for each unit the run runs (not the legs of one left out as a whole that it does not run, which
+  are kept out and never read) and for each it does not run that the tables of the directory give
+  a free energy (every one, where its summary cannot be read in three attempts): the run is
+  refused before it writes anything rather than the tables losing it, and the writers of the
+  tables (ABFE and RBFE) refuse it as well; a unit without a free energy is shown without one.
+  `timing/` is
   neither emptied, read nor written through a link (a diagnostic); the lock of the directory and the
   logs are written only to files of their own, never through a link; a cache of the partial charges
   of a ligand that is a link is refused, and one is used only where it records its method and
