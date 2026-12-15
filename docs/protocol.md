@@ -1500,7 +1500,16 @@ belong together:
   once (the server waits for it), after it has read what the other workers there answered. Work that
   failed on five new workers does not start the leg again: one piece of work is tried at most five
   times in one process of the leg, and fifteen in all only where processes before ended for a reason
-  of their own. The leg says each of these in its log and its notes. `backend.fallback` decides only what runs a System
+  of their own; a trajectory given up after its new process failed too does not start the leg
+  again either. Whether a leg starts again is decided from its exception and what it was raised
+  from, and recorded with its error (`new_process` in `error.json`). Before a pool of windows ends
+  with an error, the answers of its workers on every GPU are read, and a refusal of the water moves
+  among them is what stops the leg. The workers of a precalculation take the count of the starts of
+  the leg in a new process as the number of their start (0 as it is started); those of the replica
+  exchange a number never given out before in the directory of its samples (`hrex/starts.json`; a
+  record that cannot be read is refused). A leg given more workers on a device where it keeps one,
+  whose new one the MPS server refuses, stops and starts again the one it keeps. The leg says each of these in its log and its
+  notes. `backend.fallback` decides only what runs a System
   the plugin cannot run, found before the run (constraints its integrator cannot solve: those that need
   CCMA, as the plugin and OpenMM sort them; it solves only SETTLE and SHAKE clusters). Earlier
   versions repeated a failed leg on stock OpenMM and kept what the failed run left in
