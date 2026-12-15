@@ -18,13 +18,17 @@ def plot_repeat(repeat_dir: str | Path, path: str | Path | None = None) -> Path 
     value from all of it. Right: the overlap matrix of the lambda windows. Returns the path, or
     None if no leg has a result or matplotlib is missing.
     """
+    from cufep.workflow import leg_state
+
     repeat_dir = Path(repeat_dir)
     out = Path(path) if path is not None else repeat_dir / "analysis.png"
     legs = []
     for leg in ("complex", "solvent"):
-        f = repeat_dir / leg / "result.json"
-        if f.exists():
-            legs.append((leg, json.loads(f.read_text())))
+        # the legs the one reader takes as finished: none of a leg that failed or is left out, whatever its directory
+        # holds (review of 7d6831a: an excluded leg was drawn from its earlier result)
+        state, data = leg_state(repeat_dir / leg)
+        if state == "finished":
+            legs.append((leg, data))
     if not legs:
         # no leg of this repeat has a result now: a figure of an earlier state would be read as the
         # current one (review of PR 1)

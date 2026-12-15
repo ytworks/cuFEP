@@ -1486,3 +1486,139 @@ def test_a_failure_kept_at_the_root_of_an_abfe_directory_named_edges_stays_out(t
     later = stored_ligand_result(lig, "a")
     assert leg_state(leg)[0] == "failed"
     assert again["n_repeats"] == later["n_repeats"] == 2
+
+
+# ======== the review of the owner of 7d6831a ========
+@pytest.mark.parametrize("parent", ["damaged", "with the key of the leg"])
+def test_the_record_at_the_root_of_the_directory_above_is_never_read_or_written(tmp_path, monkeypatch, parent):
+    """Review of 7d6831a (P1): both layouts were looked at, so the record at the root of the directory above the
+    output directory (``project`` of ``project/new``, outside the lock of the run) was read and written: damaged, it
+    kept a leg from starting after its earlier result had been set aside; holding the key of the leg, it lost it. A
+    leg directory has one output directory, and only its record is read and written."""
+    project = tmp_path / "project"
+    out_dir = project / "new"
+    above = project / workflow.ROOT_EXCLUSIONS
+    project.mkdir()
+    above.write_bytes(b'{"legs": {"new/A/re' if parent == "damaged" else
+                      json.dumps({"legs": {"new/A/repeat_0/solvent": {"error": "of another directory"}}}).encode())
+    before = above.read_bytes()
+    job = LegJob(ligand="A", leg="solvent", repeat=0, lig_dir=str(out_dir / "A"), devices=[], config={},
+                 production_ns=1.0)
+    job.leg_dir.mkdir(parents=True)
+    write_leg_result(job.leg_dir, _abfe_leg(80.0, "solvent"))           # an earlier result, set aside by the start
+    monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
+    out = run_safely(job, lambda job: write_leg_result(job.leg_dir, _abfe_leg(81.0, "solvent")) or {})
+    assert "error" not in out and leg_state(job.leg_dir)[0] == "finished"
+    assert above.read_bytes() == before
+
+
+@pytest.mark.parametrize("record", ['{"legs": {"edges/a~b/repeat_0/solvent": {"err', '{"legs": null}',
+                                    '{"legs": {"edges/a~b/repeat_0/solvent": null}}', '{"legs": ["bad"]}'])
+def test_a_damaged_record_at_the_root_stops_the_analysis_before_it_writes(tmp_path, record):
+    """Review of 7d6831a (P1): a record at the root cut off, or of another shape, gave `cufep rbfe analyze --write`
+    tables without the edge that was left out, or without every edge, or a ValueError. It is checked as the lock is
+    taken, before anything is set aside or combined: the command stops, and nothing of the directory changes."""
+    import test_rbfe_network as rn
+
+    from cufep.rbfe.run import rewrite_results
+
+    run = tmp_path / "run"
+    rn._run_directory(run, {"a~b": (-12.0, -10.5), "b~c": (-8.0, -9.0)})
+    rewrite_results(run)
+    (run / workflow.ROOT_EXCLUSIONS).write_text(record)
+    files = {p: p.read_bytes() for p in sorted(run.rglob("*")) if p.is_file() and p.name != ".cufep.lock"}
+    with pytest.raises(workflow.WorkflowError, match="is no record of the failures of legs"):
+        rewrite_results(run)
+    assert {p: p.read_bytes() for p in sorted(run.rglob("*")) if p.is_file() and p.name != ".cufep.lock"} == files
+
+
+def test_a_set_keeps_a_compound_not_run_whose_run_raised_before_it_ended(tmp_path, monkeypatch):
+    """Review of 7d6831a (P1): a compound left out by a set, run again in a set whose run of it raised (its legs not
+    run not yet kept out, leg by leg), was taken out of the record of the units not run all the same (ran: every
+    compound chosen); a later analysis of three repeats mixed the new one with two of the run before. A compound
+    leaves that record only where its run ended."""
+    import test_benchmarks as tb
+
+    from cufep.benchmarks import configs
+    from cufep.workflow import units_not_run
+
+    assert tb._subset_files(tmp_path).exit_code == 0
+    out = (tmp_path / "out").resolve()
+    name = configs.read_index(out)["compounds"][0]["name"]
+    workflow.record_units_not_run(out, [], {name: "its file could not be read"})
+
+    def run_compound(protocol, name, cfg, out_dir, experiment, log, planned=None):
+        exc = RuntimeError("a read of not_run.json failed three times (injected)")
+        exc.jobs_ended, exc.failed_legs = True, []
+        raise exc
+
+    monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)
+    monkeypatch.setattr(configs, "RUN_COMPOUND", run_compound)
+    configs.run_files(out, only=[name], log=lambda line: None)
+    assert units_not_run(out) == {name: "its file could not be read"}
+
+
+def test_a_failure_no_record_could_hold_keeps_its_ligand_not_run_in_a_set(tmp_path, monkeypatch):
+    """Review of 7d6831a (P1): the failure of a leg that no record under its ligand could hold, and that the record at
+    the root refused too (in the run and again as it raised), was combined from the earlier result of the leg in a
+    later analysis. The ligand goes with the error to the set, which keeps it in the record of the units not run."""
+    import test_receptor_cycle as rc
+
+    from cufep import run as driver
+    from cufep.config.auto import AutoReport
+    from cufep.workflow import ligand_directories
+
+    cfg = rc._config(sampling={"repeats": 1})
+    out_dir = tmp_path / "run"
+    lig_dir = ligand_directories(out_dir, ["lig"])["lig"]
+    (lig_dir / "prep").mkdir(parents=True)
+    (lig_dir / "prep" / "prep.json").write_text(json.dumps({"n_atoms_complex": 100, "n_atoms_solvent": 50}))
+    rc._other_legs(lig_dir, 0, None)                                    # the legs of a run before
+
+    def execute_jobs(jobs, gpus, factor, log):
+        return [{"ligand": job.ligand, "leg": job.leg, "repeat": job.repeat,
+                 **({"error": "the start of this leg could not be recorded (injected)",
+                     "not_written": "Permission denied (injected)"} if job.leg == "solvent" else {})}
+                for job in jobs], _Monitor(), False
+
+    injected = []
+
+    def refused(*args, **kwargs):
+        injected.append(1)
+        raise OSError(errno.EACCES, "Permission denied (injected)")
+
+    for name in ("check_before_writing", "prepare_ligand", "prepare_apo", "check_before_jobs"):
+        monkeypatch.setattr(driver, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(driver, "execute_jobs", execute_jobs)
+    monkeypatch.setattr(driver, "record_exclusions_at_root", refused)
+    monkeypatch.setattr("cufep.workflow.record_exclusions_at_root", refused)
+    with pytest.raises(OSError) as raised:
+        driver._run(cfg, out_dir, False, lambda line: None, part_of_set="lig",
+                    planned=(cfg, AutoReport(), None, [SimpleNamespace(name="lig")]))
+    assert len(injected) == 2, "the record at the root was not refused in the run and as it raised"
+    assert "lig" in raised.value.kept_not_run
+
+
+@pytest.mark.parametrize("name", ["not_run.json", "excluded_legs.json"])
+def test_a_ligand_cannot_take_the_name_of_a_record_at_the_root(tmp_path, name):
+    """Review of 7d6831a (P2): a ligand could be named as the records of the units not run and of the failures at the
+    root, and its directory would be that file."""
+    from cufep.workflow import ligand_directories
+
+    with pytest.raises(workflow.WorkflowError, match="cannot have a directory of its own"):
+        ligand_directories(tmp_path, [name])
+
+
+def test_the_figure_of_a_repeat_draws_no_leg_left_out(tmp_path):
+    """Review of 7d6831a (P2): plot_repeat drew both legs of a repeat from their results while both were left out
+    (records of their failure), and kept the figure. It draws the legs the one reader takes as finished; with none,
+    the figure goes."""
+    from cufep.analysis.plots import plot_repeat
+
+    repeat = tmp_path / "lig" / "repeat_0"
+    for leg, dg in (("complex", 160.0), ("solvent", 80.0)):
+        (repeat / leg).mkdir(parents=True)
+        write_leg_result(repeat / leg, _abfe_leg(dg, leg))
+        workflow.write_leg_error(repeat / leg, "left out (injected)", drop_result=False)
+    (repeat / "analysis.png").write_bytes(b"\x89PNG of the legs before")
+    assert plot_repeat(repeat) is None and not (repeat / "analysis.png").exists()

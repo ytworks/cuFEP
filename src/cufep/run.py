@@ -33,6 +33,8 @@ from cufep.workflow import (
     ended_unseen,
     ended_well,
     keep_out_the_legs_not_run,
+    leg_state,
+    leg_without_a_free_energy,
     legs_that_did_not_end_well,
     legs_with_a_result,
     ligand_directories,
@@ -112,6 +114,15 @@ def lock_output_directory(out_dir: Path):
         handle.close()
         raise WorkflowError(f"a job of an earlier run is still running in {', '.join(running)} of {out_dir}; it "
                             "stops by itself now that its run has ended. Wait for it, then run again")
+    # the record of the failures kept at the root is checked before anything is set aside or combined: one that cannot
+    # be read, or is no such record, stops the command here (review of 7d6831a)
+    from cufep.workflow import read_root_exclusions
+
+    try:
+        read_root_exclusions(out_dir)
+    except WorkflowError:
+        handle.close()
+        raise
     return handle
 
 
@@ -334,13 +345,25 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
             error.kept_not_run = kept_in
             raise error
         not_run = record_units_not_run(out_dir, to_run - set(kept_in), {}, log) if part_of_set is None else {}
+
+        def legs_ran_that_failed(name: str) -> list[list]:
+            # the legs of this run of a ligand that stays left out: those that failed, and those that gave no free
+            # energy (the check of a combination), decide how the run ends, without a combined value (review of
+            # 7d6831a: such a leg ended the run with 0)
+            ids = set(failed_ids.get(name, {}))
+            for n, r, leg in planned:
+                if n == name and (r, leg) not in ids and leg in ("complex", "solvent"):
+                    state, data = leg_state(lig_dirs[name] / f"repeat_{r}" / leg)
+                    if state != "finished" or leg_without_a_free_energy(data):
+                        ids.add((r, leg))
+            return sorted([int(r), leg] for r, leg in ids)
+
         summary = [combine_ligand(lig_dirs[lig.name], lig.name, repeats, resolved, failed_now=failed_ids.get(lig.name))
                    if lig.name in to_run and lig.name not in not_run
                    else {"ligand": lig.name, "n_repeats": 0, "warnings": [],
-                         "not_part_of_this_run": lig.name not in to_run,
+                         "not_part_of_this_run": lig.name not in to_run, "not_run_reason": not_run[lig.name],
                          "failed_legs": [f"not run in this run: {not_run[lig.name]}"],
-                         # (the legs of this run that failed decide how it ends: failed_legs)
-                         "failed_leg_ids": sorted([r, leg] for r, leg in failed_ids.get(lig.name, {}))}
+                         "failed_leg_ids": legs_ran_that_failed(lig.name) if lig.name in to_run else []}
                    if lig.name in not_run
                    else stored_ligand_result(lig_dirs[lig.name], lig.name) for lig in ligands]
         for s in summary:
@@ -372,7 +395,9 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         # independent review of 4bdb3df: a compound whose timing could not be written was taken as not run), and the
         # legs of the run that did not end well go with it, settled before (review of 499b243)
         exc.jobs_ended = True
-        exc.failed_legs = _failed_lines(not_ended_well(), lig_dirs, log, out_dir, batches)
+        exc.failed_legs, kept = _failed_lines(not_ended_well(), lig_dirs, log, out_dir, batches, part_of_set)
+        # (the ligands whose failure no record could hold stay out as not run: review of 7d6831a)
+        exc.kept_not_run = {**(getattr(exc, "kept_not_run", None) or {}), **kept}
         raise
 
 
@@ -471,25 +496,42 @@ def write_run_record(out_dir: Path, resolved: Config, report, protein, log=print
     protein.write_pdb(out_dir / "protein_prepared.pdb")
 
 
-def _failed_lines(legs, lig_dirs: dict, log, out_dir: Path, batches) -> list:
+def _failed_lines(legs, lig_dirs: dict, log, out_dir: Path, batches, part_of_set) -> tuple[list, dict[str, str]]:
     """The legs that did not end well (:func:`cufep.workflow.legs_that_did_not_end_well`) as the lines of a run that
     name their legs (:class:`cufep.workflow.FailedLeg`), those not run recorded so beside them, and those that no
     record under their ligand could hold at the root of the directory; for a run that raises after its jobs
-    (cufep.benchmarks.configs)."""
-    from cufep.workflow import FailedLeg, ended_well, record_exclusions_at_root, record_not_run, without_records
+    (cufep.benchmarks.configs). Where that record cannot be written either, the ligands of those legs are returned
+    (ligand -> why) to be kept in the record of the units not run (the set does, as it combines its compounds; a run
+    of its own writes it here), and where that cannot be written either, no table is made (review of 7d6831a: a
+    failure no record could hold came back in a later analysis)."""
+    from cufep.workflow import (
+        FailedLeg,
+        ended_well,
+        record_exclusions_at_root,
+        record_not_run,
+        record_units_not_run,
+        without_records,
+    )
 
-    lines, unrecorded = [], {}
+    lines, unrecorded, owners = [], {}, {}
     for name, repeat, leg, why in legs:
         if why.startswith("not run in this run") and name in lig_dirs:
             err = record_not_run(lig_dirs[name], repeat, leg, why, log)
             if err is not None:
                 unrecorded[Path(lig_dirs[name]) / f"repeat_{int(repeat)}" / leg] = err
+                owners[name] = err["error"]
         lines.append(FailedLeg(f"{name}: {leg} leg of repeat {repeat}: {why[:300]}", name, repeat, leg))
+    for leg_dir, err in without_records(batches).items():
+        owners[str(err.get("ligand") or leg_dir.parents[1].name)] = str(err.get("error"))
     try:
         record_exclusions_at_root(out_dir, {**unrecorded, **without_records(batches)}, ended_well(batches), log)
+        return lines, {}
     except Exception as exc:  # noqa: BLE001  (the run raises already; the lines name the legs for the set)
         log(f"the record of the failures at the root could not be written ({type(exc).__name__}: {exc})")
-    return lines
+    kept = {name: f"a failure of one of its legs could not be recorded: {why}"[:300] for name, why in owners.items()}
+    if kept and part_of_set is None:
+        record_units_not_run(out_dir, [], kept, log)            # (raises where it cannot be written: no table)
+    return lines, kept
 
 
 def failed_legs(summary: list[dict]) -> list[str]:
@@ -524,7 +566,9 @@ def waiting_for_partner(summary: list[dict]) -> list[str]:
     for s in summary:
         ran = {(int(r), leg) for r, leg in s.get("selected_legs", [])}
         failed = {(int(r), leg) for r, leg in s.get("failed_leg_ids", [])}
-        if ran and not (ran & failed) and s.get("dg_bind") is None and not s.get("inconsistent_legs"):
+        # (a ligand left out as not run waits for no other leg: review of 7d6831a)
+        if ran and not (ran & failed) and s.get("dg_bind") is None and not s.get("inconsistent_legs") \
+                and not s.get("not_run_reason"):
             missing = sorted({leg for leg in ("complex", "solvent")} - {leg for _r, leg in ran})
             out.append(f"{s['ligand']}: the legs of this run have a result; the binding free energy needs the "
                        f"{' and '.join(missing) or 'other'} leg as well")

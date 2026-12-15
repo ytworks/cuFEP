@@ -596,6 +596,15 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
             record_exclusions_at_root(out_dir, without_records(batches), ended_well(batches), log)
         except Exception as error:  # noqa: BLE001  (the run raises already; its lines name the legs for the set)
             log(f"the record of the failures at the root could not be written ({type(error).__name__}: {error})")
+            # the edges whose failure no record could hold stay out as not run: the set keeps them in its record as
+            # it combines its edges, a run of its own writes it here (where that fails too, no table; review of
+            # 7d6831a)
+            kept = {str(err.get("edge") or leg_dir.parents[1].name):
+                    f"a failure of one of its legs could not be recorded: {err.get('error')}"[:300]
+                    for leg_dir, err in without_records(batches).items()}
+            exc.kept_not_run = {**(getattr(exc, "kept_not_run", None) or {}), **kept}
+            if kept and part_of_set is None:
+                record_units_not_run(out_dir, [], kept, log)
         raise
 
 

@@ -608,6 +608,7 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
     ahead = _Ahead(protocol, out_dir / "cufep.log")
     failed: list[str] = []
     not_run: dict[str, str] = {}                     # compounds of this run that did not run, and why
+    ran: list[str] = []                              # compounds whose run ended
     timings: list[dict] = []
     try:
         for k, name in enumerate(chosen):
@@ -639,6 +640,9 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
             t_run = time.time()
             try:
                 failed += RUN_COMPOUND(protocol, name, config[name], out_dir, experiment_values, log, planned=planned)
+                # a compound leaves the record of the units not run only where its run ended, its legs not run kept
+                # out leg by leg (review of 7d6831a: one whose run raised before that was taken out as well)
+                ran.append(name)
             except Exception as exc:  # noqa: BLE001  one compound does not stop the others
                 failed.append(f"{name}: {type(exc).__name__}: {exc}")
                 # the legs of its run that did not end well, as the run settled them before it raised: the combination
@@ -657,7 +661,7 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                                        f"the timing of {name}", log)
     finally:
         ahead.stop()
-    summary = combine_set(out_dir, index, failed, not_run, ran=chosen)
+    summary = combine_set(out_dir, index, failed, not_run, ran=ran)
     as_diagnostic(lambda: write_set_timing(out_dir, t0, timings), "the timing of the set", log)
     return summary, failed
 

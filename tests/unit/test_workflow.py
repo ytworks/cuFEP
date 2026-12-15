@@ -2522,6 +2522,91 @@ def test_a_run_of_fewer_repeats_of_a_ligand_that_did_not_run_keeps_its_other_rep
     assert sorted(map(tuple, again["failed_leg_ids"])) == [(r, leg) for r in (1, 2) for leg in ("complex", "solvent")]
 
 
+def _looks_at_a_repeat_that_fail(repeat_dir, errors):
+    """The listing of ``repeat_dir`` and each look at it that does not follow a link fail with ``errors`` in turn
+    (OSError numbers), each of the two on its own, then they look as they are: the listing a version before made, and
+    the looks this version makes. Returns the failures injected and the functions to put back."""
+    import errno as _errno
+    import os
+
+    injected = []
+    real = {name: getattr(os, name) for name in ("listdir", "lstat")}
+    made = dict.fromkeys(real, 0)
+
+    def failing(name):
+        def look(path, *args, **kwargs):
+            if str(path) == str(repeat_dir) and made[name] < len(errors):
+                number = errors[made[name]]
+                made[name] += 1
+                injected.append((name, number))
+                raise (FileNotFoundError if number == _errno.ENOENT else OSError)(number, os.strerror(number),
+                                                                                  str(path))
+            return real[name](path, *args, **kwargs)
+        return look
+
+    for name in real:
+        setattr(os, name, failing(name))
+    return injected, real
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+@pytest.mark.parametrize("errors", ["EIO EIO ENOENT", "EIO EIO EIO EIO EIO EIO EIO EIO EIO"])
+def test_a_leg_of_a_ligand_left_out_that_cannot_be_looked_at_keeps_it_out(tmp_path, monkeypatch, ligands, errors):
+    """Review of 7d6831a (P1): as A, left out by a set, is run again with ``--leg solvent``, the legs of its other
+    repeats and legs are kept out one by one; a look at its repeat that failed twice and then found nothing was taken
+    for no repeat, and the complex leg of the run before was combined (-2.0 kcal/mol). Nothing there is said only
+    where every look found nothing; where they cannot tell, A stays left out as a whole, and the solvent leg that gave
+    no free energy still ends the run with an error, without the note of a partner leg."""
+    import errno as _errno
+    import os
+
+    from cufep import workflow
+
+    driver, cfg, out, a = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1, "no free energy")
+    _write_ligand_legs(out / a.name, [-2.0])                             # A's legs of a run before
+    workflow.record_units_not_run(out, [], {a.name: "its file could not be read"})
+    monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
+    numbers = [getattr(_errno, e) for e in errors.split()]
+    repeat = out / a.name / "repeat_0"
+    real_release = workflow.keep_out_the_legs_not_run
+
+    def release(*args, **kwargs):                  # the looks of the release alone fail
+        injected, real = _looks_at_a_repeat_that_fail(repeat, numbers)
+        try:
+            return real_release(*args, **kwargs)
+        finally:
+            for name, function in real.items():
+                setattr(os, name, function)
+            release.injected = injected
+
+    monkeypatch.setattr(driver, "keep_out_the_legs_not_run", release)
+    summary = driver._run(cfg, out, False, lambda m: None, only_ligands=[a.name], only_legs=["solvent"])
+    assert release.injected, "the fault was not injected"
+    entry = next(s for s in summary if s["ligand"] == a.name)
+    assert entry.get("dg_bind") is None
+    assert workflow.units_not_run(out) == {a.name: "its file could not be read"}
+    assert driver.failed_legs(summary) and driver.waiting_for_partner(summary) == []
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_the_legs_of_a_ligand_are_kept_out_and_nothing_else_in_its_repeats(tmp_path, monkeypatch, ligands):
+    """Review of 7d6831a (P1): every directory in a repeat was taken for a leg, and a directory ``backup`` there had its
+    error.json written over and its started.json removed. Only the legs of the ligand are written in."""
+    from cufep import workflow
+
+    driver, cfg, out, a = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1)
+    _write_ligand_legs(out / a.name, [-2.0])
+    backup = out / a.name / "repeat_0" / "backup"
+    backup.mkdir()
+    (backup / "error.json").write_text('{"error": "kept by hand"}')
+    (backup / "started.json").write_text('{"start_id": "kept by hand"}')
+    before = {p.name: p.read_bytes() for p in backup.iterdir()}
+    workflow.record_units_not_run(out, [], {a.name: "its file could not be read"})
+    driver._run(cfg, out, False, lambda m: None, only_ligands=[a.name], only_legs=["solvent"])
+    assert {p.name: p.read_bytes() for p in backup.iterdir()} == before
+    assert workflow.leg_state(out / a.name / "repeat_0" / "complex")[0] == "failed"
+
+
 def test_a_ligand_not_part_of_a_run_keeps_its_own_repeats_and_analysis_settings(tmp_path):
     """The read-only combination of a ligand that a run does not include uses the repeats and the analysis record
     of the run that combined it, not those of the run in progress; one without a result of its own is combined over
