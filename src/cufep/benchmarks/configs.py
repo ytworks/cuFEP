@@ -534,6 +534,10 @@ def _run_compound(protocol: str, name: str, cfg, out_dir: Path, experiment_value
 #: what runs a compound on the GPUs (tests put a stand-in here)
 RUN_COMPOUND = _run_compound
 
+#: why a compound is in the record of the units not run while its run in the set has not ended (written ahead of its
+#: run, and taken out as it ends): what a set stopped in between leaves (an independent review of 7963da0)
+STOPPED_IN_ITS_RUN = "its run in the set began and did not end (the set was stopped)"
+
 
 def run_benchmark(name: str, protocol: str, tier: str, out_dir, settings_file=None, settings: dict | None = None,
                   only=None, log=None) -> tuple[object, list[str], str]:
@@ -592,7 +596,7 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
     makes before it writes made for every compound, the records of the set written; then the compounds in the order of
     the set, each prepared ahead by the worker process while the one before it runs (nothing of one that is prepared
     already), run with the one configuration both stages get; then the results and the timing of the set."""
-    from cufep.workflow import as_diagnostic, never_raising, record_units_not_run
+    from cufep.workflow import as_diagnostic, never_raising, record_units_not_run, units_not_run
 
     log = never_raising(log)              # (no decision depends on a line of the log)
     protocol = index["protocol"]
@@ -651,6 +655,24 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
             planned = ((config[name], report, protein, [lig for lig in ligands if lig.name == name])
                        if protocol == "abfe" else (config[name], report, protein))
             t_run = time.time()
+            # the compound is written in the record of the units not run ahead of its run, and taken out of it as its
+            # run ends: a set stopped anywhere in between (a kill, a timeout, the machine) leaves it not run, whatever
+            # its directory holds (an independent review of 7963da0: a SIGTERM before its jobs left the earlier
+            # result of a compound to be combined). One left out before keeps its reason
+            before = units_not_run(out_dir)
+            if name not in before:
+                record_units_not_run(out_dir, [], {name: STOPPED_IN_ITS_RUN}, log)
+
+            def settled(exc, name=name, before=before) -> bool:
+                # whether the run of the compound ended for the set: it returned (run_ended: an error after it), or its
+                # jobs ended with what it did not run of a compound left out before kept out leg by leg, and no unit of
+                # it is to be kept not run (an independent review of 7963da0: an error raised after the run ended
+                # recorded it as not run)
+                kept = getattr(exc, "kept_not_run", None) or {}
+                return bool(getattr(exc, "run_ended", False)) or (
+                    bool(getattr(exc, "jobs_ended", False)) and name not in kept
+                    and (bool(getattr(exc, "kept_out", False)) or name not in before))
+
             returned = False
             try:
                 failed += RUN_COMPOUND(protocol, name, config[name], out_dir, experiment_values, log, planned=planned)
@@ -662,35 +684,41 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                 failed += list(getattr(exc, "failed_legs", None) or [])
                 # a run that raised before its jobs ended did not run: what its directory holds is not of this run
                 # (review of cba59d4); one that raised after them ran, and its legs are combined as they are (the run
-                # marks such an error: jobs_ended; review of 180eaec and an independent review of 4bdb3df)
-                added = {} if getattr(exc, "jobs_ended", False) else {
-                    name: f"its run ended with {type(exc).__name__}: {str(exc)[:300]}"}
-                # a unit whose legs its run could not all look at, or whose failure no record could hold, stays not
-                # run (reviews of 537b7a5 and 7d6831a); kept at once, under the lock of the set (review of d32b816)
-                added.update(getattr(exc, "kept_not_run", None) or {})
-                not_run.update(added)
-                if added:
-                    record_units_not_run(out_dir, [], added, log)
+                # marks such an error: jobs_ended; review of 180eaec and an independent review of 4bdb3df); a unit
+                # whose legs its run could not all look at, or whose failure no record could hold, stays not run
+                # (reviews of 537b7a5 and 7d6831a); kept at once, under the lock of the set (review of d32b816)
+                kept = dict(getattr(exc, "kept_not_run", None) or {})
+                ended = settled(exc)
+                if not ended:
+                    kept.setdefault(name, before.get(name) or
+                                    f"its run ended with {type(exc).__name__}: {str(exc)[:300]}")
+                not_run.update(kept)
+                record_units_not_run(out_dir, [name] if ended else [], kept, log)
+                if ended:
+                    ran.append(name)
                 log(f"benchmark {index['benchmark']}: {name} FAILED: {type(exc).__name__}: {exc}")
             except BaseException as exc:
-                # an interruption: what its run handed over to be kept not run, and the compound itself where it was
-                # interrupted before its jobs ended, is kept before it goes on (reviews of d32b816 and 3a6c3ed: it was
-                # lost, and a later analysis combined an earlier leg); a compound whose run had ended is taken out of
-                # that record instead, as below (an independent review of d9d4dc2: it was recorded as not run)
+                # an interruption: what its run handed over to be kept not run, and the compound itself where its run
+                # did not end, is kept before it goes on; one whose run ended is taken out (reviews of d32b816 and
+                # 3a6c3ed, independent reviews of d9d4dc2 and 7963da0)
                 kept = dict(getattr(exc, "kept_not_run", None) or {})
-                ended = bool(getattr(exc, "run_ended", False))
-                if not ended and not getattr(exc, "jobs_ended", False):
-                    kept[name] = f"its run was interrupted ({type(exc).__name__}) before its jobs ended"
+                ended = settled(exc)
+                if not ended:
+                    kept.setdefault(name, before.get(name) or
+                                    f"its run was interrupted ({type(exc).__name__}) before it ended")
                 record_units_not_run(out_dir, [name] if ended else [], kept, log)
                 raise
             if returned:
                 # a compound leaves the record of the units not run only where its run ended, its legs not run kept
-                # out leg by leg (review of 7d6831a: one whose run raised before that was taken out as well); at once,
-                # under the lock of the set (review of 3a6c3ed: an interruption in the next compound kept it out). The
-                # set knows it returned (an independent review of d9d4dc2: an interruption as it was taken out was
-                # read as one before its jobs ended, and the compound was recorded as not run)
+                # out leg by leg (review of 7d6831a); at once, under the lock of the set (review of 3a6c3ed); the set
+                # knows it returned (an independent review of d9d4dc2), and an interruption as it is taken out takes
+                # it out all the same before it goes on (an independent review of 7963da0)
                 ran.append(name)
-                record_units_not_run(out_dir, [name], {}, log)
+                try:
+                    record_units_not_run(out_dir, [name], {}, log)
+                except BaseException:
+                    record_units_not_run(out_dir, [name], {}, log)
+                    raise
             row["run_seconds"] = time.time() - t_run
             row["run"] = as_diagnostic(lambda stale=stale: json.loads(stale.read_text()) if stale.exists() else None,
                                        f"the timing of {name}", log)

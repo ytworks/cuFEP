@@ -271,6 +271,7 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
     # each of its legs (review of 4b61933: the legs that had finished in it were recorded as not run)
     planned = [*selected, *receptor_legs_of(resolved, selected)]
     batches: list[tuple[list, list]] = []
+    kept_out = False                   # (the legs of a left-out ligand that this run does not run are kept out)
 
     def not_ended_well() -> list[tuple[str, int, str, str]]:
         return legs_that_did_not_end_well(planned, [j for js, _ in batches for j in js],
@@ -359,6 +360,7 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
             error = WorkflowError(f"the legs of {', '.join(kept_in)} could not all be looked at: it stays not run")
             error.kept_not_run = kept_in
             raise error
+        kept_out = True
         not_run = record_units_not_run(out_dir, to_run - set(kept_in), {}, log) if part_of_set is None else {}
 
         def legs_ran_that_failed(name: str) -> list[list]:
@@ -426,6 +428,9 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         # independent review of 4bdb3df: a compound whose timing could not be written was taken as not run), and the
         # legs of the run that did not end well go with it, settled before (review of 499b243)
         exc.jobs_ended = True
+        # whether the legs of a left-out ligand that this run did not run were kept out before it raised: a set takes
+        # the compound out of its record only then (an independent review of 7963da0)
+        exc.kept_out = kept_out
         exc.failed_legs, kept = _failed_lines(not_ended_well(), lig_dirs, log, out_dir, batches, part_of_set)
         # (the ligands whose failure no record could hold stay out as not run: review of 7d6831a)
         exc.kept_not_run = {**(getattr(exc, "kept_not_run", None) or {}), **kept}

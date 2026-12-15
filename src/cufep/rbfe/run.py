@@ -539,6 +539,7 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
     # return is settled from the records of each of its legs (review of 4b61933)
     failed_now: list = []
     batches: list = []
+    kept_out = False                   # (the legs of a left-out edge that this run does not run are kept out)
     try:
         try:
             results, monitor, mps_used = execute_jobs(jobs, gpus, rcfg.resources.oversubscription_factor, log)
@@ -576,6 +577,7 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
             error = WorkflowError(f"the legs of {', '.join(kept_in)} could not all be looked at: it stays not run")
             error.kept_not_run = kept_in
             raise error
+        kept_out = True
         # the legs of this run that failed are failed whatever their directories hold (review of 7703a82)
         summary = combine_network(out_dir, [lig.name for lig in ligands], edges, repeats, experiment,
                                   failures=failed_now,
@@ -597,6 +599,7 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
         # independent review of 4bdb3df: a compound whose timing could not be written was taken as not run), and the
         # legs of the run that did not end well go with it (review of 499b243)
         exc.jobs_ended = True
+        exc.kept_out = kept_out           # (a set takes the edge out of its record only then: review of 7963da0)
         exc.failed_legs = list(failed_now)
         try:
             record_exclusions_at_root(out_dir, without_records(batches), ended_well(batches), log)

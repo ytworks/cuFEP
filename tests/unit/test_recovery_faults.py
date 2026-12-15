@@ -2,8 +2,12 @@
 owner of 180eaec): each test injects one failed read, look, stat, unlink or write and checks the outcome."""
 import errno
 import json
+import multiprocessing as mp
+import os
 import pathlib
+import signal
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2062,3 +2066,155 @@ def test_an_interruption_after_a_compound_ran_does_not_drop_it(tmp_path, monkeyp
     row = {s["ligand"]: s for s in summary}[first]
     assert row.get("n_repeats") == 3
     assert row.get("dg_bind") == pytest.approx(-81.0 / KCAL, abs=1e-6)
+
+
+# ======== an independent review of 7963da0 (how a set keeps its record of the compounds not run) ========
+def _set(tmp_path):
+    import test_benchmarks as tb
+
+    from cufep.benchmarks import configs
+
+    assert tb._subset_files(tmp_path).exit_code == 0
+    out = (tmp_path / "out").resolve()
+    first, second = [c["name"] for c in configs.read_index(out)["compounds"]][:2]
+    return out, first, second
+
+
+def _legs_in_full(name, cfg, out_dir):
+    """Every leg of the 3 repeats of the compound runs to the end (as run_safely ends a leg)."""
+    from cufep.workflow import ligand_directories
+
+    lig_dir = ligand_directories(out_dir, [name])[name]
+    for r in range(cfg.sampling.repeats):
+        for leg, dg in (("complex", 160.0 + r), ("solvent", 80.0)):
+            job = LegJob(ligand=name, leg=leg, repeat=r, lig_dir=str(lig_dir), devices=[], config={},
+                         production_ns=1.0)
+            assert "error" not in run_safely(job, lambda job, dg=dg, leg=leg: write_leg_result(
+                job.leg_dir, _abfe_leg(dg, leg)) or {})
+
+
+def _later_row(out, first, second):
+    """A later run of the set (another compound) combines the set again: the row of the first compound."""
+    from cufep.benchmarks import configs
+
+    summary, _failed = configs.run_files(out, only=[second], log=lambda line: None)
+    return {s["ligand"]: s for s in summary}[first]
+
+
+# ---- F1: Ctrl-C as the set takes a compound left out BEFORE out of its record, after its run returned ----------
+def test_an_interruption_as_a_compound_left_out_before_is_taken_out_keeps_its_full_run(tmp_path, monkeypatch):
+    """The first compound was left out by a set before (its file could not be read). This set runs it in full and
+    its run returns; a Ctrl-C arrives as the set reads its record to take it out (the same place as the test of
+    7963da0, whose set was clean). Expected: the set knows its run returned, it leaves the record, and a later
+    combination gives -19.359 kcal/mol."""
+    from cufep.benchmarks import configs
+    from cufep.workflow import KCAL, units_not_run
+
+    out, first, second = _set(tmp_path)
+    record = out / "not_run.json"
+    workflow.record_units_not_run(out, [], {first: "its file could not be read (a set before)"})
+    armed, injected = [], []
+    real_read = pathlib.Path.read_text
+
+    def read_text(self, *args, **kwargs):
+        if armed and not injected and str(self) == str(record):
+            injected.append(str(self))
+            raise KeyboardInterrupt()                   # Ctrl-C as the set reads its record
+        return real_read(self, *args, **kwargs)
+
+    def run_compound(protocol, name, cfg, out_dir, experiment, log, planned=None):
+        if name == first:
+            _legs_in_full(name, cfg, out_dir)
+            armed.append(1)                             # its run has ended, every leg finished
+        return []
+
+    monkeypatch.setattr(pathlib.Path, "read_text", read_text)
+    monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)
+    monkeypatch.setattr(configs, "prepared_already", lambda *args, **kwargs: False)
+    monkeypatch.setattr(configs, "RUN_COMPOUND", run_compound)
+    with pytest.raises(KeyboardInterrupt):
+        configs.run_files(out, only=[first], log=lambda line: None)
+    monkeypatch.setattr(pathlib.Path, "read_text", real_read)
+    assert injected, "the fault was not injected"
+    row = _later_row(out, first, second)
+    assert first not in units_not_run(out)
+    assert row.get("n_repeats") == 3
+    assert row.get("dg_bind") == pytest.approx(-81.0 / KCAL, abs=1e-6)
+
+
+# ---- F2: an error (not an interruption) as the run of a compound finishes, after its run ended ------------------
+def test_an_error_as_the_run_of_a_compound_finishes_keeps_its_full_run(tmp_path, monkeypatch):
+    """The first compound of a clean set runs every leg to the end and its run (cufep.run._run) returns; then
+    failed_legs, the last call of _run_compound, raises MemoryError. _run_compound marks it run_ended (as it does a
+    Ctrl-C there, the test of 7963da0), but the set's `except Exception` reads only jobs_ended. Expected, as for the
+    Ctrl-C: the compound is no unit that did not run, and a later combination gives -19.359 kcal/mol."""
+    from cufep import run as driver
+    from cufep.benchmarks import configs
+    from cufep.workflow import KCAL, units_not_run
+
+    out, first, second = _set(tmp_path)
+    injected = []
+
+    def ended_run(cfg, out_dir, reschedule, log, part_of_set=None, planned=None):
+        if part_of_set == first:
+            _legs_in_full(part_of_set, cfg, out_dir)
+        return [{"ligand": part_of_set}]
+
+    def failed_legs(summary):
+        if summary[0]["ligand"] == first and not injected:
+            injected.append("failed_legs")
+            raise MemoryError("injected")               # as the run of the compound finishes
+        return []
+
+    monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)
+    monkeypatch.setattr(configs, "prepared_already", lambda *args, **kwargs: False)
+    monkeypatch.setattr(configs, "RUN_COMPOUND", configs._run_compound)
+    monkeypatch.setattr(driver, "_run", ended_run)
+    monkeypatch.setattr(driver, "failed_legs", failed_legs)
+    configs.run_files(out, only=[first], log=lambda line: None)
+    assert injected, "the fault was not injected"
+    row = _later_row(out, first, second)
+    assert first not in units_not_run(out)
+    assert row.get("n_repeats") == 3
+    assert row.get("dg_bind") == pytest.approx(-81.0 / KCAL, abs=1e-6)
+
+
+# ---- F3: SIGTERM (kill, docker stop, GNU timeout) while a compound's run is before its jobs -----------------------
+def test_a_sigterm_before_the_jobs_of_a_compound_keeps_it_not_run_as_a_ctrl_c_does(tmp_path, monkeypatch):
+    """A set before ran the first compound in full. This set's run of it is stopped by SIGTERM before its jobs (its
+    preparation in its run: outside run_jobs, the only place that turns SIGTERM into an exception). With Ctrl-C at
+    that place the compound is kept not run (test_a_set_keeps_its_record_of_the_compounds_not_run_wherever_it_stops,
+    'its run is interrupted before its jobs'), and a later combination gives it no dG. Expected the same; the
+    scheduler says a SIGTERM 'ends the run as Ctrl-C does'."""
+    from cufep.benchmarks import configs
+    from cufep.workflow import units_not_run
+
+    out, first, second = _set(tmp_path)
+    monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)
+    monkeypatch.setattr(configs, "prepared_already", lambda *args, **kwargs: False)
+
+    def ran_in_full(protocol, name, cfg, out_dir, experiment, log, planned=None):
+        if name == first:
+            _legs_in_full(name, cfg, out_dir)
+        return []
+
+    monkeypatch.setattr(configs, "RUN_COMPOUND", ran_in_full)
+    configs.run_files(out, only=[first], log=lambda line: None)        # a set before
+    assert first not in units_not_run(out)
+
+    def stopped(protocol, name, cfg, out_dir, experiment, log, planned=None):
+        (pathlib.Path(out_dir) / "sigterm_sent").write_text(name)
+        os.kill(os.getpid(), signal.SIGTERM)            # kill / docker stop, before its jobs
+        time.sleep(60)
+        return []
+
+    monkeypatch.setattr(configs, "RUN_COMPOUND", stopped)
+    proc = mp.get_context("fork").Process(target=configs.run_files, args=(out,),
+                                          kwargs={"only": [first], "log": lambda line: None})
+    proc.start()
+    proc.join(300)
+    assert (out / "sigterm_sent").read_text() == first and proc.exitcode == -signal.SIGTERM, \
+        "the fault was not injected"
+    row = _later_row(out, first, second)
+    assert first in units_not_run(out)
+    assert row.get("dg_bind") is None
