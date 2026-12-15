@@ -2660,3 +2660,72 @@ def test_a_run_stopped_by_the_record_at_its_root_after_its_legs_are_recorded_kee
     assert workflow.leg_state(out / a.name / "repeat_0" / "solvent")[0] == "failed"         # (kept at the root)
     rows = {s["ligand"]: s for s in driver._run(cfg, out, False, lambda line: None, only_ligands=[c.name])}
     assert rows[a.name]["n_repeats"] == 1 and rows[a.name]["dg_bind"] == pytest.approx(-1.0)
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_a_compound_a_stopped_set_left_in_the_record_has_its_other_repeats_kept_out(tmp_path, monkeypatch):
+    """Review of a75d8a3 (P1): the record a set writes ahead of the run of a compound, left there by a set that was
+    stopped, is a record of a run before for the next set, in the same words as the one it writes itself: the repeats
+    of the compound its run does not run are kept out as its run of one repeat ends (they are not told apart by the
+    words), and the compound leaves the record with the dG of this run, (80 - 100) kJ/mol."""
+    import test_benchmarks as tb
+
+    from cufep import run as driver
+    from cufep.benchmarks import configs
+    from cufep.benchmarks.configs import STOPPED_IN_ITS_RUN
+    from cufep.workflow import KCAL, ligand_directories, units_not_run
+
+    assert tb._subset_files(tmp_path, "sampling: {repeats: 1}\n").exit_code == 0
+    out = (tmp_path / "out").resolve()
+    first = configs.read_index(out)["compounds"][0]["name"]
+    lig_dir = ligand_directories(out, [first])[first]
+    _legs_in_full(first, SimpleNamespace(sampling=SimpleNamespace(repeats=3)), out)       # a run before
+    workflow.record_units_not_run(out, [], {first: STOPPED_IN_ITS_RUN})                   # a set stopped in its run
+    (lig_dir / "prep").mkdir(parents=True, exist_ok=True)
+    (lig_dir / "prep" / "prep.json").write_text(json.dumps({"n_atoms_complex": 10, "n_atoms_solvent": 5}))
+
+    def execute_jobs(jobs, gpus, factor, log):
+        results = []
+        for job in jobs:
+            workflow.begin_leg(job.leg_dir, job)
+            write_leg_result(job.leg_dir, _abfe_leg(100.0 if job.leg == "complex" else 80.0, job.leg))
+            results.append(job.identity())
+        return results, _Monitor(), False
+
+    for name in ("prepare_ligand", "write_timing", "plot_repeat", "plot_interactions"):
+        monkeypatch.setattr(driver, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(driver, "refresh_leg_result", lambda *args, **kwargs: "current")
+    monkeypatch.setattr(driver, "execute_jobs", execute_jobs)
+    monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)
+    monkeypatch.setattr(configs, "prepared_already", lambda *args, **kwargs: False)
+    monkeypatch.setattr(configs, "RUN_COMPOUND", configs._run_compound)
+    summary, failed = configs.run_files(out, only=[first], log=lambda line: None)
+    row = {s["ligand"]: s for s in summary}[first]
+    assert failed == [] and first not in units_not_run(out)
+    assert row["n_repeats"] == 1 and row["dg_bind"] == pytest.approx(-20.0 / KCAL, abs=1e-6)
+    for r in (1, 2):                                    # kept out, beside their directories
+        for leg in ("complex", "solvent"):
+            state, data = leg_state(lig_dir / f"repeat_{r}" / leg)
+            assert state == "failed" and data["error"].startswith(
+                f"not run since a run did not run its ligand: {STOPPED_IN_ITS_RUN}")
+
+
+def test_a_compound_whose_preparation_failed_is_kept_for_that_reason_before_the_set_goes_on(tmp_path, monkeypatch):
+    """Review of a75d8a3 (P1): a compound is written in the record of the units not run ahead of its preparation, as
+    one whose run did not end; one whose preparation fails is kept there for that reason before the set goes on, and an
+    interruption in the next compound leaves it so."""
+    from cufep.benchmarks import configs
+    from cufep.workflow import units_not_run
+
+    out, first, second = _set(tmp_path)
+    (out / f"fail_prefetch_{first}").write_text("")
+
+    def run_compound(protocol, name, cfg, out_dir, experiment, log, planned=None):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)
+    monkeypatch.setattr(configs, "prepared_already", lambda *args, **kwargs: False)
+    monkeypatch.setattr(configs, "RUN_COMPOUND", run_compound)
+    with pytest.raises(KeyboardInterrupt):
+        configs.run_files(out, only=[first, second], log=lambda line: None)
+    assert units_not_run(out)[first] == "the preparation failed: RuntimeError: the preparation failed"
