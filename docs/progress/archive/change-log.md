@@ -5,6 +5,44 @@ Frozen history: entries are inserted at the marker and never edited or deleted.
 
 <!-- ARCHIVE-INSERT-POINT -->
 
+### 2026-12-14 — [progress] A worker the MPS server refuses is started again (issue #37, the first of its points)
+- What: after a fatal GPU error on a device the NVIDIA MPS server takes no new client until every client of that
+  device has left; a worker started in that time was refused (`CUDA_ERROR_MPS_SERVER_NOT_READY`), the start was not
+  tried again, and the leg was repeated on stock OpenMM (two legs of ejm_43 of the full benchmark, most of their
+  production done). Every start of a worker (start of a leg, more workers, replacement) now goes through
+  `started_worker`: a refused worker is started again after 10 s, six starts at most, each written to the log.
+- Why: the owner's order of 2026-12-14. The cause of the GPU error itself is open (issue #37).
+- Verified: the new test fails on the code before the fix (the refusal ends the iteration) and passes after it; not
+  yet met in a run.
+- Refs: issue #37; PR #36; `src/cufep/sampling/hrex.py`; `docs/protocol.md` ("If a worker dies").
+
+### 2026-12-14 — [amendment] Issue #34: arm D goes to both full sets by the owner's order
+- What: the staged restraint with softened torsions (arm D) is run on TYK2 (16 ligands) and A2A (17), three repeats
+  per ligand, each from the pre-equilibration and the restraint of the recorded three-repeat default run of that
+  ligand, with the MD of its legs; the recorded runs are the control and are not run again. Image
+  `cufep:i34-4ea6734`. Scored with the scorer of the issue's kit.
+- Why: the owner's order of 2026-12-14, after the table of 5A (the entry below), where the issue's own rule keeps no
+  path and stops.
+- Refs: the plan's record "2026-12-14: D でのフルベンチマーク"; PR #36.
+
+### 2026-12-14 — [progress] Issue #34: the water arms on D have their results; no path passes the rule of 5A
+- What: difference from experiment, ejm_49 and 4k (kcal/mol, three repeats): default -2.71, -4.50; D -2.56, -3.51;
+  D with relocation moves -3.86, -5.64; with grand canonical moves -5.07, -5.98; with OPC +0.28, -6.34; with OPC and
+  relocation moves -1.37, -6.54. Nothing added to D is nearer to experiment on both compounds. Reverse minus normal
+  start: default +2.36, +1.53; A +2.19, +3.23; D +2.41, +0.65, with a larger spread of D on ejm_49 (1.00 against
+  0.31): no path passes the issue's rule on both. The issue stops there; the owner decides whether to go on.
+- Verified: read from the summaries; no fault of the plugin and no coordinates that were not finite in these arms; a
+  grand canonical arm from the control's files is refused by the run (its pre-equilibration holds other waters).
+- Refs: the plan's record "2026-12-14"; PR #36; `runs/issue34/ledger/water-*-5a.md`.
+
+### 2026-12-13 — [amendment] Issue #34: the receptor cycle is dropped (the owner's decision)
+- What: no further calculation with `receptor_reorganization.mode: confine_release` (stage 4): W90 of ejm_49 was
+  stopped without a result; W80 of 4k, the combination with a path and the 2x2 on the development sets are not run.
+  The setting stays, off by default. Left to run: the water arms on D; 5A compares the default, A, D and them.
+- Why: the owner, 2026-12-13, on the result of 4k: -16.05 (sd 1.04) against -16.04 (0.85) of the default (confined
+  -16.68, correction +0.63).
+- Refs: the plan's record "2026-12-13(夜): 受容体サイクルの打ち切り"; PR #36.
+
 ### 2026-12-13 — [amendment] Issue #34: LDDM is dropped (the owner's decision)
 - What: no further calculation with `restraints.type: lddm`, neither between group centres (stage 3B) nor in the
   coordinates of the paper (stage 3A): Lsyn from the decoupled end of ejm_49 was stopped without a result; the arms in
