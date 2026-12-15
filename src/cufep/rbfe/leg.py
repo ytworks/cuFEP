@@ -369,6 +369,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     from cufep.workflow import (
         _choose_backend,
         _schedule_of_this_leg,
+        check_no_unfinished_archive,
         check_windows_settings,
         has_starts_of,
         kept_time_step,
@@ -379,6 +380,8 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     )
 
     leg_dir = Path(edge_dir) / f"repeat_{repeat}" / leg
+    # (before the windows are looked for: an archive begun and not completed holds them; review of 97b74b9)
+    check_no_unfinished_archive(leg_dir, leg, repeat, False, "--edge and --leg restrict a run to it")
     sched_file, start_file, hrex = leg_dir / "schedule.yaml", leg_dir / "start_configs.npz", leg_dir / "hrex"
     if not sched_file.exists():
         return                 # no windows yet (samples without their windows: check_samples_have_their_windows)

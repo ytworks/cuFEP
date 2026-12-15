@@ -1,7 +1,9 @@
 # ruff: noqa: E501, E731  (the reviewer's code, kept as it was written)
-"""The reproductions of the review of 97b74b9 of 2026-12-15 16:04 UTC (items 28-30 and 34-36), as the reviewer wrote
-them: a complex leg on the CPU that waits for a solvent leg that ended, windows of a run before taken for this run's,
-results settled before an interruption read again and set aside, and a run of its own stopped by SIGTERM after one leg."""
+"""The reproductions of the review of 97b74b9 of 2026-12-15 16:04 UTC (items 28-36), as the reviewer wrote them: a
+complex leg on the CPU that waits for a solvent leg that ended, windows of a run before taken for this run's, an
+archive whose end was interrupted and a run that went on without completing it, a worker started on the last iteration,
+a job started again on the GPU of another job's first worker, results settled before an interruption read again and
+set aside, and a run of its own stopped by SIGTERM after one leg."""
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -72,6 +74,82 @@ def test_reschedule_old_windows_not_passed_to_complex(tmp_path,monkeypatch):
     except leg.SolventLegEnded:
         return
     assert "prior-run" not in result.notes,(told,result.notes)
+
+
+@pytest.mark.parametrize("rerun",["immediate","normal"])
+def test_rbfe_unfinished_archive_no_replacement(tmp_path,monkeypatch,rerun):
+    from cufep.rbfe import leg
+    d=tmp_path/"repeat_0"/"solvent"
+    def populate(text):
+        (d/"hrex").mkdir(parents=True)
+        for fname in ("schedule.yaml","start_configs.npz","hrex/samples.h5"):
+            (d/fname).write_text(text)
+    populate("original")
+    stage=d/".previous_1.partial"
+    raw=Path.rename
+    def fail(p,dest):
+        if p==stage:
+            raise OSError(5,"before final publish")
+        return raw(p,dest)
+    with monkeypatch.context() as m:
+        m.setattr(Path,"rename",fail)
+        with pytest.raises(OSError):
+            workflow.archive_leg(d)
+    if rerun=="normal":
+        try:
+            leg.check_leg_reuse(None,tmp_path,"solvent",0)
+        except workflow.WorkflowError:
+            return
+        populate("next")
+    err=None
+    try:
+        workflow.archive_leg(d)
+    except OSError as exc:
+        err=exc.errno
+    source=stage if stage.exists() else d/"previous_1"
+    saved=[(source/f).read_text() for f in ("schedule.yaml","start_configs.npz","hrex/samples.h5")]
+    assert saved==["original"]*3,(rerun,err,saved)
+
+@pytest.mark.parametrize("on",[1,2])
+def test_no_extra_worker_after_last_iteration(tmp_path,monkeypatch,on):
+    from cufep.sampling import hrex, storage
+    events=[]
+    class Sampler:
+        unrecorded=False
+        iteration=0
+        workers=[0]
+        worker_seconds_available=0
+        device_history=[]
+        def __init__(self,*args,**kw):
+            self.storage=SimpleNamespace(n_iterations=0,n_stored=0,set_plan=lambda *a:None)
+        def __enter__(self): return self
+        def __exit__(self,*a): pass
+        def restore(self): return True
+        def set_devices(self,devices): events.append((self.iteration,list(devices)))
+        def run(self,n,on_iteration,**kw):
+            for k in range(1,n+1):
+                self.iteration=self.storage.n_iterations=k
+                on_iteration(self,SimpleNamespace(all_workers=1))
+            events.append(("checkpoint",n))
+    replies=iter([[0,1] if i==on else None for i in (1,2)])
+    control=SimpleNamespace(request_devices=lambda *a:None,poll_devices=lambda:next(replies),serial=lambda:None)
+    job=SimpleNamespace(control=control,devices=[0],inline=False,oversubscription=1)
+    cfg=SimpleNamespace(sampling=SimpleNamespace(time_per_iteration_ps=2.))
+    monkeypatch.setattr(hrex,"ReplicaExchangeSampler",Sampler)
+    monkeypatch.setattr(storage,"read_samples",lambda *a:{})
+    monkeypatch.setattr(workflow,"leg_is_complete",lambda *a:False)
+    monkeypatch.setattr(workflow,"analysis_record",lambda cfg:{})
+    workflow.sample_leg(SimpleNamespace(states=[0,1],n_atoms=100),tmp_path,job,None,0,2,cfg,lambda _:None,{},lambda *a:None,5)
+    assert events==([(1,[0,1])] if on==1 else [])+[("checkpoint",2)],events
+
+def test_restarted_job_prefers_free_device():
+    a=scheduler.Demand(job=0,phase="sampling",max_workers=2,devices=[0])
+    b=scheduler.Demand(job=1,phase="serial",devices=[1])
+    initial=scheduler.allocate([0,1],[a,b],strict=True)
+    expanded=scheduler.allocate([0,1],[a],strict=True)
+    a.devices=expanded[0]
+    current=scheduler.allocate([0,1],[a,scheduler.Demand(job=1,phase="serial")],strict=True)
+    assert current[1]==[1],(initial,expanded,current)
 
 @pytest.mark.parametrize("count",[0,1,12])
 def test_ctrl_c_cannot_invalidate_settled_legs(tmp_path,monkeypatch,count):

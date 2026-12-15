@@ -233,9 +233,15 @@ def allocate(gpus: list[int], demands: list[Demand], strict: bool = False) -> di
     def fits(g: int, cost: float) -> bool:
         return free[g] + 1e-9 >= cost
 
-    def emptiest(cost: float, over: bool = False) -> int | None:
+    # among GPUs as empty, one that holds the first worker of a sampling job is the last that a job that can go anywhere
+    # takes: the sampling job would else move its first worker there, and the GPU it is to leave would wait for it
+    # (review of 97b74b9: a job started again took the GPU of the first worker of another, not the one it had left)
+    firsts = {d.devices[0] for d in demands if d.phase == "sampling" and d.devices}
+
+    def emptiest(cost: float, over: bool = False, avoid=frozenset()) -> int | None:
         candidates = [g for g in gpus if fits(g, cost)] or (gpus if over else [])
-        return max(candidates, key=lambda g: (round(free[g], 9), -gpus.index(g))) if candidates else None
+        return max(candidates, key=lambda g: (round(free[g], 9), g not in avoid, -gpus.index(g))) \
+            if candidates else None
 
     # 1. one worker for every job: plain MD stays where it runs (it cannot move), then the jobs that
     #    can go anywhere, the larger workers first
@@ -260,7 +266,7 @@ def allocate(gpus: list[int], demands: list[Demand], strict: bool = False) -> di
                 return None
         else:
             kept = [g for g in d.devices if g in free and fits(g, cost)]
-            g = kept[0] if kept else emptiest(cost, over=not strict)
+            g = kept[0] if kept else emptiest(cost, over=not strict, avoid=firsts)
             if g is None:
                 return None
         free[g] -= cost
@@ -556,14 +562,25 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
     # not say it (JobControl.leg_ended; review of 16f5af5); sent to no job that did not ask (review of 00ed004: sent
     # to every job, the ends filled the pipes of jobs that did not read them and the scheduler waited on a send)
     ended_for_good: dict[str, str] = {}
+    # the GPU of a job that is to start again, kept for it until it starts: no other job takes it meanwhile, and it
+    # starts there again (review of 97b74b9: the GPU it left was given to another job for a moment, and it started on
+    # the GPU of the first worker of that job)
+    reserved: dict[int, list[int]] = {}
 
     def demands() -> list[Demand]:
         return [Demand(job=i, phase=r["phase"], factor=jobs[i].oversubscription, max_workers=r["max_workers"],
                        work=r["work"], devices=list(r["devices"])) for i, r in running.items()]
 
+    def kept(but: int | None = None) -> list[Demand]:
+        """The GPU kept for each job that is to start again (but job ``but``), as the serial work it starts with."""
+        return [Demand(job=j, phase="serial", factor=jobs[j].oversubscription, devices=list(d))
+                for j, d in reserved.items() if j != but and d]
+
     def rebalance(reason: str) -> None:
-        plan = allocate(gpus, demands())
+        plan = allocate(gpus, demands() + kept())
         for i, devices in plan.items():
+            if i not in running:
+                continue                                # (a GPU kept for a job that is to start again)
             r = running[i]
             if r["phase"] == "sampling" and (devices != r["devices"] or r["waiting_for_devices"]):
                 try:
@@ -575,10 +592,12 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                 r["waiting_for_devices"] = False
             r["devices"] = devices
 
-    def ended(i: int, exit_code) -> None:
+    def ended(i: int, exit_code, held=()) -> None:
         """What the job ``i``, whose process has ended, left: started again in a new process, or decided. The
         decision is made first, and nothing after it (its log, the GPUs given out again) changes it (review of
-        499b243: a line of the log that failed ended a leg that was to start again, and failed a finished one)."""
+        499b243: a line of the log that failed ended a leg that was to start again, and failed a finished one).
+        ``held``: the GPUs it had; one that starts again keeps the first of them, and the others are not given out
+        before it starts (reserved)."""
         # a process that was killed wrote nothing: record that in the leg's files
         res = record_ended_job(jobs[i], exit_code, log)
         end = decided_end(jobs[i], res, log)            # (one decision: also as a stop hands an end over)
@@ -591,9 +610,10 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
             # the windows a user asked to be determined again were determined in the first start: the
             # new process goes on from them (review of 8309f92: --reschedule set them aside again)
             jobs[i].reschedule = False
+            # it starts again first, on the GPU it had: no GPU is given out before (the next pass starts it)
+            reserved[i] = list(held)[:1]
             waiting.insert(0, i)
             log(f"{jobs[i].tag}: {note}")
-            after(f"{jobs[i].tag} is started again")
             return
         res = end
         decided[i] = res
@@ -616,6 +636,8 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
             decided[i] = {**job.identity(), "error": error, "not_written": str(again)[:300]}
         ended_for_good[os.path.realpath(str(job.leg_dir))] = error
         log(f"{job.tag} FAILED: {error}")
+        if reserved.pop(i, None) is not None:
+            after(f"{job.tag} could not be started again")     # (the GPU kept for it is given out)
 
     def after(reason: str) -> None:
         """The GPUs given out again once a job has ended or is to start again: what fails here is logged, and the
@@ -630,7 +652,7 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
         """Whether job ``i`` can start now: its first worker and the first worker of every
         running job fit on the GPUs (without MPS: one per GPU)."""
         candidate = Demand(job=i, phase="serial", factor=jobs[i].oversubscription)
-        return allocate(gpus, demands() + [candidate], strict=True) is not None
+        return allocate(gpus, demands() + kept(i) + [candidate], strict=True) is not None
 
     def interrupted(signum, frame):            # noqa: ARG001
         raise SystemExit(128 + signum)
@@ -647,8 +669,13 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
             while waiting and len(running) < max_running and (not running or first_worker_fits(waiting[0])):
                 i = waiting.pop(0)
                 job = jobs[i]
-                plan = allocate(gpus, demands() + [Demand(job=i, phase="serial", factor=job.oversubscription)],
-                                strict=True) or allocate(gpus, demands() + [Demand(job=i, factor=job.oversubscription)])
+                # (a job that starts again: on the GPU kept for it, where it fits; the GPUs kept for others stay theirs)
+                others = demands() + kept(i)
+                plan = (allocate(gpus, others + [Demand(job=i, phase="serial", factor=job.oversubscription,
+                                                        devices=reserved.get(i, []))], strict=True)
+                        or allocate(gpus, others + [Demand(job=i, phase="serial", factor=job.oversubscription)],
+                                    strict=True)
+                        or allocate(gpus, others + [Demand(job=i, factor=job.oversubscription)]))
                 device = plan[i][0]
                 job.devices, job.inline = [device], False
                 # set the leg's earlier result aside here, before the process starts: if the process
@@ -697,6 +724,7 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                                     "started")
                     break
                 _close(child)                           # (a close that fails is that job's alone: review of 14d4095)
+                reserved.pop(i, None)                   # (started: the GPU kept for it is its own)
                 log(f"started {job.tag} on GPU {device} ({len(running)} running, {len(waiting)} waiting)")
                 rebalance(f"{job.tag} started")
             # messages from the jobs
@@ -736,9 +764,10 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                 if not proc.is_alive():
                     proc.join()
                     _close(running[i]["conn"])          # (a close that fails is that job's alone: review of 14d4095)
+                    held = list(running[i]["devices"])
                     del running[i]
                     try:
-                        ended(i, proc.exitcode)
+                        ended(i, proc.exitcode, held)
                     except Exception as exc:  # noqa: BLE001
                         # (a decision made before the failure stands: a start again, or its result)
                         if i not in decided and i not in waiting:

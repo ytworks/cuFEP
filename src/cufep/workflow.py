@@ -1763,16 +1763,7 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
     is_complex = leg == "complex"
     in_membrane = is_complex and prep_info.get("complex_barostat") == "membrane"
     quiet = lambda message: None                                    # noqa: E731  run_leg logs it when it uses the file
-    # a leg whose archive (--reschedule) was begun and not completed is not run as it is: part of
-    # what it had is set aside, the rest is still in place (review of 2861b93: a run without
-    # --reschedule made new start configurations and analysed the samples that were left, with the
-    # record of the new ones)
-    unfinished = sorted(leg_dir.glob(".previous_*.partial"))
-    if unfinished and not reschedule:
-        raise WorkflowError(
-            f"the {leg} leg of repeat {repeat} was being started anew (--reschedule) when a run stopped: "
-            f"{unfinished[0]} holds a part of what the leg had. Nothing was changed. Run this leg with "
-            "--reschedule again to complete that (--ligand and --leg restrict a run to it).")
+    check_no_unfinished_archive(leg_dir, leg, repeat, reschedule, "--ligand and --leg restrict a run to it")
     # the schedule the leg is to be given, if it will take one (lambda_schedule.file)
     check_given_schedule(cfg, lig_dir, leg, repeat, reschedule)
     check_solvent_start_of_the_representative_frame(cfg, lig_dir, leg, repeat, reschedule, prep_info)
@@ -3876,11 +3867,30 @@ def leg_files(sample_dir: Path) -> dict[str, Path | None]:
     return out
 
 
+def check_no_unfinished_archive(leg_dir: Path, leg: str, repeat: int, reschedule: bool, restrict: str) -> None:
+    """A leg whose archive (--reschedule, :func:`archive_leg`) was begun and not completed is not run as it is: part of
+    what it had is set aside, the rest is still in place, and a run that went on would make files of the names the
+    archive holds, which the archive would then take for its own (review of 2861b93: a run without --reschedule made
+    new start configurations and analysed the samples that were left, with the record of the new ones; review of
+    97b74b9: the check of a relative calculation found no windows and passed, and the next archive replaced the
+    windows and start configurations of the first with the new ones). The one check of both protocols, made before
+    any other check of the leg; ``restrict`` says how a run is restricted to the leg."""
+    unfinished = sorted(Path(leg_dir).glob(".previous_*.partial"))
+    if unfinished and not reschedule:
+        raise WorkflowError(
+            f"the {leg} leg of repeat {repeat} was being started anew (--reschedule) when a run stopped: "
+            f"{unfinished[0]} holds a part of what the leg had. Nothing was changed. Run this leg with "
+            f"--reschedule again to complete that ({restrict}).")
+
+
 def archive_leg(leg_dir: Path) -> Path | None:
     """Move the lambda windows, samples and result of a leg into ``previous_<n>/`` in its directory.
 
     The leg then starts anew from its pre-equilibration and restraint, which stay where they
     are. Nothing is deleted. Returns the new directory, or None if the leg had none of these.
+    An archive that an interrupted call began is completed; where the leg holds again a file of a
+    name that archive holds, it was made after the archive began (a run of another generation),
+    and nothing is moved (WorkflowError).
     """
 
     present = [leg_dir / name for name in LEG_RUN_FILES if (leg_dir / name).exists()]
@@ -3899,6 +3909,15 @@ def archive_leg(leg_dir: Path) -> Path | None:
         stage = leg_dir / f".previous_{n}.partial"
         stage.mkdir()
     dest = leg_dir / f"previous_{n}"
+    # every name is looked at before anything moves: one the begun archive holds already, and the leg holds again, is
+    # of two generations, and neither is written over (review of 97b74b9: the windows and start configurations of a
+    # later run replaced those of the archive, and its samples stayed behind, ENOTEMPTY)
+    clashes = [f.name for f in present if os.path.lexists(stage / f.name)]
+    if clashes:
+        raise WorkflowError(
+            f"{stage} holds {', '.join(clashes)} of the run whose set-aside (--reschedule) was interrupted, and "
+            f"{leg_dir} holds them again, of a later run: nothing was moved. Keep one of the two by hand, then run "
+            "this leg with --reschedule again to complete the set-aside.")
     # the files these samples were made from stay with the leg, which uses them again; the archive
     # gets copies (leg_files), each written whole under another name first
     for name in LEG_INPUT_FILES:
@@ -5069,7 +5088,9 @@ def sample_leg(spec, hrex_dir: Path, job, configs, n_equil: int, total: int, cfg
             per_replica = per_worker / max(1.0, n_windows / max(1, len(smp.workers)))
             replica_seconds[0] = 0.8 * replica_seconds[0] + 0.2 * per_replica if smp.iteration > 3 else per_replica
             devices = control.poll_devices()
-            if devices:
+            # no worker is started or moved after the last iteration: its checkpoint and the end of the sampling come
+            # first (review of 97b74b9: workers were started on the last iteration, before its checkpoint)
+            if devices and smp.iteration < total:
                 smp.set_devices(devices)
             if smp.iteration % 25 == 0:
                 control.progress(remaining_work(smp.iteration))

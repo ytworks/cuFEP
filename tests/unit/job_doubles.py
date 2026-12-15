@@ -427,3 +427,31 @@ def leaves_an_error_of_null(job):
     begin_leg(Path(job.leg_dir), job, start_id=job.start_id)
     _write_json(Path(job.leg_dir) / "error.json", {"error": None, "start_id": job.start_id})
     return {}
+
+
+def sampling_beside_a_restart(job):
+    """Two legs as the scheduler runs them. 'samples': asks for workers for 2 lambda windows and follows the GPUs it is
+    given until the file 'done' beside the legs is there (at most 60 s). 'restarts': waits until 'samples' samples
+    (the file 'sampling'), then its process ends with the fault of a kernel of the plugin, after which it cannot use
+    the GPU again, in its first start, and with a result in the next (where it writes 'done')."""
+    from cufep.workflow import write_leg_error, write_leg_result
+
+    leg, beside = Path(job.leg_dir), Path(job.lig_dir).parent
+    leg.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + 60.0
+    if job.ligand == "samples":
+        granted = job.control.request_devices(2, 1.0, timeout=120.0)
+        (beside / "sampling").write_text(json.dumps(granted))
+        while not (beside / "done").exists() and time.monotonic() < deadline:
+            job.control.poll_devices()
+            time.sleep(0.05)
+    else:
+        while not (beside / "sampling").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if not job.recoveries:
+            fault = "Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)"
+            write_leg_error(leg, fault, job, exc=Exception(fault.removeprefix("Exception: ")))
+            return {}
+        (beside / "done").write_text("")
+    write_leg_result(leg, {"ligand": job.ligand, "leg": job.leg, "repeat": job.repeat})
+    return {}

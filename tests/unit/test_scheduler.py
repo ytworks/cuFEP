@@ -754,3 +754,18 @@ def test_a_request_for_gpus_is_answered_between_starts_that_fail(tmp_path, monke
     assert results[0]["granted"] and all("could not be recorded" in r["error"] for r in results[1:])
     # (three attempts of each start; four starts: 12 before the answer where they were all in one pass)
     assert results[0]["failed_before_reply"] < 3 * 4
+
+
+def test_a_leg_started_again_keeps_its_gpu_and_no_other_job_takes_it_meanwhile(tmp_path, monkeypatch):
+    """Review of 97b74b9 (item 33): a leg whose process met the fault of a kernel of the plugin (719) is started again
+    in a new process. The GPU it left was given at once to the other job, which samples ('... is started again'), and
+    the leg started again on the GPU of that job's first worker, which had to move. The GPU is kept for the leg until
+    it starts again, there, and no other job is given it meanwhile."""
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.sampling_beside_a_restart)
+    jobs = _jobs(tmp_path, ["samples", "restarts"])
+    lines = []
+    results = scheduler.run_jobs(jobs, [0, 1], log=lines.append, oversubscription=1, mps=False)
+    assert all("error" not in result for result in results), results
+    starts = [line.split(" on GPU ")[1].split()[0] for line in lines if line.startswith("started restarts/")]
+    assert len(starts) == 2 and starts[0] == starts[1], lines
+    assert not any("is started again)" in line for line in lines), lines

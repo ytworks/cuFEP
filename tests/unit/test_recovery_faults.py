@@ -3147,3 +3147,37 @@ def test_a_leg_that_ended_well_before_an_interrupt_is_not_read_again(tmp_path, m
             driver._run(cfg, out, False, lambda line: None)
     assert ran and stopped
     assert leg_state(ran[0])[0] == "finished", (count, len(hits), sorted(p.name for p in ran[0].iterdir()))
+
+
+def test_an_archive_never_takes_the_files_of_a_later_run_for_its_own(tmp_path, monkeypatch):
+    """Review of 97b74b9 (item 31): the set-aside of a leg (archive_leg, --reschedule) was interrupted at its last step,
+    its files in .previous_1.partial; a run that went on (here past the checks of a run) made the three files again,
+    and the next set-aside replaced the windows and start configurations of the archive with the new ones and left its
+    samples behind (ENOTEMPTY). Nothing is moved: both generations stay as they are."""
+    leg_dir = tmp_path / "lig" / "repeat_0" / "solvent"
+    names = ("schedule.yaml", "start_configs.npz", "hrex/samples.h5")
+
+    def populate(text):
+        (leg_dir / "hrex").mkdir(parents=True)
+        for name in names:
+            (leg_dir / name).write_text(text)
+
+    populate("original")
+    stage = leg_dir / ".previous_1.partial"
+    rename = Path.rename
+
+    def fail(path, dest):
+        if path == stage:
+            raise OSError(errno.EIO, "Input/output error (injected)", str(path))
+        return rename(path, dest)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "rename", fail)
+        with pytest.raises(OSError):
+            workflow.archive_leg(leg_dir)
+    populate("next")
+    with pytest.raises(workflow.WorkflowError, match="nothing was moved"):
+        workflow.archive_leg(leg_dir)
+    assert [(stage / name).read_text() for name in names] == ["original"] * 3
+    assert [(leg_dir / name).read_text() for name in names] == ["next"] * 3
+    assert not (leg_dir / "previous_1").exists()
