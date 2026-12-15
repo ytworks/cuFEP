@@ -28,7 +28,6 @@ from cufep.workflow import (
     check_prepared,
     check_solvent_start_of_the_representative_frame,
     combine_ligand,
-    exclude_failed_legs,
     legs_with_a_result,
     ligand_directories,
     ligands_of_run,
@@ -250,11 +249,6 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
             failed_now.setdefault(r["ligand"], []).append(f"{r['leg']} leg" + (f" of repeat {r['repeat']}"
                                                                               if repeats > 1 else ""))
             failed_ids.setdefault(r["ligand"], {})[(int(r["repeat"]), r["leg"])] = str(r["error"])
-    # the legs that failed are left out of later combinations too, while they hold what they hold now (recorded
-    # before anything below reads or analyses the legs again: review of 32bf6ba)
-    for name, failed in failed_ids.items():
-        if name in lig_dirs:
-            exclude_failed_legs(lig_dirs[name], failed, log)
     # a run of some legs only leaves the timing of the whole run in place; a compound of a set leaves that of the set
     if part_of_set is not None:
         (out_dir / "timing").mkdir(exist_ok=True)

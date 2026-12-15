@@ -424,6 +424,7 @@ def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inli
                 raise TrajectoryError(f"{task.what} failed (device {device}){given_up}: {ended[1]}")
             log(f"{task.what} failed with an error after which its process could not use the GPU again; it is made "
                 f"again in a new process at {again.timestep_fs:g} fs")
+            keep_the_lowered_step(again)
             return again
         summary = published_summary(task)
         if summary is not None:
@@ -433,6 +434,9 @@ def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inli
         if again is None:
             raise TrajectoryError(f"the process of {task.what} ended without a result (device {device})")
         log(f"the process of {task.what} ended without a result; running the trajectory once more")
+        # the record beside the trajectory is the one record of its attempts: a process of the leg after this one
+        # reads it (review of cba59d4: an attempt held in memory alone was made again after the leg started again)
+        keep_the_lowered_step(again)
         return again
 
     try:

@@ -234,6 +234,27 @@ def read_leg_result(file: Path) -> dict | None:
     return result
 
 
+def finished_leg_result(leg_dir: Path) -> dict | None:
+    """The result of a leg as the one reader of the state of a leg gives it (:func:`cufep.workflow.leg_state`: a leg
+    whose error is newer than its result failed, also where its run could not set an earlier result aside; review of
+    cba59d4), held to what an edge is combined from (:func:`leg_result_problem`); None for a leg without one. A result
+    that cannot be read, or is not the result of a leg, raises WorkflowError as :func:`read_leg_result` does."""
+    from cufep.workflow import leg_state
+
+    state, data = leg_state(Path(leg_dir))
+    file = Path(leg_dir) / "result.json"
+    if state == "finished":
+        problem = leg_result_problem(data)
+        if problem:
+            raise WorkflowError(f"{file} is not the result of a leg ({problem}); it is damaged. Put the file back, or "
+                                "run the leg again")
+        return data
+    if state == "failed" and data.get("unreadable") == "result.json":
+        raise WorkflowError(f"{file} cannot be read ({data['error']}); it is damaged. Put the file back, or run the "
+                            "leg again")
+    return None
+
+
 def leg_result_problem(result) -> str | None:
     """Why a value read from ``result.json`` is not the result of a leg as the results of an edge are combined
     from it (:func:`edge_result`), or None: its free energy and standard error are numbers (or not there: a leg
@@ -502,11 +523,6 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
     failed_now = failed_jobs(results)
     for line in failed_now:
         log(f"FAILED {line}")
-    # the legs that failed are left out of later combinations too, while they hold what they hold now
-    from cufep.workflow import exclude_failed_legs, failed_in_this_run
-
-    for a, b in selected:
-        exclude_failed_legs(out_dir / "edges" / edge_name(a, b), failed_in_this_run(failed_now, edge_name(a, b)), log)
     if part_of_set is not None:
         (out_dir / "timing").mkdir(exist_ok=True)
     write_timing(out_dir, jobs, t_run, t_prepared, monitor, mps_used, log,
@@ -603,10 +619,9 @@ def edge_result(edge_dir: Path, a: str, b: str, repeats: int, failed_now: dict |
     f3559f6): a repeat whose legs differ gives no ddG, and an edge whose repeats differ gives none. A leg that
     failed in the run that combines (``failed_now``: ``{(repeat, leg): why}``) gives nothing, whatever its directory
     holds: an earlier result its process could not set aside is not used (review of 7703a82)."""
-    from cufep.workflow import cycle_differences, excluded_legs
+    from cufep.workflow import cycle_differences
 
-    # (and the legs a run before left out, while they hold what they were left out with)
-    failed_now = {**excluded_legs(edge_dir, repeats), **dict(failed_now or {})}
+    failed_now = dict(failed_now or {})
 
     out = {"edge": edge_name(a, b), "ligand_a": a, "ligand_b": b, "repeats": []}
     prepared = prep_record(edge_dir)
@@ -619,8 +634,7 @@ def edge_result(edge_dir: Path, a: str, b: str, repeats: int, failed_now: dict |
     for r in range(repeats):
         legs = {}
         for leg in ("complex", "solvent"):
-            legs[leg] = (None if (r, leg) in failed_now
-                         else read_leg_result(Path(edge_dir) / f"repeat_{r}" / leg / "result.json"))
+            legs[leg] = None if (r, leg) in failed_now else finished_leg_result(Path(edge_dir) / f"repeat_{r}" / leg)
         if not all(legs.values()) or any(legs[leg].get("delta_g") is None for leg in legs):
             out["repeats"].append({"repeat": r, "missing": [leg for leg in legs if not legs[leg]
                                                              or legs[leg].get("delta_g") is None]})
@@ -809,7 +823,7 @@ def combine_network(out_dir: Path, ligands: list[str], edges: list[tuple[str, st
     32bf6ba: the ddG of an earlier run of an edge that did not run joined the network of this one)."""
     from cufep.workflow import failed_in_this_run
 
-    not_run = not_run or {}
+    not_run = dict(not_run or {})
     results = [{"edge": edge_name(a, b), "ligand_a": a, "ligand_b": b, "repeats": [],
                 "not_run": f"not run in this run: {not_run[edge_name(a, b)]}"} if edge_name(a, b) in not_run
                else edge_result(out_dir / "edges" / edge_name(a, b), a, b, repeats,
@@ -861,6 +875,10 @@ def combine_network(out_dir: Path, ligands: list[str], edges: list[tuple[str, st
     measured = [Edge(r["ligand_a"], r["ligand_b"], r["ddg"], r["se"]) for r in results if "ddg" in r]
     summary = {"ligands": ligands, "edges": results, "experiment_kcal_mol": experiment,
                "cycle_closures": cycle_closures(measured), "dg": None, "notes": list(water_notes)}
+    if not_run:
+        # the edges of the run that did not run, kept with its results: an analysis of the directory again gives
+        # them as the run did (review of cba59d4: `cufep rbfe analyze --write` gave the ddG of an earlier run again)
+        summary["not_run"] = not_run
     import networkx as nx
 
     graph = nx.Graph([(e.ligand_a, e.ligand_b) for e in measured])
@@ -868,7 +886,13 @@ def combine_network(out_dir: Path, ligands: list[str], edges: list[tuple[str, st
     if not measured or not nx.is_connected(graph):
         summary["notes"].append("the edges with a ddG do not connect all ligands: no dG")
         return summary
-    dg = ligand_dg(ligands, measured, experiment)
+    try:
+        dg = ligand_dg(ligands, measured, experiment)
+    except ValueError as exc:
+        # the edges are the results of the run whatever the estimate of the network can make of them (review of
+        # cba59d4: repeats with one ddG gave an edge no standard error, and the estimate stopped the whole output)
+        summary["notes"].append(f"no dG of the ligands: the estimate of the network could not be made ({exc})")
+        return summary
     summary["dg"] = {"reference": dg["reference"], "reference_ligands": dg["reference_ligands"],
                      "values": {name: {"dg": v, "se": e} for name, (v, e) in dg["values"].items()}}
     if dg["reference"] == "mean of the network":
@@ -1153,6 +1177,10 @@ def analyse_directory(out_dir: Path, failures=None, not_run: dict[str, str] | No
     number of repeats): the checks of a configuration are for a run that simulates, and a directory that an
     earlier version wrote under other checks is analysed all the same (review of PR #18)."""
     out_dir = Path(out_dir)
+    if not_run is None:
+        # the edges the run of the directory could not run, as its summary records them
+        kept = read_summary(out_dir / "summary.json")
+        not_run = (kept or {}).get("not_run") if isinstance((kept or {}).get("not_run"), dict) else None
     repeats = recorded_repeats(out_dir)
     network = json.loads((out_dir / "network.json").read_text())
     return combine_network(out_dir, network["ligands"], [tuple(e) for e in network["edges"]], repeats,

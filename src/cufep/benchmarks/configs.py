@@ -636,6 +636,9 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                 failed += RUN_COMPOUND(protocol, name, config[name], out_dir, experiment_values, log, planned=planned)
             except Exception as exc:  # noqa: BLE001  one compound does not stop the others
                 failed.append(f"{name}: {type(exc).__name__}: {exc}")
+                # its run did not end: what its directory holds is not of this run (review of cba59d4: an edge whose
+                # run raised before its jobs gave the ddG of an earlier run in the network of this one)
+                not_run[name] = f"its run ended with {type(exc).__name__}: {str(exc)[:300]}"
                 log(f"benchmark {index['benchmark']}: {name} FAILED: {type(exc).__name__}: {exc}")
             row["run_seconds"] = time.time() - t_run
             row["run"] = json.loads(stale.read_text()) if stale.exists() else None

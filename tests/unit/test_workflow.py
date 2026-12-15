@@ -3160,18 +3160,23 @@ def test_a_record_of_bytes_that_are_no_utf8_is_unreadable_and_stops_nothing_else
     assert (job.leg_dir / "result.unreadable.json").read_bytes() == b"\xff\xfe{"
 
 
-def test_a_leg_left_out_by_a_run_stays_out_until_it_has_a_new_result(tmp_path):
-    """Review of 32bf6ba (P1): the result of an earlier run of a leg, which its process could not set aside, was left
-    out of the run that failed, and came back in the next command: a run of another ligand (--ligand) combined the
-    ligand again from its legs (-19.120 kcal/mol in summary.csv). The run records the legs it leaves out, with the
-    file each holds; every later combination leaves them out while they hold it, and a new result ends it. The
-    other repeat is combined as before, and the leg is not analysed again from the samples of the earlier run."""
+def test_a_leg_whose_run_failed_is_failed_for_every_reader_until_it_runs_again(tmp_path):
+    """Reviews of 32bf6ba and cba59d4 (P1): the result of an earlier run of a leg that its run could not set aside
+    came back in the next command (a run of another ligand: -19.120 kcal/mol; and -2.000 where the run that failed was
+    interrupted after the failure was recorded and before it combined the ligand). The failure is the error of the
+    leg, newer than that result (the scheduler writes it for a leg it could not start), and the one reader of the
+    state of a leg takes the leg as failed everywhere: the combination, the digests of the stored result of the
+    ligand, the analysis again from the samples. The other repeat is combined as before, and a run of the leg that
+    ends well makes it finished again."""
+    import time
+
     from cufep.workflow import (
+        begin_leg,
         combine_ligand,
-        exclude_failed_legs,
-        exclusion_record,
+        leg_state,
         refresh_leg_result,
         stored_ligand_result,
+        write_leg_error,
         write_leg_result,
     )
 
@@ -3181,20 +3186,22 @@ def test_a_leg_left_out_by_a_run_stays_out_until_it_has_a_new_result(tmp_path):
             d = lig / f"repeat_{repeat}" / leg
             d.mkdir(parents=True)
             (d / "result.json").write_text(json.dumps(_leg_result(dg if leg == "complex" else 80.0, leg=leg)))
-    both = combine_ligand(lig, "lig", 2, publish=False)
-    failed = {(0, "complex"): "the start of this leg could not be recorded (injected); it was not started"}
-    exclude_failed_legs(lig, failed, lambda line: None)
-    combined = combine_ligand(lig, "lig", 2, failed_now=failed)                  # the run that failed: published
-    later = stored_ligand_result(lig, "lig")                                      # a run of another ligand
-    assert later["n_repeats"] == 1 and later["dg_bind"] == combined["dg_bind"] != both["dg_bind"]
-    assert [0, "complex"] in later["failed_leg_ids"]
-    again = combine_ligand(lig, "lig", 2, publish=False)                          # any later combination
-    assert again["n_repeats"] == 1 and [0, "complex"] in again["failed_leg_ids"]
-    assert refresh_leg_result(lig / "repeat_0" / "complex", None) == "not finished"
-    # a new result of the leg ends it
-    write_leg_result(lig / "repeat_0" / "complex", _leg_result(165.0))
-    assert not exclusion_record(lig / "repeat_0" / "complex").exists()
-    assert combine_ligand(lig, "lig", 2, publish=False)["n_repeats"] == 2
+    both = combine_ligand(lig, "lig", 2)                         # the run before: published with both repeats
+    assert both["n_repeats"] == 2
+    time.sleep(0.01)
+    leg = lig / "repeat_0" / "complex"
+    # a run of the leg fails as it starts: its earlier result stays, its error is newer; the run is interrupted
+    write_leg_error(leg, "the start of this leg could not be recorded (injected); it was not started",
+                    drop_result=False)
+    assert (leg / "result.json").exists() and leg_state(leg)[0] == "failed"
+    later = stored_ligand_result(lig, "lig")                     # a run of another ligand (--ligand)
+    assert later["n_repeats"] == 1 and [0, "complex"] in later["failed_leg_ids"] and later["dg_bind"] != both["dg_bind"]
+    assert combine_ligand(lig, "lig", 2, publish=False)["n_repeats"] == 1
+    assert refresh_leg_result(leg, None) == "not finished"
+    # the leg runs again and ends well
+    begin_leg(leg)
+    write_leg_result(leg, _leg_result(165.0))
+    assert leg_state(leg)[0] == "finished" and combine_ligand(lig, "lig", 2, publish=False)["n_repeats"] == 2
 
 
 def test_a_leg_added_to_the_run_that_failed_is_a_failed_leg_whether_or_not_its_repeat_combines(tmp_path):

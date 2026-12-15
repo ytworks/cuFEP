@@ -688,3 +688,33 @@ def test_a_result_of_bytes_that_are_no_utf8_fails_its_leg_alone(tmp_path, monkey
     jobs = _jobs(tmp_path, ["garbles", "fault-0"])
     results = scheduler.run_jobs(jobs, [0, 1], log=lambda line: None, mps=False)
     assert "could not be read in 3 attempts" in results[0]["error"] and "error" not in results[1]
+
+
+def test_a_leg_the_scheduler_could_not_start_is_failed_for_every_reader(tmp_path, monkeypatch):
+    """Reviews of 7703a82 to cba59d4 (P1): the result of an earlier run of a leg could not be set aside as the leg was
+    started (three I/O errors), the leg was not started, and that result came back in the commands after the run. The
+    scheduler writes the error of the leg, newer than that result, which stays where it is: the one reader of the
+    state of a leg takes the leg as failed."""
+    import time
+    from pathlib import Path as _Path
+
+    from cufep.workflow import leg_state
+
+    real = _Path.replace
+
+    def replace(self, target):
+        if self.name == "result.json" and "never-" in str(self):
+            raise OSError(5, "Input/output error (injected)")
+        return real(self, target)
+
+    monkeypatch.setattr(_Path, "replace", replace)
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.faulting_job)
+    jobs = _jobs(tmp_path, ["never-fault-0", "fault-0"])
+    jobs[0].leg_dir.mkdir(parents=True)
+    (jobs[0].leg_dir / "result.json").write_text(json.dumps({"leg": "solvent", "delta_g_decouple": 80.0}))
+    time.sleep(0.01)
+    results = scheduler.run_jobs(jobs, [0, 1], log=lambda line: None, mps=False)
+    assert "the start of this leg could not be recorded" in results[0]["error"] and "error" not in results[1]
+    assert (jobs[0].leg_dir / "result.json").exists() and not (jobs[0].leg_dir / "starts").exists()
+    state, data = leg_state(jobs[0].leg_dir)
+    assert state == "failed" and "the start of this leg could not be recorded" in data["error"]

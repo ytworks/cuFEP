@@ -294,3 +294,26 @@ def trajectory_process_fault_and_refused(conn, task, device, parent_pid: int) ->
                             "in 61 attempts (CUDA_ERROR_MPS_SERVER_NOT_READY (807))\nTraceback ..."))
     time.sleep(5.0)                                 # alive until the stage ends: it has said how it ended
     conn.close()
+
+
+def trajectory_process_dies_refused_dies(conn, task, device, parent_pid: int) -> None:
+    """Stands in for the process of a trajectory of the MD for a restraint: trajectory 0 ends without a word while the
+    file 'die' is beside the trajectories (the file goes with it), and reports that the MPS server took no Context of
+    it while the file 'refuse' is there (likewise); it runs as that process does otherwise, and so does trajectory 1.
+    Every start of trajectory 0 is written to 'starts'."""
+    from cufep.sampling import restraint_md
+
+    here = Path(task.path).parent
+    if task.index == 0:
+        with open(here / "starts", "a") as starts:
+            starts.write(f"{float(task.timestep_fs):g}\n")
+        if (here / "die").exists():
+            (here / "die").unlink()
+            os._exit(1)
+        if (here / "refuse").exists():
+            (here / "refuse").unlink()
+            conn.send(("error", "NewProcessNeeded: MD 0 for the restraint at 4 fs: the MPS server took no Context "
+                                "of it in 61 attempts (CUDA_ERROR_MPS_SERVER_NOT_READY (807))\nTraceback ..."))
+            conn.close()
+            return
+    restraint_md._trajectory_process(conn, task, device, parent_pid)

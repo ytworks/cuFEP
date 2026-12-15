@@ -38,7 +38,15 @@ import time
 from dataclasses import dataclass, field
 
 from cufep.engine.jobs import Job
-from cufep.workflow import JobControl, begin_leg, error_for_good, read_result, record_ended_job, tried
+from cufep.workflow import (
+    JobControl,
+    begin_leg,
+    error_for_good,
+    read_result,
+    record_ended_job,
+    tried,
+    write_leg_error,
+)
 
 
 @dataclass(frozen=True)
@@ -537,7 +545,16 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                     tried(lambda job=job: begin_leg(job.leg_dir, job), f"{job.tag}: the record of its start", log)
                 except OSError as exc:
                     error = f"the start of this leg could not be recorded ({exc}); it was not started"
-                    decided[i] = {**job.identity(), "error": error}
+                    # the error is the record of the leg, newer than any result an earlier run left there and could
+                    # not be set aside: every reader takes the leg as failed (leg_state; review of cba59d4). The
+                    # earlier result is left where it is
+                    try:
+                        decided[i] = tried(lambda job=job, error=error: write_leg_error(job.leg_dir, error, job,
+                                                                                        drop_result=False),
+                                           f"{job.tag}: the write of its error", log)
+                    except OSError as again:
+                        log(f"{job.tag}: its error could not be written ({again})")
+                        decided[i] = {**job.identity(), "error": error, "not_written": str(again)[:300]}
                     ended_for_good[os.path.realpath(str(job.leg_dir))] = error
                     log(f"{job.tag} FAILED: {error}")
                     continue

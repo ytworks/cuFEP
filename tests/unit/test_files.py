@@ -122,3 +122,29 @@ def test_two_writers_of_one_file_each_publish_a_whole_file(tmp_path):
     mask = os.umask(0)
     os.umask(mask)
     assert target.stat().st_mode & 0o777 == 0o666 & ~mask
+
+
+def test_a_file_written_only_where_there_is_none_never_writes_over_one(tmp_path, monkeypatch):
+    """Review of cba59d4 (P2): on a file system without hard links, a look for the error of a leg and then a rename
+    wrote over the error that was there (a fault, 719, and its traceback) where the look did not see it. A file
+    written only where there is none is created exclusively, whatever a look for it says, and leaves nothing beside
+    it."""
+    import errno
+    import os
+    from pathlib import Path
+
+    from cufep import files
+
+    target = tmp_path / "error.json"
+    assert files.publish_new(target, "first") is True and target.read_text() == "first"
+    assert files.publish_new(target, "second") is False and target.read_text() == "first"
+
+    def no_links(src, dst):
+        raise OSError(errno.EPERM, "hard links are not supported here")
+
+    monkeypatch.setattr(os, "link", no_links)
+    monkeypatch.setattr(Path, "exists", lambda self: False)            # the file is not seen
+    assert files.publish_new(target, "third") is False and target.read_text() == "first"
+    other = tmp_path / "result.json"
+    assert files.publish_new(other, "made") is True and other.read_text() == "made"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["error.json", "result.json"]

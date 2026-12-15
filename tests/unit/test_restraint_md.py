@@ -601,3 +601,27 @@ def test_a_trajectory_that_ended_without_a_word_again_ends_the_stage_before_a_re
         restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lambda line: None,
                                       poll_seconds=30.0)
     assert not starts_the_leg_again(caught.value)
+
+
+def test_a_trajectory_run_once_more_is_not_run_once_more_again_in_a_new_process_of_the_leg(tmp_path, monkeypatch):
+    """Review of cba59d4 (P2): a trajectory ended without a word and was run once more, that run was refused by the MPS
+    server (807), the leg went on in a new process, and the trajectory ended without a word again and was run once
+    more again (four starts): the attempt was held in memory alone. Every attempt is kept beside the trajectory
+    before it is made, the one record of its attempts."""
+    import job_doubles
+
+    from cufep.backends.base import starts_the_leg_again
+
+    monkeypatch.setattr(restraint_md, "_trajectory_process", job_doubles.trajectory_process_dies_refused_dies)
+    here = restraint_md.trajectory_file(tmp_path, 0).parent
+    here.mkdir(parents=True, exist_ok=True)
+    (here / "die").write_text("")
+    (here / "refuse").write_text("")
+    with pytest.raises(restraint_md.TrajectoryError, match="CUDA_ERROR_MPS_SERVER_NOT_READY") as caught:
+        restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lambda line: None)
+    assert starts_the_leg_again(caught.value)
+    (here / "die").write_text("")                         # the new process of the leg: it ends without a word again
+    with pytest.raises(restraint_md.TrajectoryError, match="ended without a result") as caught:
+        restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lambda line: None)
+    assert not starts_the_leg_again(caught.value)
+    assert len((here / "starts").read_text().split()) == 3

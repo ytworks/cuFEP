@@ -106,17 +106,16 @@ Open items:
 
 ## Change Log
 
-### 2026-12-15 — [amendment] The recovery after the owner's reviews of 16f5af5 to 32bf6ba
-- What: the complex leg of an edge asks the scheduler whether its solvent leg ended for good and then stops for good;
-  the scheduler sends nothing unasked, tries its records three times and ends only the leg whose record it cannot
-  write; a leg that failed in a run is left out of that and every later combination while it holds the same file
-  (`<leg>.excluded.json`), and counts as failed; the end of a job reads its records directly, keeps what it read and
-  never removes or writes over a record; the MD for a restraint keeps lowered steps and ends for good on a trajectory
-  with no attempt left.
-- Why: four reviews of the owner on PR #36 (2026-12-15), each finding reproduced in the code.
+### 2026-12-15 — [amendment] The recovery after the owner's reviews of 16f5af5 to cba59d4
+- What: the state of a leg has one reader (leg_state: direct reads, retries, what was read kept), used by the end of
+  a job, every combination, stored results and the analysis again; a leg that failed has an error newer than any
+  earlier result (the scheduler writes it for a leg it could not start); the records of left-out legs of the review
+  of 32bf6ba are removed; the scheduler sends nothing unasked; a set of edges keeps the edges that did not run in its
+  summary; the attempts of a trajectory of the MD for a restraint are kept beside it before they are made.
+- Why: five reviews of the owner on PR #36 (2026-12-15); the owner: fix the cause, not each path.
 - Verified: each finding is a unit test that fails on the reviewed commit and passes on the fix; the whole unit
   suite: see Current Status. GPU tests not run.
-- Refs: PR #36 (00ed004 to the fixes of the review of 32bf6ba); `docs/protocol.md` (failures during a run).
+- Refs: PR #36 (00ed004 to the fixes of the review of cba59d4); `docs/protocol.md` (failures during a run).
 
 ### 2026-12-15 — [amendment] The recovery on cuPotential after the owner's reviews of ed26a1b to 2f195c1
 - What: a Context the MPS server refuses (807) is made again at the same time step, every 10 s, 61 times, then the leg

@@ -1149,26 +1149,52 @@ def test_a_leg_that_failed_in_this_run_gives_no_ddg_whatever_its_directory_holds
     assert combine_network(tmp_path, ["a", "b"], [("a", "b")], 2, {})["edges"][0]["ddg"] == pytest.approx(4.0)
 
 
-def test_an_edge_leg_left_out_by_a_run_stays_out_and_an_edge_that_did_not_run_gives_nothing(tmp_path):
-    """Review of 32bf6ba (P1): `cufep rbfe analyze --write` gave the ddG of the earlier result of a leg its run had
-    left out (3.000 kcal/mol): the record that the run leaves it out holds for every later combination, while the leg
-    holds that file. And in a set of edges, an edge that did not run in this run (its file could not be read) gave
-    the ddG of an earlier run next to the edges of this one; it gives none, and says why."""
-    from cufep.rbfe.run import combine_network, result_lines
-    from cufep.workflow import exclude_failed_legs
+def test_an_edge_leg_whose_run_failed_gives_nothing_and_an_edge_that_did_not_run_stays_out_of_the_analysis(tmp_path):
+    """Reviews of 32bf6ba and cba59d4 (P1): the earlier result of a leg of an edge whose run failed came back in
+    `cufep rbfe analyze --write` (3.000 kcal/mol): an edge reads its legs by the one reader of the state of a leg,
+    where an error newer than the result is a failed leg. An edge of a set that did not run in the run (its file
+    could not be read, or its run raised before its jobs) gives no ddG and says why, and the run records it with its
+    results, so that an analysis of the directory again gives it as the run did."""
+    import json
+    import time
+
+    import yaml
+
+    from cufep.rbfe.run import analyse_directory, combine_network, result_lines
+    from cufep.workflow import write_leg_error
 
     _write_legs(tmp_path, "a~b", 0, _leg_result(1.0), _leg_result(-2.0))
     _write_legs(tmp_path, "a~b", 1, _leg_result(5.0), _leg_result(0.0))
     _write_legs(tmp_path, "b~c", 0, _leg_result(5.0), _leg_result(0.0))
     _write_legs(tmp_path, "b~c", 1, _leg_result(6.0), _leg_result(0.0))
-    exclude_failed_legs(tmp_path / "edges" / "a~b", {(0, "solvent"): "its start could not be recorded"},
-                        lambda line: None)
+    time.sleep(0.01)
+    write_leg_error(tmp_path / "edges" / "a~b" / "repeat_0" / "solvent", "its start could not be recorded",
+                    drop_result=False)
     summary = combine_network(tmp_path, ["a", "b", "c"], [("a", "b"), ("b", "c")], 2, {})
     edges = {e["edge"]: e for e in summary["edges"]}
     assert edges["a~b"]["ddg"] == pytest.approx(5.0) and edges["a~b"]["repeats"][0]["missing"] == ["solvent"]
-    summary = combine_network(tmp_path, ["a", "b", "c"], [("a", "b"), ("b", "c")], 2, {},
-                              not_run={"a~b": "its configuration file could not be read"})
+    not_run = {"b~c": "its configuration file could not be read"}
+    summary = combine_network(tmp_path, ["a", "b", "c"], [("a", "b"), ("b", "c")], 2, {}, not_run=not_run)
     edges = {e["edge"]: e for e in summary["edges"]}
-    assert "ddg" not in edges["a~b"] and edges["b~c"]["ddg"] == pytest.approx(5.5)
-    assert any("a~b: no ddG; not run in this run: its configuration file could not be read" in line
+    assert "ddg" not in edges["b~c"] and edges["a~b"]["ddg"] == pytest.approx(5.0)
+    assert any("b~c: no ddG; not run in this run: its configuration file could not be read" in line
                for line in result_lines(summary))
+    # the analysis again of the directory, as `cufep rbfe analyze` makes it
+    (tmp_path / "summary.json").write_text(json.dumps(summary))
+    (tmp_path / "network.json").write_text(json.dumps({"ligands": ["a", "b", "c"], "edges": [["a", "b"], ["b", "c"]]}))
+    (tmp_path / "resolved_config.yaml").write_text(yaml.safe_dump({"sampling": {"repeats": 2}}))
+    again = {e["edge"]: e for e in analyse_directory(tmp_path)["edges"]}
+    assert "ddg" not in again["b~c"] and "not run in this run" in again["b~c"]["not_run"]
+
+
+def test_an_edge_without_a_standard_error_leaves_the_edges_of_the_run(tmp_path):
+    """Review of cba59d4 (P2): two repeats of an edge with the same ddG give it no standard error between repeats;
+    the estimate of the network raised, and no edge of the run was given. The edges are given, with a note why
+    there is no dG of the ligands."""
+    from cufep.rbfe.run import combine_network
+
+    _write_legs(tmp_path, "a~b", 0, _leg_result(5.0), _leg_result(0.0))
+    _write_legs(tmp_path, "a~b", 1, _leg_result(5.0), _leg_result(0.0))
+    summary = combine_network(tmp_path, ["a", "b"], [("a", "b")], 2, {})
+    assert summary["edges"][0]["ddg"] == pytest.approx(5.0) and summary["dg"] is None
+    assert any("the estimate of the network could not be made" in note for note in summary["notes"])
