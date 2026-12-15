@@ -228,7 +228,7 @@ def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, res
                  for name in sorted(to_run)]
         had = ligands_with_a_value(out_dir)
         for lig in ligands:
-            if lig.name not in to_run and lig.name not in left_out and lig.name in had:
+            if lig.name not in to_run and lig.name not in left_out and (had is None or lig.name in had):
                 numbers = repeats_a_stored_result_reads(lig_dirs[lig.name])
                 if numbers is not None:
                     units.append((lig_dirs[lig.name], numbers, ()))
@@ -354,6 +354,10 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
     recorded: set = set()              # the legs not run that are recorded so beside them
     recorded_all = False               # all the batches left is recorded (the record at the root written after them)
     kept_out = False                   # (the legs of a left-out ligand that this run does not run are kept out)
+    # (of the ligands left out as a whole before that it runs: those whose legs it did not run it keeps out, released,
+    # and those it could not, kept in; a stop after that is settled with them: an independent review of 830e8ff)
+    kept_in: dict[str, str] = {}
+    released: set[str] = set()
 
     def not_ended_well() -> list[tuple[str, int, str, str]]:
         return legs_that_did_not_end_well(planned, [j for js, _ in batches for j in js],
@@ -406,10 +410,13 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
         # recorded so beside them (review of 499b243)
         failed_ids: dict[str, dict] = {}
         unrecorded: dict = {}
+        # (a ligand none of whose legs began keeps what it has: nothing is written in its legs; review of 098f16a, an
+        # independent review of 830e8ff)
+        begun = {str(job.name) for js, rs in batches for job, result in zip(js, rs) if not result.get("not_begun")}
         for name, r, leg, why in not_ended_well():
             failed_now.setdefault(name, []).append(f"{leg} leg" + (f" of repeat {r}" if repeats > 1 else ""))
             failed_ids.setdefault(name, {})[(int(r), leg)] = why
-            if why.startswith("not run in this run"):
+            if why.startswith("not run in this run") and name in begun:
                 err = record_not_run(lig_dirs[name], r, leg, why, log)
                 if err is not None:
                     unrecorded[Path(lig_dirs[name]) / f"repeat_{int(r)}" / leg] = err
@@ -453,8 +460,6 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
         # a ligand that a run of its own stopped before left with the legs it did not settle keeps no leg out: it leaves
         # the record where this run settled them, and its other legs keep what they have (review of 098f16a: a run of
         # the legs the stopped run had been given did not bring the ligand back)
-        kept_in: dict[str, str] = {}
-        released: set[str] = set()
         for name, why in left_out.items():
             if name in to_run and name not in base.legs:
                 unrecorded = keep_out_the_legs_not_run(lig_dirs[name], {(r, leg) for n, r, leg in planned if n == name},
@@ -469,10 +474,10 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
             error = WorkflowError(f"the legs of {', '.join(kept_in)} could not all be looked at: it stays not run")
             error.kept_not_run = kept_in
             raise error
-        kept_out = True
         not_run = (keep_record_of_units(out_dir, base.after(planned, batches, recorded=recorded, kept=kept_in,
                                                             released=released, at_root=True), log).units
                    if part_of_set is None else {})
+        kept_out = True                 # (after the record is written: a stop before it settles it; review of 830e8ff)
 
         def legs_ran_that_failed(name: str) -> list[list]:
             # the legs of this run of a ligand that stays left out: those that failed, and those that gave no free
@@ -499,7 +504,7 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
             problem = unit_directory_problem(out_dir, lig_dirs[name], repeats_a_stored_result_reads(lig_dirs[name]))
             if problem is not None:
                 return {"ligand": name, "units": "kcal/mol", "n_repeats": 0, "not_part_of_this_run": True,
-                        "repeats_planned": 0, "warnings": [f"not part of this run; {problem}"]}
+                        "repeats_planned": 0, "warnings": [f"not part of this run; {problem}"], "not_combined": problem}
             return stored_ligand_result(lig_dirs[name], name)
 
         summary = [combine_ligand(lig_dirs[lig.name], lig.name, repeats, resolved, failed_now=failed_ids.get(lig.name))
@@ -552,7 +557,8 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
         # (reviews of a75d8a3 and 97b74b9: the complex leg of this run was combined with the solvent leg of a run
         # before)
         if part_of_set is None and not kept_out:
-            _settle_the_record(out_dir, base.after(planned, batches, current, recorded, at_root=recorded_all), log)
+            _settle_the_record(out_dir, base.after(planned, batches, current, recorded, kept=kept_in, released=released,
+                                                   at_root=recorded_all), log)
         raise
     except BaseException as exc:
         # what raises once the jobs have ended is no unit that did not run (cufep.benchmarks.configs: an
@@ -570,7 +576,8 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
             # the ligands of the run leave the record it wrote ahead of its first job where it settled them; those it
             # began to change keep the legs it did not settle, those it had not begun keep what they had, and those
             # whose failure no record could hold are kept as a whole (reviews of 97b74b9 and 098f16a)
-            _settle_the_record(out_dir, base.after(planned, batches, recorded=recorded, kept=exc.kept_not_run,
+            _settle_the_record(out_dir, base.after(planned, batches, recorded=recorded,
+                                                   kept={**kept_in, **exc.kept_not_run}, released=released,
                                                    at_root=not kept), log)
         raise
 
@@ -778,6 +785,7 @@ def waiting_for_partner(summary: list[dict]) -> list[str]:
 
 
 def write_summary(out_dir: Path, summary: list[dict], ligands) -> None:
+    refuse_tables_that_lose_ligands(out_dir, summary)      # (before the first file is replaced: review of 830e8ff)
     exp = {}
     for lig in ligands:
         for key in ("r_exp_dg", "exp_dg", "dG_exp"):
@@ -864,18 +872,48 @@ def _fmt(x) -> str:
 __all__ = ["plan", "run", "failed_legs", "waiting_for_partner", "KCAL"]
 
 
-def ligands_with_a_value(out_dir: Path) -> set[str]:
-    """The ligands that the summary of a directory (``summary.json`` as a run writes it) gives a binding free energy;
-    none where it is not there or cannot be read. A run refuses, before it writes anything, a link in what the
-    combination of such a ligand reads that the run does not run: the tables would lose its free energy (review of
-    098f16a)."""
+def ligands_with_a_value(out_dir: Path) -> set[str] | None:
+    """The ligands that the summary of a directory (``summary.json`` as a run writes it) gives a binding free energy: as
+    every record is read, absent only where three looks find none, read again a second apart while it is there and
+    cannot be read; None where it cannot be read or is no summary (then every ligand is taken to have one: an
+    independent review of 830e8ff, one failed read let a link take a ligand out of the tables). A run refuses, before it
+    writes anything, a link in what the combination of such a ligand reads that the run does not run, and the writer of
+    the tables refuses to write them without it (review of 098f16a)."""
     import json
 
-    try:
-        rows = json.loads((Path(out_dir) / "summary.json").read_text())
-    except (OSError, ValueError):
+    from cufep.workflow import READ_ATTEMPTS, _kind_of
+
+    path = Path(out_dir) / "summary.json"
+    kind = _kind_of(path)
+    if kind == "absent":
         return set()
+    if kind != "file":
+        return None
+    for attempt in range(READ_ATTEMPTS):
+        try:
+            rows = json.loads(path.read_text())
+            break
+        except (OSError, ValueError):
+            if attempt == READ_ATTEMPTS - 1:
+                return None
+            time.sleep(1.0)
     if not isinstance(rows, list):
-        return set()
+        return None
     return {str(row["ligand"]) for row in rows if isinstance(row, dict) and "ligand" in row
             and row.get("dg_bind") is not None}
+
+
+def refuse_tables_that_lose_ligands(out_dir: Path, summary: list[dict]) -> None:
+    """The guard of every writer of the tables of an ABFE run (a run, a set): a ligand that the summary of the directory
+    gives a binding free energy (:func:`ligands_with_a_value`; every one, where it cannot be read), and that the new
+    summary cannot give because what its combination reads is a link or cannot be looked at (``not_combined``), is no
+    reason to write the tables again without it: nothing is written, and the tables stay as they are (an independent
+    review of 830e8ff; :func:`cufep.rbfe.run.refuse_tables_that_lose_edges` for a relative run)."""
+    had = ligands_with_a_value(out_dir)
+    lost = [(s["ligand"], s["not_combined"]) for s in summary
+            if s.get("not_combined") and (had is None or s["ligand"] in had)]
+    if lost:
+        shown = "; ".join(f"{name}: {why}" for name, why in lost[:3]) + (" ..." if len(lost) > 3 else "")
+        raise WorkflowError(f"{Path(out_dir) / 'summary.json'} gives a binding free energy of {len(lost)} ligand(s) "
+                            f"that their directories cannot give again ({shown}). Nothing was written. Put the "
+                            "directories back as they were")

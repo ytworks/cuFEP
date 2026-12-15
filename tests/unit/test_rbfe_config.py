@@ -78,6 +78,15 @@ def test_complex_legs_alone_that_take_the_windows_of_a_solvent_leg_without_them_
     solvent.mkdir(parents=True)
     for name in ("schedule.yaml", "start_configs.npz"):
         (solvent / name).write_text("")
+    # the windows it would take are read before anything is set aside: an empty file is no schedule (review of
+    # 098f16a), one of the solvent leg of the REST2 scale of the run is taken
+    with pytest.raises(WorkflowError, match="a~b/repeat_0"):
+        check_windows_of_the_solvent_leg(paper, tmp_path, edges, ["complex"])
+    from cufep.alchemy.schedule import fixed_schedule
+    from cufep.rbfe.leg import STAGES
+
+    scale = paper.sampling.rest2.scale if paper.sampling.rest2.scale > 1.0 else 1.0
+    fixed_schedule(STAGES, {stage: 3 for stage in STAGES}, rest2_scale=scale).save(solvent / "schedule.yaml")
     check_windows_of_the_solvent_leg(paper, tmp_path, edges, ["complex"])
 
 

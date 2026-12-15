@@ -7445,7 +7445,14 @@ def _links_read_in_a_unit(unit_dir: Path, repeats=None, skip=()) -> list[str]:
             found.append(f"{path} (cannot be listed)")
         return names or set()
 
-    for name in sorted(listed(unit_dir)):
+    top = sorted(listed(unit_dir))
+    # a leg kept out (the record of its failure beside it, or in the directory of the unit) is read for its records
+    # alone: what it holds is not looked into, as no combination reads it (an independent review of 830e8ff: the run of
+    # the other leg of an edge left out as a whole passed its checks, and the combination then refused the edge for a
+    # link inside the leg it had kept out)
+    kept_out = {(int(m.group(1)), m.group(2)) for m in
+                (re.fullmatch(r"repeat_(0|[1-9][0-9]*)\.(\w+)\.excluded\.json", name) for name in top) if m}
+    for name in top:
         match = re.fullmatch(r"repeat_(0|[1-9][0-9]*)(?:\.(\w+)\.excluded\.json)?", name)
         if name == "prep":
             if look(unit_dir / name) == "directory":
@@ -7460,10 +7467,12 @@ def _links_read_in_a_unit(unit_dir: Path, repeats=None, skip=()) -> list[str]:
                 continue
             if look(unit_dir / name) != "directory":
                 continue
-            for entry in sorted(listed(unit_dir / name)):
+            entries = sorted(listed(unit_dir / name))
+            out_here = {entry.removesuffix(".excluded.json") for entry in entries if entry.endswith(".excluded.json")}
+            for entry in entries:
                 leg = entry.removesuffix(".excluded.json")
                 if leg in legs and (n, leg) not in skip and look(unit_dir / name / entry) == "directory" \
-                        and entry == leg:
+                        and entry == leg and leg not in out_here and (n, leg) not in kept_out:
                     walk.append(unit_dir / name / entry)
     for directory in walk:
         found += _links_inside(directory)

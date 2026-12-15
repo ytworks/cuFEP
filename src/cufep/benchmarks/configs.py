@@ -852,7 +852,8 @@ def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str]
                 s = {"ligand": n, "n_repeats": 0, "warnings": [],
                      "failed_legs": [f"not run in this run: {not_run[n]}{earlier}"]}
             elif problem is not None:
-                s = {"ligand": n, "n_repeats": 0, "warnings": [], "failed_legs": [*reasons, problem]}
+                s = {"ligand": n, "n_repeats": 0, "warnings": [], "failed_legs": [*reasons, problem],
+                     "not_combined": problem}
             elif is_there(dirs[n]):                     # (looked at as every record: review of 499b243)
                 # the legs that failed in this run are failed whatever their directories hold (review of 7703a82)
                 s = combine_ligand(dirs[n], n, repeats, cfg, failed_now=failed_in_this_run(failed, n))

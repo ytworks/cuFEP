@@ -637,6 +637,10 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
     current: list = list(jobs)         # the batch being run, until it returns or is settled
     recorded_all = False               # what the batch left is all recorded (the record at the root written after it)
     kept_out = False                   # (the legs of a left-out edge that this run does not run are kept out)
+    # (of the edges left out as a whole before that it runs: those whose legs it did not run it keeps out, released,
+    # and those it could not, kept in; a stop after that is settled with them: an independent review of 830e8ff)
+    kept_in: dict[str, str] = {}
+    released: set[str] = set()
     if part_of_set is None:
         # the edges this run changes are written in the record of the units not run ahead of its first job, with the
         # legs it is to change, and taken out as the run settles them: a run stopped anywhere in between leaves them not
@@ -681,8 +685,6 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
         # not left out before this run (one a set wrote there ahead of its run) has nothing kept out (review of a75d8a3)
         # an edge that a run of its own stopped before left with the legs it did not settle keeps no leg out: it leaves
         # the record where this run settled them, and its other legs keep what they have (review of 098f16a)
-        kept_in: dict[str, str] = {}
-        released: set[str] = set()
         for name, why in left_out.items():
             if name in {edge_name(a, b) for a, b in selected} and name not in base.legs:
                 ran = {(job.repeat, job.leg) for job in jobs if job.edge == name}
@@ -697,14 +699,14 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
             error = WorkflowError(f"the legs of {', '.join(kept_in)} could not all be looked at: it stays not run")
             error.kept_not_run = kept_in
             raise error
-        kept_out = True
+        # (an edge of a set: the set carries the edges that did not run, as it combines them)
+        not_run = (keep_record_of_units(out_dir, base.after(planned_legs, batches, kept=kept_in, released=released,
+                                                            at_root=True), log).units
+                   if part_of_set is None else {})
+        kept_out = True                 # (after the record is written: a stop before it settles it; review of 830e8ff)
         # the legs of this run that failed are failed whatever their directories hold (review of 7703a82)
         summary = combine_network(out_dir, [lig.name for lig in ligands], edges, repeats, experiment,
-                                  failures=failed_now,
-                                  # (an edge of a set: the set carries the edges that did not run, as it combines them)
-                                  not_run=keep_record_of_units(out_dir, base.after(
-                                      planned_legs, batches, kept=kept_in, released=released, at_root=True),
-                                      log).units if part_of_set is None else {})
+                                  failures=failed_now, not_run=not_run)
         # what the exit code of `cufep rbfe run` says: whether a job of this run failed (review of PR #17)
         summary["failed_in_this_run"] = failed_now
         if part_of_set is None:
@@ -720,7 +722,8 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
         # (reviews of a75d8a3 and 97b74b9: the complex leg of an earlier run was combined with the solvent leg of this
         # run)
         if part_of_set is None and not kept_out:
-            _settle_the_record(out_dir, base.after(planned_legs, batches, current, at_root=recorded_all), log)
+            _settle_the_record(out_dir, base.after(planned_legs, batches, current, kept=kept_in, released=released,
+                                                   at_root=recorded_all), log)
         raise
     except BaseException as exc:
         # what raises once the jobs have ended is no unit that did not run (cufep.benchmarks.configs: an
@@ -746,8 +749,9 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
             # the edges of the run leave the record it wrote ahead of its first job where it settled them; those it
             # began to change keep the legs it did not settle, those it had not begun keep what they had, and those
             # whose failure no record could hold are kept as a whole (reviews of 97b74b9 and 098f16a)
-            _settle_the_record(out_dir, base.after(planned_legs, batches, kept=getattr(exc, "kept_not_run", None),
-                                                   at_root=at_root), log)
+            _settle_the_record(out_dir, base.after(planned_legs, batches,
+                                                   kept={**kept_in, **(getattr(exc, "kept_not_run", None) or {})},
+                                                   released=released, at_root=at_root), log)
         raise
 
 
