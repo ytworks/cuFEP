@@ -557,16 +557,27 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
                      file_name="timing.json" if part_of_set is None else f"timing/{part_of_set}.json")
         # an edge of that record that this run runs leaves it (an edge of a set: as the set combines it), and each leg
         # of its directory that this run does not run keeps the exclusion, recorded beside it (review of 14d4095)
+        # (one whose legs cannot all be looked at stays in that record as a whole; review of 537b7a5)
+        kept_in: dict[str, str] = {}
         for name, why in units_not_run(out_dir).items():
             if name in {edge_name(a, b) for a, b in selected}:
                 ran = {(job.repeat, job.leg) for job in jobs if job.edge == name}
-                record_exclusions_at_root(out_dir, keep_out_the_legs_not_run(out_dir / "edges" / name, ran, why, log),
-                                          [], log)
+                unrecorded = keep_out_the_legs_not_run(out_dir / "edges" / name, ran, why, log)
+                if unrecorded is None:
+                    kept_in[name] = why
+                else:
+                    record_exclusions_at_root(out_dir, unrecorded, [], log)
+        if kept_in and part_of_set is not None:
+            # (the set keeps it in its record as it combines the edges: cufep.benchmarks.configs)
+            error = WorkflowError(f"the legs of {', '.join(kept_in)} could not all be looked at: it stays not run")
+            error.kept_not_run = kept_in
+            raise error
         # the legs of this run that failed are failed whatever their directories hold (review of 7703a82)
         summary = combine_network(out_dir, [lig.name for lig in ligands], edges, repeats, experiment,
                                   failures=failed_now,
                                   # (an edge of a set: the set carries the edges that did not run, as it combines them)
-                                  not_run=record_units_not_run(out_dir, [edge_name(a, b) for a, b in selected], {}, log)
+                                  not_run=record_units_not_run(out_dir, [edge_name(a, b) for a, b in selected
+                                                                         if edge_name(a, b) not in kept_in], {}, log)
                                   if part_of_set is None else {})
         # what the exit code of `cufep rbfe run` says: whether a job of this run failed (review of PR #17)
         summary["failed_in_this_run"] = failed_now

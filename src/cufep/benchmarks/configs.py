@@ -649,6 +649,8 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                 # marks such an error: jobs_ended; review of 180eaec and an independent review of 4bdb3df)
                 if not getattr(exc, "jobs_ended", False):
                     not_run[name] = f"its run ended with {type(exc).__name__}: {str(exc)[:300]}"
+                # a unit whose legs its run could not all look at stays not run as it was (review of 537b7a5)
+                not_run.update(getattr(exc, "kept_not_run", None) or {})
                 log(f"benchmark {index['benchmark']}: {name} FAILED: {type(exc).__name__}: {exc}")
             row["run_seconds"] = time.time() - t_run
             row["run"] = as_diagnostic(lambda stale=stale: json.loads(stale.read_text()) if stale.exists() else None,

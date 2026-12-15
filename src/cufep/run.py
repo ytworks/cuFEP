@@ -318,15 +318,30 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         # a ligand of that record that this run runs leaves it (a compound of a set: as the set combines it), and each
         # leg of its directory that this run does not run keeps the exclusion, recorded beside it (review of 14d4095: a
         # run of one repeat or one leg took it out, and its other repeats of a run before were combined with the new)
+        # one whose legs cannot all be looked at stays in that record as a whole (review of 537b7a5)
+        kept_in: dict[str, str] = {}
         for name, why in units_not_run(out_dir).items():
             if name in to_run:
-                record_exclusions_at_root(out_dir, keep_out_the_legs_not_run(
-                    lig_dirs[name], {(r, leg) for n, r, leg in planned if n == name}, why, log), [], log)
-        not_run = record_units_not_run(out_dir, to_run, {}, log) if part_of_set is None else {}
+                unrecorded = keep_out_the_legs_not_run(lig_dirs[name], {(r, leg) for n, r, leg in planned if n == name},
+                                                       why, log)
+                if unrecorded is None:
+                    kept_in[name] = why
+                else:
+                    record_exclusions_at_root(out_dir, unrecorded, [], log)
+        if kept_in and part_of_set is not None:
+            # (the set keeps it in its record as it combines the compounds: cufep.benchmarks.configs)
+            error = WorkflowError(f"the legs of {', '.join(kept_in)} could not all be looked at: it stays not run")
+            error.kept_not_run = kept_in
+            raise error
+        not_run = record_units_not_run(out_dir, to_run - set(kept_in), {}, log) if part_of_set is None else {}
         summary = [combine_ligand(lig_dirs[lig.name], lig.name, repeats, resolved, failed_now=failed_ids.get(lig.name))
-                   if lig.name in to_run
-                   else {"ligand": lig.name, "n_repeats": 0, "warnings": [], "not_part_of_this_run": True,
-                         "failed_legs": [f"not run in this run: {not_run[lig.name]}"]} if lig.name in not_run
+                   if lig.name in to_run and lig.name not in not_run
+                   else {"ligand": lig.name, "n_repeats": 0, "warnings": [],
+                         "not_part_of_this_run": lig.name not in to_run,
+                         "failed_legs": [f"not run in this run: {not_run[lig.name]}"],
+                         # (the legs of this run that failed decide how it ends: failed_legs)
+                         "failed_leg_ids": sorted([r, leg] for r, leg in failed_ids.get(lig.name, {}))}
+                   if lig.name in not_run
                    else stored_ligand_result(lig_dirs[lig.name], lig.name) for lig in ligands]
         for s in summary:
             # legs that this run was to do and that failed; the command ends with an error because of them

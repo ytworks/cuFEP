@@ -3,10 +3,13 @@ owner of 180eaec): each test injects one failed read, look, stat, unlink or writ
 import errno
 import json
 import pathlib
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import job_doubles
 import pytest
+from test_workflow import _a_run_of_some_legs, _write_ligand_legs, ligands  # noqa: F401  (a fixture)
 
 from cufep import scheduler, workflow
 from cufep.workflow import LegJob, combine_ligand, leg_state, run_safely, write_leg_result
@@ -1366,3 +1369,120 @@ def test_a_process_that_started_before_its_start_raised_is_not_started_again(tmp
     assert injected, "the fault was not injected"
     assert int((jobs[0].leg_dir / "starts").read_text()) == 1 and "error" not in results[0]
     assert leg_state(jobs[0].leg_dir)[0] == "finished"
+
+
+# ======== an independent review of 537b7a5 ========
+
+def _leg(out_dir):
+    return LegJob(ligand="fault-0", leg="solvent", repeat=0, lig_dir=str(out_dir / "fault-0"), devices=[],
+                  config={}, production_ns=1.0)
+
+
+def test_a_leg_kept_at_the_root_that_ends_well_in_a_later_run_counts(tmp_path, monkeypatch):
+    """Run 1: every record under the ligand is refused; the start of the leg fails and its failure goes to the root
+    (excluded_legs.json), as run.py does. Run 2, no fault: the leg runs and writes its result. It must end well and
+    leave the root record (record_exclusions_at_root's contract: 'the legs a run has ended well are removed')."""
+    out_dir = tmp_path / "run"
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.safely_faulting)
+    real = workflow._write_json
+    injected = []
+
+    def write_json(path, data):
+        if str(path).startswith(str(out_dir / "fault-0")):
+            injected.append(str(path))
+            raise OSError(errno.EACCES, "Permission denied (injected)", str(path))
+        return real(path, data)
+
+    monkeypatch.setattr(workflow, "_write_json", write_json)
+    monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
+    jobs = [_leg(out_dir)]
+    results = scheduler.run_jobs(jobs, [0], log=lambda m: None, mps=False)
+    monkeypatch.setattr(workflow, "_write_json", real)
+    assert injected, "the fault was not injected"
+    assert "error" in results[0] and results[0].get("not_written")
+    batches = [(jobs, results)]
+    workflow.record_exclusions_at_root(out_dir, workflow.without_records(batches), workflow.ended_well(batches))
+    assert leg_state(jobs[0].leg_dir)[0] == "failed"
+
+    # run 2: no fault; the leg runs once and writes its result
+    jobs = [_leg(out_dir)]
+    results = scheduler.run_jobs(jobs, [0], log=lambda m: None, mps=False)
+    batches = [(jobs, results)]
+    workflow.record_exclusions_at_root(out_dir, workflow.without_records(batches), workflow.ended_well(batches))
+    assert int((jobs[0].leg_dir / "starts").read_text()) == 1
+    assert "error" not in results[0], results[0]
+    assert leg_state(jobs[0].leg_dir)[0] == "finished"
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_one_unseen_leg_directory_lets_its_earlier_result_be_combined(tmp_path, monkeypatch, ligands):  # noqa: F811
+    """As test_a_run_of_some_legs_of_a_ligand_that_did_not_run_keeps_its_other_legs_out (ends well), with one fault:
+    the stat of repeat_0/complex in keep_out_the_legs_not_run (Path.is_dir) fails once with FileNotFoundError while
+    the directory is there. The complex leg of the run before must stay out of A's binding free energy."""
+    import pathlib
+
+    driver, cfg, out, a = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1, "ends well")
+    _write_ligand_legs(out / a.name, [-2.0])                             # A's legs of a run before
+    workflow.record_units_not_run(out, [], {a.name: "its file could not be read"})
+    target = out / a.name / "repeat_0" / "complex"
+    real_stat = pathlib.Path.stat
+    injected = []
+
+    def stat(self, *args, **kwargs):
+        if not injected and self == target:
+            frame = sys._getframe(1)
+            while frame is not None and frame.f_code.co_name != "keep_out_the_legs_not_run":
+                frame = frame.f_back
+            if frame is not None:
+                injected.append(str(self))
+                raise FileNotFoundError(errno.ENOENT, "No such file or directory (injected)", str(self))
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "stat", stat)
+    summary = driver._run(cfg, out, False, lambda m: None, only_ligands=[a.name], only_legs=["solvent"])
+    monkeypatch.setattr(pathlib.Path, "stat", real_stat)
+    assert injected, "the fault was not injected"
+    assert target.is_dir()
+    entry = next(s for s in summary if s["ligand"] == a.name)
+    assert entry.get("dg_bind") is None and [0, "complex"] in entry["failed_leg_ids"]
+
+
+@pytest.mark.parametrize("out_name", ["run", "edges"])
+def test_a_failure_kept_at_the_root_of_an_abfe_directory_named_edges_stays_out(tmp_path, monkeypatch, out_name):
+    """As test_a_failure_whose_records_in_and_beside_the_leg_are_refused_stays_out_of_a_stored_result, with the
+    record at the root written as run.py writes it (record_exclusions_at_root(out_dir, ...)), for an ABFE output
+    directory named 'run' (control) and 'edges' (a legal output.dir: only ligand names are reserved)."""
+
+
+    from cufep.config.schema import AnalysisConfig
+    from cufep.workflow import combine_ligand, stored_ligand_result, write_leg_result
+
+    out_dir = tmp_path / out_name
+    lig = out_dir / "a"
+    for r in range(3):
+        for leg, dg in (("complex", 160.0 + 8.0 * r), ("solvent", 80.0)):
+            d = lig / f"repeat_{r}" / leg
+            d.mkdir(parents=True)
+            write_leg_result(d, _abfe_leg(dg, leg))
+    leg = lig / "repeat_2" / "complex"
+    refused = {leg / "error.json", *workflow.failure_records(leg)}
+    real = workflow._write_json
+    injected = []
+
+    def write_json(path, data):
+        if Path(path) in refused:
+            injected.append(str(path))
+            raise OSError(errno.EACCES, "Permission denied (injected)", str(path))
+        return real(path, data)
+
+    monkeypatch.setattr(workflow, "_write_json", write_json)
+    monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
+    err = workflow.record_not_run(lig, 2, "complex", "its batch did not return (injected)")
+    monkeypatch.setattr(workflow, "_write_json", real)
+    assert injected and err is not None, "the fault was not injected"
+    workflow.record_exclusions_at_root(out_dir, {leg: err}, [])          # as run.py does with `unrecorded`
+    assert (out_dir / workflow.ROOT_EXCLUSIONS).exists()
+    again = combine_ligand(lig, "a", 3, AnalysisConfig(), publish=False)
+    later = stored_ligand_result(lig, "a")
+    assert leg_state(leg)[0] == "failed"
+    assert again["n_repeats"] == later["n_repeats"] == 2

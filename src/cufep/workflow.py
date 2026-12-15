@@ -3970,9 +3970,12 @@ def begin_leg(leg_dir: Path, job=None, start_id: str | None = None) -> None:
     # that fails is recorded with the result where it is: the scheduler, run_safely)
     tried(set_aside, f"the setting aside of {result}", lambda line: None)
     tried(lambda: (leg_dir / "error.json").unlink(missing_ok=True), "the removal of the error", lambda line: None)
-    # the records of a failure before go with the earlier result: set aside above, or this raised and they stay
+    # the records of a failure before go with the earlier result: set aside above, or this raised and they stay; the
+    # one at the root of the directory too, in the process of the run, which alone writes it (review of 537b7a5)
     for record in failure_records(leg_dir):
         _remove(record)
+    if getattr(job, "control", None) is None or getattr(job, "inline", False):
+        _drop_root_exclusion(leg_dir)
     # the id of this start: the error and the record of a failure it writes name it, so that the end of its job is
     # never read from those of a start before (review of d78e2a8). One id for one start: the scheduler gives it as it
     # begins the leg, and the job process it starts, which begins the leg again, keeps it (``start_id``; review of
@@ -4117,27 +4120,43 @@ def failure_record(leg_dir: Path) -> Path:
 ROOT_EXCLUSIONS = "excluded_legs.json"
 
 
-def output_root_of(leg_dir: Path) -> Path:
-    """The output directory a leg directory is in: ``<root>/<ligand>/repeat_<n>/<leg>`` of `cufep run`, or
-    ``<root>/edges/<edge>/repeat_<n>/<leg>`` of `cufep rbfe run` ("edges" is a reserved name of an output
-    directory, :data:`OUTPUT_ROOT_NAMES`)."""
+def _root_candidates(leg_dir: Path) -> list[tuple[Path, str]]:
+    """The output directories a leg directory can be in, with the path of the leg in each: ``<root>/<ligand>/
+    repeat_<n>/<leg>`` of `cufep run` and ``<root>/edges/<edge>/repeat_<n>/<leg>`` of `cufep rbfe run`. Both are
+    looked at, each for the leg under its own path, which one directory cannot be in both (review of 537b7a5: an
+    output directory named "edges" was taken for the layout of a relative run, and its record was not read)."""
     leg_dir = Path(leg_dir)
-    return leg_dir.parents[3] if len(leg_dir.parents) > 3 and leg_dir.parents[2].name == "edges" \
-        else leg_dir.parents[2]
+    return [(leg_dir.parents[depth], leg_dir.relative_to(leg_dir.parents[depth]).as_posix())
+            for depth in (2, 3) if len(leg_dir.parents) > depth]
 
 
 def _root_exclusion(leg_dir: Path) -> tuple[str, dict | None]:
     """The failure of ``leg_dir`` in the record at the root of its output directory (:data:`ROOT_EXCLUSIONS`), read as
     every record: ("read", the error), ("absent", None) or ("unreadable", None)."""
-    leg_dir = Path(leg_dir)
-    if len(leg_dir.parents) < 3:
-        return "absent", None
-    root = output_root_of(leg_dir)
-    state, data = _confirmed_look(root / ROOT_EXCLUSIONS)
-    if state != "read":
-        return state, None
-    entry = (data.get("legs") or {}).get(leg_dir.relative_to(root).as_posix())
-    return ("read", entry) if isinstance(entry, dict) else ("absent", None)
+    unreadable = False
+    for root, key in _root_candidates(leg_dir):
+        state, data = _confirmed_look(root / ROOT_EXCLUSIONS)
+        if state == "unreadable":
+            unreadable = True
+        elif state == "read" and isinstance((data.get("legs") or {}).get(key), dict):
+            return "read", data["legs"][key]
+    return ("unreadable", None) if unreadable else ("absent", None)
+
+
+def _drop_root_exclusion(leg_dir: Path) -> None:
+    """Remove ``leg_dir`` from the record at the root, as a new start removes the other records of an earlier failure
+    (begin_leg, in the process of the run, which alone writes that record; review of 537b7a5: the leg could never end
+    well again). Tried as every record; one that cannot be read or written raises, and the leg does not start."""
+    for root, key in _root_candidates(leg_dir):
+        path = root / ROOT_EXCLUSIONS
+        state, data = _confirmed_look(path)
+        if state == "unreadable":
+            raise OSError(f"{path} cannot be read: the start of {leg_dir} cannot be recorded in it")
+        legs = dict((data or {}).get("legs") or {}) if state == "read" else {}
+        if key in legs:
+            del legs[key]
+            tried(lambda path=path, legs=legs: _write_json(path, {"legs": legs}), f"the write of {ROOT_EXCLUSIONS}",
+                  lambda line: None)
 
 
 def record_exclusions_at_root(out_dir: Path, failed: dict, ended_well, log=print) -> None:
@@ -6899,24 +6918,73 @@ def record_not_run(lig_dir: Path, repeat: int, leg: str, why: str, log=print) ->
         return {"leg": leg, "repeat": int(repeat), "error": message, "not_written": str(exc)[:300]}
 
 
-def keep_out_the_legs_not_run(unit_dir: Path, ran, why: str, log=print) -> dict:
+def _names_in(path: Path) -> list[str] | None:
+    """The names in a directory, listed as every record is read (tried again a second apart); [] where it is not
+    there in READ_ATTEMPTS looks, None where it cannot be listed."""
+    try:
+        return tried(lambda: os.listdir(path), f"the listing of {path}", lambda line: None)
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+
+
+def _is_directory(path: Path) -> bool | None:
+    """Whether ``path`` is a directory, looked at as every record (:func:`presence`): False only where READ_ATTEMPTS
+    looks find nothing there (or a file), None where none could tell."""
+    import stat
+
+    absent, failed = 0, 0
+    while True:
+        try:
+            return stat.S_ISDIR(os.stat(path).st_mode)
+        except FileNotFoundError:
+            absent += 1
+            if absent >= READ_ATTEMPTS:
+                return False
+        except OSError:
+            failed += 1
+            if failed >= READ_ATTEMPTS:
+                return None
+            time.sleep(1.0)
+
+
+def keep_out_the_legs_not_run(unit_dir: Path, ran, why: str, log=print) -> dict | None:
     """A unit (a ligand, an edge) that leaves the record of the units not run because a run runs some of its legs:
     each leg its directory holds that this run does not run (``ran``: (repeat, leg)) keeps the exclusion, recorded
     beside it (:func:`record_not_run`): an earlier result of it is never combined with the legs of this run (review of
     14d4095: a run of one repeat, or of one leg, took the unit out of the record, and its other repeats of a run before
-    were combined with the new one). Returns the legs whose exclusion could not be recorded there (leg directory ->
-    error), for the record at the root."""
+    were combined with the new one). The legs are listed and looked at as every record; where one cannot be told,
+    None is returned and the unit stays in the record as a whole (review of 537b7a5: one look that missed a leg left
+    its earlier result to be combined). Else the legs whose exclusion could not be recorded beside them (leg directory
+    -> error), for the record at the root."""
     ran = {(int(r), str(leg)) for r, leg in ran}
+    unit_dir = Path(unit_dir)
+    unit = "edge" if unit_dir.parent.name == "edges" else "ligand"
     unrecorded = {}
-    for leg_dir in sorted(p for p in Path(unit_dir).glob("repeat_*/*") if p.is_dir()):
-        repeat = leg_dir.parent.name.removeprefix("repeat_")
-        if not repeat.isdigit() or (int(repeat), leg_dir.name) in ran:
-            continue
-        unit = "edge" if leg_dir.parents[2].name == "edges" else "ligand"
-        err = record_not_run(unit_dir, int(repeat), leg_dir.name, f"not run since a run did not run its {unit}: {why}",
-                             log)
-        if err is not None:
-            unrecorded[leg_dir] = err
+    names = _names_in(unit_dir)
+    if names is None:
+        return None
+    for repeat_name in sorted(n for n in names if n.startswith("repeat_") and n[len("repeat_"):].isdigit()):
+        kind = _is_directory(unit_dir / repeat_name)
+        if kind is None:
+            return None
+        legs = _names_in(unit_dir / repeat_name) if kind else []
+        if legs is None:
+            return None
+        for leg in sorted(legs):
+            leg_dir = unit_dir / repeat_name / leg
+            repeat = int(repeat_name[len("repeat_"):])
+            if (repeat, leg) in ran:
+                continue
+            kind = _is_directory(leg_dir)
+            if kind is None:
+                return None
+            if not kind:
+                continue
+            err = record_not_run(unit_dir, repeat, leg, f"not run since a run did not run its {unit}: {why}", log)
+            if err is not None:
+                unrecorded[leg_dir] = err
     return unrecorded
 
 
