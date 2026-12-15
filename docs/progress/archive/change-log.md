@@ -5,6 +5,50 @@ Frozen history: entries are inserted at the marker and never edited or deleted.
 
 <!-- ARCHIVE-INSERT-POINT -->
 
+### 2026-12-15 — [amendment] The recovery after the owner's review of 14d4095: exclusions leg by leg and at the root
+- What: a unit a run takes out of `not_run.json` keeps every leg of its directory the run does not run excluded, beside
+  it (the rule "a run of all its legs" of 40648db is gone; the exit code is that of the legs the run ran); a failure
+  no record under its ligand or edge can hold goes to `excluded_legs.json` at the root, read by the one reader; an
+  unbound name in `write_leg_error` (UnboundLocalError) fixed; the apo size is the prepared one, an unknown size gets
+  the largest systems' share; a pipe close that fails and a start that raises after its process began stay that job's.
+- Why: the owner's review of 14d4095 (three P1, two P2).
+- Verified: 9 new tests fail on 14d4095 and pass on 537b7a5; the whole unit suite on 537b7a5: running.
+- Refs: PR #36; `docs/protocol.md` (failures during a run, GPU pool).
+
+### 2026-12-15 — [amendment] The recovery after the owner's review of 4b61933: batches settled from the records
+- What: a batch that does not return, and a job whose runner raised on the CPU, are settled from the records of the
+  start of each leg (finished in it counts, never begun is recorded not run); the error of a leg has a third copy, in
+  the directory of its ligand or edge; every operation of a start and the start of a job's process are tried three
+  times, one that fails ending that leg alone; a look that cannot tell ends the count of the repeats of a stored
+  result; an unreadable size gets the GPU share of the largest systems; a unit a set did not run leaves that record
+  only with a run of all its legs; no log line of the recovery raises; the timing is a diagnostic whatever it raises.
+- Why: the owner's review of 4b61933 (four P1, two P2, two tests broken by 4b61933) and an independent review of it.
+- Verified: the new tests pass on 40648db; whether they fail on 4b61933, and the whole unit suite: running.
+- Refs: PR #36; `docs/protocol.md` (failures during a run, GPU pool); `docs/configuration.md` (oversubscription).
+
+### 2026-12-15 — [amendment] The recovery after the owner's review of 499b243: no log or timing decides
+- What: the legs a run was to run that did not end well (failed, or not run where a later batch, as the legs that
+  confine the receptor, was not made or did not start) are settled as each batch returns, recorded failed beside
+  them and handed to the set with a later error; a line of a log never raises; the scheduler decides a start again
+  or a result before its log; the timing of a leg, a compound and a set is a diagnostic at every stage; the stored
+  result of a ligand, the restraint of a complex leg and the directory of a leg are looked at as every record;
+  the setting aside of a result is tried three times in all (it was nine).
+- Why: the owner's review of 499b243 (two P1 of the run, two of the logs and timing, one P2) and an independent one.
+- Verified: 14 tests fail on 499b243 and pass on the fix; the whole unit suite on this commit: not run yet.
+- Refs: PR #36; `docs/protocol.md` (failures during a run).
+
+### 2026-12-15 — [amendment] The recovery after the owner's reviews of 16f5af5 to 4bdb3df
+- What: one reader of the state of a leg (leg_state: direct reads, absence only in three looks) and one runner of
+  every kind of leg (run_safely); every error is written with a copy beside the leg (`<leg>.excluded.json`), read
+  first and removed only by a new start or a new result; one start id from the scheduler, kept by the job process
+  and named by the result; the end of a job reads its own start only;
+  the scheduler handles one failing start and one ended job per pass; units of a set that did not run are kept in
+  `not_run.json` until a run runs them (ABFE and RBFE); the MD for a restraint keeps its attempts beside it.
+- Why: nine reviews of the owner on PR #36 and two independent reviews (2026-12-15); the owner: fix the cause.
+- Verified: each finding is a unit test that fails on the reviewed commit and passes on the fix; the whole unit
+  suite: see Current Status. GPU tests not run.
+- Refs: PR #36 (00ed004 to the fixes of the review of d78e2a8); `docs/protocol.md` (failures during a run).
+
 ### 2026-12-15 — [amendment] The recovery on cuPotential after the owner's reviews of ed26a1b to 2f195c1
 - What: a Context the MPS server refuses (807) is made again at the same time step, every 10 s, 61 times, then the leg
   goes on in a new process; a time step lowered after an unstable run is kept beside its MD as it is lowered (the
