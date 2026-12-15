@@ -1495,7 +1495,8 @@ belong together:
   (2 fs; for the same settings, seed and first time step only, and gone once it is made); and the
   leg itself is started again in a new process by the scheduler, three times in all at most, going on
   from what it stored, without setting its windows aside again (`--reschedule` holds for its first
-  start), with a start number never given out before and so new random streams of its workers. A
+  start), with a start number never given out before and so new random streams of its workers, on the
+  GPU it had, which is kept for it until it starts again (no other job is given it meanwhile). A
   process of a leg that holds a Context on a device whose MPS server refuses a new worker ends at
   once (the server waits for it), after it has read what the other workers there answered. Work that
   failed on five new workers does not start the leg again: one piece of work is tried at most five
@@ -1538,8 +1539,11 @@ belong together:
   ligand or edge it runs, `edges/`, its prepared systems, each repeat and leg it runs, the legs that
   confine the receptor among them, and the legs of those ligands it analyses again), and all they
   hold (the samples among it), is looked at without following a link: one that is a link, no
-  directory, or that cannot be told refuses the run (cuFEP makes no link); `timing/` is neither
-  emptied, read nor written through a link (a diagnostic). A unit whose directory, or `edges/`, is a
+  directory, or that cannot be told refuses the run (cuFEP makes no link), as do the repeats and
+  legs of a unit it combines; `timing/` is neither emptied, read nor written through a link (a
+  diagnostic); the lock of the directory and the logs are written only to files of their own, never
+  through a link; a cache of the partial charges of a ligand that is a link is refused, and one whose
+  method, digest, shape or net charge differs from the ligand's is not used. A unit whose directory, or `edges/`, is a
   link, no directory or cannot be looked at is neither combined (by a run, a set or `cufep rbfe
   analyze`) nor written to. The end of a job reads the records of its own start alone. The reader takes the copies first: the leg failed, whatever
   its directory holds (an earlier result its run could not set aside, an error not written, of the
@@ -1577,7 +1581,13 @@ belong together:
   that does not return (its scheduler raised, or the run was interrupted), and a job whose runner
   raised on the CPU, are settled from the records of the start of each leg: one that finished in it
   counts, one that failed or ended without a result is failed, one never begun did not run and is
-  recorded so. A unit of a set
+  recorded so. What the scheduler had decided before it stopped (on the CPU and in job processes,
+  whatever stopped it: an interrupt, a failure of the scheduler or of the end of the monitor of the
+  GPUs, the record at the root) goes with the stop and is not read again: only the other legs are
+  settled from their records. A run of its own writes the ligands or edges it changes in
+  `not_run.json` ahead of its first job and takes each out as it settles it, so that a run stopped
+  anywhere in between (by SIGTERM after one leg as well) leaves them not run; one that cannot write
+  that record changes no leg. A unit of a set
   (ligand or edge) that did not run (its file could not be read, its preparation failed, or its
   run raised) gives no result and says why, also in later runs of other units and in `cufep rbfe
   analyze`, until a run runs it (`not_run.json` in the directory, read as the records of a leg;
@@ -1619,7 +1629,12 @@ belong together:
   The scheduler returns what it decided of each leg. The complex leg of an edge, which waits for
   the windows of its solvent leg, asks the scheduler whether that leg ended for good (it is
   answered alone; nothing is sent to a job that did not ask) and then stops for good, whatever
-  error the solvent leg had. At the end of the MD for the restraint the answers of the other
+  error the solvent leg had. It reads the solvent leg with the one reader of the state of a leg
+  before it takes any window: a failure for good (also one recorded only in the copies of its
+  error) ends it whatever windows the directory holds, and windows count only where they were
+  written after the start of the solvent leg in the directory. On the CPU no leg is started again:
+  a record that says so ends the wait at once, and a solvent leg that ran before and left no
+  windows ends it after three looks. At the end of the MD for the restraint the answers of the other
   trajectories are read (a process that ended without a word as well), and one that failed for
   good (its attempts used up, whatever its error) is what ends it; every cause is logged.
   Before a pool of windows ends
@@ -1653,8 +1668,10 @@ belong together:
   REST2 scale of the run: its stages, its two end states and its scale are checked before the
   leg takes it over, and before the run writes anything. Give a directory as written by `cufep
   benchmark freeze`, or the file of one leg together with `--leg`.
-- A leg whose archive (`--reschedule`) was begun and not completed is not run as it is: the
-  run is refused until `--reschedule` is given again, which completes the archive.
+- A leg whose archive (`--reschedule`) was begun and not completed is not run as it is (ABFE and
+  RBFE alike, before any other check of the leg): the run is refused until `--reschedule` is given
+  again, which completes the archive. An archive never takes a file of a later run for its own:
+  where the leg holds again a name the begun archive holds, nothing is moved and the run says so.
 - How the bilayer changed and how far the ligand was from its input pose are taken from the
   files of the leg whenever its result is made, as numbers. The notes with a verdict on them
   that earlier versions wrote into those files and into their results (whether the bilayer had
@@ -1800,7 +1817,9 @@ exchanged.
 - A job starts only when its first worker and the first worker of every running job fit on
   the GPUs: a worker of a job with oversubscription factor f takes 1/f of a GPU, and no GPU
   is ever given more. Without MPS (factor 1) every GPU runs one worker, so one GPU runs one job
-  at a time.
+  at a time. Among GPUs as empty, a job that can go anywhere takes last one where a sampling job
+  has its first worker, which would else have to move; workers are moved between iterations, and
+  none after the last one.
 - The GPUs are CUDA device numbers as `CUDA_VISIBLE_DEVICES` leaves them (`resources.gpus`,
   `--gpus`); cuFEP sets `CUDA_DEVICE_ORDER=PCI_BUS_ID` so that a device number names the same
   GPU as nvidia-smi does, whose load decides which GPUs are free and is reported.
