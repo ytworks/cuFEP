@@ -6944,25 +6944,30 @@ def record_not_run(lig_dir: Path, repeat: int, leg: str, why: str, log=print) ->
 
 
 def _kind_of(path: Path) -> str:
-    """What is at ``path``, looked at as every record without following a link: "directory", "file", "link", "absent"
-    only where READ_ATTEMPTS looks in a row find nothing (FileNotFoundError), "unknown" where they cannot tell (review
-    of 7d6831a: an I/O error twice and then FileNotFoundError was taken for nothing there)."""
+    """What is at ``path``, looked at as every record (:func:`presence`) without following a link: "directory",
+    "file" or "link" at the first look that sees it; "absent" only where READ_ATTEMPTS looks find nothing
+    (FileNotFoundError); "unknown" where READ_ATTEMPTS looks fail otherwise, a second apart (review of 7d6831a: an I/O
+    error twice and then FileNotFoundError was taken for nothing there; an independent review of 9dca64f: one I/O
+    error on a path that is not there was taken for one that cannot be told, and a ligand that ran in full stayed
+    out)."""
     import stat
 
-    failed = 0
-    for attempt in range(READ_ATTEMPTS):
+    absent, failed = 0, 0
+    while True:
         try:
             mode = os.lstat(path).st_mode
         except FileNotFoundError:
+            absent += 1
+            if absent >= READ_ATTEMPTS:
+                return "absent"
             continue
         except OSError:
             failed += 1
-            if attempt < READ_ATTEMPTS - 1:
-                time.sleep(1.0)
+            if failed >= READ_ATTEMPTS:
+                return "unknown"
+            time.sleep(1.0)
             continue
         return "link" if stat.S_ISLNK(mode) else "directory" if stat.S_ISDIR(mode) else "file"
-    # (nothing there only where every look found nothing; looks that failed otherwise cannot tell)
-    return "absent" if failed == 0 else "unknown"
 
 
 

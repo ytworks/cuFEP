@@ -1622,3 +1622,70 @@ def test_the_figure_of_a_repeat_draws_no_leg_left_out(tmp_path):
         workflow.write_leg_error(repeat / leg, "left out (injected)", drop_result=False)
     (repeat / "analysis.png").write_bytes(b"\x89PNG of the legs before")
     assert plot_repeat(repeat) is None and not (repeat / "analysis.png").exists()
+
+
+# ======== an independent review of 9dca64f ========
+def _finished_leg(leg, dg):
+    return {"leg": leg, "delta_g_decouple": dg, "delta_g_error": 0.4, "delta_g_mbar_error": 0.4,
+            "restraint_release": -40.0 if leg == "complex" else 0.0, "lrc": 0.0, "backend": "openmm",
+            "analysis": {"stage_delta_g": {"vanish": dg}, "min_overlap": 0.2}, "n_states": 14,
+            "production_ns": 5.0, "notes": [], "units": "kJ/mol"}
+
+
+@pytest.mark.parametrize("fault", [False, True])
+def test_one_failed_look_past_the_last_repeat_keeps_a_ligand_that_ran_in_full_not_run(tmp_path, monkeypatch, fault):
+    """`cufep run` (not a set) of a ligand that a run before left in not_run.json (a failure of one of its legs that
+    no record could hold, _failed_lines). This run runs both legs of its one repeat; both finish. One EIO on the
+    lstat of <lig>/repeat_1 (not there: the look past the last repeat of the run) makes _kind_of say "unknown"
+    (one failed look and two that found nothing), keep_out_the_legs_not_run returns None, and the ligand stays not run
+    as a whole: no binding free energy, 'not run in this run', and failed_legs() is empty (exit code 0)."""
+    import os
+
+    import test_receptor_cycle as rc
+
+    from cufep import run as driver
+    from cufep.config.auto import AutoReport
+    from cufep.workflow import ligand_directories, units_not_run
+
+    cfg = rc._config(sampling={"repeats": 1})
+    out_dir = tmp_path / "run"
+    lig_dir = ligand_directories(out_dir, ["lig"])["lig"]
+    (lig_dir / "prep").mkdir(parents=True)
+    (lig_dir / "prep" / "prep.json").write_text(json.dumps({"n_atoms_complex": 100, "n_atoms_solvent": 50}))
+    workflow.record_units_not_run(out_dir, [], {"lig": "a failure of one of its legs could not be recorded: (before)"})
+
+    def execute_jobs(jobs, gpus, factor, log):
+        out = []
+        for job in jobs:
+            job.leg_dir.mkdir(parents=True, exist_ok=True)
+            data = _finished_leg(job.leg, 160.0 if job.leg == "complex" else 80.0)
+            write_leg_result(job.leg_dir, data)
+            out.append(dict(data, ligand=job.ligand, repeat=job.repeat))
+        return out, _Monitor(), False
+
+    for name in ("check_before_writing", "prepare_ligand", "prepare_apo", "check_before_jobs", "write_run_record"):
+        monkeypatch.setattr(driver, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(driver, "execute_jobs", execute_jobs)
+    monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
+    target = lig_dir / "repeat_1"                       # not there: the look past the last repeat of this run
+    real_lstat = os.lstat
+    injected = []
+
+    def lstat(path, *args, **kwargs):
+        if fault and not injected and os.fspath(path) == os.fspath(target) \
+                and sys._getframe(1).f_code.co_name == "_kind_of":
+            injected.append(os.fspath(path))
+            raise OSError(errno.EIO, "Input/output error (injected)", os.fspath(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    summary = driver._run(cfg, out_dir, False, lambda line: None,
+                          planned=(cfg, AutoReport(), None, [SimpleNamespace(name="lig", properties={})]))
+    monkeypatch.setattr(os, "lstat", real_lstat)
+    assert bool(injected) == fault, "the fault was not injected"
+    assert not target.exists()
+    entry = summary[0]
+    # every leg of the ligand ran in this run and finished: dG = (80 - 160 + 40) kJ/mol = -9.560 kcal/mol
+    assert [workflow.leg_state(lig_dir / "repeat_0" / leg)[0] for leg in ("complex", "solvent")] == ["finished"] * 2
+    assert entry.get("dg_bind") == pytest.approx(-40.0 / 4.184, abs=1e-6), entry
+    assert "lig" not in units_not_run(out_dir) and driver.failed_legs(summary) == []

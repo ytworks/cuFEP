@@ -2584,7 +2584,10 @@ def test_a_leg_of_a_ligand_left_out_that_cannot_be_looked_at_keeps_it_out(tmp_pa
     assert release.injected, "the fault was not injected"
     entry = next(s for s in summary if s["ligand"] == a.name)
     assert entry.get("dg_bind") is None
-    assert workflow.units_not_run(out) == {a.name: "its file could not be read"}
+    if "ENOENT" in errors:                     # (looked at again: there, and kept out leg by leg)
+        assert workflow.units_not_run(out) == {} and [0, "complex"] in entry["failed_leg_ids"]
+    else:                                       # (it cannot be told: A stays out as a whole)
+        assert workflow.units_not_run(out) == {a.name: "its file could not be read"}
     assert driver.failed_legs(summary) and driver.waiting_for_partner(summary) == []
 
 
