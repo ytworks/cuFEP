@@ -42,9 +42,9 @@ from cufep.workflow import (
     JobControl,
     begin_leg,
     error_for_good,
+    never_raising,
     read_result,
     record_ended_job,
-    tried,
     write_leg_error,
 )
 
@@ -480,6 +480,7 @@ def run_jobs(jobs: list[Job], gpus: list, log=print, oversubscription="auto", mp
 
 def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: bool, max_running: int,
                       poll_seconds: float) -> list[dict]:
+    log = never_raising(log)            # (no decision of the scheduler depends on a line of its log)
     for job in jobs:
         job.oversubscription = oversubscription_for(job.n_atoms, oversubscription, mps)
     waiting = list(range(len(jobs)))
@@ -514,7 +515,9 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
             r["devices"] = devices
 
     def ended(i: int, exit_code) -> None:
-        """What the job ``i``, whose process has ended, left: started again in a new process, or decided."""
+        """What the job ``i``, whose process has ended, left: started again in a new process, or decided. The
+        decision is made first, and nothing after it (its log, the GPUs given out again) changes it (review of
+        499b243: a line of the log that failed ended a leg that was to start again, and failed a finished one)."""
         # a process that was killed wrote nothing: record that in the leg's files
         res = record_ended_job(jobs[i], exit_code, log)
         if starts_again(res) and len(jobs[i].recoveries) < JOB_ATTEMPTS - 1:
@@ -526,10 +529,9 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
             # the windows a user asked to be determined again were determined in the first start: the
             # new process goes on from them (review of 8309f92: --reschedule set them aside again)
             jobs[i].reschedule = False
-            log(f"{jobs[i].tag}: {note}")
             waiting.insert(0, i)
-            if running:
-                rebalance(f"{jobs[i].tag} is started again")
+            log(f"{jobs[i].tag}: {note}")
+            after(f"{jobs[i].tag} is started again")
             return
         if "error" in res and res.get("new_process"):
             # its record says it is started again, and the scheduler does not (no start left by its own
@@ -542,8 +544,16 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
             ended_for_good[os.path.realpath(str(jobs[i].leg_dir))] = str(res["error"])[:1000]
         state = f"FAILED: {res['error']}" if "error" in res else "finished"
         log(f"{jobs[i].tag} {state} ({(time.time() - t0) / 60:.1f} min since start)")
-        if running:
-            rebalance(f"{jobs[i].tag} ended")
+        after(f"{jobs[i].tag} ended")
+
+    def after(reason: str) -> None:
+        """The GPUs given out again once a job has ended or is to start again: what fails here is logged, and the
+        next pass gives them out (rebalance runs as jobs start and ask)."""
+        try:
+            if running:
+                rebalance(reason)
+        except Exception as exc:  # noqa: BLE001
+            log(f"the GPUs could not be given out again ({type(exc).__name__}: {exc}); the next pass does")
 
     def first_worker_fits(i: int) -> bool:
         """Whether job ``i`` can start now: its first worker and the first worker of every
@@ -574,7 +584,8 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                 # dies at once, the leg must not be read as finished. A record that cannot be written ends this leg
                 # alone (review of 00ed004: it stopped every job of the run)
                 try:
-                    tried(lambda job=job: begin_leg(job.leg_dir, job), f"{job.tag}: the record of its start", log)
+                    # (each of its operations tried three times there: one level of attempts; review of 499b243)
+                    begin_leg(job.leg_dir, job)
                 except OSError as exc:
                     error = f"the start of this leg could not be recorded ({exc}); it was not started"
                     # the error is the record of the leg, newer than any result an earlier run left there and could
@@ -642,10 +653,12 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                     try:
                         ended(i, proc.exitcode)
                     except Exception as exc:  # noqa: BLE001
-                        error = f"the end of the job could not be handled ({type(exc).__name__}: {exc})"
-                        log(f"{jobs[i].tag} FAILED: {error}")
-                        decided[i] = {**jobs[i].identity(), "error": error}
-                        ended_for_good[os.path.realpath(str(jobs[i].leg_dir))] = error
+                        # (a decision made before the failure stands: a start again, or its result)
+                        if i not in decided and i not in waiting:
+                            error = f"the end of the job could not be handled ({type(exc).__name__}: {exc})"
+                            log(f"{jobs[i].tag} FAILED: {error}")
+                            decided[i] = {**jobs[i].identity(), "error": error}
+                            ended_for_good[os.path.realpath(str(jobs[i].leg_dir))] = error
                     break
             time.sleep(poll_seconds)
     except BaseException:

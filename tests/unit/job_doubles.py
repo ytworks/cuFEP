@@ -377,6 +377,9 @@ def fault_with_one_failed_unlink(job):
         starts = leg / "starts"
         starts.write_text(str(int(starts.read_text()) + 1 if starts.exists() else 1))
         if len(job.recoveries) < int(job.ligand.rsplit("-", 1)[1]):
+            # a result of this start written before the fault: the error drops it, and that unlink is the one that
+            # fails (review of 499b243: without a result of the start the drop was never reached)
+            write_leg_result(leg, {"ligand": job.ligand, "leg": job.leg, "repeat": job.repeat, "of_the_fault": True})
             raise Exception("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
         write_leg_result(leg, {"ligand": job.ligand, "leg": job.leg, "repeat": job.repeat,
                                "recoveries": list(job.recoveries)})

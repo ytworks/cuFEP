@@ -42,19 +42,53 @@ class WorkflowError(RuntimeError):
 
 
 class _Log:
+    """The log of a run: printed and appended to its file. A record of what happened and nothing more: a line that
+    cannot be printed or written is passed over and never raises, so that no decision of a run (a start again, a
+    result, the legs of the run that failed) depends on it (review of 499b243: a line that could not be written
+    lost the start of a leg again, and the failed legs of a run)."""
+
     def __init__(self, path: Path | None, prefix: str = "") -> None:
         self.path, self.prefix = path, prefix
         if path is not None:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
 
     def __call__(self, message: str) -> None:
-        if self.prefix and message.startswith(self.prefix):
-            message = message[len(self.prefix):]
-        line = f"{time.strftime('%H:%M:%S')} {self.prefix}{message}"
-        print(line, flush=True)
+        try:
+            message = str(message)
+            if self.prefix and message.startswith(self.prefix):
+                message = message[len(self.prefix):]
+            line = f"{time.strftime('%H:%M:%S')} {self.prefix}{message}"
+        except Exception:  # noqa: BLE001  a line of the log never raises
+            return
+        try:
+            print(line, flush=True)
+        except Exception:  # noqa: BLE001
+            pass
         if self.path is not None:
-            with open(self.path, "a") as fh:
-                fh.write(line + "\n")
+            try:
+                with open(self.path, "a") as fh:
+                    fh.write(line + "\n")
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def never_raising(log):
+    """``log`` as a call that never raises: a line of a log is a record, and no decision may depend on it (review of
+    499b243). The one wrapper of the logs that the scheduler, the runs and the sets are given."""
+    if getattr(log, "never_raises", False):
+        return log
+
+    def say(line) -> None:
+        try:
+            log(line)
+        except Exception:  # noqa: BLE001
+            pass
+
+    say.never_raises = True
+    return say
 
 
 def safe_name(name: str) -> str:
@@ -3926,7 +3960,7 @@ def begin_leg(leg_dir: Path, job=None, start_id: str | None = None) -> None:
     # tried as every record is; a result that cannot be set aside keeps the leg from starting, and stays (the start
     # that fails is recorded with the result where it is: the scheduler, run_safely)
     tried(set_aside, f"the setting aside of {result}", lambda line: None)
-    (leg_dir / "error.json").unlink(missing_ok=True)
+    tried(lambda: (leg_dir / "error.json").unlink(missing_ok=True), "the removal of the error", lambda line: None)
     # the record of a failure before goes with the earlier result: set aside above, or this raised and it stays
     _remove(failure_record(leg_dir))
     # the id of this start: the error and the record of a failure it writes name it, so that the end of its job is
@@ -3936,8 +3970,9 @@ def begin_leg(leg_dir: Path, job=None, start_id: str | None = None) -> None:
     start_id = start_id or uuid.uuid4().hex
     if job is not None:
         job.start_id = start_id
-    _write_json(leg_dir / STARTED_FILE, dict(_leg_identity(leg_dir, job), started=time.strftime("%Y-%m-%d %H:%M:%S"),
-                                             start_id=start_id))
+    marker = dict(_leg_identity(leg_dir, job), started=time.strftime("%Y-%m-%d %H:%M:%S"), start_id=start_id)
+    tried(lambda: _write_json(leg_dir / STARTED_FILE, marker), "the write of the marker of the start",
+          lambda line: None)
 
 
 def write_leg_result(leg_dir: Path, result: dict) -> None:
@@ -3949,9 +3984,45 @@ def write_leg_result(leg_dir: Path, result: dict) -> None:
     # did not see it was taken as finished)
     state, started = _confirmed_look(leg_dir / STARTED_FILE)
     start_id = (started or {}).get("start_id") if state == "read" else None
-    _write_json(leg_dir / "result.json", dict(result, start_id=start_id) if start_id else result)
+    tried(lambda: _write_json(leg_dir / "result.json", dict(result, start_id=start_id) if start_id else result),
+          "the write of the result", lambda line: None)       # (as every record: an independent review of 499b243)
     _unlink_as_it_can(leg_dir / STARTED_FILE)   # (the result names this start: the marker left is no failure)
     tried(lambda: _remove(failure_record(leg_dir)), f"the removal of {failure_record(leg_dir).name}", lambda line: None)
+
+
+def is_there(path: Path) -> bool:
+    """Whether a file or a directory is there, looked at as every record is read (:func:`_confirmed_look`): not
+    there only where READ_ATTEMPTS looks find nothing, and a look that fails is tried again a second apart; one that
+    cannot be looked at in any attempt is taken as there, and its reader says what it finds (review of 499b243: a
+    single look that missed a directory or a restraint left a leg or a repeat out without a word)."""
+    absent, failed = 0, 0
+    while True:
+        try:
+            Path(path).stat()
+            return True
+        except FileNotFoundError:
+            absent += 1
+            if absent >= READ_ATTEMPTS:
+                return False
+        except OSError:
+            failed += 1
+            if failed >= READ_ATTEMPTS:
+                return True
+            time.sleep(1.0)
+
+
+def as_diagnostic(action, what: str, log=print):
+    """``action()``, a record of where the time went or of how a run went, which decides nothing: one that fails is
+    told to ``log`` and returns None, and never fails a run (the test policy; review of 499b243: a timing that could
+    not be written or read lost the result of a leg, and stopped a set)."""
+    try:
+        return action()
+    except Exception as exc:  # noqa: BLE001
+        try:
+            log(f"{what}: not made ({type(exc).__name__}: {exc})")
+        except Exception:  # noqa: BLE001
+            pass
+        return None
 
 
 def _confirmed_look(path: Path) -> tuple[str, dict | None]:
@@ -6205,9 +6276,8 @@ def run_safely(job, run) -> dict:
     scheduled = getattr(job, "control", None) is not None and not getattr(job, "inline", False)
     keep = getattr(job, "start_id", None) if scheduled else None
     try:
-        # tried as the scheduler tries its start (an independent review of 4bdb3df: one failed write failed the leg)
-        tried(lambda: begin_leg(job.leg_dir, job, start_id=keep), f"{job.tag}: the record of its start",
-              lambda line: print(line, flush=True))
+        # (each of its operations tried three times there: an independent review of 4bdb3df, review of 499b243)
+        begin_leg(job.leg_dir, job, start_id=keep)
     except Exception as exc:  # noqa: BLE001
         return _failed(job, f"the start of this leg could not be recorded ({type(exc).__name__}: {exc}); it was not "
                             "started", None, drop_result=False)
@@ -6627,7 +6697,8 @@ def legs_with_a_result(lig_dir: Path, repeat: int) -> tuple[str, ...]:
     that confine the receptor where the repeat has their directories (:mod:`cufep.receptor_cycle`)."""
     from cufep.receptor_cycle import LEGS
 
-    return ("complex", "solvent", *(leg for leg in LEGS if (Path(lig_dir) / f"repeat_{repeat}" / leg).is_dir()))
+    # (looked at as every record: a directory missed once is no leg gone; review of 499b243)
+    return ("complex", "solvent", *(leg for leg in LEGS if is_there(Path(lig_dir) / f"repeat_{repeat}" / leg)))
 
 
 def leg_digest(leg_dir: Path) -> str | None:
@@ -6648,6 +6719,39 @@ class FailedLeg(str):
         line = super().__new__(cls, text)
         line.unit, line.repeat, line.leg = str(unit), int(repeat), str(leg)
         return line
+
+
+def legs_that_did_not_end_well(planned, jobs, results) -> list[tuple[str, int, str, str]]:
+    """The legs a run was to run (``planned``: (unit, repeat, leg), the ligand or the edge) that did not end well in
+    the batches that returned (``jobs`` and their ``results``, in order): ``(unit, repeat, leg, why)``, the error of
+    one that failed, or that it did not run (a later batch that was not made or did not run). Settled as the batches
+    return, before anything that may fail (a line of the log, a later batch, the analysis): every such leg is a
+    failed leg of the run, in the combination of the run and of a set, also where the run raises later (review of
+    499b243: the legs that confine the receptor, never run, and a leg whose error was lost to a failed line of the
+    log, were combined from an earlier run)."""
+    seen = {}
+    for job, result in zip(jobs, results):
+        key = (str(job.name), int(job.repeat), str(job.leg))
+        seen[key] = None if "error" not in result else str(result.get("error"))
+    out = []
+    for unit, repeat, leg in planned:
+        key = (str(unit), int(repeat), str(leg))
+        if key not in seen:
+            out.append((*key, "not run in this run (a batch of the legs of the run was not made or not run)"))
+        elif seen[key] is not None:
+            out.append((*key, seen[key]))
+    return out
+
+
+def record_not_run(lig_dir: Path, repeat: int, leg: str, why: str, log=print) -> None:
+    """Record a leg that a run was to run and did not run as failed, beside its directory and in it
+    (:func:`write_leg_error`): what it holds of an earlier run is never combined with the legs of this run (review of
+    499b243); its earlier result stays where it is. One that cannot be recorded is told to ``log``."""
+    leg_dir = Path(lig_dir) / f"repeat_{int(repeat)}" / leg
+    try:
+        write_leg_error(leg_dir, f"not run in this run: {why}", drop_result=False)
+    except Exception as exc:  # noqa: BLE001
+        log(f"{leg_dir}: that it did not run could not be recorded ({type(exc).__name__}: {exc})")
 
 
 def failed_in_this_run(failures, unit: str) -> dict[tuple[int, str], str]:
@@ -6998,16 +7102,17 @@ def stored_ligand_result(lig_dir: Path, name: str) -> dict:
 
     lig_dir = Path(lig_dir)
     path = lig_dir / "result.json"
-    stored = _read_json(path) if path.exists() else None
+    # read as every record is (review of 499b243: one failed read combined the ligand over every repeat it has)
+    state, stored = _confirmed_look(path)
     present = 0
-    while (lig_dir / f"repeat_{present}").is_dir():
+    while is_there(lig_dir / f"repeat_{present}"):
         present += 1
     if stored is None:
         if present == 0:
             return {"ligand": name, "units": "kcal/mol", "n_repeats": 0, "not_part_of_this_run": True,
                     "repeats_planned": 0,
                     "warnings": ["not part of this run, and no result of an earlier run"]}
-        why = ("its result.json cannot be read" if path.exists() else
+        why = ("its result.json cannot be read" if state == "unreadable" else
                "the run that made its legs did not combine them (no result.json of the ligand)")
         out = combine_ligand(lig_dir, name, present, publish=False)
         out["warnings"].insert(0, f"not part of this run; {why}: shown as its legs give it now, over the "

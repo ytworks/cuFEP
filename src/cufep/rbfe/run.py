@@ -30,6 +30,7 @@ from cufep.workflow import (
     WorkflowError,
     _Log,
     any_water_moves_differ,
+    never_raising,
     record_units_not_run,
     select_ligands,
     units_not_run,
@@ -472,6 +473,7 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
     timing to ``timing/<edge>.json`` and nothing of the set. ``planned``: (``rcfg`` with its ``auto`` settings
     resolved, the report of them, the prepared protein) as the process of the set made them once for all its edges,
     so that an edge does not prepare the protein again between its preparation and its jobs."""
+    log = never_raising(log)              # (no decision depends on a line of the log)
     from cufep.rbfe.leg import EdgeLegJob
     from cufep.rbfe.prep import prepare_edge
     from cufep.run import execute_jobs, prepare_protein_and_settings, write_timing
@@ -522,8 +524,11 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
         f"{rcfg.sampling.production_text()} ns production")
     gpus = list(rcfg.resources.gpus) if rcfg.resources.gpus else [None]
     results, monitor, mps_used = execute_jobs(jobs, gpus, rcfg.resources.oversubscription_factor, log)
+    # the legs of this run that did not end well, settled as the batch returns, before anything that may fail (a line
+    # of the log, the analysis): they go with an error raised later too (review of 499b243: a failed line of the log
+    # lost them, and the ddG was made of this run's complex leg and an earlier solvent leg)
+    failed_now = failed_jobs(results)
     try:
-        failed_now = failed_jobs(results)
         for line in failed_now:
             log(f"FAILED {line}")
         write_timing(out_dir, jobs, t_run, t_prepared, monitor, mps_used, log,
@@ -543,8 +548,10 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
         return summary
     except BaseException as exc:
         # what raises once the jobs have ended is no unit that did not run (cufep.benchmarks.configs: an
-        # independent review of 4bdb3df: a compound whose timing could not be written was taken as not run)
+        # independent review of 4bdb3df: a compound whose timing could not be written was taken as not run), and the
+        # legs of the run that did not end well go with it (review of 499b243)
         exc.jobs_ended = True
+        exc.failed_legs = list(failed_now)
         raise
 
 

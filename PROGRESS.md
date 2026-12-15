@@ -106,6 +106,17 @@ Open items:
 
 ## Change Log
 
+### 2026-12-15 — [amendment] The recovery after the owner's review of 499b243: no log or timing decides
+- What: the legs a run was to run that did not end well (failed, or not run where a later batch, as the legs that
+  confine the receptor, was not made or did not start) are settled as each batch returns, recorded failed beside
+  them and handed to the set with a later error; a line of a log never raises; the scheduler decides a start again
+  or a result before its log; the timing of a leg, a compound and a set is a diagnostic at every stage; the stored
+  result of a ligand, the restraint of a complex leg and the directory of a leg are looked at as every record;
+  the setting aside of a result is tried three times in all (it was nine).
+- Why: the owner's review of 499b243 (two P1 of the run, two of the logs and timing, one P2) and an independent one.
+- Verified: 14 tests fail on 499b243 and pass on the fix; the whole unit suite on this commit: not run yet.
+- Refs: PR #36; `docs/protocol.md` (failures during a run).
+
 ### 2026-12-15 — [amendment] The recovery after the owner's reviews of 16f5af5 to 4bdb3df
 - What: one reader of the state of a leg (leg_state: direct reads, absence only in three looks) and one runner of
   every kind of leg (run_safely); every error is written with a copy beside the leg (`<leg>.excluded.json`), read

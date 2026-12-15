@@ -1521,21 +1521,30 @@ belong together:
   its directory holds (an earlier result its run could not set aside, an error not written, of the
   same time or not seen for a moment), until a new start of the leg (after its earlier result is
   set aside) or a new result removes it; a result made again from the samples does not. Every
-  record is read directly, a read that fails is tried again a second apart, and a file is not
-  there only where three looks find none. A start has one id, given by the scheduler as it begins
+  record (the stored result of a ligand, the restraint of a complex leg and the directory of a leg
+  among them) is read or looked at directly, a read that fails is tried again a second apart, and a
+  file is not there only where three looks find none. A start has one id, given by the scheduler as it begins
   the leg and kept by its job process; the result of a leg names it, a result of another start
   does not count while a start is in the directory, and the end of a job reads the records of its
-  own start only. A start sets an earlier result aside and sees it gone (tried three times); one
+  own start only. A start sets an earlier result aside and sees it gone (tried three times in all);
+  one
   it cannot set aside keeps the leg from starting and stays, and a run that fails removes a result
   of its own start only. A combination reads each leg once, for what it combines and for the
   digests it records, and the stored result of a ligand is compared with every leg it was combined
   from and every leg there now. Whatever fails in the handling of the end of one job (its
-  records, an error without text) is the end of that job alone. The record of where the time went
-  (`timing.json`) never fails a run. The scheduler writes
+  records, an error without text) is the end of that job alone, and what the scheduler decided of it
+  first (a start again, its result) stands whatever its log or the giving out of the GPUs does after
+  it. A line of a log and the record of where the time went (`timing.json` of a leg, of a unit of a
+  set and of the set) decide nothing: one that cannot be written or read is a line of the log and
+  fails no run. The scheduler writes
   the error of a leg it could not start, and leaves an earlier result where it is; it handles one
   start whose records it tried again, and one ended job, per pass, and reads the requests of the
   jobs that run in between. Every leg that failed in a run is a failed leg of it (its exit code),
-  also a leg the run added by itself and whose repeat cannot be combined. A unit of a set
+  also a leg the run added by itself and whose repeat cannot be combined. The legs a run was to run
+  that did not end well (failed, or not run where a later batch, as that of the legs that confine
+  the receptor, was not made or did not start) are settled as each batch returns, before anything
+  that may fail: those not run are recorded failed beside their directories, and an error raised
+  later hands them all to the set, which leaves them out whatever their directories hold. A unit of a set
   (ligand or edge) that did not run (its file could not be read, its preparation failed, or its
   run raised) gives no result and says why, also in later runs of other units and in `cufep rbfe
   analyze`, until a run runs it (`not_run.json` in the directory, read as the records of a leg;

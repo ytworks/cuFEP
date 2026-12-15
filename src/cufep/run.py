@@ -12,7 +12,7 @@ from cufep.benchmarks.runner import LEG_FLAGS, flags_of
 from cufep.config.auto import AutoReport, resolve
 from cufep.config.schema import CommonConfig, Config, check_configuration, dump_config, read_settings
 from cufep.files import publish_text, publish_with
-from cufep.receptor_cycle import check_before_a_run, prepare_apo, receptor_jobs
+from cufep.receptor_cycle import check_before_a_run, prepare_apo, receptor_jobs, receptor_legs_of
 from cufep.scheduler import GpuMonitor, run_jobs
 from cufep.workflow import (
     KCAL,
@@ -28,10 +28,13 @@ from cufep.workflow import (
     check_prepared,
     check_solvent_start_of_the_representative_frame,
     combine_ligand,
+    legs_that_did_not_end_well,
     legs_with_a_result,
     ligand_directories,
     ligands_of_run,
+    never_raising,
     prepare_ligand,
+    record_not_run,
     record_units_not_run,
     refresh_leg_result,
     select_names,
@@ -187,7 +190,7 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
     ``timing/<compound>.json`` and nothing of the set. ``planned``: (``cfg`` with its ``auto`` settings resolved, the
     report of them, the prepared protein, the ligands) as the process of the set made them once for all its compounds
     (:func:`plan`), so that a compound does not prepare the protein again between its preparation and its jobs."""
-    log = log or _Log(out_dir / "cufep.log")
+    log = never_raising(log or _Log(out_dir / "cufep.log"))   # (no decision depends on a line of the log)
     t_run = time.time()
     resolved, report, protein, ligands = planned if planned is not None else plan(cfg, log, ligands)
     selected = select_jobs([lig.name for lig in ligands], resolved.sampling.repeats, only_ligands, only_legs)
@@ -230,27 +233,38 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         f"{resolved.sampling.equilibration('complex'):g} ns equilibration and "
         f"{resolved.sampling.production('complex'):g} ns production (complex leg)")
     results, monitor, mps_used = execute_jobs(jobs, gpus, resolved.resources.oversubscription_factor, log)
+    # what this run is to run: its legs, and the legs that confine the receptor of every repeat whose complex leg it
+    # runs (receptor_reorganization.mode: confine_release; their batch comes after the complex legs, which make the
+    # restraint they switch on, cufep.receptor_cycle). What of it did not end well is settled as each batch returns,
+    # before anything that may fail (review of 499b243)
+    planned = [*selected, *receptor_legs_of(resolved, selected)]
+    batches = [(list(jobs), list(results))]
+
+    def not_ended_well() -> list[tuple[str, int, str, str]]:
+        return legs_that_did_not_end_well(planned, [j for js, _ in batches for j in js],
+                                          [r for _, rs in batches for r in rs])
+
     try:
-        # receptor_reorganization.mode: confine_release: the two legs of every repeat that confine the receptor, after
-        # the complex legs, which make the restraint they switch on (cufep.receptor_cycle)
         confining = receptor_jobs(resolved, selected, lig_dirs, cfg_dict, reschedule)
         if confining:
             log(f"{len(confining)} job(s) that confine the receptor, with and without the ligand: "
                 f"{resolved.receptor_reorganization.windows} lambda windows each")
             more, _monitor, more_mps = execute_jobs(confining, gpus, resolved.resources.oversubscription_factor, log)
+            batches.append((list(confining), list(more)))
             results, jobs, mps_used = results + more, jobs + confining, mps_used or more_mps
-        # the legs this command ran, the legs that confine the receptor among them
-        ran = list(selected) + [(job.ligand, job.repeat, job.leg) for job in confining]
+        # the legs this command was to run, the legs that confine the receptor among them
+        ran = list(planned)
         failed_now: dict[str, list[str]] = {}
-        # the legs of this run that failed, by ligand: failed whatever their directories hold (an earlier result their
-        # process could not set aside is not combined; review of 7703a82)
+        # the legs of this run that did not end well, by ligand: failed whatever their directories hold (an earlier
+        # result their process could not set aside is not combined; review of 7703a82), and those it did not run are
+        # recorded so beside them (review of 499b243)
         failed_ids: dict[str, dict] = {}
-        for r in results:
-            if "error" in r:
-                log(f"FAILED {r['ligand']}/r{r['repeat']}/{r['leg']}: {r['error']}")
-                failed_now.setdefault(r["ligand"], []).append(f"{r['leg']} leg" + (f" of repeat {r['repeat']}"
-                                                                                  if repeats > 1 else ""))
-                failed_ids.setdefault(r["ligand"], {})[(int(r["repeat"]), r["leg"])] = str(r["error"])
+        for name, r, leg, why in not_ended_well():
+            failed_now.setdefault(name, []).append(f"{leg} leg" + (f" of repeat {r}" if repeats > 1 else ""))
+            failed_ids.setdefault(name, {})[(int(r), leg)] = why
+            if why.startswith("not run in this run"):
+                record_not_run(lig_dirs[name], r, leg, why, log)
+            log(f"FAILED {name}/r{r}/{leg}: {why}")
         # a run of some legs only leaves the timing of the whole run in place; a compound of a set leaves its own
         write_timing(out_dir, jobs, t_run, t_prepared, monitor, mps_used, log,
                      file_name=(f"timing/{part_of_set}.json" if part_of_set is not None
@@ -302,8 +316,10 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         return summary
     except BaseException as exc:
         # what raises once the jobs have ended is no unit that did not run (cufep.benchmarks.configs: an
-        # independent review of 4bdb3df: a compound whose timing could not be written was taken as not run)
+        # independent review of 4bdb3df: a compound whose timing could not be written was taken as not run), and the
+        # legs of the run that did not end well go with it, settled before (review of 499b243)
         exc.jobs_ended = True
+        exc.failed_legs = _failed_lines(not_ended_well(), lig_dirs, log)
         raise
 
 
@@ -400,6 +416,20 @@ def write_run_record(out_dir: Path, resolved: Config, report, protein, log=print
     (out_dir / "resolved_config.refused.yaml").unlink(missing_ok=True)
     publish_text(out_dir / "auto_report.md", report.to_markdown())
     protein.write_pdb(out_dir / "protein_prepared.pdb")
+
+
+def _failed_lines(legs, lig_dirs: dict, log) -> list:
+    """The legs that did not end well (:func:`cufep.workflow.legs_that_did_not_end_well`) as the lines of a run that
+    name their legs (:class:`cufep.workflow.FailedLeg`), those not run recorded so beside them; for a run that
+    raises after its jobs (cufep.benchmarks.configs)."""
+    from cufep.workflow import FailedLeg, record_not_run
+
+    lines = []
+    for name, repeat, leg, why in legs:
+        if why.startswith("not run in this run") and name in lig_dirs:
+            record_not_run(lig_dirs[name], repeat, leg, why, log)
+        lines.append(FailedLeg(f"{name}: {leg} leg of repeat {repeat}: {why[:300]}", name, repeat, leg))
+    return lines
 
 
 def failed_legs(summary: list[dict]) -> list[str]:

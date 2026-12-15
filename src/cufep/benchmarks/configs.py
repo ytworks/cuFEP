@@ -584,6 +584,9 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
     makes before it writes made for every compound, the records of the set written; then the compounds in the order of
     the set, each prepared ahead by the worker process while the one before it runs (nothing of one that is prepared
     already), run with the one configuration both stages get; then the results and the timing of the set."""
+    from cufep.workflow import as_diagnostic, never_raising
+
+    log = never_raising(log)              # (no decision depends on a line of the log)
     protocol = index["protocol"]
     whole, compounds, unreadable = load_files(out_dir, index)
     listed = [entry["name"] for entry in index["compounds"]]
@@ -628,7 +631,9 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                 not_run[name] = reason
                 continue
             stale = out_dir / "timing" / f"{name}.json"
-            stale.unlink(missing_ok=True)               # the timing of an earlier run is not this run's
+            # the timing of an earlier run is not this run's (a diagnostic: what fails of it fails nothing; review of
+            # 499b243: a failed read of it stopped the set)
+            as_diagnostic(lambda stale=stale: stale.unlink(missing_ok=True), f"the timing of {name}", log)
             planned = ((config[name], report, protein, [lig for lig in ligands if lig.name == name])
                        if protocol == "abfe" else (config[name], report, protein))
             t_run = time.time()
@@ -636,6 +641,9 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                 failed += RUN_COMPOUND(protocol, name, config[name], out_dir, experiment_values, log, planned=planned)
             except Exception as exc:  # noqa: BLE001  one compound does not stop the others
                 failed.append(f"{name}: {type(exc).__name__}: {exc}")
+                # the legs of its run that did not end well, as the run settled them before it raised: the combination
+                # of the set leaves them out whatever their directories hold (review of 499b243)
+                failed += list(getattr(exc, "failed_legs", None) or [])
                 # a run that raised before its jobs ended did not run: what its directory holds is not of this run
                 # (review of cba59d4); one that raised after them ran, and its legs are combined as they are (the run
                 # marks such an error: jobs_ended; review of 180eaec and an independent review of 4bdb3df)
@@ -643,11 +651,12 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                     not_run[name] = f"its run ended with {type(exc).__name__}: {str(exc)[:300]}"
                 log(f"benchmark {index['benchmark']}: {name} FAILED: {type(exc).__name__}: {exc}")
             row["run_seconds"] = time.time() - t_run
-            row["run"] = json.loads(stale.read_text()) if stale.exists() else None
+            row["run"] = as_diagnostic(lambda stale=stale: json.loads(stale.read_text()) if stale.exists() else None,
+                                       f"the timing of {name}", log)
     finally:
         ahead.stop()
     summary = combine_set(out_dir, index, failed, not_run, ran=chosen)
-    write_set_timing(out_dir, t0, timings)
+    as_diagnostic(lambda: write_set_timing(out_dir, t0, timings), "the timing of the set", log)
     return summary, failed
 
 
@@ -681,6 +690,7 @@ def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str]
         from cufep.workflow import (
             combine_ligand,
             failed_in_this_run,
+            is_there,
             legs_with_a_result,
             ligand_directories,
             ligands_of_run,
@@ -696,10 +706,10 @@ def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str]
         for n in names:
             reasons = [f for f in failed if f.startswith(f"{n}:")]
             if n in not_run:
-                earlier = "; its directory holds an earlier result, not used here" if dirs[n].exists() else ""
+                earlier = "; its directory holds an earlier result, not used here" if is_there(dirs[n]) else ""
                 s = {"ligand": n, "n_repeats": 0, "warnings": [],
                      "failed_legs": [f"not run in this run: {not_run[n]}{earlier}"]}
-            elif dirs[n].exists():
+            elif is_there(dirs[n]):                     # (looked at as every record: review of 499b243)
                 # the legs that failed in this run are failed whatever their directories hold (review of 7703a82)
                 s = combine_ligand(dirs[n], n, repeats, cfg, failed_now=failed_in_this_run(failed, n))
             else:

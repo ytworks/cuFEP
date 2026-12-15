@@ -518,11 +518,13 @@ def refuse_samples_without_windows(leg_dir: Path) -> None:
 def finish_leg(run: LegRun, result: dict, backend_name: str, n_atoms: int, identity: dict) -> None:
     """Write the timing of the leg (a diagnostic, which decides nothing) and its result."""
     from cufep.files import publish_text
-    from cufep.workflow import write_leg_result
+    from cufep.workflow import as_diagnostic, write_leg_result
 
     run.timing.update(finished=time.time(), backend=backend_name, atoms=n_atoms, **identity, leg=run.job.leg,
                       repeat=run.job.repeat)
-    publish_text(run.leg_dir / "timing.json", json.dumps(run.timing, indent=1))
+    # (a timing that cannot be written never keeps the result of the leg from being written: review of 499b243)
+    as_diagnostic(lambda: publish_text(run.leg_dir / "timing.json", json.dumps(run.timing, indent=1)),
+                  "the timing of the leg", run.log)
     write_leg_result(run.leg_dir, result)
 
 

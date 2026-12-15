@@ -475,6 +475,15 @@ def receptor_terms(lig_dir: Path, repeat: int, complex_result: dict,
 
 
 # ------------------------------------------------------------------------------------------- the jobs of a run
+def receptor_legs_of(cfg, selected) -> list[tuple[str, int, str]]:
+    """The legs that confine the receptor that a run plans with ``receptor_reorganization.mode: confine_release``: the
+    two of every repeat whose complex leg it runs (``selected``: (ligand, repeat, leg)), whatever becomes of their
+    batch (:func:`receptor_jobs`; review of 499b243: where it was not made they were combined from an earlier run)."""
+    if cfg.receptor_reorganization.mode == "off":
+        return []
+    return [(name, int(repeat), which) for name, repeat, leg in selected if leg == "complex" for which in LEGS]
+
+
 def receptor_jobs(cfg, selected, lig_dirs: dict, cfg_dict: dict, reschedule: bool) -> list[ReceptorLegJob]:
     """The jobs of the legs that confine the receptor in a run with ``receptor_reorganization.mode:
     confine_release``: the two legs of every repeat of a ligand whose complex leg the run runs (``selected``:
@@ -482,13 +491,21 @@ def receptor_jobs(cfg, selected, lig_dirs: dict, cfg_dict: dict, reschedule: boo
     make that restraint; a repeat whose complex leg did not get that far has none."""
     if cfg.receptor_reorganization.mode == "off":
         return []
+    from cufep.workflow import _confirmed_look, is_there
+
+    def size(path: Path, key: str) -> int:
+        # (the number of atoms gives the jobs their share of the GPUs: read as every record; one not read is 0)
+        state, data = _confirmed_look(path)
+        return int((data or {}).get(key, 0)) if state == "read" else 0
+
     jobs = []
     for name, repeat, leg in selected:
         lig_dir = Path(lig_dirs[name])
-        if leg != "complex" or not (lig_dir / f"repeat_{repeat}" / "complex" / RESTRAINT_FILE).exists():
+        # (looked at as every record: a restraint missed once left the repeat out without a word; review of 499b243)
+        if leg != "complex" or not is_there(lig_dir / f"repeat_{repeat}" / "complex" / RESTRAINT_FILE):
             continue
-        sizes = {HOLO: json.loads((lig_dir / "prep" / "prep.json").read_text()).get("n_atoms_complex", 0),
-                 APO: json.loads((lig_dir / "prep" / "apo.json").read_text()).get("n_atoms", 0)}
+        sizes = {HOLO: size(lig_dir / "prep" / "prep.json", "n_atoms_complex"),
+                 APO: size(lig_dir / "prep" / "apo.json", "n_atoms")}
         jobs += [ReceptorLegJob(ligand=name, leg=which, repeat=repeat, lig_dir=str(lig_dir), devices=[],
                                 config=cfg_dict, production_ns=cfg.sampling.production("complex"),
                                 reschedule=reschedule, n_atoms=int(sizes[which])) for which in LEGS]
