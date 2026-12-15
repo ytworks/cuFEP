@@ -1518,7 +1518,9 @@ belong together:
   directory, beside it (`repeat_<n>/<leg>.excluded.json`) and in the directory of its ligand or
   edge (`repeat_<n>.<leg>.excluded.json`), with the id of its start and `new_process`; each
   write is tried three times, and those that still cannot be written are said in the result while
-  one stands for them. The reader takes the copies first: the leg failed, whatever
+  one stands for them; a failure that no record under its ligand or edge can hold is recorded by
+  the process of the run at the root of the output directory (`excluded_legs.json`), which the
+  reader reads as well, until a run ends the leg well. The reader takes the copies first: the leg failed, whatever
   its directory holds (an earlier result its run could not set aside, an error not written, of the
   same time or not seen for a moment), until a new start of the leg (after its earlier result is
   set aside) or a new result removes them; a result made again from the samples does not. Every
@@ -1532,7 +1534,8 @@ belong together:
   own start only. Every operation of a start (its directory, the setting aside of an earlier
   result, the removal of the records of an earlier failure, its marker) is tried three times in
   all, and so is the start of the process of its job, one that cannot be started ending that leg
-  alone; an earlier result
+  alone (a process that started before its start raised is followed as it runs, never started a
+  second time, and a close of the pipe of a job that fails is that job's own); an earlier result
   it cannot set aside keeps the leg from starting and stays, and a run that fails removes a result
   of its own start only. A combination reads each leg once, for what it combines and for the
   digests it records, and the stored result of a ligand is compared with every leg it was combined
@@ -1556,8 +1559,10 @@ belong together:
   recorded so. A unit of a set
   (ligand or edge) that did not run (its file could not be read, its preparation failed, or its
   run raised) gives no result and says why, also in later runs of other units and in `cufep rbfe
-  analyze`, until a run runs all its legs (`not_run.json` in the directory, read as the records of a leg;
-  one that cannot be read stops the tables). Where the estimate of the network cannot be made,
+  analyze`, until a run runs it (`not_run.json` in the directory, read as the records of a leg;
+  one that cannot be read stops the tables); each leg of its directory that that run does not run
+  (another leg, another repeat) then keeps the exclusion, recorded beside it, and the exit code of
+  the run is that of the legs it ran. Where the estimate of the network cannot be made,
   the edges are given with the reason. The reader reads `result.json` and `error.json` directly
   (bytes that are no UTF-8 are a record that cannot be read), three times in all a second apart
   while one is there and cannot be read; a result that could not be read in every attempt is kept
@@ -1733,9 +1738,9 @@ exchanged.
   the iteration before the error stays.
 - Several workers share one GPU at the same time through NVIDIA MPS; cuFEP starts its own
   MPS daemon. The oversubscription factor is the number of workers of a job per GPU; it is
-  chosen from the size of the system (small systems leave most of a GPU idle); a system whose size
-  cannot be read gets the factor of the largest systems (the receptor without the ligand, the
-  size of the receptor with it). Without MPS it is 1.
+  chosen from the size of the system (small systems leave most of a GPU idle); a size is a
+  positive whole number of atoms (the receptor without the ligand: the one the run prepared), and
+  a system whose size is not known gets the factor of the largest systems. Without MPS it is 1.
 - All GPUs form one pool. A job that is in pre-equilibration or in the restraint search
   holds one worker. The rest is divided among the jobs that run the trajectories from which a
   restraint is chosen (`restraints.selection: interactions`, one worker per trajectory), that

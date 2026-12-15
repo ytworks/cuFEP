@@ -106,6 +106,16 @@ Open items:
 
 ## Change Log
 
+### 2026-12-15 — [amendment] The recovery after the owner's review of 14d4095: exclusions leg by leg and at the root
+- What: a unit a run takes out of `not_run.json` keeps every leg of its directory the run does not run excluded, beside
+  it (the rule "a run of all its legs" of 40648db is gone; the exit code is that of the legs the run ran); a failure
+  no record under its ligand or edge can hold goes to `excluded_legs.json` at the root, read by the one reader; an
+  unbound name in `write_leg_error` (UnboundLocalError) fixed; the apo size is the prepared one, an unknown size gets
+  the largest systems' share; a pipe close that fails and a start that raises after its process began stay that job's.
+- Why: the owner's review of 14d4095 (three P1, two P2).
+- Verified: 9 new tests fail on 14d4095 and pass on 537b7a5; the whole unit suite on 537b7a5: running.
+- Refs: PR #36; `docs/protocol.md` (failures during a run, GPU pool).
+
 ### 2026-12-15 — [amendment] The recovery after the owner's review of 4b61933: batches settled from the records
 - What: a batch that does not return, and a job whose runner raised on the CPU, are settled from the records of the
   start of each leg (finished in it counts, never begun is recorded not run); the error of a leg has a third copy, in
