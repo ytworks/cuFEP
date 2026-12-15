@@ -346,10 +346,17 @@ JOB_ATTEMPTS = 3
 def starts_again(error) -> bool:
     """Whether a leg that ended with ``error`` is started again in a new process (:data:`JOB_ATTEMPTS`): an error
     after which its process cannot use the GPU again (:func:`cufep.backends.base.needs_a_new_process`), or a worker
-    the MPS server would not take."""
+    the MPS server would not take; not work that failed on as many new workers as it may be given
+    (:data:`cufep.sampling.hrex.GIVEN_UP`, review of 8309f92): that is no failure of the process of the leg. So one
+    piece of work is tried at most :data:`cufep.sampling.hrex.WORK_ATTEMPTS` times in one process of the leg, and
+    more only where processes of the leg before ended for a reason of their own: at most WORK_ATTEMPTS x
+    JOB_ATTEMPTS times in all. A leg started again gets a start number never given out before, and with it new
+    random streams of its workers (``ReplicaExchangeSampler._new_start_number``)."""
     from cufep.backends.base import needs_a_new_process
-    from cufep.sampling.hrex import MPS_NOT_READY
+    from cufep.sampling.hrex import GIVEN_UP, MPS_NOT_READY
 
+    if GIVEN_UP in str(error):
+        return False
     return needs_a_new_process(error) or MPS_NOT_READY in str(error)
 
 
@@ -564,6 +571,9 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                                 f"new process (start {len(jobs[i].recoveries) + 2} of at most {JOB_ATTEMPTS}) and went "
                                 "on from what it had stored, on the same backend")
                         jobs[i].recoveries.append(note)
+                        # the windows a user asked to be determined again were determined in the first start: the
+                        # new process goes on from them (review of 8309f92: --reschedule set them aside again)
+                        jobs[i].reschedule = False
                         log(f"{jobs[i].tag}: {note}")
                         waiting.insert(0, i)
                         if running:

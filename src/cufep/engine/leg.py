@@ -197,6 +197,18 @@ def from_both_ends(run: LegRun, pool_spec, ctx, integ, states, als, decoupled_en
     return made, moves
 
 
+def context_device(ctx) -> int | None:
+    """The GPU a Context runs on, as its platform names it (CUDA's ``DeviceIndex``, the first where it names
+    several); None for a Context without one (the CPU platform, no Context)."""
+    try:
+        platform = ctx.getPlatform()
+        if platform.getName() != "CUDA":
+            return None
+        return int(str(platform.getPropertyValue(ctx, "DeviceIndex")).split(",")[0])
+    except Exception:  # noqa: BLE001  a Context that cannot say holds none the pool must know of
+        return None
+
+
 @contextmanager
 def window_workers(run: LegRun, pool_spec, ctx, n_windows: int, window_ps: float, n_atoms: int, what: str,
                    moves: tuple | None = None):
@@ -218,8 +230,9 @@ def window_workers(run: LegRun, pool_spec, ctx, n_windows: int, window_ps: float
         mover, interval_steps = moves if moves is not None else window_mover_on(pool_spec, ctx)
         yield {"mover": mover, "interval_steps": interval_steps}
     else:
-        # the Context of the leg (ctx) is on run.device0: the pool must not wait there for a server that waits for it
-        with WindowPool(pool_spec, devices[:n_windows], run.log, holds=run.device0) as pool:
+        # the Context of the leg (ctx), on the GPU it was made on (after the MD for the restraint that need not be
+        # run.device0: review of 8309f92): the pool must not wait there for a server that waits for it
+        with WindowPool(pool_spec, devices[:n_windows], run.log, holds=context_device(ctx)) as pool:
             yield pool_workers(pool, pool_spec, ctx, None if moves is None else moves[0])
 
 

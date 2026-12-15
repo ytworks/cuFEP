@@ -2282,7 +2282,7 @@ def test_a_window_whose_worker_fails_is_run_again_on_its_new_worker_and_its_fift
 
     # the same window fails five times: raised, and the leg fails with it (never repeated on stock OpenMM)
     pool = _pool(spec, [0, 0, 1], fail={4: 5})
-    with pytest.raises(WorkerError, match="lambda precalculation failed 5 times: lambda precalculation on device"):
+    with pytest.raises(WorkerError, match="lambda precalculation failed 5 times .*: lambda precalculation on device"):
         pool.run(tasks)
     assert [k for k, _ in _PoolWorker.sent].count(4) == 5
 
@@ -2309,8 +2309,10 @@ def test_the_answers_of_the_workers_stopped_with_a_failed_one_count(tiny_leg, mo
     assert sum("the other 1 worker(s) of this leg on device 0 are stopped" in line for line in lines) == 1
 
     # B's water moves cannot go on: that is raised, whether A or B is read first
-    for failing, refused in ((0, 1), (1, 0)):
-        pool = _pool(spec, [0, 0, 1], fail={failing: 1}, refuse=1, moves_refused={refused})
+    # also where the process of the pool holds a Context on that device and ends at the refusal (review of
+    # 8309f92: the error that ends the process came before B's answer was read, and the leg was started again)
+    for failing, refused, holds in ((0, 1, None), (1, 0, None), (0, 1, 0), (1, 0, 0)):
+        pool = _pool(spec, [0, 0, 1], fail={failing: 1}, refuse=1, moves_refused={refused}, holds=holds)
         with pytest.raises(MovesError, match="no ghost water is left"):
             pool.run(tasks)
 
@@ -2351,6 +2353,42 @@ def test_a_pool_whose_process_holds_a_context_on_the_device_does_not_wait_for_th
         pool.run(tasks)
     pool = _pool(spec, [0, 0, 1], fail={2: 1}, refuse=1, holds=0)
     assert [r["window"] for r in pool.run(tasks)] == [0, 1, 2]
+
+def test_a_pool_whose_process_holds_a_context_on_the_device_does_not_wait_at_its_first_start(tiny_leg, monkeypatch):
+    """Review of 8309f92 (P1): the device the process holds a Context on was used when a worker was replaced, not
+    when the pool started its workers: a first start refused there was tried 61 times. And the device is that of
+    the Context (cufep.engine.leg.context_device), not the first one the job was given."""
+    import openmm as mm
+
+    import cufep.sampling.hrex as hrex
+    from cufep.engine.leg import context_device
+    from cufep.sampling.hrex import WindowPool
+
+    monkeypatch.setattr(hrex, "_Process", _PoolWorker)
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    spec, _pos, _box = tiny_leg
+    _PoolWorker.made, _PoolWorker.sent, _PoolWorker.fail, _PoolWorker.dead, _PoolWorker.refuse = [], [], {}, 0, 1
+    with pytest.raises(WorkerError, match="holds a Context there itself"):
+        WindowPool(spec, [0, 0, 1], log=lambda message: None, holds=0)
+    assert len(_PoolWorker.made) == 3 and all(w.stopped for w in _PoolWorker.made)     # made once each, no retry
+    system = mm.System()
+    system.addParticle(1.0)
+    ctx = mm.Context(system, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
+    assert context_device(ctx) is None and context_device(None) is None
+
+
+def test_a_leg_started_again_draws_new_random_streams_though_it_wrote_no_checkpoint(tmp_path, tiny_leg):
+    """Review of 8309f92 (P2): the number of a start of a leg came from its checkpoint, so a leg started again before
+    it wrote one took the number of the start before, and its workers drew the same noise. Every start gets a
+    number never given out before in the directory of its samples."""
+    spec, pos, box = tiny_leg
+    with ReplicaExchangeSampler(spec, tmp_path / "hrex", devices=[None], inline=True, log=lambda m: None) as s:
+        s.initialize(pos, box)                     # writes the checkpoint of its start, with start 0
+        assert s.start_number == 0
+    for expected in (1, 2, 3):                     # each ends before it writes a checkpoint of its own
+        with ReplicaExchangeSampler(spec, tmp_path / "hrex", devices=[None], inline=True, log=lambda m: None) as s:
+            assert s.restore() and s.start_number == expected
+
 
 def test_workers_that_started_are_stopped_when_another_does_not(tmp_path, tiny_leg, monkeypatch):
     """Review of PR 1: of two workers of the precalculation one failed to start and the other was ready; the

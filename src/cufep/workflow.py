@@ -4092,10 +4092,17 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
     asked = float(cfg.dynamics.timestep_fs)
     first = asked if timestep_fs is None else float(timestep_fs)
     # a pre-equilibration whose process met an error after which it could not use the GPU again is made in this new
-    # process at the time step it was lowered to (review of b5f706b: it was repeated at 2 fs in the broken process)
+    # process at the time step it was lowered to (review of b5f706b: it was repeated at 2 fs in the broken process);
+    # the record holds for the same MD alone: the settings and seed it was made from (equil_made_with) and the time
+    # step it began with, and it goes when that MD has been made (review of 8309f92: it changed the time step of an
+    # MD of other settings)
     record = fatal_gpu_error_record(equil_file)
+    made_with = json.loads(json.dumps(equil_made_with(cfg, leg, in_membrane, seed)))
     lowered = _read_json(record) if record.exists() else None
-    lowered_in_a_new_process = lowered is not None and float(lowered.get("timestep_fs", first)) < first
+    lowered_in_a_new_process = (lowered is not None and lowered.get("made_with") == made_with
+                                and float(lowered.get("asked_fs", -1.0)) == first
+                                and float(lowered.get("timestep_fs", first)) < first)
+    asked_first = first
     if lowered_in_a_new_process:
         first = float(lowered["timestep_fs"])
     settings = plain_md_settings(
@@ -4114,11 +4121,12 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
         eq = pre_equilibrate(system, prep["positions"], prep["box"], prep["solute"], settings, device, log)
     except NewProcessNeeded as exc:
         # for the new process of the leg (cufep.scheduler.execute_jobs): the time step it begins with
-        _write_json(record, {"what": what, "timestep_fs": exc.timestep_fs, "error": str(exc)[:1000]})
+        _write_json(record, {"what": what, "made_with": made_with, "asked_fs": asked_first,
+                             "timestep_fs": exc.timestep_fs, "error": str(exc)[:1000]})
         raise
     if lowered_in_a_new_process:
         eq.notes.append(f"{what} made at {first:g} fs in a new process: the process before ended with an error after "
-                        f"which it could not use the GPU again at {asked:g} fs ({record.name})")
+                        f"which it could not use the GPU again at {asked_first:g} fs ({record.name})")
         log(eq.notes[-1])
     elif abs(first - asked) > 1e-9:
         # what is known: the record of the samples and the setting (a file that said what was asked is gone)
@@ -4143,6 +4151,9 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
                 # (alchemical_box)
                 **({} if eq.mean_box is None else {"mean_box": np.asarray(eq.mean_box, dtype=float)}))
     log(f"{what} done in {time.perf_counter() - t0:.0f} s (time step {eq.timestep_fs:g} fs)")
+    # the record of a process before has done its work: the file made now says how it was made
+    if lowered_in_a_new_process:
+        record.unlink(missing_ok=True)
 
 
 def sample_leg(spec, hrex_dir: Path, job, configs, n_equil: int, total: int, cfg, log, timing: dict, timed,

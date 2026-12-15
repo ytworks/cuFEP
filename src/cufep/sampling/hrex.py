@@ -12,6 +12,7 @@ how replicas are spread over workers.
 """
 from __future__ import annotations
 
+import json
 import multiprocessing as mp
 import os
 import time
@@ -170,6 +171,13 @@ START_WAIT_S = 10.0
 #: cuFEP's own number: a fault of one worker takes the other workers of its device with it (the MPS server clears
 #: the device), so that a second failure was often not one of these configurations.
 WORK_ATTEMPTS = 5
+#: what the error says of work that failed :data:`WORK_ATTEMPTS` times on new workers: its leg is not started again
+#: in a new process for it (:func:`cufep.scheduler.starts_again`), so that the attempts of one piece of work are at
+#: most WORK_ATTEMPTS in one process of the leg, and more only where the processes of the leg before ended for a
+#: reason of their own (review of 8309f92: five attempts times three starts of the leg)
+GIVEN_UP = "it was given to new workers as often as it may be"
+#: the file beside the samples of a leg that holds the last number of a start given out (``_new_start_number``)
+STARTS_FILE = "starts.json"
 
 
 def refused_by_mps(exc: BaseException) -> bool:
@@ -177,14 +185,25 @@ def refused_by_mps(exc: BaseException) -> bool:
     return MPS_NOT_READY in str(exc)
 
 
-def started_worker(make, timeout: float = 600.0, log=None, made=None, refused=None) -> tuple:
+#: what a process says that ends because the MPS server refuses a worker on a device where that process holds a
+#: Context itself (``holder_device``): the server waits for it, and it would wait for the server
+HOLDER_REFUSED = ("the MPS server takes no new client on device {device} until every client there has left, and the "
+                  "process that waits for the new worker holds a Context there itself: it ends, and its leg is "
+                  f"started again in a new process ({MPS_NOT_READY})")
+
+
+def started_worker(make, timeout: float = 600.0, log=None, made=None, refused=None, holder_device=None) -> tuple:
     """One worker that is ready, and what it says of itself: ``make()`` makes it (``made``: one that is made
     already and only waited for). A worker the MPS server refuses (:data:`MPS_NOT_READY`) is stopped and made
     again after :data:`START_WAIT_S` seconds, :data:`START_ATTEMPTS` starts at most, each told to ``log``; any
     other failure, and the last refusal, is raised with the worker stopped. ``refused()`` is called after every
-    refusal, before the wait: what the caller can do so that the server takes the next start. The one way a
-    worker is started: at the start of a leg, when a leg is given more workers and when a worker is replaced
-    after a failure (:func:`start_workers`, ``ReplicaExchangeSampler._restart_worker``)."""
+    refusal, before the wait: what the caller can do so that the server takes the next start (and what it must do
+    first, as reading what the workers it stops have answered). The process that calls this may hold a Context of
+    its own on a device (``holder_device``): a refusal there is raised at once, after ``refused()``
+    (:data:`HOLDER_REFUSED`; reviews of b5f706b and 8309f92), and its leg is started again in a new process
+    (:mod:`cufep.scheduler`). The one way a worker is started: at the start of a leg or of a precalculation, when a
+    leg is given more workers and when a worker is replaced after a failure (:func:`start_workers`,
+    :func:`replace_worker`)."""
     for attempt in range(1, START_ATTEMPTS + 1):
         worker = made if made is not None and attempt == 1 else make()
         try:
@@ -196,12 +215,14 @@ def started_worker(make, timeout: float = 600.0, log=None, made=None, refused=No
                 pass
             if not (isinstance(exc, WorkerError) and refused_by_mps(exc)) or attempt == START_ATTEMPTS:
                 raise
+            if refused is not None:
+                refused()
+            if holder_device is not None and worker.device == holder_device:
+                raise WorkerError(HOLDER_REFUSED.format(device=worker.device)) from exc
             if log is not None:
                 log(f"worker {worker.worker_id} (device {worker.device}) was not taken by the MPS server (it takes "
                     f"no new client while it clears a device, as after a fatal GPU error there); it is started "
                     f"again in {START_WAIT_S:.0f} s (start {attempt + 1} of at most {START_ATTEMPTS})")
-            if refused is not None:
-                refused()
             time.sleep(START_WAIT_S)
     raise AssertionError("the last start returns or raises")
 
@@ -229,10 +250,9 @@ def replace_worker(workers: list, w: int, make, number, tell, before_stopping=No
     others: list[int] = []
 
     def clear_the_device() -> None:
-        if holder_device is not None and old.device == holder_device:
-            raise WorkerError(f"the MPS server takes no new client on device {old.device} until every client there "
-                              "has left, and the process that waits for the new worker holds a Context there "
-                              f"itself: it ends, and its leg is started again in a new process ({MPS_NOT_READY})")
+        # first what the other workers of the device have answered (before_stopping), also where the process
+        # then ends (holder_device, raised by started_worker after this): a refusal of the water moves must not be
+        # hidden by a start of the leg in a new process (review of 8309f92)
         if others:
             return
         others.extend(v for v, other in enumerate(workers) if v != w and other.device == old.device)
@@ -249,7 +269,8 @@ def replace_worker(workers: list, w: int, make, number, tell, before_stopping=No
 
     def replacement(previous):
         n = number()
-        worker, described = started_worker(lambda: make(previous.device, n), 600.0, tell, refused=clear_the_device)
+        worker, described = started_worker(lambda: make(previous.device, n), 600.0, tell, refused=clear_the_device,
+                                           holder_device=holder_device)
         tell(f"worker {previous.worker_id} restarted as worker {n}: {described}")
         return worker
 
@@ -259,7 +280,7 @@ def replace_worker(workers: list, w: int, make, number, tell, before_stopping=No
     return [w, *others]
 
 
-def start_workers(factories, timeout: float = 600.0, log=None) -> tuple[list, list[str]]:
+def start_workers(factories, timeout: float = 600.0, log=None, holder_device=None) -> tuple[list, list[str]]:
     """Create workers (each callable of ``factories`` makes one) and wait until every one is ready.
 
     If one cannot be made or does not become ready, every worker that was made is stopped (its
@@ -273,7 +294,7 @@ def start_workers(factories, timeout: float = 600.0, log=None) -> tuple[list, li
             workers.append(make())
         described = []
         for i, make in enumerate(factories):
-            workers[i], text = started_worker(make, timeout, log, made=workers[i])
+            workers[i], text = started_worker(make, timeout, log, made=workers[i], holder_device=holder_device)
             described.append(text)
     except BaseException:
         for w in workers:
@@ -300,7 +321,7 @@ class WindowPool:
         self._make = lambda device, number: _Process(ctx, spec, device, None, number)
         self._next_worker_id = len(devices)
         self.workers, _described = start_workers(
-            [lambda d=d, w=w: self._make(d, w) for w, d in enumerate(devices)], log=self._tell)
+            [lambda d=d, w=w: self._make(d, w) for w, d in enumerate(devices)], log=self._tell, holder_device=holds)
 
     def _tell(self, text: str) -> None:
         self.log(f"[{self.spec.name}] {text}")
@@ -337,7 +358,8 @@ class WindowPool:
         def count(i: int, error: WorkerError) -> None:
             failures[i] = failures.get(i, 0) + 1
             if failures[i] >= WORK_ATTEMPTS:
-                raise WorkerError(f"a window of the lambda precalculation failed {WORK_ATTEMPTS} times: {error}") \
+                raise WorkerError(f"a window of the lambda precalculation failed {WORK_ATTEMPTS} times ({GIVEN_UP}): "
+                                  f"{error}") \
                     from error
 
         def answered(v: int, msg) -> tuple[int, WorkerError] | None:
@@ -395,7 +417,7 @@ class WindowPool:
                     undelivered[pos] = undelivered.get(pos, 0) + 1
                     if undelivered[pos] >= WORK_ATTEMPTS:
                         raise WorkerError(f"{WORK_ATTEMPTS} workers of the lambda precalculation in a row on device "
-                                          f"{worker.device} ended before they took a window") from exc
+                                          f"{worker.device} ended before they took a window ({GIVEN_UP})") from exc
                     retry[pos] = i
                     replace(pos, "it had ended before it took a window; restarting it")
                     continue
@@ -507,8 +529,8 @@ class ReplicaExchangeSampler:
             self._write_meta()
         self.workers: list = []
         self._next_worker_id = 0
-        #: how often this leg has been started: 0 for a new run, one more with every resume from a
-        #: checkpoint (stored in the checkpoint). Part of the seed of every worker, see stream_seed
+        #: the number of this start of the leg: 0 for a new run, a number never given out before in its directory
+        #: for every other start (_new_start_number). Part of the seed of every worker, see stream_seed
         self.start_number = 0
         #: the iteration of the last checkpoint that was written (None before the first)
         self.last_checkpoint: int | None = None
@@ -680,7 +702,7 @@ class ReplicaExchangeSampler:
             self.storage.refuse_unrecorded()
         self._refuse_with_workers("initialize")
         self.iteration = 0
-        self.start_number = 0
+        self.start_number = self._new_start_number(0)
         self.state_of_replica = np.arange(self.k)
         self.storage.truncate(0)
         self.storage.clear_plan()
@@ -704,6 +726,23 @@ class ReplicaExchangeSampler:
         if on_start is not None:
             on_start()
         self.checkpoint(must=True)
+
+    def _new_start_number(self, at_least: int) -> int:
+        """The number of this start of the leg, which with the number of a worker names its random streams
+        (:func:`cufep.sampling.worker.stream_seed`): never one given out before in this directory, whatever its
+        checkpoint says (review of 8309f92: a leg started again in a new process before it wrote a checkpoint
+        took the number of the start before, and its workers drew the same noise). The numbers given out are kept
+        in :data:`STARTS_FILE` beside the samples."""
+        from cufep.files import publish_text
+
+        path = self.storage.dir / STARTS_FILE
+        try:
+            last = int(json.loads(path.read_text())["last"])
+        except (OSError, ValueError, KeyError, TypeError):
+            last = -1
+        number = max(int(at_least), last + 1)
+        publish_text(path, json.dumps({"last": number}))
+        return number
 
     def restore(self) -> bool:
         """Resume from the checkpoint in the storage directory, if there is one."""
@@ -745,7 +784,7 @@ class ReplicaExchangeSampler:
         self.iteration = ckpt["iteration"]
         self.last_checkpoint = int(ckpt["iteration"])
         # one more start of this leg: its workers get random streams that no earlier start used
-        self.start_number = int((ckpt.get("extra") or {}).get("start", 0)) + 1
+        self.start_number = self._new_start_number(int((ckpt.get("extra") or {}).get("start", 0)) + 1)
         self.storage.truncate(rows)
         return True
 
@@ -861,7 +900,7 @@ class ReplicaExchangeSampler:
                     error = again
             else:
                 raise WorkerError(f"worker {w} failed {WORK_ATTEMPTS} times from the same configurations at iteration "
-                                  f"{self.iteration}: {error}") from error
+                                  f"{self.iteration} ({GIVEN_UP}): {error}") from error
         self._ran_by = ran_by
         return results
 

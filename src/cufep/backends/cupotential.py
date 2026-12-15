@@ -223,8 +223,11 @@ class CuPotentialBackend(Backend):
 
     # -- checks ----------------------------------------------------------------
     @staticmethod
-    def check_system(system: mm.System) -> None:
-        """Raise ``BackendError`` if the plugin cannot take this System."""
+    def check_system(system: mm.System, integrator: str = "nv") -> None:
+        """Raise ``BackendError`` if the plugin cannot take this System: its nonbonded force and box, and, with the
+        integrator of the plugin (``integrator`` "nv", what a configuration runs), constraints that need CCMA, which
+        that integrator refuses when its Context is made. The stock integrator of the comparisons (``"stock"``)
+        solves them, so they are not checked for it (review of 8309f92)."""
         nb = find_forces(system, mm.NonbondedForce)
         if len(nb) != 1:
             raise BackendError(f"expected exactly one NonbondedForce, found {len(nb)}")
@@ -241,7 +244,7 @@ class CuPotentialBackend(Backend):
         if min(edges) < MIN_BOX_CUTOFF_RATIO * cutoff:
             raise BackendError(
                 f"box edge {min(edges):.3f} nm is below {MIN_BOX_CUTOFF_RATIO:g} x cutoff ({cutoff:.3f} nm)")
-        ccma = constraints_needing_ccma(system)
+        ccma = constraints_needing_ccma(system) if integrator == "nv" else 0
         if ccma:
             raise BackendError(
                 f"the System has {ccma} constraint(s) that need CCMA, which the integrator of the plugin cannot "
@@ -250,7 +253,7 @@ class CuPotentialBackend(Backend):
     # -- system / integrator / barostat ---------------------------------------------
     def prepare_system(self, system: mm.System) -> mm.System:
         nv = _load()
-        self.check_system(system)
+        self.check_system(system, self.integrator_kind)
         out = clone_system(system)
         (index, source), = find_forces(out, mm.NonbondedForce)
         if self.box_safety is None:

@@ -192,18 +192,25 @@ def test_a_leg_whose_process_cannot_use_the_gpu_again_is_started_again_in_a_new_
     """Review of b5f706b (P1): a process that met the fault of a kernel of the plugin (719) cannot use CUDA again,
     and a leg process that held a Context on the device the MPS server was clearing kept the server waiting. Such a
     leg is started again in a new process, three times in all at most, and goes on from what it stored; its notes
-    say so. A leg that failed otherwise is not started again."""
+    say so. Review of 8309f92: the new process does not set the windows of the first start aside again
+    (``--reschedule`` holds for the first start), and work that failed on as many new workers as it may be given is
+    not started again (five attempts times three starts). A leg that failed otherwise is not started again."""
     monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.faulting_job)
-    jobs = _jobs(tmp_path, ["fault-2", "fault-9", "other-error"])
+    jobs = _jobs(tmp_path, ["fault-2", "fault-9", "given-up", "other-error"])
+    jobs[0].reschedule = True
     lines = []
     results = scheduler.run_jobs(jobs, [0], log=lines.append, mps=False)
     starts = {job.ligand: int((job.leg_dir / "starts").read_text()) for job in jobs}
-    assert starts == {"fault-2": 3, "fault-9": scheduler.JOB_ATTEMPTS, "other-error": 1}
+    assert starts == {"fault-2": 3, "fault-9": scheduler.JOB_ATTEMPTS, "given-up": 1, "other-error": 1}
+    assert (jobs[0].leg_dir / "reschedule").read_text().split() == ["True", "False", "False"]
     by = {job.ligand: result for job, result in zip(jobs, results)}
     assert "error" not in by["fault-2"] and len(by["fault-2"]["recoveries"]) == 2
     assert "start 2 of at most 3" in by["fault-2"]["recoveries"][0]
     assert "CUDA_ERROR_LAUNCH_FAILED" in by["fault-9"]["error"] and "a mistake of cuFEP" in by["other-error"]["error"]
+    assert "CUDA_ERROR_LAUNCH_FAILED" in by["given-up"]["error"]
     assert sum("was started again in a new process" in line for line in lines) == 4
+
+
 
 
 def _start_run(out, names):
@@ -375,7 +382,7 @@ def test_the_precalculation_limit_is_one_of_a_window_not_of_the_batch():
     slow = _pool_of(3.0)
     try:
         # the window is run again on new workers, and its fifth time over the limit is raised
-        with pytest.raises(WorkerError, match="failed 5 times: a window .* did not finish within 1 s of its start"):
+        with pytest.raises(WorkerError, match="failed 5 times .*: a window .* did not finish within 1 s of its start"):
             slow.run([{"window": 0}], window_timeout=1.0)
     finally:
         for w in slow.workers:

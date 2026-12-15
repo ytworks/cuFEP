@@ -307,3 +307,58 @@ def test_a_fault_after_which_the_process_cannot_use_the_gpu_is_not_repeated_in_t
     monkeypatch.setattr(equilibrate, "_production", mistaken)
     with pytest.raises(KeyError, match="a mistake of cuFEP"):
         equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(), None, lines.append)
+
+
+def test_a_pre_equilibration_begins_at_2_fs_in_a_new_process_only_where_its_record_is_of_the_same_md(tmp_path,
+                                                                                                    monkeypatch):
+    """Reviews of b5f706b (P1) and 8309f92 (P2): a pre-equilibration whose process met an error after which it could
+    not use the GPU again records, beside its file, the time step it is made at in the new process (2 fs). The record
+    holds for the same MD alone (its settings and seed, the time step it began with): it changed the time step of
+    an MD of other settings (made at 1 fs after a record of 1 fs with seed 12, where 4 fs and seed 13 were asked).
+    It goes once the MD is made, and the file says how it was made."""
+    import json
+
+    import openmm.app as app
+
+    from cufep.config.schema import Config
+    from cufep.workflow import fatal_gpu_error_record, run_pre_equilibration
+
+    system, positions, box = lj_particles()
+    topology = app.Topology()
+    chain = topology.addChain()
+    for _ in range(8):
+        topology.addAtom("C", app.element.carbon, topology.addResidue("LIG", chain))
+    prep = {"topology": topology, "positions": np.asarray(positions), "box": np.asarray(box),
+            "solute": list(range(8)), "ligand": list(range(8))}
+    began: list[tuple[float, int]] = []
+
+    def pre_equilibrate(system, positions, box, frame_atoms, settings, device, log):
+        began.append((settings.timestep_fs, settings.seed))
+        if len(began) == 1:
+            raise equilibrate.NewProcessNeeded("pre-equilibration at 4 fs failed with an error after which this "
+                                               "process cannot use the GPU again (CUDA_ERROR_LAUNCH_FAILED)", 2.0)
+        return equilibrate.EquilibrationResult(
+            positions=np.asarray(positions), velocities=np.zeros((8, 3)), box=np.asarray(box),
+            frames=np.zeros((4, 8, 3)), frame_boxes=np.repeat(np.asarray(box)[None], 4, axis=0),
+            frame_atoms=list(range(8)), timestep_fs=settings.timestep_fs, notes=[], pocket_waters=np.array([]),
+            area_nm2=np.array([]))
+
+    monkeypatch.setattr(equilibrate, "pre_equilibrate", pre_equilibrate)
+    cfg = Config.model_validate({"system": {"protein": "protein.pdb", "ligand": "ligand.sdf"},
+                                 "backend": {"platform": "Reference"}})
+    equil = tmp_path / "equil.npz"
+    record = fatal_gpu_error_record(equil)
+
+    def run(seed):
+        run_pre_equilibration(cfg, "solvent", prep, system, "isotropic", {}, seed, equil, None, lambda line: None)
+
+    with pytest.raises(equilibrate.NewProcessNeeded):
+        run(12)
+    assert json.loads(record.read_text())["timestep_fs"] == 2.0
+    run(13)                                        # another seed: another MD, made at the time step asked
+    assert began[-1][0] == 4.0 and record.exists()
+    run(12)                                        # the same MD again, in a new process: at 2 fs
+    assert began[-1][0] == 2.0 and not record.exists()
+    with np.load(equil) as data:
+        assert float(data["timestep_fs"]) == 2.0
+        assert "made at 2 fs in a new process" in json.loads(str(data["notes"]))[0]

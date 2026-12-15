@@ -66,6 +66,32 @@ def test_the_constraints_that_need_ccma_are_counted_and_refused_by_the_rule_of_t
         CuPotentialBackend.check_system(system)
 
 
+def test_the_stock_integrator_of_the_comparisons_is_not_refused_for_constraints_that_need_ccma(monkeypatch):
+    """Review of 8309f92 (P2): the backend refused constraints that need CCMA whatever its integrator; its stock
+    integrator, which the comparisons of the backends use, solves them. The nonbonded force and the box are still
+    checked for both; the constraints only for the integrator of the plugin, which a configuration runs."""
+    import cufep.backends.cupotential as cupotential
+
+    chain = pme_system([C] * 4, [(0, 1, 0.15), (1, 2, 0.15), (2, 3, 0.15)])
+    CuPotentialBackend.check_system(chain, "stock")
+    with pytest.raises(BackendError, match="3 constraint.*CCMA"):
+        CuPotentialBackend.check_system(chain, "nv")
+    seen = []
+
+    def check(system, integrator="nv"):
+        seen.append(integrator)
+        raise BackendError("checked")
+
+    monkeypatch.setattr(cupotential, "_load", lambda: object())
+    monkeypatch.setattr(CuPotentialBackend, "check_system", staticmethod(check))
+    for kind in ("nv", "stock"):
+        backend = CuPotentialBackend.__new__(CuPotentialBackend)
+        backend.integrator_kind, backend.box_safety = kind, None
+        with pytest.raises(BackendError, match="checked"):
+            backend.prepare_system(chain)
+    assert seen == ["nv", "stock"]
+
+
 def test_a_leg_whose_constraints_need_ccma_goes_to_the_fallback_before_the_run(monkeypatch):
     """The reviewer's case through ``_choose_backend``: stock OpenMM with ``backend.fallback: openmm``, a stop with
     the reason with ``none``."""

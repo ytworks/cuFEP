@@ -113,21 +113,28 @@ def trajectory_process_double(conn, task, device, parent_pid: int) -> None:
 
 
 def faulting_job(job):
-    """A leg as the scheduler runs it. Named 'fault-<k>': ends with the fault of a kernel of the plugin after which
-    its process cannot use the GPU again while it has been started again fewer than k times, then with a result;
-    'other-error': ends with an error of another kind. Counts its starts in the leg directory."""
+    """A leg as the scheduler runs it. Named 'fault-<k>': its process ends with the fault of a kernel of the plugin,
+    after which it cannot use the GPU again, while it has been started again fewer than k times, then with a result;
+    'given-up': ends with work that failed on as many new workers as it may be given; 'other-error': ends with an
+    error of another kind. Counts its starts, and records whether each start was asked to set the windows aside
+    (``reschedule``), in the leg directory."""
+    from cufep.sampling.hrex import GIVEN_UP
     from cufep.workflow import write_leg_error, write_leg_result
 
     leg = Path(job.leg_dir)
     leg.mkdir(parents=True, exist_ok=True)
     starts = leg / "starts"
     starts.write_text(str(int(starts.read_text()) + 1 if starts.exists() else 1))
+    with open(leg / "reschedule", "a") as record:
+        record.write(f"{job.reschedule}\n")
+    fault = "Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)"
     if job.ligand == "other-error":
         write_leg_error(leg, "ValueError: a mistake of cuFEP", job)
+    elif job.ligand == "given-up":
+        write_leg_error(leg, f"WorkerError: worker 3 failed 5 times from the same configurations at iteration 7 "
+                             f"({GIVEN_UP}): worker 9 (device 0): {fault}", job)
     elif len(job.recoveries) < int(job.ligand.split("-")[1]):
-        write_leg_error(leg, "WorkerError: worker 3 failed 5 times from the same configurations at iteration 7: "
-                             "worker 9 (device 0): Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)",
-                        job)
+        write_leg_error(leg, fault, job)
     else:
         write_leg_result(leg, {"ligand": job.ligand, "leg": job.leg, "repeat": job.repeat,
                                "recoveries": list(job.recoveries)})
