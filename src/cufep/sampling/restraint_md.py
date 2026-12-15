@@ -33,7 +33,7 @@ from pathlib import Path
 
 import numpy as np
 
-from cufep.backends.base import GIVEN_UP, needs_a_new_process
+from cufep.backends.base import GIVEN_UP, needs_a_new_process, starts_the_leg_again
 from cufep.files import publish_npz, publish_text
 from cufep.sampling.equilibrate import (
     LOWERED_TIMESTEP_FS,
@@ -467,21 +467,25 @@ def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inli
     except BaseException as ending:
         # the stage ends here: what the other processes have said already counts first (review of 16f5af5: a
         # trajectory whose process had reported the fault began at 4 fs again in the new process of the leg), and a
-        # trajectory given up among them is what ends the stage, before an error that would start the leg again
-        # (review of 00ed004: a second fault of a trajectory was dropped for a refusal of the MPS server of another)
-        given_up = None
+        # trajectory that failed for good among them (its attempts used up, whatever its error) is what ends the
+        # stage, before an error that would start the leg again (reviews of 00ed004 and 7703a82: a second fault, and
+        # an MD that failed at every time step, were dropped for a refusal of the MPS server of another trajectory,
+        # and the leg was started again). Every cause is told to the log.
+        for_good = None
         for slot, (_process, pipe, task) in running.items():
             try:
                 word = last_word(pipe, 0.0)
                 if word is not None and word[0] != "died":
                     answer(task, word, devices[slot])
             except TrajectoryError as exc:
-                if given_up is None and GIVEN_UP in str(exc):
-                    given_up = exc
+                log(f"{task.what}, read as the stage ends: {str(exc)[:300]}")
+                if for_good is None and not starts_the_leg_again(exc):
+                    for_good = exc
             except Exception:  # noqa: BLE001  the error that ends the stage is the one raised
                 pass
-        if given_up is not None and isinstance(ending, Exception) and GIVEN_UP not in str(ending):
-            raise given_up from ending
+        if for_good is not None and isinstance(ending, Exception) and starts_the_leg_again(ending):
+            log(f"the stage ends for good: {str(for_good)[:300]} (also: {str(ending)[:300]})")
+            raise for_good from None
         raise
     finally:
         for process, pipe, _task in running.values():

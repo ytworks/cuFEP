@@ -240,11 +240,15 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
     # the legs this command ran, the legs that confine the receptor among them
     ran = list(selected) + [(job.ligand, job.repeat, job.leg) for job in confining]
     failed_now: dict[str, list[str]] = {}
+    # the legs of this run that failed, by ligand: failed whatever their directories hold (an earlier result their
+    # process could not set aside is not combined; review of 7703a82)
+    failed_ids: dict[str, dict] = {}
     for r in results:
         if "error" in r:
             log(f"FAILED {r['ligand']}/r{r['repeat']}/{r['leg']}: {r['error']}")
             failed_now.setdefault(r["ligand"], []).append(f"{r['leg']} leg" + (f" of repeat {r['repeat']}"
                                                                               if repeats > 1 else ""))
+            failed_ids.setdefault(r["ligand"], {})[(int(r["repeat"]), r["leg"])] = str(r["error"])
     # a run of some legs only leaves the timing of the whole run in place; a compound of a set leaves that of the set
     if part_of_set is not None:
         (out_dir / "timing").mkdir(exist_ok=True)
@@ -263,8 +267,8 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         for r in range(repeats):
             for leg in legs_with_a_result(lig_dirs[lig.name], r):
                 refresh_leg_result(lig_dirs[lig.name] / f"repeat_{r}" / leg, resolved, log)
-    summary = [combine_ligand(lig_dirs[lig.name], lig.name, repeats, resolved) if lig.name in to_run
-               else stored_ligand_result(lig_dirs[lig.name], lig.name) for lig in ligands]
+    summary = [combine_ligand(lig_dirs[lig.name], lig.name, repeats, resolved, failed_now=failed_ids.get(lig.name))
+               if lig.name in to_run else stored_ligand_result(lig_dirs[lig.name], lig.name) for lig in ligands]
     for s in summary:
         # legs that this run was to do and that failed; the command ends with an error because of them
         s["failed_in_this_run"] = failed_now.get(s["ligand"], [])
@@ -393,6 +397,8 @@ def failed_legs(summary: list[dict]) -> list[str]:
     (review of PR 1: a leg of this run without a free energy ended with 0 because another ligand
     had a result, and a solvent leg run alone in a new directory ended with 1 because its complex
     leg was not there yet). One rule for `cufep run` and `cufep benchmark run`."""
+    from cufep.workflow import FailedLeg
+
     out = []
     for s in summary:
         ran = {(int(r), leg) for r, leg in s.get("selected_legs", [])}
@@ -400,8 +406,10 @@ def failed_legs(summary: list[dict]) -> list[str]:
             continue
         failed = [(int(r), leg) for r, leg in s.get("failed_leg_ids", [])]
         for r, leg in sorted(set(failed) & ran):
-            out.append(f"{s['ligand']}: {leg} leg" + (f" of repeat {r}" if s.get("n_repeats_planned", 1) > 1 else "")
-                       + " failed or has no free energy")
+            # a line that names its leg: a set of compounds combines the ligand without it (review of 7703a82)
+            out.append(FailedLeg(f"{s['ligand']}: {leg} leg" + (f" of repeat {r}" if s.get("n_repeats_planned", 1) > 1
+                                                                 else "") + " failed or has no free energy",
+                                 s["ligand"], r, leg))
         if s.get("inconsistent_legs"):
             out.append(f"{s['ligand']}: legs made under different conditions ({'; '.join(s['inconsistent_legs'])})")
     return out

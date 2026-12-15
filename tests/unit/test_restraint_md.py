@@ -565,3 +565,15 @@ def test_a_trajectory_given_up_among_the_answers_ends_the_stage_before_a_refusal
                                       poll_seconds=30.0)
     assert GIVEN_UP in str(caught.value) and "MD 1 for the restraint" in str(caught.value)
     assert not starts_the_leg_again(caught.value)
+    # review of 7703a82 (P2): an MD that failed at every time step, read after the 807 of another, ends the stage for
+    # good as well (it was dropped, and the leg was started again)
+    for name in ("asked", "sent_1"):
+        (here / name).unlink()
+    restraint_md.lowered_step_record(tasks[1].path).unlink()
+    (here / "both").write_text("every step")
+    lines = []
+    with pytest.raises(restraint_md.TrajectoryError) as caught:
+        restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lines.append,
+                                      poll_seconds=30.0)
+    assert "failed at every time step" in str(caught.value) and not starts_the_leg_again(caught.value)
+    assert any("CUDA_ERROR_MPS_SERVER_NOT_READY" in line for line in lines)            # the other cause is told

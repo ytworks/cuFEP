@@ -355,16 +355,16 @@ def test_a_read_that_fails_once_changes_neither_a_start_nor_a_result(tmp_path, m
     it decided of each leg."""
     from cufep import workflow
 
-    real = workflow._read_json
+    real = workflow._look_at
     failures = {"left": 1}
 
-    def read(path):
+    def look_at(path):
         if path.name == "error.json" and failures["left"] > 0:
             failures["left"] -= 1
-            return None                                     # as a read that failed with an OSError
+            return "unreadable", None                       # as a read that failed with an OSError
         return real(path)
 
-    monkeypatch.setattr(workflow, "_read_json", read)
+    monkeypatch.setattr(workflow, "_look_at", look_at)
     monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.faulting_job)
     monkeypatch.setattr(scheduler, "read_result", lambda job: {"error": "the files could not be read (injected)"})
     jobs = _jobs(tmp_path, ["fault-1"])

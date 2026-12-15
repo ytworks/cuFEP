@@ -506,7 +506,8 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
         (out_dir / "timing").mkdir(exist_ok=True)
     write_timing(out_dir, jobs, t_run, t_prepared, monitor, mps_used, log,
                  file_name="timing.json" if part_of_set is None else f"timing/{part_of_set}.json")
-    summary = combine_network(out_dir, [lig.name for lig in ligands], edges, repeats, experiment)
+    # the legs of this run that failed are failed whatever their directories hold (review of 7703a82)
+    summary = combine_network(out_dir, [lig.name for lig in ligands], edges, repeats, experiment, failures=failed_now)
     # what the exit code of `cufep rbfe run` says: whether a job of this run failed (review of PR #17)
     summary["failed_in_this_run"] = failed_now
     if part_of_set is None:
@@ -581,7 +582,7 @@ def dummy_terms_of_leg(result: dict, leg_dir: Path) -> str | None:
     return "separated" if hybrid.get("junctions") else DUMMY_TERMS_NOT_NAMED
 
 
-def edge_result(edge_dir: Path, a: str, b: str, repeats: int) -> dict:
+def edge_result(edge_dir: Path, a: str, b: str, repeats: int, failed_now: dict | None = None) -> dict:
     """ddG of an edge from the results of its legs (kcal/mol); repeats are averaged, their standard deviation
     given (as the ABFE combines repeats).
 
@@ -594,8 +595,12 @@ def edge_result(edge_dir: Path, a: str, b: str, repeats: int) -> dict:
     the same grand canonical moves of water (:func:`water_moves_of_leg`: with or without them, the same chemical
     potential and standard volume of water), or the edge has no ddG (review of PR #21). So must every leg of
     every repeat have treated the bonded terms of its dummies in one way (:func:`dummy_terms_of_leg`; review of
-    f3559f6): a repeat whose legs differ gives no ddG, and an edge whose repeats differ gives none."""
+    f3559f6): a repeat whose legs differ gives no ddG, and an edge whose repeats differ gives none. A leg that
+    failed in the run that combines (``failed_now``: ``{(repeat, leg): why}``) gives nothing, whatever its directory
+    holds: an earlier result its process could not set aside is not used (review of 7703a82)."""
     from cufep.workflow import cycle_differences
+
+    failed_now = dict(failed_now or {})
 
     out = {"edge": edge_name(a, b), "ligand_a": a, "ligand_b": b, "repeats": []}
     prepared = prep_record(edge_dir)
@@ -608,7 +613,8 @@ def edge_result(edge_dir: Path, a: str, b: str, repeats: int) -> dict:
     for r in range(repeats):
         legs = {}
         for leg in ("complex", "solvent"):
-            legs[leg] = read_leg_result(Path(edge_dir) / f"repeat_{r}" / leg / "result.json")
+            legs[leg] = (None if (r, leg) in failed_now
+                         else read_leg_result(Path(edge_dir) / f"repeat_{r}" / leg / "result.json"))
         if not all(legs.values()) or any(legs[leg].get("delta_g") is None for leg in legs):
             out["repeats"].append({"repeat": r, "missing": [leg for leg in legs if not legs[leg]
                                                              or legs[leg].get("delta_g") is None]})
@@ -788,10 +794,14 @@ def network_differences(out_dir: Path, results: list[dict]) -> list[str]:
 
 
 def combine_network(out_dir: Path, ligands: list[str], edges: list[tuple[str, str]], repeats: int,
-                    experiment: dict[str, float]) -> dict:
+                    experiment: dict[str, float], failures=None) -> dict:
     """The results of the edges, the cycle closures and the dG of every ligand from the edges alone
-    (:func:`cufep.rbfe.network.ligand_dg`)."""
-    results = [edge_result(out_dir / "edges" / edge_name(a, b), a, b, repeats) for a, b in edges]
+    (:func:`cufep.rbfe.network.ligand_dg`). ``failures``: the lines of the legs that failed in this run
+    (:class:`cufep.workflow.FailedLeg` among them), which give nothing whatever their directories hold."""
+    from cufep.workflow import failed_in_this_run
+
+    results = [edge_result(out_dir / "edges" / edge_name(a, b), a, b, repeats,
+                           failed_in_this_run(failures, edge_name(a, b))) for a, b in edges]
     for r in results:
         if experiment.get(r["ligand_a"]) is not None and experiment.get(r["ligand_b"]) is not None:
             r["exp_ddg"] = experiment[r["ligand_b"]] - experiment[r["ligand_a"]]
@@ -926,13 +936,17 @@ def result_lines(summary: dict) -> list[str]:
 def failed_jobs(results: list[dict]) -> list[str]:
     """The legs of this run that failed: an error, or no finite free energy (windows that the samples do not connect;
     second review of PR #17: such a leg ended the run with 0). What the exit code of `cufep rbfe run` says."""
+    from cufep.workflow import FailedLeg
+
     failed = []
     for r in results:
-        tag = f"{r.get('edge', r.get('ligand'))}/r{r.get('repeat')}/{r.get('leg')}"
+        unit = r.get("edge", r.get("ligand"))
+        tag = f"{unit}/r{r.get('repeat')}/{r.get('leg')}"
+        # lines that name their leg: the combination leaves it out whatever its directory holds (review of 7703a82)
         if "error" in r:
-            failed.append(f"{tag}: {r['error']}")
+            failed.append(FailedLeg(f"{tag}: {r['error']}", unit, r.get("repeat"), r.get("leg")))
         elif r.get("delta_g") is None or not math.isfinite(float(r["delta_g"])):
-            failed.append(f"{tag}: no free energy")
+            failed.append(FailedLeg(f"{tag}: no free energy", unit, r.get("repeat"), r.get("leg")))
     return failed
 
 
@@ -1119,7 +1133,7 @@ def recorded_repeats(out_dir: Path) -> int:
     return repeats
 
 
-def analyse_directory(out_dir: Path) -> dict:
+def analyse_directory(out_dir: Path, failures=None) -> dict:
     """The results of a relative run from the results its legs have, as the run makes
     them; writes nothing. Of the configuration of the run only what combining the results needs is read (the
     number of repeats): the checks of a configuration are for a run that simulates, and a directory that an
@@ -1128,4 +1142,4 @@ def analyse_directory(out_dir: Path) -> dict:
     repeats = recorded_repeats(out_dir)
     network = json.loads((out_dir / "network.json").read_text())
     return combine_network(out_dir, network["ligands"], [tuple(e) for e in network["edges"]], repeats,
-                           {k: float(v) for k, v in network.get("experiment_kcal_mol", {}).items()})
+                           {k: float(v) for k, v in network.get("experiment_kcal_mol", {}).items()}, failures)

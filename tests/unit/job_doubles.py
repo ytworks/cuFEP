@@ -260,9 +260,10 @@ def trajectory_process_lowered_then_dies(conn, task, device, parent_pid: int) ->
 
 def trajectory_process_fault_and_refused(conn, task, device, parent_pid: int) -> None:
     """Stands in for the process of a trajectory of the MD for a restraint while the file 'both' is beside the
-    trajectories: trajectory 1 reports the fault of a kernel of the plugin (719) without a record of its own, then
-    trajectory 0 reports that the MPS server took no Context of it (807); runs as that process does otherwise. Every
-    time step it was asked for is written to 'asked'."""
+    trajectories: trajectory 1 reports the fault of a kernel of the plugin (719) without a record of its own (or, if
+    the file says "every step", an MD that failed at every time step), then trajectory 0 reports that the MPS server
+    took no Context of it (807); runs as that process does otherwise. Every time step it was asked for is written to
+    'asked'."""
     from cufep.sampling import restraint_md
 
     here = Path(task.path).parent
@@ -272,7 +273,11 @@ def trajectory_process_fault_and_refused(conn, task, device, parent_pid: int) ->
         restraint_md._trajectory_process(conn, task, device, parent_pid)
         return
     if task.index == 1:
-        conn.send(("error", "Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)\nTraceback ..."))
+        if (here / "both").read_text().strip() == "every step":
+            conn.send(("error", "EquilibrationError: MD 1 for the restraint failed at every time step tried "
+                                "([4.0, 2.0]): EquilibrationError: energy became non-finite\nTraceback ..."))
+        else:
+            conn.send(("error", "Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)\nTraceback ..."))
         (here / "sent_1").write_text("")
     else:
         end = time.time() + 60.0

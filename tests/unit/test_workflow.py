@@ -875,6 +875,20 @@ def test_a_leg_whose_process_was_killed_is_a_failed_leg(tmp_path):
     assert leg_state(lig / "repeat_2" / "complex") == ("missing", None)
 
 
+def _looks_that_fail(monkeypatch, workflow, plan):
+    """Reads of the records of a leg as ``plan`` says: ``plan[name]`` is a list of what the next reads of that file
+    give, "absent" (not seen) or "unreadable", before the reads of the file itself."""
+    real = workflow._look_at
+
+    def look_at(path):
+        if plan.get(path.name):
+            return plan[path.name].pop(0), None
+        return real(path)
+
+    monkeypatch.setattr(workflow, "_look_at", look_at)
+    monkeypatch.setattr(workflow.time, "sleep", lambda seconds: None)
+
+
 def test_a_result_that_could_not_be_read_for_a_moment_is_not_deleted(tmp_path, monkeypatch):
     """Review of 2f195c1: the first read of the result.json of a leg that had ended well failed for a moment (an
     I/O error); the leg was taken for one without a result and its valid result was deleted. A result that is there
@@ -882,54 +896,55 @@ def test_a_result_that_could_not_be_read_for_a_moment_is_not_deleted(tmp_path, m
     from cufep import workflow
     from cufep.workflow import record_ended_job, write_leg_result
 
-    monkeypatch.setattr(workflow.time, "sleep", lambda seconds: None)
-    real = workflow._read_json
-    failures = {"left": 1}
-
-    def read(path):
-        if path.name == "result.json" and failures["left"] > 0:
-            failures["left"] -= 1
-            return None                                    # as a read that failed with an OSError
-        return real(path)
-
-    monkeypatch.setattr(workflow, "_read_json", read)
+    plan: dict = {}
+    _looks_that_fail(monkeypatch, workflow, plan)
     job = LegJob(ligand="lig", leg="complex", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
                  production_ns=5.0)
     job.leg_dir.mkdir(parents=True)
     write_leg_result(job.leg_dir, _leg_result(161.0))
+    plan["result.json"] = ["unreadable"]
     assert record_ended_job(job, 0)["delta_g_decouple"] == 161.0          # read again: the result
     assert (job.leg_dir / "result.json").exists() and not (job.leg_dir / "error.json").exists()
-    failures["left"] = workflow.READ_ATTEMPTS                             # unreadable at every read
+    plan["result.json"] = ["unreadable"] * workflow.READ_ATTEMPTS         # unreadable at every read
     err = record_ended_job(job, 0)
     assert "could not be read in 3 attempts" in err["error"] and err["result_kept_as"] == "result.unreadable.json"
     assert json.loads((job.leg_dir / "result.unreadable.json").read_text())["delta_g_decouple"] == 161.0
     assert not (job.leg_dir / "result.json").exists()
 
 
-def test_a_result_that_appears_while_the_end_of_a_leg_is_looked_at_is_read(tmp_path, monkeypatch):
-    """Review of 00ed004 (P2): a valid result.json that was not there at the first look and was at the decision was
-    set aside as unreadable after no read at all ('could not be read in 3 attempts'), and the leg failed. A result
-    that appears is read before anything is decided of it."""
+@pytest.mark.parametrize("unseen", [1, 2, 3, 4])
+def test_a_record_that_is_not_seen_at_once_is_read_and_one_never_read_is_not_removed(tmp_path, monkeypatch, unseen):
+    """Reviews of 00ed004 and 7703a82 (P1): a valid result.json that was not seen at the first looks was set aside as
+    unreadable after no read at all (three looks: 'could not be read in 0 attempts'), or deleted (four), and the leg
+    failed; an error.json of a fault (719) that was not seen at the first look lost its new_process. Both records are
+    read directly, a record not seen is looked for again three times in all, and a result that was never read is
+    neither set aside nor deleted."""
     from cufep import workflow
-    from cufep.workflow import begin_leg, record_ended_job, write_leg_result
+    from cufep.workflow import begin_leg, record_ended_job, write_leg_error, write_leg_result
 
+    plan: dict = {}
+    _looks_that_fail(monkeypatch, workflow, plan)
     job = LegJob(ligand="lig", leg="complex", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
                  production_ns=5.0)
     begin_leg(job.leg_dir, job)
-    real = workflow.leg_state
-    looks = []
-
-    def leg_state(leg_dir):
-        state = real(leg_dir)
-        looks.append(state[0])
-        if len(looks) == 1:                    # the result becomes visible right after the first look
-            write_leg_result(leg_dir, _leg_result(161.0))
-        return state
-
-    monkeypatch.setattr(workflow, "leg_state", leg_state)
-    assert record_ended_job(job, 0)["delta_g_decouple"] == 161.0
-    assert looks == ["failed", "finished"] and (job.leg_dir / "result.json").exists()
-    assert not (job.leg_dir / "result.unreadable.json").exists() and not (job.leg_dir / "error.json").exists()
+    write_leg_result(job.leg_dir, _leg_result(161.0))
+    plan["result.json"] = ["absent"] * unseen
+    ended = record_ended_job(job, 0)
+    if unseen < workflow.READ_ATTEMPTS:
+        assert ended["delta_g_decouple"] == 161.0 and not (job.leg_dir / "error.json").exists()
+    else:                                          # never seen: the leg failed, and its result is left as it is
+        assert "ended without a result" in ended["error"]
+    assert json.loads((job.leg_dir / "result.json").read_text())["delta_g_decouple"] == 161.0
+    assert not (job.leg_dir / "result.unreadable.json").exists()
+    # the error of a fault, not seen at the first look
+    other = LegJob(ligand="lig", leg="solvent", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
+                   production_ns=5.0)
+    begin_leg(other.leg_dir, other)
+    other.control, other.inline = object(), False
+    fault = RuntimeError("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+    write_leg_error(other.leg_dir, f"RuntimeError: {fault}", other, exc=fault)
+    plan["error.json"] = ["absent"] * min(unseen, workflow.READ_ATTEMPTS - 1)
+    assert record_ended_job(other, 1)["new_process"] is True
 
 
 def test_commands_end_with_an_error_when_a_leg_failed(tmp_path, monkeypatch):
@@ -3060,3 +3075,31 @@ def test_alchemy_settings_added_later_leave_the_record_of_earlier_samples_as_it_
     assert settings_differences(changed, default)[0] == "alchemy.annihilate_electrostatics: True -> not given"
     assert not electrostatics_annihilated({"settings": default}) and electrostatics_annihilated({"settings": changed})
     assert not electrostatics_annihilated({}) and not electrostatics_annihilated(None)
+
+
+def test_a_leg_that_failed_in_this_run_is_not_combined_from_what_its_directory_holds(tmp_path):
+    """Review of 7703a82 (P1): the start of the complex leg of a ligand (extended from 5 to 10 ns) could not be
+    recorded three times, so the result of the earlier run was not set aside; the ligand was combined from it
+    (-19.120 kcal/mol in summary.csv), and `cufep run` ended with 0. A leg that failed in this run counts as failed
+    whatever its directory holds: the binding free energy comes from the other repeat, the leg is a failed leg of
+    the run (its exit code), and a set of compounds leaves it out too (FailedLeg)."""
+    import cufep.run as driver
+    from cufep.workflow import FailedLeg, combine_ligand, failed_in_this_run
+
+    lig = tmp_path / "lig"
+    for repeat, dg in ((0, 160.0), (1, 170.0)):
+        for leg in ("complex", "solvent"):
+            d = lig / f"repeat_{repeat}" / leg
+            d.mkdir(parents=True)
+            (d / "result.json").write_text(json.dumps(_leg_result(dg if leg == "complex" else 80.0, leg=leg)))
+    both = combine_ligand(lig, "lig", 2, publish=False)
+    assert both["n_repeats"] == 2
+    failed_now = {(0, "complex"): "the start of this leg could not be recorded (injected); it was not started"}
+    out = combine_ligand(lig, "lig", 2, publish=False, failed_now=failed_now)
+    assert out["n_repeats"] == 1 and [0, "complex"] in out["failed_leg_ids"]
+    assert out["dg_bind"] != both["dg_bind"]
+    assert any("failed in this run" in w for w in out["warnings"])
+    out["selected_legs"], out["n_repeats_planned"] = [[0, "complex"]], 2
+    lines = driver.failed_legs([out])
+    assert lines == ["lig: complex leg of repeat 0 failed or has no free energy"] and isinstance(lines[0], FailedLeg)
+    assert list(failed_in_this_run(lines, "lig")) == [(0, "complex")] and failed_in_this_run(lines, "other") == {}

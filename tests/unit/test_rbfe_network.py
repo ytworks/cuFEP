@@ -1131,3 +1131,19 @@ def test_damaged_records_stop_the_results_from_being_made_again_by_name(tmp_path
     (tmp_path / "aside.json").rename(refused_result)
     (run / "edges.csv").write_bytes(b"\xff\xfe edge,ddg_kcal_mol\n")
     assert table_values(run, "edges.csv", "edge", "ddg_kcal_mol") == {}
+
+
+def test_a_leg_that_failed_in_this_run_gives_no_ddg_whatever_its_directory_holds(tmp_path):
+    """Review of 7703a82 (P1): the start of the solvent leg of an edge could not be recorded, so its process did not
+    set the result of an earlier run aside; the run said the leg failed and edges.csv gave the ddG of the old result
+    (3.000 kcal/mol). A leg that failed in this run gives nothing; the other repeat still counts."""
+    from cufep.rbfe.run import combine_network, failed_jobs
+
+    _write_legs(tmp_path, "a~b", 0, _leg_result(1.0), _leg_result(-2.0))       # repeat 0: an earlier run's legs
+    _write_legs(tmp_path, "a~b", 1, _leg_result(5.0), _leg_result(0.0))
+    failures = failed_jobs([{"edge": "a~b", "repeat": 0, "leg": "solvent",
+                             "error": "the start of this leg could not be recorded (injected); it was not started"}])
+    edge = combine_network(tmp_path, ["a", "b"], [("a", "b")], 2, {}, failures=failures)["edges"][0]
+    assert edge["ddg"] == pytest.approx(5.0)
+    assert edge["repeats"][0]["missing"] == ["solvent"]
+    assert combine_network(tmp_path, ["a", "b"], [("a", "b")], 2, {})["edges"][0]["ddg"] == pytest.approx(4.0)

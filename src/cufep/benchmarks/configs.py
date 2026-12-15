@@ -669,7 +669,13 @@ def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str]
     if index["protocol"] == "abfe":
         from cufep.config.schema import load_config
         from cufep.run import write_summary
-        from cufep.workflow import combine_ligand, legs_with_a_result, ligand_directories, ligands_of_run
+        from cufep.workflow import (
+            combine_ligand,
+            failed_in_this_run,
+            legs_with_a_result,
+            ligand_directories,
+            ligands_of_run,
+        )
 
         cfg = load_config(config_dir(out_dir) / index["set"])
         cfg.output.dir = out_dir
@@ -685,7 +691,8 @@ def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str]
                 s = {"ligand": n, "n_repeats": 0, "warnings": [],
                      "failed_legs": [f"not run in this run: {not_run[n]}{earlier}"]}
             elif dirs[n].exists():
-                s = combine_ligand(dirs[n], n, repeats, cfg)
+                # the legs that failed in this run are failed whatever their directories hold (review of 7703a82)
+                s = combine_ligand(dirs[n], n, repeats, cfg, failed_now=failed_in_this_run(failed, n))
             else:
                 s = {"ligand": n, "n_repeats": 0, "warnings": [],
                      "failed_legs": reasons or ["no directory: the ligand was not run"]}
@@ -698,7 +705,7 @@ def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str]
         return summary
     from cufep.rbfe.run import analyse_directory, write_results
 
-    summary = analyse_directory(out_dir)
+    summary = analyse_directory(out_dir, failed)
     summary["failed_in_this_run"] = list(failed)
     write_results(out_dir, summary)
     return summary
