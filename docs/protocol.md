@@ -1525,8 +1525,8 @@ belong together:
   of the run) or a run that ends it well removes it; it is checked as the lock of every command is
   taken and as `cufep rbfe analyze` begins, and one that cannot be read or is no record of failures
   stops the command (and any reader of a leg later) before anything is set aside, combined or
-  written, never taken as a failure of a leg; the end of a job reads the records of its own start
-  alone. The reader takes the copies first: the leg failed, whatever
+  written, never taken as a failure of a leg (a start reads it before it touches anything of its
+  leg); the end of a job reads the records of its own start alone. The reader takes the copies first: the leg failed, whatever
   its directory holds (an earlier result its run could not set aside, an error not written, of the
   same time or not seen for a moment), until a new start of the leg (after its earlier result is
   set aside) or a new result removes them; a result made again from the samples does not. Every
@@ -1568,16 +1568,20 @@ belong together:
   analyze`, until a run runs it (`not_run.json` in the directory, read as the records of a leg;
   one that cannot be read stops the tables); each leg of its directory that that run does not run
   (another leg, another repeat) then keeps the exclusion, recorded beside it; the legs are listed
-  and looked at as every record, in every repeat the run ran, planned or the directory lists
-  (whatever numbers are missing between them), each at its own path (complex, solvent, and for a
-  ligand the legs that confine the receptor; no other directory is written in, no link followed,
-  and a leg of it the run did not run is not analysed again), and where one cannot be told
-  (nothing there only where three looks found nothing) the unit stays in the record as a whole.
-  The exit code of the run is that of the legs it ran, a leg of any kind that gave no free energy
-  among them (whether or not its repeat can be combined), also for a unit that stays left out. A
-  set takes a compound out of that record only where its run ended, and keeps one not run at once
-  (also before an interruption goes on); a run whose failures no record could hold, not even at
-  the root, keeps its units in it. Where the estimate of the network cannot be made,
+  and looked at as every record, in every repeat the run ran, its stored plan gives or one of
+  several listings of its directory gives (whatever numbers are missing between them), each at its
+  own path (complex, solvent, and for a ligand the legs that confine the receptor; no other
+  directory is written in, no link followed; a leg of it the run did not run is neither analysed
+  again, nor drawn, nor held to the conditions of the run), and where one cannot be told (nothing
+  there only where three looks found nothing) the unit stays in the record as a whole; a ligand
+  without its combined result is counted over every repeat its listings give. The exit code of the
+  run is that of the legs it ran, a leg of any kind that gave no free energy among them (whether or
+  not its repeat can be combined), and a leg that confines the receptor by another restraint than
+  its complex leg (only where that leg confined it), also for a unit that stays left out. A set
+  keeps a compound not run as soon as it knows it (before it prepares the next; one interrupted
+  before its jobs ended too, before the interruption goes on) and takes one out of that record as
+  soon as its run has ended; a run whose failures no record could hold, not even at the root, keeps
+  its units in it. Where the estimate of the network cannot be made,
   the edges are given with the reason. The reader reads `result.json` and `error.json` directly
   (bytes that are no UTF-8 are a record that cannot be read), three times in all a second apart
   while one is there and cannot be read; a result that could not be read in every attempt is kept

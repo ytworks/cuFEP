@@ -106,6 +106,16 @@ Open items:
 
 ## Change Log
 
+### 2026-12-15 — [amendment] The recovery after the owner's review of 3a6c3ed: a set keeps its record as it learns it
+- What: a set keeps a compound not run before it prepares the next and before an interruption, and releases one as
+  soon as its run ended; repeats come from several listings and the stored plan; a start reads the root record
+  before touching its leg (RootRecordError stops the run); legs of a left-out ligand the run did not run are neither
+  drawn nor held to the run; the legs that confine the receptor are held to the restraint of their complex leg.
+- Why: the owner's review of 3a6c3ed (four P1, one P2).
+- Verified: the whole unit suite on c793447, 1297 passed; 8 new tests fail on 3a6c3ed and pass on d9d4dc2; the whole
+  unit suite on d9d4dc2: running.
+- Refs: PR #36 (d9d4dc2); `docs/protocol.md` (failures during a run).
+
 ### 2026-12-15 — [amendment] The recovery after the owner's review of d32b816: repeats across gaps, the root read
 - What: the release looks at every repeat run, planned or listed, across missing numbers; a record at the root that
   cannot be read stops every reader (also `cufep rbfe analyze`) and is never a failure of a leg, and the end of a job
