@@ -41,13 +41,22 @@ MPS_NOT_READY = "CUDA_ERROR_MPS_SERVER_NOT_READY"
 GIVEN_UP = "it was given to new workers as often as it may be"
 
 
+def _raised_from(error: BaseException):
+    """The exception ``error`` was raised from, as Python shows it: its cause, else the exception being handled when
+    it was raised, unless it was raised ``from None`` (review of 7703a82: a trajectory given up, raised from None
+    while a refusal of the MPS server ended the stage, was read as that refusal)."""
+    if error.__cause__ is not None:
+        return error.__cause__
+    return None if error.__suppress_context__ else error.__context__
+
+
 def _texts(error) -> list[str]:
     """The text of ``error`` and of every exception it was raised from (or its text alone)."""
     texts, seen = [], set()
     while isinstance(error, BaseException) and id(error) not in seen:
         seen.add(id(error))
         texts.append(str(error))
-        error = error.__cause__ or error.__context__
+        error = _raised_from(error)
     if not isinstance(error, BaseException) and error is not None:
         texts.append(str(error))
     return texts
@@ -82,7 +91,7 @@ def starts_the_leg_again(error) -> bool:
         if getattr(type(link), "stops_the_leg", False):
             return False
         seen.add(id(link))
-        link = link.__cause__ or link.__context__
+        link = _raised_from(link)
     texts = _texts(error)
     if any(GIVEN_UP in text for text in texts):
         return False

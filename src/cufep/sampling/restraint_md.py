@@ -479,6 +479,8 @@ def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inli
                     answer(task, word, devices[slot])
             except TrajectoryError as exc:
                 log(f"{task.what}, read as the stage ends: {str(exc)[:300]}")
+                # its own error alone: raised here, it has the error that ends the stage as its context
+                exc.__context__ = None
                 if for_good is None and not starts_the_leg_again(exc):
                     for_good = exc
             except Exception:  # noqa: BLE001  the error that ends the stage is the one raised
