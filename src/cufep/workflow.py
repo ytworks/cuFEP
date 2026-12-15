@@ -3667,6 +3667,7 @@ class JobControl:
         self.conn = conn
         self._devices: list | None = None          # a device list read while the pipe was read for something else
         self._answers: dict[str, str | None] = {}  # leg directory -> its error if ended for good, as answered
+        self._of_this_run: dict[str, bool] = {}     # leg directory -> whether the scheduler runs it, as answered
 
     def _send(self, message: dict) -> None:
         try:
@@ -3680,8 +3681,10 @@ class JobControl:
             return None
         ended = message.get("ended")
         if isinstance(ended, dict) and ended.get("leg_dir"):
-            error = ended.get("error")
-            self._answers[os.path.realpath(str(ended["leg_dir"]))] = None if error is None else str(error)
+            error, key = ended.get("error"), os.path.realpath(str(ended["leg_dir"]))
+            self._answers[key] = None if error is None else str(error)
+            if isinstance(ended.get("of_this_run"), bool):
+                self._of_this_run[key] = ended["of_this_run"]
         return message.get("devices")
 
     def _drain(self) -> None:
@@ -3738,6 +3741,13 @@ class JobControl:
         except (EOFError, OSError):
             pass
         return self._answers.pop(key, None)
+
+    def leg_of_this_run(self, leg_dir) -> bool | None:
+        """Whether the scheduler runs the leg in ``leg_dir`` in this run, as it answered the last :meth:`leg_ended` of
+        it; None where it has not answered. A leg it does not run makes nothing that another leg waits for (review of
+        97b74b9: the complex leg of an edge waited for ever for the windows of a solvent leg that the run did not
+        run)."""
+        return self._of_this_run.get(os.path.realpath(str(leg_dir)))
 
     def progress(self, work: float) -> None:
         self._send({"event": "progress", "work": float(work)})
@@ -4271,68 +4281,169 @@ def settled_with(exc: BaseException, pairs) -> None:
             pass
 
 
-def units_a_stop_leaves_mixed(planned, batches, current=(), recorded=()) -> dict[str, str]:
-    """The units (ligands, edges) of a run that the record at the root of its directory stopped
-    (:class:`RootRecordError`) before what its batches left was all recorded (the record at the root written after
-    them) that are kept not run as a whole (:func:`record_units_not_run`), unit -> why: each whose legs the run began
-    to change (a job of it begun: ``start_id``) and of which a leg the run was to run (``planned``: (unit, repeat,
-    leg)) was settled neither by a batch that returned (``batches``: (jobs, results); the batch being run, ``current``,
-    settled nothing) nor by a record of the run (``recorded``: legs not run, recorded beside them); and each with a
-    failure that no record holds (``not_written``). What their directories hold would else be combined from the legs
-    of two runs, or with an earlier result whose failure no record holds (review of a75d8a3). A unit none of whose legs
-    began keeps what it has."""
-    begun = {str(job.name) for job in current if getattr(job, "start_id", None)}
-    settled = {(str(unit), int(repeat), str(leg)) for unit, repeat, leg in recorded}
-    out: dict[str, str] = {}
-    for jobs, results in batches:
-        for job, result in zip(jobs, results):
-            if getattr(job, "start_id", None):
-                begun.add(str(job.name))
-            if "error" in result and result.get("not_written"):
-                out[str(job.name)] = f"a failure of one of its legs could not be recorded: {result.get('error')}"[:300]
-            else:
-                settled.add((str(job.name), int(job.repeat), str(job.leg)))
-    for unit, repeat, leg in planned:
-        if str(unit) in begun and str(unit) not in out and (str(unit), int(repeat), str(leg)) not in settled:
-            out[str(unit)] = (f"its run was stopped by the record at the root of the directory after legs of it had "
-                              f"begun, and before its {leg} leg of repeat {int(repeat)} ended")
-    return out
-
-
-#: first job and taken out as the run settles the unit; what a run stopped in between leaves (review of 97b74b9: with
-#: the record at the root unreadable and this record unwritable as the run stopped, the legs of two runs were combined)
-#: record at the root unreadable and this record unwritable as the run stopped, the legs of two runs were combined)
+#: why a run of its own keeps a unit not run that it began to change and did not settle: written ahead of its first
+#: job with the legs of the unit it is to change, and taken out as it settles them (review of 97b74b9: with the record
+#: at the root unreadable and this record unwritable as the run stopped, the legs of two runs were combined); what a
+#: run stopped in between leaves keeps the legs it did not settle, which a later run that settles them takes out
+#: (review of 098f16a)
 RUN_NOT_ENDED = "its run began and did not end (the run was stopped)"
 
 
-def write_units_not_run(out_dir: Path, units: dict[str, str], log=print) -> None:
-    """The record of the units not run of a run of its own written as ``units``: from the record as the run read it
-    under its lock before it wrote anything (nothing else writes it in between), with what the run adds; it is not read
-    again (review of 5c7d93b). Tried as every record; an interruption as it is written writes it all the same before it
-    goes on (reviews of f73730c and 97b74b9); one that cannot be written raises."""
+class NotRunRecord:
+    """The record of the units not run of an output directory (:data:`NOT_RUN_FILE`) as the process that holds the lock
+    of the directory keeps it: read once under the lock, then written whole from what that process knows and never read
+    again to decide what to write (review of 098f16a: a read that gave an earlier copy as a run took its units out kept
+    units that had run, or lost those left out before). ``units``: unit -> why it gives no free energy; ``legs``: of a
+    unit that a run of its own began to change and did not settle, the (repeat, leg) it did not settle; its other legs
+    keep what they have. A unit without them is left out as a whole."""
+
+    def __init__(self, units=None, legs=None) -> None:
+        self.units = {str(unit): str(why) for unit, why in (units or {}).items()}
+        self.legs = {str(unit): {(int(r), str(leg)) for r, leg in these}
+                     for unit, these in (legs or {}).items() if these and str(unit) in self.units}
+
+    @classmethod
+    def read(cls, out_dir: Path, summary: dict | None = None) -> NotRunRecord:
+        return cls(*read_not_run_record(out_dir, summary))
+
+    def copy(self) -> NotRunRecord:
+        return NotRunRecord(self.units, self.legs)
+
+    def __eq__(self, other) -> bool:
+        return isinstance(other, NotRunRecord) and (self.units, self.legs) == (other.units, other.legs)
+
+    def write(self, out_dir: Path, log=print) -> None:
+        """Written whole, tried as every record; one that cannot be written raises."""
+        data: dict = {"units": dict(self.units)}
+        legs = {unit: sorted([r, leg] for r, leg in these) for unit, these in self.legs.items() if unit in self.units}
+        if legs:
+            data["legs"] = legs
+        tried(lambda: _write_json(Path(out_dir) / NOT_RUN_FILE, data), f"the write of {NOT_RUN_FILE}",
+              never_raising(log))
+
+    def ahead(self, planned) -> NotRunRecord:
+        """The record a run of its own writes ahead of its first job: each unit it is to change (``planned``: (unit,
+        repeat, leg)) kept not run with the legs it is to change, added to those a stopped run left; one left out as a
+        whole before keeps its reason, and is settled as the run ends."""
+        out = self.copy()
+        for unit, repeat, leg in planned:
+            unit = str(unit)
+            if unit in out.units and unit not in out.legs:
+                continue
+            out.units.setdefault(unit, RUN_NOT_ENDED)
+            out.legs.setdefault(unit, set()).add((int(repeat), str(leg)))
+        return out
+
+    def after(self, planned, batches, current=(), recorded=(), kept=None, released=(),
+              at_root: bool = False) -> NotRunRecord:
+        """The record as a run of its own leaves it, from the record as it read it under its lock (this one): a unit it
+        began to change (a job of it begun: ``start_id``) keeps the legs it was to change (``planned``, and those a run
+        stopped before left) that neither a batch that returned (``batches``: (jobs, results)) nor a record of the run
+        (``recorded``: legs recorded not run beside them) settled, the batch being run (``current``) settling nothing,
+        and leaves the record where none is left; a unit none of whose legs began keeps what it had (review of 098f16a:
+        a run stopped before them, or after a unit had ended, kept units it had not changed or had settled out); a unit
+        with a failure no record holds (``not_written``; settled where the record at the root holds it, ``at_root``),
+        and each of ``kept``, is kept as a whole; a unit left out as a whole before is taken out where it is in
+        ``released`` (its legs this run did not run are kept out beside them) and else keeps its reason."""
+        out = self.copy()
+        begun = {str(job.name) for job in current if getattr(job, "start_id", None)}
+        settled: set[tuple[str, int, str]] = {(str(u), int(r), str(leg)) for u, r, leg in recorded}
+        whole: dict[str, str] = {}
+        for jobs, results in batches:
+            for job, result in zip(jobs, results):
+                if result.get("not_begun"):
+                    continue                    # (never begun: its leg holds what it held before the run)
+                begun.add(str(job.name))        # (a batch that returned, or a job read as it ended: it began)
+                if "error" in result and result.get("not_written") and not at_root:
+                    whole[str(job.name)] = f"a failure of one of its legs could not be recorded: {result.get('error')}"
+                else:
+                    settled.add((str(job.name), int(job.repeat), str(job.leg)))
+        to_change: dict[str, set[tuple[int, str]]] = {}
+        for unit, repeat, leg in planned:
+            to_change.setdefault(str(unit), set()).add((int(repeat), str(leg)))
+        for unit, legs in to_change.items():
+            if unit in self.units and unit not in self.legs:
+                if unit in released:
+                    out.units.pop(unit, None)
+                continue
+            if unit not in begun:
+                continue
+            left = (self.legs.get(unit, set()) | legs) - {(r, leg) for u, r, leg in settled if u == unit}
+            if left:
+                out.units[unit] = self.units.get(unit, RUN_NOT_ENDED)
+                out.legs[unit] = left
+            else:
+                out.units.pop(unit, None)
+                out.legs.pop(unit, None)
+        for unit, why in {**whole, **(kept or {})}.items():
+            out.units[str(unit)] = str(why)[:300]
+            out.legs.pop(str(unit), None)
+        return out
+
+
+class EndsOnASignal:
+    """SIGTERM and SIGHUP end a run of its own as Ctrl-C does (SystemExit, 128 + the signal), from its start to its last
+    record, so that what it leaves is settled as at every stop (:meth:`NotRunRecord.after`); the handlers before are
+    put back as it ends (reviews of 97b74b9 and 098f16a: a SIGTERM after one leg left every unit of the run not run,
+    those it had not touched and those it had ended among them). In the main thread only; the scheduler sets its own
+    while its job processes run, and puts this one back."""
+
+    def __enter__(self) -> EndsOnASignal:
+        import signal
+        import threading
+
+        self.previous: dict = {}
+        if threading.current_thread() is threading.main_thread():
+            def stop(signum, frame):            # noqa: ARG001
+                raise SystemExit(128 + signum)
+
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                self.previous[sig] = signal.signal(sig, stop)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        import signal
+
+        for sig, handler in self.previous.items():
+            signal.signal(sig, handler)
+
+
+def units_a_stop_leaves_mixed(planned, batches, current=(), recorded=()) -> dict[str, str]:
+    """The units (ligands, edges) that a stop of a run keeps not run (unit -> why), the record as the run found it set
+    aside: each it began to change and did not settle, and each with a failure no record holds
+    (:meth:`NotRunRecord.after`; reviews of a75d8a3 and f73730c). A unit none of whose legs began keeps what it has."""
+    return NotRunRecord().after(planned, batches, current, recorded).units
+
+
+def begin_not_run_record(out_dir: Path, before: NotRunRecord, ahead: NotRunRecord, log=print) -> None:
+    """The record a run of its own writes ahead of its first job (:meth:`NotRunRecord.ahead`). A write that fails or is
+    interrupted, also after the file was put in place, leaves the record as the run read it under its lock (``before``),
+    written back, and the run stops before any leg changes: no unit is left out by a run that ran nothing (review of
+    098f16a: three failed writes, or an interrupt, kept every unit of the run out). Where that cannot be written back
+    either, the record may hold the units of the run, and that is said."""
     log = never_raising(log)
-
-    def once() -> None:
-        tried(lambda: _write_json(Path(out_dir) / NOT_RUN_FILE, {"units": dict(units)}), f"the write of {NOT_RUN_FILE}",
-              log)
-
     try:
-        once()
+        ahead.write(out_dir, log)
     except BaseException:
-        once()
+        try:
+            before.write(out_dir, log)
+        except BaseException as again:
+            log(f"the record of the units not run could not be written back as it was ({type(again).__name__}: "
+                f"{again}): it may hold the units of this run as not run, which a run of them takes out")
         raise
 
 
-def keep_record_of_units(out_dir: Path, ran, now: dict[str, str] | None, log=print) -> dict:
-    """:func:`record_units_not_run` (the units of this run that ran taken out, ``now`` kept), and an interruption as it
-    is read or written records it all the same before it goes on: one rule for the release of a set and of a run of its
-    own (an independent review of 7963da0; review of 97b74b9: an interruption as a run of its own took out what it had
-    ended left it not run)."""
+def keep_record_of_units(out_dir: Path, record: NotRunRecord, log=print) -> NotRunRecord:
+    """The record as a run, or a set, leaves it (``record``: what the process that holds the lock knows), written whole;
+    an interruption as it is written writes it all the same before it goes on: one rule for the release of a set and of
+    a run of its own (an independent review of 7963da0; reviews of 97b74b9 and 098f16a: an interruption as a run took
+    out what it had ended left it not run, and a read of an earlier copy decided what was written)."""
     try:
-        return record_units_not_run(out_dir, ran, now, log)
+        record.write(out_dir, log)
     except BaseException:
-        record_units_not_run(out_dir, ran, now, log)
+        record.write(out_dir, log)
         raise
+    return record
 
 
 def failure_records(leg_dir: Path) -> tuple[Path, Path]:
@@ -4729,6 +4840,12 @@ def units_not_run(out_dir: Path, summary: dict | None = None) -> dict[str, str]:
     The record of the summary of a relative run of the versions ef80fd7 and d78e2a8 is read where there is none, as
     the reader read it (``summary``), or read as this record is (review of 180eaec: a second read of it that failed
     gave the ddG of an earlier run again)."""
+    return read_not_run_record(out_dir, summary)[0]
+
+
+def read_not_run_record(out_dir: Path, summary: dict | None = None) -> tuple[dict[str, str], dict[str, set]]:
+    """:func:`units_not_run` with the legs a run of its own that was stopped did not settle (:class:`NotRunRecord`):
+    ``(units, legs)``; legs that are no list of (repeat, leg) make the unit one left out as a whole."""
     path = Path(out_dir) / NOT_RUN_FILE
     # read as every record is (_confirmed_look; review of 4bdb3df: a failed read and then one look that did not see it
     # were taken for no record)
@@ -4737,14 +4854,20 @@ def units_not_run(out_dir: Path, summary: dict | None = None) -> dict[str, str]:
         units = data.get("units")
         if not isinstance(units, dict):
             raise WorkflowError(f"{path} is no record of the units that did not run")
-        return {str(unit): str(why) for unit, why in units.items()}
+        legs: dict[str, set] = {}
+        for unit, these in (data.get("legs") if isinstance(data.get("legs"), dict) else {}).items():
+            try:
+                legs[str(unit)] = {(int(r), str(leg)) for r, leg in these}
+            except (TypeError, ValueError):
+                continue                        # (one that is no list of them: the unit is left out as a whole)
+        return {str(unit): str(why) for unit, why in units.items()}, legs
     if state == "absent":
         if summary is None:
             # read as every record is; one that cannot be read is no record (the tables of the directory hold,
             # cufep.rbfe.run.read_summary)
             summary = _record_of_the_directory(Path(out_dir) / "summary.json")
         earlier = summary.get("not_run") if isinstance(summary, dict) else None
-        return {str(u): str(w) for u, w in earlier.items()} if isinstance(earlier, dict) else {}
+        return ({str(u): str(w) for u, w in earlier.items()} if isinstance(earlier, dict) else {}), {}
     raise WorkflowError(f"{path} cannot be read: the units it records as not run would be combined from what their "
                         "directories hold. Put the file back, or run them again")
 
@@ -4757,21 +4880,28 @@ def _record_of_the_directory(path: Path) -> dict | None:
     return data if state == "read" else None
 
 
-def record_units_not_run(out_dir: Path, ran, now: dict[str, str] | None, log=print, write: bool = True) -> dict:
-    """The units of a directory that did not run after this run: those of this run (``now``), and those the record
-    holds of the runs before that this run did not run either (``ran``: the units this run was to run); a unit this
-    run ran is no longer one (reviews of cba59d4 to d78e2a8: a run of other units dropped them, and their earlier
-    free energies came back). Written where it changes (``write``); one that cannot be written raises, and the run
-    makes no table without it."""
+def record_units_not_run(out_dir: Path, ran, now: dict[str, str] | None, log=print, write: bool = True,
+                         record: NotRunRecord | None = None) -> dict:
+    """The units of a directory that did not run after this run: those of this run (``now``, each left out as a
+    whole), and those the record holds of the runs before that this run did not run either (``ran``: the units this
+    run was to run); a unit this run ran is no longer one (reviews of cba59d4 to d78e2a8: a run of other units dropped
+    them, and their earlier free energies came back). ``record``: the record as the process that holds the lock knows
+    it, updated in place and written whole without reading the file again (review of 098f16a); without it the file is
+    read once. Written where it changes (``write``), always where a record is given; one that cannot be written raises,
+    and the run makes no table without it."""
     log = never_raising(log)            # (no decision depends on a line of the log)
-    before = units_not_run(out_dir)
+    known = record if record is not None else NotRunRecord.read(out_dir)
+    before = known.copy()
     ran = {str(unit) for unit in (ran or [])}
-    carried = {unit: why for unit, why in before.items() if unit not in ran}
-    carried.update({str(unit): str(why) for unit, why in (now or {}).items()})
-    if write and carried != before:
-        tried(lambda: _write_json(Path(out_dir) / NOT_RUN_FILE, {"units": carried}),
-              f"the write of {NOT_RUN_FILE}", log)
-    return carried
+    for unit in ran:
+        known.units.pop(unit, None)
+        known.legs.pop(unit, None)
+    for unit, why in (now or {}).items():
+        known.units[str(unit)] = str(why)
+        known.legs.pop(str(unit), None)
+    if write and (record is not None or known != before):
+        known.write(out_dir, log)
+    return dict(known.units)
 
 
 def error_for_good(job: LegJob, ended: dict, why: str, log=print) -> dict:
@@ -7203,10 +7333,11 @@ def refuse_links_on_the_way(out_dir: Path, paths, inside: bool = True, units=(),
         if reached and inside and here not in walked:
             walked.add(here)
             refused += _links_inside(here)
-    # and of each unit the run works on (``units``), what is read of it at its levels: its records, each repeat, each
-    # leg and the records of each leg, its figures among them (_links_read_in_a_unit; review of 97b74b9)
+    # and of each unit the run works on or combines (``units``: its directory, or (directory, repeats, legs not read)),
+    # what its combination reads (_links_read_in_a_unit; reviews of 97b74b9 and 098f16a)
     for unit in units:
-        problem = unit_directory_problem(out_dir, unit, repeats)
+        where, numbers, skip = unit if isinstance(unit, tuple) else (unit, repeats, ())
+        problem = unit_directory_problem(out_dir, where, numbers, skip)
         if problem is not None:
             refused.append(problem)
     if refused:
@@ -7238,7 +7369,7 @@ def _links_inside(directory: Path) -> list[str]:
     return found
 
 
-def unit_directory_problem(out_dir: Path, unit_dir: Path, repeats: int | None = None) -> str | None:
+def unit_directory_problem(out_dir: Path, unit_dir: Path, repeats=None, skip=()) -> str | None:
     """Why what the directory of a unit (a ligand, an edge) holds is not that unit's: it, or a directory above it under
     the output directory (``edges/``), is a link, no directory, or cannot be looked at (:func:`_kind_of`); or what a
     combination of it reads is a link or cannot be looked at: its records, each ``repeat_<n>`` it reads (0 to
@@ -7260,7 +7391,7 @@ def unit_directory_problem(out_dir: Path, unit_dir: Path, repeats: int | None = 
         if kind != "directory":
             what = {"link": "a link"}.get(kind, "no directory")
             return f"{here} is {what}: what it holds is not of this unit, and is neither combined nor written to"
-    found = _links_read_in_a_unit(here, repeats)
+    found = _links_read_in_a_unit(here, repeats, skip)
     unknown = [item for item in found if not item.endswith("(link)")]
     if unknown:
         raise WorkflowError(f"{'; '.join(unknown[:3])} in {here}: what cannot be looked at in {READ_ATTEMPTS} attempts "
@@ -7272,39 +7403,90 @@ def unit_directory_problem(out_dir: Path, unit_dir: Path, repeats: int | None = 
     return None
 
 
-def _links_read_in_a_unit(unit_dir: Path, repeats: int | None = None) -> list[str]:
+def _repeat_numbers(repeats) -> set[int] | None:
+    """The numbers of the repeats a combination reads: ``repeats`` repeats (0 to n - 1), or the numbers themselves; None
+    for every one there."""
+    if repeats is None:
+        return None
+    if isinstance(repeats, int):
+        return set(range(int(repeats)))
+    return {int(n) for n in repeats}
+
+
+def _links_read_in_a_unit(unit_dir: Path, repeats=None, skip=()) -> list[str]:
     """What a combination of a unit reads that is a link or cannot be told (:func:`_kind_of`, without following a
-    link): every entry of the directory of the unit, of each ``repeat_<n>`` it reads (0 to ``repeats`` - 1, or every
-    one there) and of each leg in those (complex, solvent, the legs that confine the receptor), but a repeat it does
-    not read and its records; nothing below (samples, prepared systems) is gone into."""
+    link): its prepared systems (``prep/``, all they hold), its stored result (``result.json``), each ``repeat_<n>`` it
+    reads (:func:`_repeat_numbers` of ``repeats``) with the copies of the records of its legs beside it, and in each
+    the legs (complex, solvent, the legs that confine the receptor), all they hold (their samples, the manifest of the
+    samples among them) and the records beside them, but those of ``skip`` ((repeat, leg) that the combination does
+    not read: kept out). What no combination reads (a note, a repeat outside the plan, a name of no leg) is not looked
+    at (review of 098f16a: a link at a note of an edge kept the edge out, and one at the manifest of the samples of a
+    leg gave the network the water of another calculation)."""
     import re
 
     from cufep.receptor_cycle import LEGS as RECEPTOR_LEGS
 
-    legs = {"complex", "solvent", *RECEPTOR_LEGS}
-
-    def read(name: str) -> bool:
-        # (a repeat the combination does not read, and the records of its legs beside it, are not looked at)
-        match = re.match(r"repeat_(\d+)(\.|$)", name)
-        return repeats is None or match is None or int(match.group(1)) < int(repeats)
-
+    legs = ("complex", "solvent", *RECEPTOR_LEGS)
+    unit_dir = Path(unit_dir)
+    numbers = _repeat_numbers(repeats)
+    skip = {(int(r), str(leg)) for r, leg in skip}
     found: list[str] = []
-    levels = [(Path(unit_dir), 0)]
-    while levels:
-        here, depth = levels.pop()
-        names = _names_listed(here)
+    walk: list[Path] = []
+
+    def look(path: Path) -> str:
+        kind = _kind_of(path)
+        if kind in ("link", "unknown"):
+            found.append(f"{path} ({kind})")
+        return kind
+
+    def listed(path: Path) -> set[str]:
+        names = _names_listed(path)
         if names is None:
-            found.append(f"{here} (cannot be listed)")
-            continue
-        for name in sorted(names):
-            if depth == 0 and not read(name):
+            found.append(f"{path} (cannot be listed)")
+        return names or set()
+
+    for name in sorted(listed(unit_dir)):
+        match = re.fullmatch(r"repeat_(0|[1-9][0-9]*)(?:\.(\w+)\.excluded\.json)?", name)
+        if name == "prep":
+            if look(unit_dir / name) == "directory":
+                walk.append(unit_dir / name)
+        elif name == "result.json":
+            look(unit_dir / name)
+        elif match is not None and (numbers is None or int(match.group(1)) in numbers):
+            n, beside = int(match.group(1)), match.group(2)
+            if beside is not None:
+                if beside in legs and (n, beside) not in skip:
+                    look(unit_dir / name)                   # (the copy of the error of one of its legs)
                 continue
-            kind = _kind_of(here / name)
-            if kind in ("link", "unknown"):
-                found.append(f"{here / name} ({kind})")
-            elif kind == "directory" and ((depth == 0 and name.startswith("repeat_")) or (depth == 1 and name in legs)):
-                levels.append((here / name, depth + 1))
+            if look(unit_dir / name) != "directory":
+                continue
+            for entry in sorted(listed(unit_dir / name)):
+                leg = entry.removesuffix(".excluded.json")
+                if leg in legs and (n, leg) not in skip and look(unit_dir / name / entry) == "directory" \
+                        and entry == leg:
+                    walk.append(unit_dir / name / entry)
+    for directory in walk:
+        found += _links_inside(directory)
     return found
+
+
+def repeats_a_stored_result_reads(lig_dir: Path) -> set[int] | None:
+    """The repeats of a ligand that a run does not run that :func:`stored_ligand_result` reads: those its result was
+    combined from, those a result of an earlier version names, else those its directory lists; None where that cannot be
+    told (its result cannot be read, its directory cannot be listed). The links of a ligand are looked for in these
+    (review of 098f16a: a link at a repeat outside its plan, or at a note, kept the free energy of the ligand out)."""
+    lig_dir = Path(lig_dir)
+    state, stored = _confirmed_look(lig_dir / "result.json")
+    if state == "unreadable":
+        return None
+    if stored is not None:
+        if isinstance(stored.get("repeats_planned"), int) and isinstance(stored.get("leg_digests"), dict):
+            return set(range(int(stored["repeats_planned"])))
+        named = _repeats_named(stored)
+        if named is not None:
+            return set(named)
+    listed = repeat_numbers_listed(lig_dir)
+    return None if listed is None else set(listed)
 
 
 def keep_out_the_legs_not_run(unit_dir: Path, ran, why: str, log=print, planned: int = 0) -> dict | None:
@@ -7395,21 +7577,18 @@ def ended_unseen(job, why: str, log=print) -> dict:
     """What a job whose end its runner did not see left: an exception left the runner in this process, or the batch
     of the job did not return (its scheduler raised, or the run was interrupted). Read from the records of its start
     as the end of a job process is (:func:`record_ended_job`): a leg that finished in it counts, one that failed or
-    ended without a result is failed and so recorded. A job that was never begun did not run, and that is recorded
-    beside it, so that what its directory holds of an earlier run is not combined (review of 4b61933: the legs of a
-    batch that did not return were all recorded as not run, those that had finished in it among them; an exception
-    that left the runner on the CPU stopped every job after it)."""
+    ended without a result is failed and so recorded (review of 4b61933: the legs of a batch that did not return were
+    all recorded as not run, those that had finished in it among them; an exception that left the runner on the CPU
+    stopped every job after it). A job that was never begun did not run and changed nothing: its leg keeps what it
+    held, nothing is written in it (``not_begun``), and a unit of it whose other legs began is kept not run with the
+    legs it did not settle (:meth:`NotRunRecord.after`; review of 098f16a: a stop recorded the legs it had not begun as
+    not run, and a unit it had not touched lost its free energy)."""
     log = never_raising(log)
     try:
         if getattr(job, "start_id", None):
             return dict(job.identity(), **record_ended_job(job, None, log,
                                                            message=f"its run ended without a result: {why}"))
-        message = f"not run in this run: {why}"
-        try:
-            return dict(job.identity(), **write_leg_error(job.leg_dir, message, job, drop_result=False))
-        except OSError as exc:
-            log(f"{getattr(job, 'tag', job.leg_dir)}: that it did not run could not be recorded ({exc})")
-            return {**job.identity(), "error": message, "not_written": str(exc)[:300]}
+        return {**job.identity(), "error": f"not run in this run: {why}", "not_begun": True}
     except Exception as exc:  # noqa: BLE001  what cannot be read of it is its error
         return {**job.identity(), "error": f"{why}; what it left could not be read ({type(exc).__name__}: {exc})"}
 

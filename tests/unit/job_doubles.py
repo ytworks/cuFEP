@@ -455,3 +455,31 @@ def sampling_beside_a_restart(job):
         (beside / "done").write_text("")
     write_leg_result(leg, {"ligand": job.ligand, "leg": job.leg, "repeat": job.repeat})
     return {}
+
+
+def reads_the_windows_of_another(job):
+    """Two legs as the scheduler runs them. 'first' (run with --reschedule): waits until 'reader' has looked (the file
+    'looked' beside the legs, at most 60 s), then writes new windows and a result. 'reader': writes what the windows
+    of 'first' are as it begins (the file 'seen': their text, or 'none'), and what the scheduler answers of 'first'
+    and of a leg the run does not run ('answers': JSON), then a result."""
+    from cufep.workflow import write_leg_result
+
+    leg, beside = Path(job.leg_dir), Path(job.lig_dir).parent
+    leg.mkdir(parents=True, exist_ok=True)
+    first = beside / "first" / "repeat_0" / "solvent"
+    if job.ligand == "reader":
+        windows = first / "schedule.yaml"
+        (beside / "seen").write_text(windows.read_text() if windows.exists() else "none")
+        answers = {}
+        for name, leg_dir in (("first", first), ("other", beside / "other" / "repeat_0" / "solvent")):
+            job.control.leg_ended(leg_dir)
+            answers[name] = job.control.leg_of_this_run(leg_dir)
+        (beside / "answers").write_text(json.dumps(answers))
+        (beside / "looked").write_text("")
+    else:
+        deadline = time.monotonic() + 60.0
+        while not (beside / "looked").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        (leg / "schedule.yaml").write_text("new")
+    write_leg_result(leg, {"ligand": job.ligand, "leg": job.leg, "repeat": job.repeat})
+    return {}

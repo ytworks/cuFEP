@@ -41,6 +41,7 @@ from cufep.engine.jobs import Job
 from cufep.workflow import (
     JobControl,
     RootRecordError,
+    archive_leg,
     atom_count,
     begin_leg,
     ended_unseen,
@@ -566,6 +567,8 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
     # starts there again (review of 97b74b9: the GPU it left was given to another job for a moment, and it started on
     # the GPU of the first worker of that job)
     reserved: dict[int, list[int]] = {}
+    # the legs this run runs: a leg that waits for another is told whether that one is among them
+    of_this_run = {os.path.realpath(str(job.leg_dir)) for job in jobs}
 
     def demands() -> list[Demand]:
         return [Demand(job=i, phase=r["phase"], factor=jobs[i].oversubscription, max_workers=r["max_workers"],
@@ -690,6 +693,21 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                     # before the next (review of 498d0eb: 80 such starts in a row kept a request for GPUs unanswered
                     # longer than its limit)
                     break
+                if job.reschedule:
+                    # the windows and samples that this run determines again are set aside as the leg is begun, before
+                    # its process starts, so that no other leg of the run reads them (the complex leg of an edge takes
+                    # the windows of its solvent leg; review of 97b74b9: those of a run before were taken, and a rule of
+                    # the times of the files could not tell them from this run's after a start in a new process). A
+                    # set-aside that fails ends this leg alone
+                    try:
+                        set_aside = archive_leg(job.leg_dir)
+                    except Exception as exc:  # noqa: BLE001
+                        start_failed(i, f"the windows of this leg could not be set aside "
+                                        f"({type(exc).__name__}: {exc}); it was not started")
+                        break
+                    if set_aside is not None:
+                        log(f"{job.tag}: the lambda windows are determined again; the windows and samples this leg had "
+                            f"are in {set_aside.name}/")
                 running[i] = {"phase": "serial", "max_workers": 1, "work": 1.0, "devices": [device],
                               "waiting_for_devices": False, "proc": None, "conn": None}
                 parent = child = None
@@ -747,7 +765,8 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                         elif msg.get("event") == "ended?":
                             # a leg that waits for another asks whether it ended for good: it alone is answered
                             key = os.path.realpath(str(msg.get("leg_dir")))
-                            r["conn"].send({"ended": {"leg_dir": key, "error": ended_for_good.get(key)}})
+                            r["conn"].send({"ended": {"leg_dir": key, "error": ended_for_good.get(key),
+                                                      "of_this_run": key in of_this_run}})
                         elif msg.get("event") == "progress":
                             r["work"] = float(msg["work"])
                         elif msg.get("event") == "serial":

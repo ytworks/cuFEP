@@ -113,10 +113,11 @@ def assign_partial_charges(ligand: Ligand, method: str = "am1bcc", cache_dir: st
         digest = ligand.digest()
         cache_file = cache_dir / f"charges_{method}_{digest}.json"
         # the cache is read and written in its own directory alone: a link on the way (the directory, the file) is
-        # refused, and a file of it is used only where it holds the charges of this molecule by this method (its
-        # digest where it records one, its number of atoms, its net charge); else they are computed again (review of
-        # 97b74b9: the cache of one ligand, a link to that of another of as many atoms, gave it the charges of the
-        # other)
+        # refused, and a file of it is used only where it records that it holds the charges of this molecule by this
+        # method (its method and digest, both required), its number of atoms and its net charge; else they are
+        # computed again and written with both (review of 97b74b9: the cache of one ligand, a link to that of another
+        # of as many atoms, gave it the charges of the other; review of 098f16a: a file of an earlier version records
+        # neither, and one of another molecule put in its place could not be told apart)
         kinds = {path: _kind_of(path) for path in (cache_dir, cache_file)}
         bad = [f"{path} ({kind})" for path, kind in kinds.items() if kind in ("link", "unknown")]
         if bad:
@@ -127,7 +128,7 @@ def assign_partial_charges(ligand: Ligand, method: str = "am1bcc", cache_dir: st
             try:
                 data = json.loads(cache_file.read_text())
                 q = np.asarray(data["charges"], dtype=float)
-                usable = (data.get("method", method) == method and data.get("digest", digest) == digest
+                usable = (data.get("method") == method and data.get("digest") == digest
                           and q.shape == (ligand.n_atoms,) and bool(np.all(np.isfinite(q)))
                           and abs(float(q.sum()) - float(ligand.formal_charge)) < 1e-3)
             except (OSError, ValueError, KeyError, TypeError):

@@ -769,3 +769,24 @@ def test_a_leg_started_again_keeps_its_gpu_and_no_other_job_takes_it_meanwhile(t
     starts = [line.split(" on GPU ")[1].split()[0] for line in lines if line.startswith("started restarts/")]
     assert len(starts) == 2 and starts[0] == starts[1], lines
     assert not any("is started again)" in line for line in lines), lines
+
+
+def test_the_windows_a_run_determines_again_are_set_aside_before_any_other_leg_reads_them(tmp_path, monkeypatch):
+    """Review of 97b74b9 (item 30, and the independent review of b260f50): the windows of a leg run with --reschedule
+    were set aside by the process of that leg, and another leg that read them before (the complex leg of an edge takes
+    the windows of its solvent leg) took those of a run before. They are set aside as the leg is begun, before its
+    process starts, and kept in previous_<n>/. The scheduler also tells a leg that asks whether the leg it waits for
+    is one it runs."""
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.reads_the_windows_of_another)
+    jobs = _jobs(tmp_path, ["first", "reader"])
+    jobs[0].reschedule = True
+    jobs[0].leg_dir.mkdir(parents=True)
+    (jobs[0].leg_dir / "schedule.yaml").write_text("old")
+    lines = []
+    results = scheduler.run_jobs(jobs, [0, 1], log=lines.append, oversubscription=1, mps=False)
+    assert all("error" not in result for result in results), results
+    assert (tmp_path / "seen").read_text() == "none"
+    assert (jobs[0].leg_dir / "previous_1" / "schedule.yaml").read_text() == "old"
+    assert (jobs[0].leg_dir / "schedule.yaml").read_text() == "new"
+    assert json.loads((tmp_path / "answers").read_text()) == {"first": True, "other": False}
+    assert any("are in previous_1/" in line for line in lines), lines

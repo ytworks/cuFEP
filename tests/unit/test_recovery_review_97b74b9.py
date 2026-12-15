@@ -417,12 +417,17 @@ def test_direct_release_after_success(tmp_path,monkeypatch,protocol,interrupt):
         return fn(p,*a,**kw)
     monkeypatch.setattr(Path,"read_text",lambda p,*a,**kw:fail(read,"read",p,*a,**kw))
     monkeypatch.setattr(workflow,"_write_json",lambda p,*a,**kw:fail(write,"write",p,*a,**kw))
-    if interrupt!="no":
+    if interrupt=="write":
         with pytest.raises(KeyboardInterrupt):
             run()
         assert hit
     else:
         run()
+        # (read: the release reads no record since the review of 098f16a, which this test interrupted then: the run
+        # writes the record it knows, and nothing of it is read to interrupt)
+        assert not hit
+    monkeypatch.setattr(Path,"read_text",read)          # (the checks below read the record)
+    monkeypatch.setattr(workflow,"_write_json",write)
     assert len(done)==2
     left=workflow.units_not_run(out)
     assert left=={"another":"unrelated"},(protocol,interrupt,left)

@@ -607,14 +607,13 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
     the set, each prepared ahead by the worker process while the one before it runs (nothing of one that is prepared
     already), run with the one configuration both stages get; then the results and the timing of the set."""
     from cufep.workflow import (
+        NotRunRecord,
         RootRecordError,
         SetPlan,
         as_diagnostic,
-        keep_record_of_units,
         never_raising,
         record_units_not_run,
         refuse_links_on_the_way,
-        units_not_run,
     )
 
     log = never_raising(log)              # (no decision depends on a line of the log)
@@ -638,11 +637,15 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
     # run of a compound takes only these out of it leg by leg (cufep.workflow.SetPlan; review of a75d8a3: one the set
     # wrote there ahead of its run was taken for one, and the other repeats of a compound that ran in full were kept
     # out), and one of them whose run does not end keeps its reason
-    left_out = units_not_run(out_dir)
+    # (kept in memory from here on, under the lock of the set, and never read again to decide what is written:
+    # cufep.workflow.NotRunRecord; review of 098f16a)
+    record = NotRunRecord.read(out_dir)
+    left_out = dict(record.units)
     # the compounds chosen whose files cannot be read are kept not run first, as soon as the checks have passed, before
     # anything else of the set is looked at, prepared or run (reviews of a75d8a3 and f73730c: a set stopped before it
     # came to them, or as it looked whether the first was prepared, left their earlier results to be combined)
-    record_units_not_run(out_dir, [], {n: unreadable[n] for n in chosen if n not in files and n in unreadable}, log)
+    record_units_not_run(out_dir, [], {n: unreadable[n] for n in chosen if n not in files and n in unreadable}, log,
+                         record=record)
     experiment_values = None
     if protocol == "rbfe":
         from cufep.benchmarks.relative import experiment
@@ -662,7 +665,11 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
         # writes it all the same before it goes on: one rule for a run that returned, an error and an interruption
         # (an independent review of 7963da0; review of f73730c: an interruption as the record was read after an error
         # raised once the run had ended left the compound out); the one rule of a run of its own too
-        keep_record_of_units(out_dir, ran_now, kept, log)
+        try:
+            record_units_not_run(out_dir, ran_now, kept, log, record=record)
+        except BaseException:
+            record_units_not_run(out_dir, ran_now, kept, log, record=record)
+            raise
 
     try:
         for k, name in enumerate(chosen):
@@ -677,7 +684,7 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                 # independent review of 7963da0; review of a75d8a3: written after its preparation, it was combined
                 # from its earlier result where the set stopped as it was prepared). One left out before keeps its
                 # reason; a compound the worker only began to prepare ahead is not written (its own turn does)
-                record_units_not_run(out_dir, [], {name: STOPPED_IN_ITS_RUN}, log)
+                record_units_not_run(out_dir, [], {name: STOPPED_IN_ITS_RUN}, log, record=record)
             if ahead_needed[name]:
                 if ahead.name != name:                 # not started while the one before ran
                     ahead.start(name, config[name].model_dump(mode="json"))
@@ -692,7 +699,7 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                 # kept at once, with those of the runs before, under the lock of the set, before anything else of the
                 # set starts: an interruption, or the preparation of the next that fails, does not lose it (reviews of
                 # d32b816 and 3a6c3ed)
-                record_units_not_run(out_dir, [], {name: reason}, log)
+                record_units_not_run(out_dir, [], {name: reason}, log, record=record)
             following = next((n for n in chosen[k + 1:] if ahead_needed[n]), None)
             if following is not None and ahead.name is None:   # prepared while this one runs
                 try:
@@ -702,7 +709,7 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                     # is not combined with its earlier legs; it is kept not run first (review of a75d8a3)
                     record_units_not_run(out_dir, [], {following: left_out.get(following) or
                                                        f"the start of its preparation ahead failed "
-                                                       f"({type(exc).__name__}: {exc})"[:300]}, log)
+                                                       f"({type(exc).__name__}: {exc})"[:300]}, log, record=record)
                     raise
             if row["error"]:
                 continue
@@ -784,7 +791,7 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                                        f"the timing of {name}", log)
     finally:
         ahead.stop()
-    summary = combine_set(out_dir, index, failed, not_run, ran=ran)
+    summary = combine_set(out_dir, index, failed, not_run, ran=ran, record=record)
     as_diagnostic(lambda: write_set_timing(out_dir, t0, timings), "the timing of the set", log)
     return summary, failed
 
@@ -801,7 +808,8 @@ def write_set_timing(out_dir: Path, t0: float, timings: list[dict]) -> None:
          "runs_seconds": sum(t["run_seconds"] or 0.0 for t in timings), "compounds": timings}, indent=1))
 
 
-def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str] | None = None, ran=None):
+def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str] | None = None, ran=None,
+                record=None):
     """The results of the set from the results its compounds have, written as a run of the whole set writes them.
     A ligand of this run that did not run (its file could not be read, its preparation failed: ``not_run``) or has no
     directory is a row with the reason and without a binding free energy: a result its directory holds from an earlier
@@ -812,7 +820,7 @@ def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str]
     from cufep.workflow import record_units_not_run
 
     out_dir = Path(out_dir)
-    not_run = record_units_not_run(out_dir, ran or [], not_run)
+    not_run = record_units_not_run(out_dir, ran or [], not_run, record=record)
     if index["protocol"] == "abfe":
         from cufep.config.schema import load_config
         from cufep.run import write_summary

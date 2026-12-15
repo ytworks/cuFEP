@@ -16,15 +16,17 @@ from cufep.receptor_cycle import check_before_a_run, prepare_apo, receptor_jobs,
 from cufep.scheduler import GpuMonitor, run_jobs
 from cufep.workflow import (
     KCAL,
-    RUN_NOT_ENDED,
     SETTINGS_ADDED,
+    EndsOnASignal,
     LegJob,
+    NotRunRecord,
     RootRecordError,
     WorkflowError,
     _kind_of,
     _Log,
     as_diagnostic,
     atom_count,
+    begin_not_run_record,
     check_before_jobs,
     check_given_schedule,
     check_interaction_inputs,
@@ -49,19 +51,17 @@ from cufep.workflow import (
     prepared_record,
     record_exclusions_at_root,
     record_not_run,
-    record_units_not_run,
     refresh_leg_result,
     refuse_links_on_the_way,
+    repeats_a_stored_result_reads,
     select_names,
     settings_differences,
     settled_with,
     split_at_a_stop,
     stored_ligand_result,
     unit_directory_problem,
-    units_a_stop_leaves_mixed,
     units_not_run,
     without_records,
-    write_units_not_run,
 )
 
 
@@ -188,13 +188,14 @@ def run(cfg: Config, reschedule: bool = False, log=None, only_ligands=None, only
 
 
 def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, reschedule: bool, log,
-                         left_out: dict[str, str] | None = None) -> None:
+                         left_out: dict[str, str] | None = None, left_legs: dict | None = None) -> None:
     """Before anything is written or sampled, for all legs of a run (``selected``: (ligand, repeat, leg)): what the
     output directory holds must be usable under this configuration, and the finished legs that are not part of the
     run must be legs of the same calculation. A run that is refused here leaves the directory, and its record of the
     configuration that made its results, as they were. A benchmark set makes them for all its compounds before its
     first compound runs (:mod:`cufep.benchmarks.configs`). ``left_out``: the ligands left out before the run, as the
-    run read them, else the record of the directory as it is."""
+    run read them, else the record of the directory as it is; ``left_legs``: of those a stopped run of its own left,
+    the legs it did not settle (:class:`cufep.workflow.NotRunRecord`)."""
     membrane = bool(resolved.membrane.enabled)
     lig_dirs = ligand_directories(out_dir, [lig.name for lig in ligands])
     to_run = {name for name, _, _ in selected}
@@ -211,10 +212,30 @@ def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, res
         ran = {(name, int(r), leg) for name, r, leg in [*selected, *receptor_legs_of(resolved, selected)]}
         again = {(name, r, leg) for name in to_run if name not in left_out
                  for r in range(repeats) for leg in legs_with_a_result(lig_dirs[name], r)}
+        # and what each ligand that is combined reads (_links_read_in_a_unit): of a ligand it runs, every leg of its
+        # repeats, but the legs of one left out as a whole that this run does not run (kept out, never read; review of
+        # 098f16a: a link at such a leg refused the run of its other leg); of a ligand it does not run and that is not
+        # left out and that the tables of the directory give a free energy, the repeats its stored result reads (review
+        # of 098f16a: a link that the combination reads would replace its free energy in the tables with none; one it
+        # does not read, at a note or a repeat outside its plan, is not looked at; one without a free energy is shown
+        # without one, as before: review of 97b74b9)
+        from cufep.receptor_cycle import LEGS as RECEPTOR_LEGS
+
+        whole = {name for name in to_run if name in left_out and name not in (left_legs or {})}
+        every = {(r, leg) for r in range(repeats) for leg in ("complex", "solvent", *RECEPTOR_LEGS)}
+        units = [(lig_dirs[name], repeats,
+                  every - {(r, leg) for n, r, leg in ran if n == name} if name in whole else ())
+                 for name in sorted(to_run)]
+        had = ligands_with_a_value(out_dir)
+        for lig in ligands:
+            if lig.name not in to_run and lig.name not in left_out and lig.name in had:
+                numbers = repeats_a_stored_result_reads(lig_dirs[lig.name])
+                if numbers is not None:
+                    units.append((lig_dirs[lig.name], numbers, ()))
         refuse_links_on_the_way(out_dir, [*(lig_dirs[name] / "prep" for name in sorted(to_run)),
                                           *(lig_dirs[name] / f"repeat_{r}" / leg
                                             for name, r, leg in sorted(ran | again))],
-                                units=[lig_dirs[name] for name in sorted(to_run)], repeats=repeats)
+                                units=units, repeats=repeats)
         for lig in ligands:
             if lig.name not in to_run:
                 continue
@@ -246,6 +267,16 @@ def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, res
 
 def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, only_legs=None,
          ligands=None, part_of_set: str | None = None, planned=None) -> list[dict]:
+    """:func:`_run_inside` ended by SIGTERM and SIGHUP as by Ctrl-C (a run of its own, :class:`EndsOnASignal`), so that
+    what it leaves is settled as at every stop; a compound of a set, as the set ends."""
+    if part_of_set is not None:
+        return _run_inside(cfg, out_dir, reschedule, log, only_ligands, only_legs, ligands, part_of_set, planned)
+    with EndsOnASignal():
+        return _run_inside(cfg, out_dir, reschedule, log, only_ligands, only_legs, ligands, part_of_set, planned)
+
+
+def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, only_legs=None,
+                ligands=None, part_of_set: str | None = None, planned=None) -> list[dict]:
     """The run inside the lock of its output directory. ``part_of_set``: the name of the compound when the run is
     one compound of a benchmark set (:mod:`cufep.benchmarks.configs`), whose process holds the lock and writes the
     records of the set (``resolved_config.yaml``, ``summary.json``, ``timing.json``): this run writes its timing to
@@ -278,8 +309,14 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
     repeats = resolved.sampling.repeats
     confine = resolved.receptor_reorganization.mode != "off"
     if left_out is None:
-        left_out = units_not_run(out_dir)           # (as this run finds it, before it writes anything)
-    check_before_writing(resolved, ligands, selected, out_dir, reschedule, log, left_out=left_out)
+        # as this run finds it under its lock, before it writes anything, and kept from here on: never read again to
+        # decide what it writes (cufep.workflow.NotRunRecord; review of 098f16a)
+        base = NotRunRecord.read(out_dir)
+        left_out = dict(base.units)
+    else:
+        base = NotRunRecord(left_out)
+    check_before_writing(resolved, ligands, selected, out_dir, reschedule, log, left_out=left_out,
+                         left_legs=base.legs)
     if part_of_set is None:
         write_run_record(out_dir, resolved, report, protein, log)
     apo_sizes: dict[str, object] = {}
@@ -347,12 +384,12 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         return out
 
     if part_of_set is None:
-        # the ligands this run changes are written in the record of the units not run ahead of its first job, and
-        # taken out as the run settles them: a run stopped anywhere in between leaves them not run, also where no
-        # record can be read or written then; one that cannot be written stops the run before any leg changes (review
-        # of 97b74b9; a set writes its compound there ahead of its run, cufep.benchmarks.configs)
-        write_units_not_run(out_dir, {**left_out, **{name: RUN_NOT_ENDED for name in sorted(to_run)
-                                                     if name not in left_out}}, log)
+        # the ligands this run changes are written in the record of the units not run ahead of its first job, with the
+        # legs it is to change, and taken out as the run settles them: a run stopped anywhere in between leaves them
+        # not run with the legs it did not settle, also where no record can be read or written then; one that cannot be
+        # written leaves the record as it was and stops the run before any leg changes (reviews of 97b74b9 and 098f16a;
+        # a set writes its compound there ahead of its run, cufep.benchmarks.configs)
+        begin_not_run_record(out_dir, base, base.ahead(planned), log)
     try:
         results, monitor, mps_used = run_batch(jobs)
         confining = receptor_jobs(resolved, selected, lig_dirs, cfg_dict, reschedule, apo_sizes=apo_sizes)
@@ -413,22 +450,29 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         # run of one repeat or one leg took it out, and its other repeats of a run before were combined with the new)
         # one whose legs cannot all be looked at stays in that record as a whole (review of 537b7a5); a ligand that was
         # not left out before this run (one a set wrote there ahead of its run) has nothing kept out (review of a75d8a3)
+        # a ligand that a run of its own stopped before left with the legs it did not settle keeps no leg out: it leaves
+        # the record where this run settled them, and its other legs keep what they have (review of 098f16a: a run of
+        # the legs the stopped run had been given did not bring the ligand back)
         kept_in: dict[str, str] = {}
+        released: set[str] = set()
         for name, why in left_out.items():
-            if name in to_run:
+            if name in to_run and name not in base.legs:
                 unrecorded = keep_out_the_legs_not_run(lig_dirs[name], {(r, leg) for n, r, leg in planned if n == name},
                                                        why, log, planned=repeats)
                 if unrecorded is None:
                     kept_in[name] = why
                 else:
                     record_exclusions_at_root(out_dir, unrecorded, [], log)
+                    released.add(name)
         if kept_in and part_of_set is not None:
             # (the set keeps it in its record as it combines the compounds: cufep.benchmarks.configs)
             error = WorkflowError(f"the legs of {', '.join(kept_in)} could not all be looked at: it stays not run")
             error.kept_not_run = kept_in
             raise error
         kept_out = True
-        not_run = keep_record_of_units(out_dir, to_run - set(kept_in), {}, log) if part_of_set is None else {}
+        not_run = (keep_record_of_units(out_dir, base.after(planned, batches, recorded=recorded, kept=kept_in,
+                                                            released=released, at_root=True), log).units
+                   if part_of_set is None else {})
 
         def legs_ran_that_failed(name: str) -> list[list]:
             # the legs of this run of a ligand that stays left out: those that failed, and those that gave no free
@@ -451,7 +495,8 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         def not_of_this_run(name: str) -> dict:
             # a ligand this run does not run, as its legs give it; one whose directory is a link (or no directory, or
             # cannot be looked at) gives nothing: what it holds is not its own (review of 5c7d93b)
-            problem = unit_directory_problem(out_dir, lig_dirs[name])
+            # (in the repeats its stored result reads: review of 098f16a)
+            problem = unit_directory_problem(out_dir, lig_dirs[name], repeats_a_stored_result_reads(lig_dirs[name]))
             if problem is not None:
                 return {"ligand": name, "units": "kcal/mol", "n_repeats": 0, "not_part_of_this_run": True,
                         "repeats_planned": 0, "warnings": [f"not part of this run; {problem}"]}
@@ -507,8 +552,7 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         # (reviews of a75d8a3 and 97b74b9: the complex leg of this run was combined with the solvent leg of a run
         # before)
         if part_of_set is None and not kept_out:
-            mixed = {} if recorded_all else units_a_stop_leaves_mixed(planned, batches, current, recorded)
-            _settle_the_record(out_dir, left_out, mixed, log)
+            _settle_the_record(out_dir, base.after(planned, batches, current, recorded, at_root=recorded_all), log)
         raise
     except BaseException as exc:
         # what raises once the jobs have ended is no unit that did not run (cufep.benchmarks.configs: an
@@ -518,22 +562,25 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         # whether the legs of a left-out ligand that this run did not run were kept out before it raised: a set takes
         # the compound out of its record only then (an independent review of 7963da0)
         exc.kept_out = kept_out
-        exc.failed_legs, kept = _failed_lines(not_ended_well(), lig_dirs, log, out_dir, batches, part_of_set)
+        exc.failed_legs, kept = _failed_lines(not_ended_well(), lig_dirs, log, out_dir, batches, part_of_set,
+                                              recorded)
         # (the ligands whose failure no record could hold stay out as not run: review of 7d6831a)
         exc.kept_not_run = {**(getattr(exc, "kept_not_run", None) or {}), **kept}
         if part_of_set is None and not kept_out:
-            # its legs settled, the ligands of the run leave the record it wrote ahead of its first job, but those
-            # whose failure no record could hold, and those left out before (review of 97b74b9)
-            _settle_the_record(out_dir, left_out, exc.kept_not_run, log)
+            # the ligands of the run leave the record it wrote ahead of its first job where it settled them; those it
+            # began to change keep the legs it did not settle, those it had not begun keep what they had, and those
+            # whose failure no record could hold are kept as a whole (reviews of 97b74b9 and 098f16a)
+            _settle_the_record(out_dir, base.after(planned, batches, recorded=recorded, kept=exc.kept_not_run,
+                                                   at_root=not kept), log)
         raise
 
 
-def _settle_the_record(out_dir: Path, left_out: dict[str, str], kept: dict[str, str], log) -> None:
-    """The record of the units not run of a run of its own as a run that raises leaves it: as it read it at its start,
-    with ``kept`` (cufep.workflow.write_units_not_run). What fails of it is told to ``log``: the run raises already, and
-    the record holds every unit of the run as it was written ahead of its first job."""
+def _settle_the_record(out_dir: Path, record: NotRunRecord, log) -> None:
+    """The record of the units not run of a run of its own as a run that raises leaves it (``record``, from the record
+    as the run read it under its lock: cufep.workflow.NotRunRecord.after). What fails of it is told to ``log``: the run
+    raises already, and the record holds every unit of the run as it was written ahead of its first job."""
     try:
-        write_units_not_run(out_dir, {**left_out, **kept}, log)
+        keep_record_of_units(out_dir, record, log)
     except Exception as exc:  # noqa: BLE001  (the run raises already)
         log(f"the record of the units not run could not be written ({type(exc).__name__}: {exc}): every unit of the "
             "run stays not run")
@@ -648,14 +695,16 @@ def write_run_record(out_dir: Path, resolved: Config, report, protein, log=print
     protein.write_pdb(out_dir / "protein_prepared.pdb")
 
 
-def _failed_lines(legs, lig_dirs: dict, log, out_dir: Path, batches, part_of_set) -> tuple[list, dict[str, str]]:
+def _failed_lines(legs, lig_dirs: dict, log, out_dir: Path, batches, part_of_set,
+                  recorded: set | None = None) -> tuple[list, dict[str, str]]:
     """The legs that did not end well (:func:`cufep.workflow.legs_that_did_not_end_well`) as the lines of a run that
-    name their legs (:class:`cufep.workflow.FailedLeg`), those not run recorded so beside them, and those that no
-    record under their ligand could hold at the root of the directory; for a run that raises after its jobs
-    (cufep.benchmarks.configs). Where that record cannot be written either, the ligands of those legs are returned
+    name their legs (:class:`cufep.workflow.FailedLeg`), those not run of a ligand whose legs the run began recorded so
+    beside them (added to ``recorded``; a ligand none of whose legs began keeps what it has: review of 098f16a), and
+    those that no record under their ligand could hold at the root of the directory; for a run that raises after its
+    jobs (cufep.benchmarks.configs). Where that record cannot be written either, the ligands of those legs are returned
     (ligand -> why) to be kept in the record of the units not run (the set does, as it combines its compounds; a run
-    of its own writes it here), and where that cannot be written either, no table is made (review of 7d6831a: a
-    failure no record could hold came back in a later analysis)."""
+    of its own, as it settles its record), and where that cannot be written either, no table is made (review of
+    7d6831a: a failure no record could hold came back in a later analysis)."""
     from cufep.workflow import (
         FailedLeg,
         ended_well,
@@ -664,13 +713,17 @@ def _failed_lines(legs, lig_dirs: dict, log, out_dir: Path, batches, part_of_set
         without_records,
     )
 
+    begun = {str(job.name) for jobs, results in batches for job, result in zip(jobs, results)
+             if not result.get("not_begun")}
     lines, unrecorded, owners = [], {}, {}
     for name, repeat, leg, why in legs:
-        if why.startswith("not run in this run") and name in lig_dirs:
+        if why.startswith("not run in this run") and name in lig_dirs and name in begun:
             err = record_not_run(lig_dirs[name], repeat, leg, why, log)
             if err is not None:
                 unrecorded[Path(lig_dirs[name]) / f"repeat_{int(repeat)}" / leg] = err
                 owners[name] = err["error"]
+            elif recorded is not None:
+                recorded.add((name, int(repeat), leg))
         lines.append(FailedLeg(f"{name}: {leg} leg of repeat {repeat}: {why[:300]}", name, repeat, leg))
     for leg_dir, err in without_records(batches).items():
         owners[str(err.get("ligand") or leg_dir.parents[1].name)] = str(err.get("error"))
@@ -679,10 +732,8 @@ def _failed_lines(legs, lig_dirs: dict, log, out_dir: Path, batches, part_of_set
         return lines, {}
     except Exception as exc:  # noqa: BLE001  (the run raises already; the lines name the legs for the set)
         log(f"the record of the failures at the root could not be written ({type(exc).__name__}: {exc})")
-    kept = {name: f"a failure of one of its legs could not be recorded: {why}"[:300] for name, why in owners.items()}
-    if kept and part_of_set is None:
-        record_units_not_run(out_dir, [], kept, log)            # (raises where it cannot be written: no table)
-    return lines, kept
+    return lines, {name: f"a failure of one of its legs could not be recorded: {why}"[:300]
+                   for name, why in owners.items()}
 
 
 def failed_legs(summary: list[dict]) -> list[str]:
@@ -811,3 +862,20 @@ def _fmt(x) -> str:
 
 
 __all__ = ["plan", "run", "failed_legs", "waiting_for_partner", "KCAL"]
+
+
+def ligands_with_a_value(out_dir: Path) -> set[str]:
+    """The ligands that the summary of a directory (``summary.json`` as a run writes it) gives a binding free energy;
+    none where it is not there or cannot be read. A run refuses, before it writes anything, a link in what the
+    combination of such a ligand reads that the run does not run: the tables would lose its free energy (review of
+    098f16a)."""
+    import json
+
+    try:
+        rows = json.loads((Path(out_dir) / "summary.json").read_text())
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(rows, list):
+        return set()
+    return {str(row["ligand"]) for row in rows if isinstance(row, dict) and "ligand" in row
+            and row.get("dg_bind") is not None}

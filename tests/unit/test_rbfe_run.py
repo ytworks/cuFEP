@@ -92,7 +92,7 @@ def _ligands(tmp_path, out_dir):
         charges = [float(q) for q in mol.partial_charges.m_as("elementary_charge")]
         shift = sum(charges) / len(charges)
         (out_dir / "cache" / f"charges_am1bcc_{lig.digest()}.json").write_text(
-            json.dumps({"charges": [q - shift for q in charges]}))
+            json.dumps({"charges": [q - shift for q in charges], "method": "am1bcc", "digest": lig.digest()}))
     return ligands
 
 
@@ -387,7 +387,7 @@ def _same_graph_ligands(tmp_path, out_dir):
         q = np.array([float(x) for x in mol.partial_charges.m_as("elementary_charge")])
         charges[lig.name] = scale * (q - q.mean())
         (out_dir / "cache" / f"charges_am1bcc_{lig.digest()}.json").write_text(
-            json.dumps({"charges": charges[lig.name].tolist()}))
+            json.dumps({"charges": charges[lig.name].tolist(), "method": "am1bcc", "digest": lig.digest()}))
     return ligands, charges
 
 
@@ -1384,7 +1384,7 @@ def _benzamides(tmp_path, out_dir, smiles: str = "O=C(NCCC(C)(C)C)c1ccccc1"):
         charges = [float(q) for q in mol.partial_charges.m_as("elementary_charge")]
         shift = sum(charges) / len(charges)
         (out_dir / "cache" / f"charges_am1bcc_{lig.digest()}.json").write_text(
-            json.dumps({"charges": [q - shift for q in charges]}))
+            json.dumps({"charges": [q - shift for q in charges], "method": "am1bcc", "digest": lig.digest()}))
     return ligands
 
 

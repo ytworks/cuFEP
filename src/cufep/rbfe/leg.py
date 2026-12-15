@@ -464,40 +464,26 @@ class SolventLegEnded(WorkflowError):
     stops_the_leg = True
 
 
-def _windows_of_this_start(solvent: Path, again: bool) -> bool:
-    """Whether the solvent leg has windows to give: both its files there. Where the windows are determined again in
-    this run (``again``: --reschedule), they must also be written after the marker of the start in its directory,
-    where there is one: the windows a run before left, before the leg running now sets them aside, are not its own
-    (review of 97b74b9: they were taken by a complex leg whose windows were to be determined again); compared to the
-    nanosecond, a time that cannot be read is no newer. Otherwise the leg goes on from the windows it has, and they
-    are its own at once."""
-    from cufep.workflow import STARTED_FILE
-
-    files = [solvent / "schedule.yaml", solvent / "start_configs.npz"]
+def _windows_there(solvent: Path) -> bool:
+    """Whether the solvent leg has windows to give: both their files there. Windows that a run determines again are set
+    aside as their leg is begun, before its process starts (:mod:`cufep.scheduler`), so that what is there is of this
+    run, or of a solvent leg that goes on from it (review of 97b74b9: a rule of the times of the files took the windows
+    of this run, written before the solvent leg was started again in a new process, for windows of a run before)."""
     try:
-        times = [path.stat().st_mtime_ns for path in files]
+        return all(path.stat() is not None for path in (solvent / "schedule.yaml", solvent / "start_configs.npz"))
     except OSError:
         return False
-    if not again:
-        return True
-    try:
-        started = (solvent / STARTED_FILE).stat().st_mtime_ns
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    return all(t > started for t in times)
 
 
-def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None, again: bool = False):
+def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None):
     """The windows of the solvent leg of the edge, when it has them; waits for them. The solvent leg is read by the one
     reader of the state of a leg (:func:`cufep.workflow.leg_state`, its own records: its error and the copies of it
     outside its directory), before any window is taken: one that failed for good ends this leg, whatever windows its
     directory holds (review of 97b74b9: the windows of a run before were taken; a failure whose error.json could not be
-    written, recorded in its copies, kept this leg waiting). With ``again`` (the windows are determined again in this
-    run) only windows of the start of the solvent leg in its directory count (:func:`_windows_of_this_start`). On the
-    CPU the legs run one after the other, the solvent leg of the repeat before this one: windows that are not there
-    after UNREADABLE_LOOKS looks will not come, and this leg ends (review of 97b74b9: it waited for ever)."""
+    written, recorded in its copies, kept this leg waiting). No windows come from a solvent leg that the scheduler does
+    not run in this run (:meth:`cufep.workflow.JobControl.leg_of_this_run`), and this leg ends at once. On the CPU the
+    legs run one after the other, the solvent leg of the repeat before this one: windows that are not there after
+    UNREADABLE_LOOKS looks will not come, and this leg ends (review of 97b74b9: it waited for ever)."""
     from cufep.alchemy.schedule import Schedule
     from cufep.workflow import leg_state
 
@@ -532,10 +518,14 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None,
                                     f"{str(data.get('error'))[:300]})")
         else:
             unreadable = restarting = 0
-            if _windows_of_this_start(solvent, again):
+            if _windows_there(solvent):
                 schedule = Schedule.load(solvent / "schedule.yaml")
                 schedule.notes.append("the windows of the solvent leg (lambda_schedule.adaptive.legs: solvent)")
                 return schedule
+            of_this_run = getattr(control, "leg_of_this_run", None)
+            if of_this_run is not None and of_this_run(solvent) is False:
+                raise SolventLegEnded(f"the solvent leg of this edge ({solvent}) has no windows and is not run in this "
+                                    "run: run it too (lambda_schedule.adaptive.legs: solvent)")
             if control is None or state == "finished":
                 # nothing makes them now: on the CPU the solvent leg ran before this one, and one that finished
                 # without its windows gives none
@@ -548,6 +538,8 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None,
             if control is not None:
                 control.serial()
         time.sleep(WAIT_SECONDS)
+
+
 
 
 def run_hybrid_leg(job: EdgeLegJob) -> dict:
@@ -733,8 +725,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                        **({"walk_ps": float(als.walk_ps)} if als.start_configurations == "walk" else {}),
                        "windows": "chosen by this precalculation"}
             else:
-                schedule = _schedule_from_solvent(rcfg, edge_dir, job.repeat, log, job.control,
-                                                  again=bool(getattr(job, "reschedule", False)))
+                schedule = _schedule_from_solvent(rcfg, edge_dir, job.repeat, log, job.control)
                 cfgs, made = starts_of_given_windows(schedule, backend)
                 how = {**made, "windows": "those of the solvent leg"}
             record = {**how, "settings": settings, "states": [s.to_dict() for s in schedule.states]}

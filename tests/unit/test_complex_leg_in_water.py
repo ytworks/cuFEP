@@ -429,7 +429,7 @@ def small_complex(tmp_path, out_dir):
     ligand = load_ligands(tmp_path / "ligand.sdf")[0]
     (out_dir / "cache").mkdir(parents=True, exist_ok=True)
     (out_dir / "cache" / f"charges_am1bcc_{ligand.digest()}.json").write_text(
-        json.dumps({"charges": [-0.13] * 6 + [0.13] * 6}))
+        json.dumps({"charges": [-0.13] * 6 + [0.13] * 6, "method": "am1bcc", "digest": ligand.digest()}))
     return protein, ligand
 
 

@@ -1997,7 +1997,8 @@ def test_the_legs_that_confine_the_receptor_are_held_to_the_restraint_of_their_c
 def test_an_interruption_after_a_compound_ran_does_not_drop_it(tmp_path, monkeypatch, fault):
     """An independent review of d9d4dc2: the first compound of a clean set (never left out) runs every leg of its 3
     repeats to the end, and its run returns; a Ctrl-C arrives as the set takes it out of its record of the units not
-    run (reading that record), or as the run of the compound finishes (failed_legs). The interruption was read as one
+    run (as it writes that record: it reads none since the review of 098f16a), or as the run of the compound finishes
+    (failed_legs). The interruption was read as one
     before its jobs ended, and the compound was recorded as not run: a later combination of the set gave it no dG.
     It must give its legs' dG: the mean of (80 - (160 + r)) kJ/mol over r = 0, 1, 2 = -81 kJ/mol = -19.359 kcal/mol."""
     import test_benchmarks as tb
@@ -2012,13 +2013,15 @@ def test_an_interruption_after_a_compound_ran_does_not_drop_it(tmp_path, monkeyp
     record = out / "not_run.json"
     assert first not in units_not_run(out)              # a clean set: the compound was never left out
     armed, injected = [], []
-    real_read = pathlib.Path.read_text
+    real_write = workflow._write_json
 
-    def read_text(self, *args, **kwargs):
-        if fault == "as it is taken out of the record" and armed and not injected and str(self) == str(record):
-            injected.append(str(self))
-            raise KeyboardInterrupt()                   # Ctrl-C as the set reads its record
-        return real_read(self, *args, **kwargs)
+    def write_json(path, data):
+        # Ctrl-C as the set takes it out of its record: as it writes it (it reads none since the review of 098f16a,
+        # which this test read then)
+        if fault == "as it is taken out of the record" and armed and not injected and str(path) == str(record):
+            injected.append(str(path))
+            raise KeyboardInterrupt()
+        return real_write(path, data)
 
     def legs_of(name, cfg, out_dir):
         if name == first:
@@ -2045,7 +2048,7 @@ def test_an_interruption_after_a_compound_ran_does_not_drop_it(tmp_path, monkeyp
             raise KeyboardInterrupt()                   # Ctrl-C as the run of the compound finishes
         return []
 
-    monkeypatch.setattr(pathlib.Path, "read_text", read_text)
+    monkeypatch.setattr(workflow, "_write_json", write_json)
     monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)
     monkeypatch.setattr(configs, "prepared_already", lambda *args, **kwargs: False)
     if fault == "as its run returns":
@@ -2104,9 +2107,9 @@ def _later_row(out, first, second):
 # ---- F1: Ctrl-C as the set takes a compound left out BEFORE out of its record, after its run returned ----------
 def test_an_interruption_as_a_compound_left_out_before_is_taken_out_keeps_its_full_run(tmp_path, monkeypatch):
     """The first compound was left out by a set before (its file could not be read). This set runs it in full and
-    its run returns; a Ctrl-C arrives as the set reads its record to take it out (the same place as the test of
-    7963da0, whose set was clean). Expected: the set knows its run returned, it leaves the record, and a later
-    combination gives -19.359 kcal/mol."""
+    its run returns; a Ctrl-C arrives as the set takes it out of its record (as it writes it: it reads none since the
+    review of 098f16a; the same place as the test of 7963da0, whose set was clean). Expected: the set knows its run
+    returned, it leaves the record, and a later combination gives -19.359 kcal/mol."""
     from cufep.benchmarks import configs
     from cufep.workflow import KCAL, units_not_run
 
@@ -2114,13 +2117,13 @@ def test_an_interruption_as_a_compound_left_out_before_is_taken_out_keeps_its_fu
     record = out / "not_run.json"
     workflow.record_units_not_run(out, [], {first: "its file could not be read (a set before)"})
     armed, injected = [], []
-    real_read = pathlib.Path.read_text
+    real_write = workflow._write_json
 
-    def read_text(self, *args, **kwargs):
-        if armed and not injected and str(self) == str(record):
-            injected.append(str(self))
-            raise KeyboardInterrupt()                   # Ctrl-C as the set reads its record
-        return real_read(self, *args, **kwargs)
+    def write_json(path, data):
+        if armed and not injected and str(path) == str(record):
+            injected.append(str(path))
+            raise KeyboardInterrupt()                   # Ctrl-C as the set writes its record (it reads none)
+        return real_write(path, data)
 
     def run_compound(protocol, name, cfg, out_dir, experiment, log, planned=None):
         if name == first:
@@ -2128,13 +2131,13 @@ def test_an_interruption_as_a_compound_left_out_before_is_taken_out_keeps_its_fu
             armed.append(1)                             # its run has ended, every leg finished
         return []
 
-    monkeypatch.setattr(pathlib.Path, "read_text", read_text)
+    monkeypatch.setattr(workflow, "_write_json", write_json)
     monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)
     monkeypatch.setattr(configs, "prepared_already", lambda *args, **kwargs: False)
     monkeypatch.setattr(configs, "RUN_COMPOUND", run_compound)
     with pytest.raises(KeyboardInterrupt):
         configs.run_files(out, only=[first], log=lambda line: None)
-    monkeypatch.setattr(pathlib.Path, "read_text", real_read)
+    monkeypatch.setattr(workflow, "_write_json", real_write)
     assert injected, "the fault was not injected"
     row = _later_row(out, first, second)
     assert first not in units_not_run(out)
@@ -2993,8 +2996,9 @@ def test_a_compound_whose_file_cannot_be_read_is_kept_before_the_set_looks_at_an
 def test_an_interruption_as_a_compound_whose_run_ended_with_an_error_is_taken_out_keeps_its_full_run(tmp_path,
                                                                                                    monkeypatch):
     """Review of f73730c (P2): the first compound ran in full, an error came as its run finished (run_ended), and a
-    Ctrl-C came as the set read its record to take it out: it stayed not run, and a later combination gave it no dG.
-    The set takes it out all the same before the interruption goes on, as for a run that returned: -19.359."""
+    Ctrl-C came as the set read its record to take it out (now as it writes it: it reads none since the review of
+    098f16a): it stayed not run, and a later combination gave it no dG. The set takes it out all the same before the
+    interruption goes on, as for a run that returned: -19.359."""
     from cufep import run as driver
     from cufep.benchmarks import configs
     from cufep.workflow import KCAL, units_not_run
@@ -3002,13 +3006,13 @@ def test_an_interruption_as_a_compound_whose_run_ended_with_an_error_is_taken_ou
     out, first, second = _set(tmp_path)
     record = out / "not_run.json"
     armed, injected = [], []
-    real_read = pathlib.Path.read_text
+    real_write = workflow._write_json
 
-    def read_text(self, *args, **kwargs):
-        if armed and not injected and str(self) == str(record):
-            injected.append(str(self))
-            raise KeyboardInterrupt()                   # Ctrl-C as the set reads its record
-        return real_read(self, *args, **kwargs)
+    def write_json(path, data):
+        if armed and not injected and str(path) == str(record):
+            injected.append(str(path))
+            raise KeyboardInterrupt()                   # Ctrl-C as the set writes its record (it reads none)
+        return real_write(path, data)
 
     def ended_run(cfg, out_dir, reschedule, log, part_of_set=None, planned=None):
         if part_of_set == first:
@@ -3021,7 +3025,7 @@ def test_an_interruption_as_a_compound_whose_run_ended_with_an_error_is_taken_ou
             raise MemoryError("injected")               # as the run of the compound finishes
         return []
 
-    monkeypatch.setattr(pathlib.Path, "read_text", read_text)
+    monkeypatch.setattr(workflow, "_write_json", write_json)
     monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)
     monkeypatch.setattr(configs, "prepared_already", lambda *args, **kwargs: False)
     monkeypatch.setattr(configs, "RUN_COMPOUND", configs._run_compound)
@@ -3029,7 +3033,7 @@ def test_an_interruption_as_a_compound_whose_run_ended_with_an_error_is_taken_ou
     monkeypatch.setattr(driver, "failed_legs", failed_legs)
     with pytest.raises(KeyboardInterrupt):
         configs.run_files(out, only=[first], log=lambda line: None)
-    monkeypatch.setattr(pathlib.Path, "read_text", real_read)
+    monkeypatch.setattr(workflow, "_write_json", real_write)
     assert armed and injected, "the faults were not injected"
     row = _later_row(out, first, second)
     assert first not in units_not_run(out)
@@ -3181,3 +3185,72 @@ def test_an_archive_never_takes_the_files_of_a_later_run_for_its_own(tmp_path, m
     assert [(stage / name).read_text() for name in names] == ["original"] * 3
     assert [(leg_dir / name).read_text() for name in names] == ["next"] * 3
     assert not (leg_dir / "previous_1").exists()
+
+
+# ======== the review of 098f16a ========
+@pytest.mark.parametrize("read", ["as written", "an empty copy", "an earlier copy"])
+def test_the_release_writes_the_record_the_run_knows_whatever_a_read_gives(tmp_path, monkeypatch, read):
+    """Review of 098f16a (item 9): A ran while B was left out before; as A was released, a read of the record gave an
+    earlier copy ({} or {A}). The release wrote nothing (the copy said no change) and A stayed out, or it wrote {} and
+    the exclusion of B was lost. The release is made from the record the run read under its lock and what it did, and
+    written whole: B stays, A leaves, whatever a read would give."""
+    from cufep.workflow import NOT_RUN_FILE, RUN_NOT_ENDED, NotRunRecord, keep_record_of_units, units_not_run
+
+    base = NotRunRecord({"B": "earlier"})
+    ahead = base.ahead([("A", 0, "complex"), ("A", 0, "solvent")])
+    ahead.write(tmp_path)
+    assert units_not_run(tmp_path) == {"A": RUN_NOT_ENDED, "B": "earlier"}
+    real_read = pathlib.Path.read_text
+
+    def stale(self, *args, **kwargs):
+        if self.name == NOT_RUN_FILE and read != "as written":
+            return json.dumps({"units": {} if read == "an empty copy" else {"A": "before"}})
+        return real_read(self, *args, **kwargs)
+
+    batch = ([SimpleNamespace(name="A", repeat=0, leg=leg, start_id="s") for leg in ("complex", "solvent")],
+             [{"ligand": "A"}, {"ligand": "A"}])
+    with monkeypatch.context() as m:
+        m.setattr(pathlib.Path, "read_text", stale)
+        kept = keep_record_of_units(tmp_path, base.after([("A", 0, "complex"), ("A", 0, "solvent")], [batch]))
+    assert kept.units == {"B": "earlier"} and units_not_run(tmp_path) == {"B": "earlier"}
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+@pytest.mark.parametrize("record", ["the legs it did not settle", "as a whole"])
+def test_a_run_killed_after_one_leg_is_recovered_by_a_run_of_that_leg(tmp_path, monkeypatch, record):
+    """Review of 098f16a (item 5, partial): a run of the solvent leg of a~b was killed (no handler runs: SIGKILL) after
+    the leg had written its result; its record kept a~b not run. A run of that same leg did not bring a~b back: its
+    complex leg, which the killed run never touched, was kept out. The record holds the legs a stopped run did not
+    settle, and a run that settles them takes the edge out, its complex leg kept as it is: the ddG of a~b is that of
+    its legs again. An edge left out as a whole (a reason of its own) keeps its other legs out, as before."""
+    from test_recovery_review_5c7d93b import _two_edges
+
+    from cufep.workflow import RUN_NOT_ENDED, units_not_run
+
+    net, cfg, done = _two_edges(tmp_path, monkeypatch)
+    net.run_rbfe(cfg, log=lambda line: None, experiment={})
+    before = {e["edge"]: e.get("ddg") for e in net.analyse_directory(tmp_path)["edges"]}
+    assert before["a~b"] is not None
+    # what the killed run left: its record, written ahead of its first job, and the result of its solvent leg
+    legs = {"legs": {"a~b": [[0, "solvent"]]}} if record == "the legs it did not settle" else {}
+    (tmp_path / "not_run.json").write_text(json.dumps({"units": {"a~b": RUN_NOT_ENDED}, **legs}))
+    net.run_rbfe(cfg, log=lambda line: None, experiment={}, only_edges=["a~b"], only_legs=["solvent"])
+    after = {e["edge"]: e.get("ddg") for e in net.analyse_directory(tmp_path)["edges"]}
+    assert "a~b" not in units_not_run(tmp_path)
+    if record == "the legs it did not settle":
+        assert after["a~b"] == pytest.approx(before["a~b"]), after
+    else:
+        assert after["a~b"] is None, after
+
+
+def test_a_run_of_its_own_ends_on_sigterm_as_on_ctrl_c_and_puts_the_handlers_back():
+    """Reviews of 97b74b9 and 098f16a (items 35-36, 5): SIGTERM and SIGHUP end a run of its own as Ctrl-C does
+    (SystemExit 128 + the signal), so that what it leaves is settled as at every stop; the handlers before are put back
+    as it ends."""
+    from cufep.workflow import EndsOnASignal
+
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    with pytest.raises(SystemExit) as stopped, EndsOnASignal():
+        signal.raise_signal(signal.SIGTERM)
+    assert stopped.value.code == 128 + signal.SIGTERM
+    assert {sig: signal.getsignal(sig) for sig in before} == before

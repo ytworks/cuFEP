@@ -97,7 +97,8 @@ def test_benchmark_run_with_the_relative_protocol_runs_one_edge_after_another_wi
 
     monkeypatch.setattr(configs, "RUN_COMPOUND", run_compound)
     monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)
-    monkeypatch.setattr(configs, "combine_set", lambda out_dir, index, failed, not_run=None, ran=None: {"edges": []})
+    monkeypatch.setattr(configs, "combine_set",
+                        lambda out_dir, index, failed, not_run=None, ran=None, record=None: {"edges": []})
     monkeypatch.setattr(rbfe_run, "check_before_writing", check)
     monkeypatch.setattr(relative, "report", lambda name, out: "report")
     names = [lig.name for lig in load_ligands(data_root() / "benchmarks" / "tyk2" / "ligands.sdf")]

@@ -130,7 +130,7 @@ def _abfe_solvent_leg(tmp_path):
     out = tmp_path / "run"
     (out / "cache").mkdir(parents=True)
     (out / "cache" / f"charges_am1bcc_{lig.digest()}.json").write_text(
-        _json.dumps({"charges": [-0.13] * 6 + [0.13] * 6}))
+        _json.dumps({"charges": [-0.13] * 6 + [0.13] * 6, "method": "am1bcc", "digest": lig.digest()}))
     (tmp_path / "protein.pdb").write_text("REMARK built in the test\n")
     short = {"nvt_ns": 0.002, "npt_ns": 0.002, "md_ns": 0.004}
     data = {"system": {"protein": str(tmp_path / "protein.pdb"), "ligand": str(tmp_path / "ligand.sdf")},
@@ -856,55 +856,71 @@ def test_a_leg_that_waits_for_its_solvent_leg_fails_when_the_error_of_that_leg_c
         assert looks.count(rbfe_leg.WAIT_SECONDS) == rbfe_leg.UNREADABLE_LOOKS - 1
 
 
-@pytest.mark.parametrize("again", [False, True])
-def test_a_complex_leg_takes_the_windows_its_solvent_leg_goes_on_from_and_waits_only_for_new_ones(tmp_path,
-                                                                                                 monkeypatch, again):
-    """Review of 97b74b9 (item 30): with --reschedule (``again``) the windows a run before left in the solvent leg,
-    which the solvent leg running now sets aside, were taken by the complex leg: only windows written after the start
-    of the solvent leg count then. Without it the solvent leg goes on from the windows it has, and the complex leg takes
-    them at once, also while that leg runs (its start is newer than its windows): it does not wait for its end."""
+def test_a_complex_leg_takes_at_once_the_windows_its_solvent_leg_has_also_after_a_new_start(tmp_path, monkeypatch):
+    """Review of 97b74b9 (item 30, and the independent review of b260f50): a rule of the times of the files counted
+    only windows written after the start of the solvent leg in its directory. A solvent leg that goes on from its
+    windows (a resume, or a start in a new process after a fatal GPU error) has a start newer than its windows, and
+    the complex leg waited for the end of its production. Windows that a run determines again are set aside as their
+    leg is begun, before its process starts (the scheduler), so the windows there are taken at once."""
     import os
+    from types import SimpleNamespace
 
     import cufep.rbfe.leg as rbfe_leg
     from cufep import workflow
-    from cufep.alchemy.schedule import schedule_from_windows
+    from cufep.alchemy.schedule import fixed_schedule
 
     solvent = tmp_path / "edge" / "repeat_0" / "solvent"
-    solvent.mkdir(parents=True)
-    stages = ["discharge", "vanish"]
-
-    def windows(n: int, after_ns: int | None = None) -> None:
-        schedule_from_windows(stages, {"discharge": n, "vanish": n}, {"discharge": n, "vanish": n}).save(
-            solvent / "schedule.yaml")
-        (solvent / "start_configs.npz").write_bytes(b"")
-        if after_ns is not None:
-            for name in ("schedule.yaml", "start_configs.npz"):
-                os.utime(solvent / name, ns=(after_ns, after_ns))
-
-    windows(2)                                          # the windows of a run before
-    workflow.begin_leg(solvent)                         # the solvent leg runs now: its start is newer
-    started = (solvent / workflow.STARTED_FILE).stat().st_mtime_ns
+    workflow.begin_leg(solvent)                                              # its first start
+    fixed_schedule(rbfe_leg.STAGES, {s: 3 for s in rbfe_leg.STAGES}).save(solvent / "schedule.yaml")
+    (solvent / "start_configs.npz").write_bytes(b"x")
+    first = (solvent / workflow.STARTED_FILE).stat().st_mtime_ns
     for name in ("schedule.yaml", "start_configs.npz"):
-        os.utime(solvent / name, ns=(started - 1_000_000, started - 1_000_000))
+        os.utime(solvent / name, ns=(first + 10**9, first + 10**9))
+    workflow.begin_leg(solvent)                                              # started again in a new process
+    os.utime(solvent / workflow.STARTED_FILE, ns=(first + 2 * 10**9, first + 2 * 10**9))
+    waits = []
 
-    class Scheduler:                                    # the solvent leg runs: no end of it is told
-        def leg_ended(self, leg_dir):
-            return None
+    def sleep(seconds):
+        waits.append(seconds)
+        if len(waits) > 5:
+            raise AssertionError("the complex leg waits on")      # (it fails, never hangs, on a wait that does not end)
 
-        def serial(self):
-            pass
+    monkeypatch.setattr(rbfe_leg.time, "sleep", sleep)
+    control = SimpleNamespace(leg_ended=lambda leg_dir: None, serial=lambda: None, leg_of_this_run=lambda leg_dir: True)
+    schedule = rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lambda line: None, control)
+    assert len(schedule.states) == 4 and waits == []
+
+
+@pytest.mark.parametrize("of_this_run", [False, True])
+def test_a_complex_leg_ends_at_once_when_its_solvent_leg_is_not_run_and_has_no_windows(tmp_path, monkeypatch,
+                                                                                    of_this_run):
+    """The class of items 28-29 of the review of 97b74b9 on the GPUs: the complex leg of an edge waited for ever for
+    the windows of a solvent leg that the run did not run (``--leg complex``), which nothing makes. The scheduler says
+    whether it runs that leg: one it does not run ends the wait at once; one it runs is waited for."""
+    from types import SimpleNamespace
+
+    import cufep.rbfe.leg as rbfe_leg
+    from cufep.workflow import WorkflowError
+
+    (tmp_path / "edge" / "repeat_0" / "solvent").mkdir(parents=True)
+
+    class Limit(BaseException):
+        pass
 
     waits = []
 
     def sleep(seconds):
-        if seconds != rbfe_leg.WAIT_SECONDS:
-            return
         waits.append(seconds)
-        if len(waits) > 3:
-            raise AssertionError("the complex leg waits on")
-        windows(3, after_ns=started + 1_000_000)        # the windows the solvent leg determines again
+        if len(waits) > 5:
+            raise Limit()
 
     monkeypatch.setattr(rbfe_leg.time, "sleep", sleep)
-    schedule = rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lambda line: None, Scheduler(),
-                                               again=again)
-    assert (len(waits), len(schedule.states)) == ((1, 5) if again else (0, 3))
+    control = SimpleNamespace(leg_ended=lambda leg_dir: None, serial=lambda: None,
+                              leg_of_this_run=lambda leg_dir: of_this_run)
+    if of_this_run:
+        with pytest.raises(Limit):
+            rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lambda line: None, control)
+    else:
+        with pytest.raises(WorkflowError, match="has no windows and is not run in this run"):
+            rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lambda line: None, control)
+        assert waits == []
