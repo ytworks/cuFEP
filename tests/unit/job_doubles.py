@@ -427,3 +427,22 @@ def leaves_an_error_of_null(job):
     begin_leg(Path(job.leg_dir), job, start_id=job.start_id)
     _write_json(Path(job.leg_dir) / "error.json", {"error": None, "start_id": job.start_id})
     return {}
+
+
+def ends_before_its_partner(job):
+    """Legs of 'a': its solvent leg writes its result and then waits to be stopped; its complex leg writes its result
+    once that of the solvent leg is there, and ends. A leg of another ligand writes its result and ends. Run as the
+    real runner runs every leg (``cufep.workflow.run_safely``)."""
+    from cufep.workflow import run_safely, write_leg_result
+
+    def run(job):
+        leg = Path(job.leg_dir)
+        if job.ligand == "a" and job.leg == "complex":
+            while not (leg.parent / "solvent" / "result.json").exists():
+                time.sleep(0.02)
+        write_leg_result(leg, {"ligand": job.ligand, "leg": job.leg, "repeat": job.repeat})
+        while job.ligand == "a" and job.leg == "solvent":
+            time.sleep(0.05)                        # (until the scheduler stops it)
+        return {}
+
+    return run_safely(job, run)
