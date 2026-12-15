@@ -22,6 +22,28 @@ class BackendError(RuntimeError):
 #: the module of the cuPotential plugin, as the file names of its Python frames hold it
 PLUGIN_MODULE = "nv_openmm_plugin"
 
+#: The CUDA errors after which a process cannot use CUDA again. For each, the CUDA Driver API (enum CUresult) says:
+#: "This leaves the process in an inconsistent state and any further CUDA work will return the same error. To
+#: continue using CUDA, the process must be terminated and relaunched." Under NVIDIA MPS such an error on a device
+#: ends the Contexts of every client process on it.
+STICKY_CUDA_ERRORS = ("CUDA_ERROR_ILLEGAL_ADDRESS", "CUDA_ERROR_HARDWARE_STACK_ERROR", "CUDA_ERROR_ILLEGAL_INSTRUCTION",
+                      "CUDA_ERROR_MISALIGNED_ADDRESS", "CUDA_ERROR_INVALID_ADDRESS_SPACE", "CUDA_ERROR_INVALID_PC",
+                      "CUDA_ERROR_LAUNCH_FAILED")
+
+
+def needs_a_new_process(error) -> bool:
+    """Whether ``error`` (an exception, with the exceptions it was raised from, or its text) is one of
+    :data:`STICKY_CUDA_ERRORS`: the process that met it cannot go on on the GPU, and what it was doing is done again
+    in a new process (review of b5f706b: a plain MD was repeated at 2 fs in the process whose CUDA had failed)."""
+    texts, seen = [], set()
+    while isinstance(error, BaseException) and id(error) not in seen:
+        seen.add(id(error))
+        texts.append(str(error))
+        error = error.__cause__ or error.__context__
+    if not isinstance(error, BaseException) and error is not None:
+        texts.append(str(error))
+    return any(name in text for text in texts for name in STICKY_CUDA_ERRORS)
+
 
 def raised_by_a_backend(exc: BaseException) -> bool:
     """Whether an exception is an error of the engine that runs the MD: an ``OpenMMException`` (OpenMM's own

@@ -56,8 +56,11 @@ def open_leg(job, cfg) -> LegRun:
         if previous is not None:
             log(f"the lambda windows are determined again; the windows and samples this leg had are in "
                 f"{previous.name}/")
+    recoveries = list(getattr(job, "recoveries", None) or [])
+    for note in recoveries:
+        log(note)
     return LegRun(job=job, cfg=cfg, leg_dir=leg_dir, log=log, seed=leg_seed(cfg, job.repeat, job.leg),
-                  device0=job.devices[0] if job.devices else None)
+                  device0=job.devices[0] if job.devices else None, notes=recoveries)
 
 
 def pre_equilibrated(run: LegRun, prep: dict, system, barostat: str, membrane_info: dict):
@@ -215,7 +218,8 @@ def window_workers(run: LegRun, pool_spec, ctx, n_windows: int, window_ps: float
         mover, interval_steps = moves if moves is not None else window_mover_on(pool_spec, ctx)
         yield {"mover": mover, "interval_steps": interval_steps}
     else:
-        with WindowPool(pool_spec, devices[:n_windows], run.log) as pool:
+        # the Context of the leg (ctx) is on run.device0: the pool must not wait there for a server that waits for it
+        with WindowPool(pool_spec, devices[:n_windows], run.log, holds=run.device0) as pool:
             yield pool_workers(pool, pool_spec, ctx, None if moves is None else moves[0])
 
 

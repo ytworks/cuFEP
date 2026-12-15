@@ -33,8 +33,14 @@ from pathlib import Path
 
 import numpy as np
 
+from cufep.backends.base import needs_a_new_process
 from cufep.files import publish_npz
-from cufep.sampling.equilibrate import EquilibrationSettings, unrestrained_md, with_time_step_recovery
+from cufep.sampling.equilibrate import (
+    LOWERED_TIMESTEP_FS,
+    EquilibrationSettings,
+    unrestrained_md,
+    with_time_step_recovery,
+)
 from cufep.sampling.worker import BAROSTAT_STREAM, INTEGRATOR_STREAM, stream_seed, worker_environment
 
 #: the directory of the trajectories in the directory of the leg
@@ -266,22 +272,39 @@ def _once_more(task: TrajectoryTask) -> TrajectoryTask | None:
     return replace(task, notes=[*task.notes, note])
 
 
+def _at_the_lowered_step(task: TrajectoryTask, error: str) -> TrajectoryTask | None:
+    """The task of a trajectory whose process reported an error after which it could not use the GPU again (a fault
+    of a kernel of the plugin, which is how a blow-up shows there), to be made once more in a new process on the
+    same backend at the lowered time step, as an unstable plain MD is (review of b5f706b: the 2 fs were tried in the
+    process whose CUDA had failed); None if it was made so once already."""
+    lowered = min(float(task.timestep_fs), LOWERED_TIMESTEP_FS)
+    note = (f"{task.what} failed on {task.settings.md_backend} at {float(task.timestep_fs):g} fs with an error after "
+            f"which its process could not use the GPU again; it was made again in a new process at {lowered:g} fs")
+    if any(n.startswith(f"{task.what} failed on ") and "made again in a new process" in n for n in task.notes):
+        return None
+    return replace(task, timestep_fs=lowered, notes=[*task.notes, f"{note} ({error.splitlines()[0][:200]})"])
+
+
 def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inline: bool = False,
                      poll_seconds: float = 0.05) -> list[dict]:
     """Run every task and return their summaries in the order of the tasks.
 
-    With ``inline`` or fewer than two entries in ``devices`` the trajectories run one after the
-    other in this process, on the first device. Otherwise there is one process per entry of
-    ``devices`` at a time (a GPU listed n times runs n at once, under NVIDIA MPS), each running one
-    trajectory, until all are done. A process that ends without a result is run once more in a new
-    process on the same backend (never on stock OpenMM: the owner's decision of 2026-12-15), and the note of
-    the trajectory says so; after a second such end, and for an error that the process
-    reports, the others are stopped and :class:`TrajectoryError` is raised. There is no limit on
-    the time of a trajectory: its length is a setting.
+    With ``inline``, or without a GPU and with fewer than two entries in ``devices`` or tasks, the trajectories
+    run one after the other in this process. Otherwise there is one process per entry of ``devices`` at a time (a
+    GPU listed n times runs n at once, under NVIDIA MPS), each running one trajectory, until all are done; on a GPU
+    a trajectory alone runs in a process of its own too. A process that ends without a result is run once more in
+    a new process on the same backend (never on stock OpenMM: the owner's decision of 2026-12-15); one that
+    reports an error after which it could not use the GPU again is made once more in a new process at 2 fs (review
+    of b5f706b); the note of the trajectory says so. After a second such end, and for any other error that the
+    process reports, the others are stopped and :class:`TrajectoryError` is raised. There is no limit on the time
+    of a trajectory: its length is a setting.
     """
     for task in tasks:
         Path(task.path).parent.mkdir(parents=True, exist_ok=True)
-    if inline or len(devices) < 2 or len(tasks) < 2:
+    # on a GPU every trajectory runs in a process of its own, also one alone: an error after which a process cannot
+    # use the GPU again ends that process only, and the trajectory is made again in a new one (review of b5f706b)
+    on_a_gpu = any(device is not None for device in devices)
+    if inline or not devices or (not on_a_gpu and (len(devices) < 2 or len(tasks) < 2)):
         device = devices[0] if devices else None
         return [run_trajectory(task, device, log) for task in tasks]
     def last_word(pipe, wait: float):
@@ -330,7 +353,12 @@ def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inli
                 if ended[0] == "done":
                     done[task.index] = ended[1]
                 elif ended[0] == "error":
-                    raise TrajectoryError(f"{task.what} failed (device {devices[slot]}): {ended[1]}")
+                    again = _at_the_lowered_step(task, ended[1]) if needs_a_new_process(ended[1]) else None
+                    if again is None:
+                        raise TrajectoryError(f"{task.what} failed (device {devices[slot]}): {ended[1]}")
+                    log(f"{task.what} failed with an error after which its process could not use the GPU again; it is "
+                        f"made again in a new process at {again.timestep_fs:g} fs")
+                    pending.insert(0, again)
                 elif published_summary(task) is not None:
                     done[task.index] = published_summary(task)
                 else:

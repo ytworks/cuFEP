@@ -206,16 +206,21 @@ def started_worker(make, timeout: float = 600.0, log=None, made=None, refused=No
     raise AssertionError("the last start returns or raises")
 
 
-def replace_worker(workers: list, w: int, make, number, tell) -> list[int]:
+def replace_worker(workers: list, w: int, make, number, tell, before_stopping=None, holder_device=None) -> list[int]:
     """Replace ``workers[w]``, a worker that failed, by a new process on its device, made by ``make(device, n)``
     with a new number ``n = number()`` (and with it a new random stream: with the old one the worker would draw the
     thermal noise of its first iterations again; one number however often its start is refused). If the NVIDIA MPS
     server refuses the new one, the other workers of ``workers`` on that device are stopped and replaced as well:
     after a fatal GPU error the server takes no new client until every client of the device has left, and a worker
     there that had nothing left to compute would stay (review of the fix of issue #37); the error has made their
-    Contexts useless. Returns the positions that were replaced, ``w`` first. The one way a failed worker is
-    replaced: in the exchange (``ReplicaExchangeSampler._restart_worker``) and in the lambda precalculation and the
-    MD of the restraint (``WindowPool.run``)."""
+    Contexts useless. ``before_stopping(v)`` is called for each of them before it is stopped: what it has answered
+    already still counts (review of b5f706b: a result and a refusal of the water moves were lost). The process
+    that calls this may itself hold a Context on a device (``holder_device``): if the server refuses a new worker
+    there, it waits for that process too, which waits for the new worker; a WorkerError then ends that process at
+    once, and the leg is started again in a new process (:func:`cufep.scheduler.execute_jobs`; review of b5f706b).
+    Returns the positions that were replaced, ``w`` first. The one way a failed worker is replaced: in the exchange
+    (``ReplicaExchangeSampler._restart_worker``) and in the lambda precalculation and the MD of the restraint
+    (``WindowPool.run``)."""
     old = workers[w]
     try:
         old.stop()
@@ -224,10 +229,16 @@ def replace_worker(workers: list, w: int, make, number, tell) -> list[int]:
     others: list[int] = []
 
     def clear_the_device() -> None:
+        if holder_device is not None and old.device == holder_device:
+            raise WorkerError(f"the MPS server takes no new client on device {old.device} until every client there "
+                              "has left, and the process that waits for the new worker holds a Context there "
+                              f"itself: it ends, and its leg is started again in a new process ({MPS_NOT_READY})")
         if others:
             return
         others.extend(v for v, other in enumerate(workers) if v != w and other.device == old.device)
         for v in others:
+            if before_stopping is not None:
+                before_stopping(v)
             try:
                 workers[v].stop()
             except Exception:  # noqa: BLE001  stopping as many as can be stopped
@@ -279,11 +290,13 @@ class WindowPool:
 
     One worker per entry of ``devices``; a GPU listed n times gets n workers, which run at the
     same time under NVIDIA MPS. ``run`` hands the tasks to the workers as they become free.
+    ``holds``: the device on which the process of the pool holds a Context of its own (the Context of the
+    leg that walks through the windows), :func:`replace_worker`.
     """
 
-    def __init__(self, spec: LegSpec, devices: list, log=print) -> None:
+    def __init__(self, spec: LegSpec, devices: list, log=print, holds=None) -> None:
         ctx = mp.get_context("spawn")
-        self.spec, self.log = spec, log
+        self.spec, self.log, self.holds = spec, log, holds
         self._make = lambda device, number: _Process(ctx, spec, device, None, number)
         self._next_worker_id = len(devices)
         self.workers, _described = start_workers(
@@ -301,49 +314,95 @@ class WindowPool:
 
         A worker that fails with its window (its process has ended, it reports an error such as a fatal GPU
         error of the plugin, or the window runs longer than ``window_timeout`` seconds from its own start) is
-        replaced by a new process on its device and the window is run again, as the exchange runs the replicas
-        of a failed worker again (:func:`replace_worker`; issue #37: one fatal GPU error in the precalculation
-        sent a whole leg to stock OpenMM); the windows of the other workers of that device that were replaced
-        with it are given out again. A window that has failed :data:`WORK_ATTEMPTS` times is raised as a
-        WorkerError, and the leg fails with it (it is not repeated on stock OpenMM). The limit of time is one
-        of a window, not of the batch: few workers that run many windows one after another, each in good time,
-        are not stopped after an hour in total (review of PR 1).
+        replaced by a new process on its device, and that new worker runs the window again, as the exchange runs
+        the replicas of a failed worker again (:func:`replace_worker`; issue #37: one fatal GPU error in the
+        precalculation sent a whole leg to stock OpenMM). When the other workers of that device are replaced with
+        it, what each has answered counts (a window it finished stays, a refusal of the water moves is raised, a
+        failure is one of its window) and a window it had not finished is run by its own new worker without
+        counting as a failure (review of b5f706b). A window that has failed :data:`WORK_ATTEMPTS` times is raised
+        as a WorkerError, and the leg fails with it (it is not repeated on stock OpenMM). A worker that had ended
+        before it took its window is replaced without counting a failure of the window; that happening
+        :data:`WORK_ATTEMPTS` times in a row at one position is raised. The limit of time is one of a window, not
+        of the batch: few workers that run many windows one after another, each in good time, are not stopped
+        after an hour in total (review of PR 1).
         """
         results: list = [None] * len(tasks)
         pending = list(range(len(tasks)))
         busy: dict[int, int] = {}                          # worker position -> task index
         started: dict[int, float] = {}                     # worker position -> start of its window
+        retry: dict[int, int] = {}                         # worker position -> the task its new worker runs next
         failures: dict[int, int] = {}                      # task index -> how often its window failed
+        undelivered: dict[int, int] = {}                   # worker position -> workers in a row that took nothing
 
-        def failed(pos: int, i: int, error: WorkerError) -> None:
-            busy.pop(pos, None)
-            started.pop(pos, None)
+        def count(i: int, error: WorkerError) -> None:
             failures[i] = failures.get(i, 0) + 1
             if failures[i] >= WORK_ATTEMPTS:
                 raise WorkerError(f"a window of the lambda precalculation failed {WORK_ATTEMPTS} times: {error}") \
                     from error
-            self._tell(f"lambda precalculation: worker {self.workers[pos].worker_id} (device "
-                       f"{self.workers[pos].device}): {str(error)[:300]}; restarting it and running its window again")
-            for v in replace_worker(self.workers, pos, self._make, self._number, self._tell)[1:]:
-                if v in busy:                              # replaced with it: its window is given out again
-                    pending.insert(0, busy.pop(v))
-                    started.pop(v, None)
-            pending.insert(0, i)
 
-        while pending or busy:
+        def answered(v: int, msg) -> tuple[int, WorkerError] | None:
+            """What the worker at ``v`` answered of its window: kept, raised, or the failure it is."""
+            i = busy.pop(v)
+            started.pop(v, None)
+            if msg[0] == "done":
+                results[i] = msg[1]
+                return None
+            if msg[0] == "refused":
+                raise MovesError(msg[1])
+            return i, WorkerError(f"lambda precalculation on device {self.workers[v].device}: {msg[1]}")
+
+        def before_stopping(v: int) -> None:
+            """A worker of the device that is stopped with a failed one: its answer counts, an unfinished window
+            goes to its new worker."""
+            if v not in busy:
+                return
+            worker = self.workers[v]
+            try:
+                msg = worker.parent.recv() if worker.parent.poll(0) else None
+            except (EOFError, OSError):
+                msg = None
+            if msg is None:
+                retry[v] = busy.pop(v)
+                started.pop(v, None)
+                return
+            failure = answered(v, msg)
+            if failure is not None:
+                count(*failure)
+                retry[v] = failure[0]
+
+        def replace(pos: int, what: str) -> None:
+            self._tell(f"lambda precalculation: worker {self.workers[pos].worker_id} (device "
+                       f"{self.workers[pos].device}): {what}")
+            replace_worker(self.workers, pos, self._make, self._number, self._tell, before_stopping=before_stopping,
+                           holder_device=self.holds)
+
+        def failed(pos: int, i: int, error: WorkerError) -> None:
+            busy.pop(pos, None)
+            started.pop(pos, None)
+            count(i, error)
+            retry[pos] = i
+            replace(pos, f"{str(error)[:300]}; restarting it and running its window again")
+
+        while pending or busy or retry:
             for pos in range(len(self.workers)):
-                if pos not in busy and pending:
-                    worker, i = self.workers[pos], pending.pop(0)
-                    try:
-                        worker.parent.send(("window", tasks[i]))
-                    except (EOFError, OSError) as exc:     # the process has ended
-                        error = WorkerError(f"a worker of the lambda precalculation ended (device {worker.device})")
-                        error.__cause__ = exc
-                        failed(pos, i, error)
-                        continue
-                    busy[pos], started[pos] = i, time.time()
+                if pos in busy or not (pos in retry or pending):
+                    continue
+                worker = self.workers[pos]
+                i = retry.pop(pos) if pos in retry else pending.pop(0)
+                try:
+                    worker.parent.send(("window", tasks[i]))
+                except (EOFError, OSError) as exc:     # it had ended before it took the window: no failure of it
+                    undelivered[pos] = undelivered.get(pos, 0) + 1
+                    if undelivered[pos] >= WORK_ATTEMPTS:
+                        raise WorkerError(f"{WORK_ATTEMPTS} workers of the lambda precalculation in a row on device "
+                                          f"{worker.device} ended before they took a window") from exc
+                    retry[pos] = i
+                    replace(pos, "it had ended before it took a window; restarting it")
+                    continue
+                undelivered.pop(pos, None)
+                busy[pos], started[pos] = i, time.time()
             for pos in list(busy):
-                if pos not in busy:                        # given out again in this pass
+                if pos not in busy:                        # its worker was replaced with another in this pass
                     continue
                 worker, i = self.workers[pos], busy[pos]
                 try:
@@ -357,8 +416,6 @@ class WindowPool:
                             )
                         continue
                     msg = worker.parent.recv()
-                    if msg[0] not in ("done", "refused"):
-                        raise WorkerError(f"lambda precalculation on device {worker.device}: {msg[1]}")
                 except (EOFError, OSError) as exc:
                     error = WorkerError(f"a worker of the lambda precalculation died (device {worker.device})")
                     error.__cause__ = exc
@@ -367,10 +424,9 @@ class WindowPool:
                 except WorkerError as error:
                     failed(pos, i, error)
                     continue
-                if msg[0] == "refused":
-                    raise MovesError(msg[1])
-                results[busy.pop(pos)] = msg[1]
-                started.pop(pos, None)
+                failure = answered(pos, msg)
+                if failure is not None:
+                    failed(pos, *failure)
         return results
 
     def close(self) -> None:
@@ -729,9 +785,12 @@ class ReplicaExchangeSampler:
     def _workers_of_replicas(self) -> np.ndarray:
         """(replicas x 2): the worker that runs each replica, as :meth:`_assignments` spreads them, by the pair
         that names a worker process and its random streams: the start of the leg and the number of the worker
-        within that start (:func:`cufep.sampling.worker.stream_seed`)."""
+        within that start (:func:`cufep.sampling.worker.stream_seed`). The worker is the one that gave the result of
+        the iteration just made (``_ran_by``, fixed by :meth:`_advance` when the result came)."""
         n = len(self.workers)
-        return np.array([[self.start_number, self.workers[r % n].worker_id] for r in range(self.k)], dtype="i4")
+        ran_by = getattr(self, "_ran_by", None)
+        ids = ran_by if ran_by is not None and len(ran_by) == n else [worker.worker_id for worker in self.workers]
+        return np.array([[self.start_number, ids[r % n]] for r in range(self.k)], dtype="i4")
 
     def _records_what_replicas_sample(self) -> bool:
         """Whether the replicas of this leg record numbers of the configurations they sample (those of the binding
@@ -772,10 +831,13 @@ class ReplicaExchangeSampler:
             worker.submit(self.cur, self._assignments(w), self.iteration, record, steps)
         timeout = self._timeout()
         results: list[dict | None] = [None] * len(self.workers)
+        # the worker that gave each result, fixed when it gave it: a worker that gave its result can be replaced
+        # later in this iteration with another of its device (review of b5f706b: the record named the successor)
+        ran_by: list[int] = [worker.worker_id for worker in self.workers]
         failed: list[tuple[int, WorkerError]] = []
         for w, worker in enumerate(self.workers):
             try:
-                results[w] = worker.result(timeout)
+                results[w], ran_by[w] = worker.result(timeout), worker.worker_id
             except WorkerError as exc:
                 failed.append((w, exc))
         replaced: set[int] = set()       # a worker that failed may have been replaced with another of its device
@@ -793,13 +855,14 @@ class ReplicaExchangeSampler:
                 new = False
                 self.workers[w].submit(self.cur, self._assignments(w), self.iteration, record, steps)
                 try:
-                    results[w] = self.workers[w].result(timeout)
+                    results[w], ran_by[w] = self.workers[w].result(timeout), self.workers[w].worker_id
                     break
                 except WorkerError as again:
                     error = again
             else:
                 raise WorkerError(f"worker {w} failed {WORK_ATTEMPTS} times from the same configurations at iteration "
                                   f"{self.iteration}: {error}") from error
+        self._ran_by = ran_by
         return results
 
     def run(self, n_iterations: int, record_stride: int = 4, checkpoint_stride: int = 100,

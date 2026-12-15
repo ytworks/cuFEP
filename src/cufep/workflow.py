@@ -4039,6 +4039,12 @@ def kept_time_step(cfg: Config, leg_dir: Path) -> float:
     return asked
 
 
+def fatal_gpu_error_record(equil_file: Path) -> Path:
+    """Where a pre-equilibration whose process met an error after which it could not use the GPU again records the
+    time step it is made again at, in a new process (:func:`run_pre_equilibration`): beside its file."""
+    return Path(equil_file).with_name(Path(equil_file).stem + ".fatal_gpu_error.json")
+
+
 def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: str, membrane_info: dict, seed: int,
                           equil_file: Path, device, log=print, what: str = "pre-equilibration",
                           timestep_fs: float | None = None) -> None:
@@ -4085,6 +4091,13 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
                         wall_atoms.append(a_.index)
     asked = float(cfg.dynamics.timestep_fs)
     first = asked if timestep_fs is None else float(timestep_fs)
+    # a pre-equilibration whose process met an error after which it could not use the GPU again is made in this new
+    # process at the time step it was lowered to (review of b5f706b: it was repeated at 2 fs in the broken process)
+    record = fatal_gpu_error_record(equil_file)
+    lowered = _read_json(record) if record.exists() else None
+    lowered_in_a_new_process = lowered is not None and float(lowered.get("timestep_fs", first)) < first
+    if lowered_in_a_new_process:
+        first = float(lowered["timestep_fs"])
     settings = plain_md_settings(
         cfg, first, barostat, seed,
         nvt_ns=pre.nvt_ns, npt_ns=2.0 * pre.npt_ns if in_membrane else pre.npt_ns, production_ns=production,
@@ -4095,8 +4108,19 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
                        if a.residue.name == "HOH" and a.element is not None and a.element.symbol == "O"]
         if in_membrane else [])
     t0 = time.perf_counter()
-    eq = pre_equilibrate(system, prep["positions"], prep["box"], prep["solute"], settings, device, log)
-    if abs(first - asked) > 1e-9:
+    from cufep.sampling.equilibrate import NewProcessNeeded
+
+    try:
+        eq = pre_equilibrate(system, prep["positions"], prep["box"], prep["solute"], settings, device, log)
+    except NewProcessNeeded as exc:
+        # for the new process of the leg (cufep.scheduler.execute_jobs): the time step it begins with
+        _write_json(record, {"what": what, "timestep_fs": exc.timestep_fs, "error": str(exc)[:1000]})
+        raise
+    if lowered_in_a_new_process:
+        eq.notes.append(f"{what} made at {first:g} fs in a new process: the process before ended with an error after "
+                        f"which it could not use the GPU again at {asked:g} fs ({record.name})")
+        log(eq.notes[-1])
+    elif abs(first - asked) > 1e-9:
         # what is known: the record of the samples and the setting (a file that said what was asked is gone)
         eq.notes.append(f"{what} made again at {first:g} fs, the time step that the samples of this leg (or the "
                         f"checkpoint of their start) record; dynamics.timestep_fs is {asked:g} fs, and a {what} "

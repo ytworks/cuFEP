@@ -1489,7 +1489,8 @@ belong together:
   on the same legs). The work of a failed worker is done again from the same configurations on a
   new worker of its device with a new random stream, five times in all at most (cuFEP's own
   number); then the leg fails with the reason. `backend.fallback` decides only what runs a System
-  the plugin cannot run, found before the run (constraints its integrator cannot solve). Earlier
+  the plugin cannot run, found before the run (constraints its integrator cannot solve: those that need
+  CCMA, as the plugin and OpenMM sort them; it solves only SETTLE and SHAKE clusters). Earlier
   versions repeated a failed leg on stock OpenMM and kept what the failed run left in
   `hrex_failed_cupotential/`, `hrex_failed_cupotential_2/`, ...
 - The number of MD steps of an iteration and the numbers of iterations of the equilibration

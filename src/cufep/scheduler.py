@@ -335,6 +335,23 @@ class GpuMonitor:
 #: the job process); None: the runner of the job (cufep.engine.jobs.Job.runner)
 JOB_FUNCTION = None
 
+#: How often a leg is started in all when its process ends with an error after which it cannot use the GPU again
+#: (:func:`starts_again`): the leg goes on in a new process from what it has stored (its pre-equilibration, the MD
+#: of its restraint, its samples), on the same backend, never on stock OpenMM (the owner's decision of 2026-12-15;
+#: review of b5f706b: such a process cannot recover in itself, and one that held a Context on the device that the
+#: MPS server was clearing kept the server waiting for it). Three is cuFEP's own number.
+JOB_ATTEMPTS = 3
+
+
+def starts_again(error) -> bool:
+    """Whether a leg that ended with ``error`` is started again in a new process (:data:`JOB_ATTEMPTS`): an error
+    after which its process cannot use the GPU again (:func:`cufep.backends.base.needs_a_new_process`), or a worker
+    the MPS server would not take."""
+    from cufep.backends.base import needs_a_new_process
+    from cufep.sampling.hrex import MPS_NOT_READY
+
+    return needs_a_new_process(error) or MPS_NOT_READY in str(error)
+
 
 def _entry(job: Job, conn, scheduler_pid: int | None = None, function=None) -> None:
     import signal
@@ -541,6 +558,17 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                     del running[i]
                     # a process that was killed wrote nothing: record that in the leg's files
                     res = record_ended_job(jobs[i], proc.exitcode)
+                    if "error" in res and starts_again(res["error"]) and len(jobs[i].recoveries) < JOB_ATTEMPTS - 1:
+                        note = (f"the process of the leg ended with an error after which it could not use the GPU "
+                                f"again ({str(res['error']).splitlines()[0][:300]}); the leg was started again in a "
+                                f"new process (start {len(jobs[i].recoveries) + 2} of at most {JOB_ATTEMPTS}) and went "
+                                "on from what it had stored, on the same backend")
+                        jobs[i].recoveries.append(note)
+                        log(f"{jobs[i].tag}: {note}")
+                        waiting.insert(0, i)
+                        if running:
+                            rebalance(f"{jobs[i].tag} is started again")
+                        continue
                     state = "FAILED: " + res["error"] if "error" in res else "finished"
                     log(f"{jobs[i].tag} {state} ({(time.time() - t0) / 60:.1f} min since start)")
                     if running:

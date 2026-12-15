@@ -358,3 +358,23 @@ def test_the_length_of_a_stored_trajectory_is_compared_in_whole_steps(tmp_path):
     with pytest.raises(WorkflowError, match="holds 399.996 ps where 400.002 ps are asked for"):
         check_restraint_md_file(tmp_path / "short.npz", 0, made_with, lambda line: None)
 
+
+
+def test_a_trajectory_whose_process_cannot_use_the_gpu_again_is_made_in_a_new_process_at_2_fs(tmp_path, monkeypatch):
+    """Review of b5f706b (P1): the process of a trajectory that reported the fault of a kernel of the plugin (719,
+    after which a process cannot use CUDA again) ended the stage; and in the process itself the repeat at 2 fs met
+    the same fault. Such a trajectory is made once more in a new process at 2 fs, on the same backend, and its
+    note says so; a second such end ends the stage."""
+    import job_doubles
+
+    monkeypatch.setattr(restraint_md, "_trajectory_process", job_doubles.trajectory_process_double)
+    tasks = tasks_in(tmp_path, n=2, production_ns=0.004)
+    lines = []
+    summaries = restraint_md.run_trajectories(tasks, [None, None], lines.append)
+    assert [s["timestep_fs"] for s in summaries] == [2.0, 2.0]
+    assert summaries[0]["notes"][0].startswith("MD 0 for the restraint failed on openmm at 4 fs with an error after "
+                                               "which its process could not use the GPU again; it was made again in a "
+                                               "new process at 2 fs")
+    assert sum("made again in a new process at 2 fs" in line for line in lines) == 2
+    again = restraint_md._at_the_lowered_step(tasks[0], "CUDA_ERROR_LAUNCH_FAILED")
+    assert again.timestep_fs == 2.0 and restraint_md._at_the_lowered_step(again, "CUDA_ERROR_LAUNCH_FAILED") is None

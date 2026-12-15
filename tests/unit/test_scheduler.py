@@ -188,6 +188,24 @@ def test_jobs_wait_for_room_on_a_single_gpu_without_mps(tmp_path, monkeypatch):
     assert spans[1][0] >= spans[0][1]                  # the second began after the first had ended
 
 
+def test_a_leg_whose_process_cannot_use_the_gpu_again_is_started_again_in_a_new_process(tmp_path, monkeypatch):
+    """Review of b5f706b (P1): a process that met the fault of a kernel of the plugin (719) cannot use CUDA again,
+    and a leg process that held a Context on the device the MPS server was clearing kept the server waiting. Such a
+    leg is started again in a new process, three times in all at most, and goes on from what it stored; its notes
+    say so. A leg that failed otherwise is not started again."""
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.faulting_job)
+    jobs = _jobs(tmp_path, ["fault-2", "fault-9", "other-error"])
+    lines = []
+    results = scheduler.run_jobs(jobs, [0], log=lines.append, mps=False)
+    starts = {job.ligand: int((job.leg_dir / "starts").read_text()) for job in jobs}
+    assert starts == {"fault-2": 3, "fault-9": scheduler.JOB_ATTEMPTS, "other-error": 1}
+    by = {job.ligand: result for job, result in zip(jobs, results)}
+    assert "error" not in by["fault-2"] and len(by["fault-2"]["recoveries"]) == 2
+    assert "start 2 of at most 3" in by["fault-2"]["recoveries"][0]
+    assert "CUDA_ERROR_LAUNCH_FAILED" in by["fault-9"]["error"] and "a mistake of cuFEP" in by["other-error"]["error"]
+    assert sum("was started again in a new process" in line for line in lines) == 4
+
+
 def _start_run(out, names):
     """A run of heartbeat jobs in a process of its own, leader of its own process group, as at a terminal."""
     code = (f"import sys; sys.path.insert(0, {str(TESTS)!r}); import job_doubles; "
@@ -338,7 +356,7 @@ def _pool_of(seconds, n_workers=1):
     pool = WindowPool.__new__(WindowPool)
     pool.workers, pool.log = [worker(0, k) for k in range(n_workers)], (lambda message: None)
     # a worker that failed is replaced by one of the same kind (WindowPool.run)
-    pool.spec, pool._next_worker_id = SimpleNamespace(name="leg"), n_workers
+    pool.spec, pool._next_worker_id, pool.holds = SimpleNamespace(name="leg"), n_workers, None
     pool._make = lambda device, k: worker(device, k, ready=True)
     return pool
 

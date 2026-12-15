@@ -268,35 +268,37 @@ def _raised_in_the_plugin(message: str) -> Exception:
     raise AssertionError("no exception")
 
 
-def test_an_error_of_the_plugins_kernels_is_an_unstable_run_repeated_at_2_fs_on_the_plugin(other_backend, monkeypatch):
-    """Stage A of issue #34 and the owner's decision of 2026-12-15: a kernel of the plugin died (``Exception: Error
-    invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)``, raised by the step of the plugin's integrator). It is an error
-    of the engine (``raised_by_a_backend``), and in the plain MD a run that blew up: it is repeated at 2 fs on the
-    plugin, never on stock OpenMM (the faults came with NaN, which stock OpenMM gave on the same legs)."""
+def test_a_fault_after_which_the_process_cannot_use_the_gpu_is_not_repeated_in_that_process(other_backend, monkeypatch):
+    """Stage A of issue #34, the owner's decision of 2026-12-15 and the review of b5f706b (P1): a kernel of the plugin
+    died (``Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)``, raised by the step of the plugin's
+    integrator). It is an error of the engine, and after it CUDA's process must be terminated and relaunched: the
+    repeat at 2 fs in the same process met the same fault again. Here, as in such a process, every run after the
+    fault fails: the MD is not repeated in it; NewProcessNeeded says to make it again in a new process at 2 fs.
+    Never on stock OpenMM."""
     import openmm as mm
 
-    from cufep.backends.base import raised_by_a_backend
+    from cufep.backends.base import needs_a_new_process, raised_by_a_backend
 
     died = _raised_in_the_plugin("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
     assert type(died) is Exception and raised_by_a_backend(died) and raised_by_a_backend(mm.OpenMMException("x"))
     assert not raised_by_a_backend(Exception("Error invoking kernel")) and not raised_by_a_backend(OSError("disk"))
     assert not raised_by_a_backend(ValueError("a mistake of cuFEP"))
+    assert needs_a_new_process(died) and not needs_a_new_process(equilibrate.EquilibrationError("energy is NaN"))
     system, positions, box = lj_particles()
-    run = equilibrate._production
     ran_on: list[tuple[str, float]] = []
+    process = {"broken": False}
 
     def production(system, backend, start, frame_atoms, settings, dt_fs, *args, **kwargs):
         ran_on.append((backend.name, dt_fs))
-        if backend.name == "cupotential" and dt_fs > 2.0:
-            raise _raised_in_the_plugin("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
-        return run(system, backend, start, frame_atoms, settings, dt_fs, *args, **kwargs)
+        process["broken"] = True              # from here on every CUDA call of this process fails
+        raise _raised_in_the_plugin("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
 
     monkeypatch.setattr(equilibrate, "_production", production)
     lines = []
-    result = equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(), None, lines.append)
-    assert ran_on == [("cupotential", 4.0), ("cupotential", 2.0)]
-    assert result.notes == ["time step lowered automatically to 2 fs after an unstable run at 4 fs"]
-    assert "CUDA_ERROR_LAUNCH_FAILED" in lines[0]
+    with pytest.raises(equilibrate.NewProcessNeeded, match="made again in a new process at 2 fs") as caught:
+        equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(), None, lines.append)
+    assert ran_on == [("cupotential", 4.0)] and caught.value.timestep_fs == 2.0
+    assert needs_a_new_process(caught.value) and "CUDA_ERROR_LAUNCH_FAILED" in lines[0]
     # an exception that is neither of the engine nor of the MD is raised as it is
 
     def mistaken(system, backend, *args, **kwargs):

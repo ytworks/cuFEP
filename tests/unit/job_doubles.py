@@ -97,3 +97,38 @@ def prefetch_double(protocol, data, log):
         raise RuntimeError("the preparation failed")
     (out / f"prefetched_{name}").write_text(repr(time.time()))
     return "prepared"
+
+
+def trajectory_process_double(conn, task, device, parent_pid: int) -> None:
+    """Stands in for the process of a trajectory of the MD for a restraint (cufep.sampling.restraint_md): above 2 fs
+    it reports the fault of a kernel of the plugin after which a process cannot use the GPU again, as its process
+    does; at 2 fs it runs the trajectory as that process does."""
+    from cufep.sampling import restraint_md
+
+    if float(task.timestep_fs) > 2.0:
+        conn.send(("error", "Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)\nTraceback ..."))
+        conn.close()
+        return
+    restraint_md._trajectory_process(conn, task, device, parent_pid)
+
+
+def faulting_job(job):
+    """A leg as the scheduler runs it. Named 'fault-<k>': ends with the fault of a kernel of the plugin after which
+    its process cannot use the GPU again while it has been started again fewer than k times, then with a result;
+    'other-error': ends with an error of another kind. Counts its starts in the leg directory."""
+    from cufep.workflow import write_leg_error, write_leg_result
+
+    leg = Path(job.leg_dir)
+    leg.mkdir(parents=True, exist_ok=True)
+    starts = leg / "starts"
+    starts.write_text(str(int(starts.read_text()) + 1 if starts.exists() else 1))
+    if job.ligand == "other-error":
+        write_leg_error(leg, "ValueError: a mistake of cuFEP", job)
+    elif len(job.recoveries) < int(job.ligand.split("-")[1]):
+        write_leg_error(leg, "WorkerError: worker 3 failed 5 times from the same configurations at iteration 7: "
+                             "worker 9 (device 0): Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)",
+                        job)
+    else:
+        write_leg_result(leg, {"ligand": job.ligand, "leg": job.leg, "repeat": job.repeat,
+                               "recoveries": list(job.recoveries)})
+    return {}
