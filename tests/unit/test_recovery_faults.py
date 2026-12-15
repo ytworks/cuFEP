@@ -1202,16 +1202,19 @@ def test_a_failure_whose_records_in_and_beside_the_leg_are_refused_stays_out_of_
 
 
 def test_a_size_that_cannot_be_read_is_no_small_system(tmp_path, monkeypatch):
-    """Review of 4b61933 (P2): the size of the receptor without the ligand that could not be read was 0, and the
-    automatic share of the GPUs gave a system of 100,000 atoms the workers of the smallest (8 for 4). The size of the
-    receptor with the ligand stands for it; one of neither size gets the share of the largest systems."""
+    """Reviews of 4b61933 and 14d4095 (P2): the size of the receptor without the ligand that could not be read was 0,
+    and the automatic share of the GPUs gave a system of 100,000 atoms the workers of the smallest (8 for 4); taken
+    from the receptor with the ligand (59,990 atoms for 60,010) it crossed a bound of the share (8 for 4); and a size
+    recorded as a text of a number raised. The size as the run prepared it is used; one that is not known gets the
+    share of the largest systems; a text of a whole number is that number."""
     from cufep import receptor_cycle
     from cufep.receptor_cycle import APO, HOLO
     from cufep.scheduler import oversubscription_for
+    from cufep.workflow import atom_count
 
     lig = tmp_path / "lig"
     (lig / "prep").mkdir(parents=True)
-    (lig / "prep" / "prep.json").write_text(json.dumps({"n_atoms_complex": 100_000}))
+    (lig / "prep" / "prep.json").write_text(json.dumps({"n_atoms_complex": 59_990}))
     (lig / "prep" / "apo.json").write_text("{ not a record")
     (lig / "repeat_0" / "complex").mkdir(parents=True)
     (lig / "repeat_0" / "complex" / receptor_cycle.RESTRAINT_FILE).write_text("{}")
@@ -1219,8 +1222,14 @@ def test_a_size_that_cannot_be_read_is_no_small_system(tmp_path, monkeypatch):
                           sampling=SimpleNamespace(production=lambda leg: 1.0))
     monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
     jobs = receptor_cycle.receptor_jobs(cfg, [("lig", 0, "complex")], {"lig": lig}, {}, False)
-    assert {job.leg: job.n_atoms for job in jobs} == {APO: 100_000, HOLO: 100_000}
-    assert oversubscription_for(100_000) == 4 and oversubscription_for(None) == oversubscription_for(500_000) == 2
+    assert {job.leg: job.n_atoms for job in jobs} == {APO: None, HOLO: 59_990}
+    jobs = receptor_cycle.receptor_jobs(cfg, [("lig", 0, "complex")], {"lig": lig}, {}, False,
+                                        apo_sizes={"lig": 60_010})
+    assert {job.leg: job.n_atoms for job in jobs} == {APO: 60_010, HOLO: 59_990}
+    assert oversubscription_for(59_990) == 8 and oversubscription_for(60_010) == 4
+    assert oversubscription_for(None) == oversubscription_for(0) == oversubscription_for("ten") == 2
+    assert oversubscription_for("100000") == oversubscription_for(100_000) == 4
+    assert atom_count("100000") == 100_000 and atom_count(1.5) is None and atom_count(True) is None
 
 
 def test_a_timing_of_a_leg_without_phases_fails_no_run(tmp_path):
@@ -1234,3 +1243,126 @@ def test_a_timing_of_a_leg_without_phases_fails_no_run(tmp_path):
     lines = []
     driver.write_timing(tmp_path, [job], 0.0, 0.0, _Monitor(), False, lines.append)
     assert any(line.startswith("timing: not made (AttributeError") for line in lines)
+
+
+# ======== the review of the owner of 14d4095 ========
+def test_an_error_whose_leg_is_a_file_is_written_and_stops_no_other_job(tmp_path, monkeypatch):
+    """Review of 14d4095 (P1): a file where the directory of a leg is: write_leg_error caught the failed mkdir as
+    ``exc``, the name of its argument, which Python unbinds after the clause, and raised UnboundLocalError; the start
+    that failed stopped every other job of the run. The error is written in the copies outside the leg."""
+    leg = tmp_path / "file" / "repeat_0" / "solvent"
+    leg.parent.mkdir(parents=True)
+    leg.write_text("a file where the directory of the leg is")
+    err = workflow.write_leg_error(leg, "it failed", exc=ValueError("x"))
+    assert "mkdir" in err["not_done"] and err["new_process"] is False
+    assert all(record.exists() for record in workflow.failure_records(leg))
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.safely_faulting)
+    jobs = [_job(tmp_path, "fault-0"), LegJob(ligand="fault-0", leg="solvent", repeat=0,
+                                              lig_dir=str(tmp_path / "file"), devices=[], config={},
+                                              production_ns=1.0)]
+    jobs[1].leg_dir.unlink()
+    jobs[1].leg_dir.write_text("a file where the directory of the leg is")
+    monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
+    results = scheduler.run_jobs(jobs, [0, 1], log=lambda m: None, mps=False)
+    assert "error" not in results[0] and "could not be recorded" in results[1]["error"]
+    assert leg_state(jobs[0].leg_dir)[0] == "finished" and leg_state(jobs[1].leg_dir)[0] == "failed"
+
+
+def test_a_failure_no_record_under_its_edge_could_hold_is_kept_at_the_root(tmp_path, monkeypatch):
+    """Review of 14d4095 (P1): with every record under the directory of an edge refused (its earlier solvent result
+    not set aside), the run left the edge out, but `cufep rbfe analyze --write` wrote its ddG again (3.000 kcal/mol).
+    The run records such a failure at the root of the directory, read by every reader until the leg ends well."""
+    from pathlib import Path
+
+    import test_rbfe_network as rn
+    import test_rbfe_run as rr
+
+    from cufep import run as run_module
+    from cufep.config.auto import AutoReport
+    from cufep.rbfe import run as rbfe_run
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.run import rewrite_results
+
+    out_dir = tmp_path / "run"
+    rr._ligands(tmp_path, out_dir)
+    rcfg = RbfeConfig.model_validate({**rr._config(tmp_path, out_dir, "fixed").model_dump(mode="json"),
+                                      "network": {"edges": [["toluene", "phenol"]]}})
+    edge = "toluene~phenol"
+    rn._write_legs(out_dir, edge, 0, rn._with_moves(-12.0, rn._moves()), rn._with_moves(-10.5, rn.NO_MOVES))
+    rn._prepared(out_dir, edge, "toluene", "phenol")
+    rbfe_run.write_run_files(out_dir, rcfg, ["toluene", "phenol"], [("toluene", "phenol")], "given", {})
+    assert rewrite_results(out_dir)["edges"][0].get("ddg") is not None
+
+    def jobs_of_the_run(jobs, gpus, factor, log):
+        results = []
+        for job in jobs:
+            identity = {"edge": job.edge, "leg": job.leg, "repeat": job.repeat}
+            if job.leg == "complex":
+                write_leg_result(Path(job.edge_dir) / "repeat_0" / "complex", rn._with_moves(-7.0, rn._moves()))
+                results.append({**identity, "delta_g": -7.0 * 4.184})
+            else:                       # no record of its failure could be written anywhere under the edge
+                results.append({**identity, "error": "the start of this leg could not be recorded (injected)",
+                                "not_written": "Permission denied (injected)"})
+        return results, _Monitor(), False
+
+    monkeypatch.setattr(rbfe_run, "check_before_writing", lambda *args, **kwargs: None)
+    monkeypatch.setattr(rbfe_run, "check_windows_of_the_solvent_leg", lambda *args, **kwargs: None)
+    monkeypatch.setattr("cufep.rbfe.prep.prepare_edge", lambda *args, **kwargs: {
+        "legs": {leg: {"n_atoms_a": 100} for leg in ("complex", "solvent")}})
+    monkeypatch.setattr(run_module, "execute_jobs", jobs_of_the_run)
+    summary = rbfe_run._run(rcfg, out_dir, False, lambda line: None, part_of_set=edge,
+                            planned=(rcfg, AutoReport(), None))
+    assert "ddg" not in summary["edges"][0]
+    solvent = out_dir / "edges" / edge / "repeat_0" / "solvent"
+    assert leg_state(solvent)[0] == "failed" and not (solvent / "error.json").exists()
+    assert "ddg" not in rewrite_results(out_dir)["edges"][0]          # `cufep rbfe analyze --write`, later
+
+
+def test_a_close_of_the_pipe_of_a_job_that_fails_is_that_job_alone(tmp_path, monkeypatch):
+    """Review of 14d4095 (P2): one close of the pipe of a job that failed (EIO), after its start or after its end,
+    stopped every job of the run."""
+    import multiprocessing.connection as mpconn
+
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.safely_faulting)
+    jobs = [_job(tmp_path, "fault-0"), _job(tmp_path, "other-0")]
+    real_close = mpconn.Connection.close
+    injected = []
+
+    def close(self):
+        if len(injected) < 2:
+            injected.append(1)
+            real_close(self)
+            raise OSError(errno.EIO, "Input/output error (injected)")
+        return real_close(self)
+
+    monkeypatch.setattr(mpconn.Connection, "close", close)
+    results = scheduler.run_jobs(jobs, [0, 1], log=lambda m: None, mps=False)
+    monkeypatch.undo()
+    assert len(injected) == 2, "the fault was not injected"
+    assert all("error" not in r for r in results)
+    assert [leg_state(job.leg_dir)[0] for job in jobs] == ["finished", "finished"]
+
+
+def test_a_process_that_started_before_its_start_raised_is_not_started_again(tmp_path, monkeypatch):
+    """Review of 14d4095 (P2): the start of the process of a job raised after the process had started; the start was
+    tried again, and two processes ran one leg. Only a start that did not start a process is tried again; one that
+    did is followed as it runs."""
+    import multiprocessing.context as mpc
+
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.safely_faulting)
+    jobs = [_job(tmp_path, "fault-0")]
+    real_start = mpc.SpawnProcess.start
+    injected = []
+
+    def start(self):
+        real_start(self)
+        if not injected:
+            injected.append(self.pid)
+            raise OSError(errno.EIO, "Input/output error (injected) after the process started")
+
+    monkeypatch.setattr(mpc.SpawnProcess, "start", start)
+    results = scheduler.run_jobs(jobs, [0], log=lambda m: None, mps=False)
+    monkeypatch.undo()
+    assert injected, "the fault was not injected"
+    assert int((jobs[0].leg_dir / "starts").read_text()) == 1 and "error" not in results[0]
+    assert leg_state(jobs[0].leg_dir)[0] == "finished"

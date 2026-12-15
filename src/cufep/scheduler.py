@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from cufep.engine.jobs import Job
 from cufep.workflow import (
     JobControl,
+    atom_count,
     begin_leg,
     ended_unseen,
     error_for_good,
@@ -152,6 +153,15 @@ def check_gpus(gpus: list[int]) -> None:
                          f"{len(visible)} (numbered from 0{'' if mask is None else f'; CUDA_VISIBLE_DEVICES={mask}'})")
 
 
+def _close(end) -> None:
+    """Close one end of the pipe of a job: one that fails is passed over, the job's own (review of 14d4095: a close
+    that failed once stopped every job of the run)."""
+    try:
+        end.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def oversubscription_for(n_atoms: int, setting="auto", mps: bool = True) -> int:
     """Workers of a system of ``n_atoms`` that share one GPU at the same time.
 
@@ -163,9 +173,11 @@ def oversubscription_for(n_atoms: int, setting="auto", mps: bool = True) -> int:
         return 1
     if setting != "auto":
         return max(1, int(setting))
+    n_atoms = atom_count(n_atoms)
     if n_atoms is None:
-        # a size that could not be read is no small system: the share of the largest (review of 4b61933: a size read
-        # as 0 gave a job of 100,000 atoms the workers of the smallest systems)
+        # a size that is not known (not read, not a positive whole number) is no small system: the share of the
+        # largest (reviews of 4b61933 and 14d4095: a size read as 0 gave a job of 100,000 atoms the workers of the
+        # smallest systems, and a text of a number raised)
         return 2
     if n_atoms <= 10_000:
         return 16
@@ -629,7 +641,15 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                     def start(i=i, job=job, parent=parent, child=child) -> None:
                         proc = ctx.Process(target=_entry, args=(job, child, os.getpid(), JOB_FUNCTION))
                         running[i].update(proc=proc, conn=parent)   # known before it starts: stopped on any failure
-                        proc.start()
+                        try:
+                            proc.start()
+                        except Exception as exc:  # noqa: BLE001
+                            if proc.pid is None:
+                                raise                   # not started: tried again
+                            # its process is there: what failed after it started is no failure of the start, and the
+                            # process is followed as it runs, never started a second time (review of 14d4095: two
+                            # processes ran one leg)
+                            log(f"{job.tag}: its process started, and then {type(exc).__name__}: {exc}")
 
                     tried(start, f"{job.tag}: the start of its process", log)
                 except Exception as exc:  # noqa: BLE001
@@ -643,7 +663,7 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                     start_failed(i, f"its process could not be started ({type(exc).__name__}: {exc}); it was not "
                                     "started")
                     break
-                child.close()
+                _close(child)                           # (a close that fails is that job's alone: review of 14d4095)
                 log(f"started {job.tag} on GPU {device} ({len(running)} running, {len(waiting)} waiting)")
                 rebalance(f"{job.tag} started")
             # messages from the jobs
@@ -682,7 +702,7 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                 proc = running[i]["proc"]
                 if not proc.is_alive():
                     proc.join()
-                    running[i]["conn"].close()
+                    _close(running[i]["conn"])          # (a close that fails is that job's alone: review of 14d4095)
                     del running[i]
                     try:
                         ended(i, proc.exitcode)

@@ -484,20 +484,20 @@ def receptor_legs_of(cfg, selected) -> list[tuple[str, int, str]]:
     return [(name, int(repeat), which) for name, repeat, leg in selected if leg == "complex" for which in LEGS]
 
 
-def receptor_jobs(cfg, selected, lig_dirs: dict, cfg_dict: dict, reschedule: bool) -> list[ReceptorLegJob]:
+def receptor_jobs(cfg, selected, lig_dirs: dict, cfg_dict: dict, reschedule: bool,
+                  apo_sizes: dict | None = None) -> list[ReceptorLegJob]:
     """The jobs of the legs that confine the receptor in a run with ``receptor_reorganization.mode:
     confine_release``: the two legs of every repeat of a ligand whose complex leg the run runs (``selected``:
     (ligand, repeat, leg)) and has made the restraint on the receptor. They are run after the complex legs, which
     make that restraint; a repeat whose complex leg did not get that far has none."""
     if cfg.receptor_reorganization.mode == "off":
         return []
-    from cufep.workflow import _confirmed_look, is_there
+    from cufep.workflow import _confirmed_look, atom_count, is_there
 
     def size(path: Path, key: str) -> int | None:
-        # (the number of atoms gives the jobs their share of the GPUs: read as every record; None where not read)
+        # (the number of atoms gives the jobs their share of the GPUs: read as every record; None where not known)
         state, data = _confirmed_look(path)
-        value = (data or {}).get(key) if state == "read" else None
-        return int(value) if isinstance(value, int | float) and value > 0 else None
+        return atom_count((data or {}).get(key)) if state == "read" else None
 
     jobs = []
     for name, repeat, leg in selected:
@@ -505,12 +505,13 @@ def receptor_jobs(cfg, selected, lig_dirs: dict, cfg_dict: dict, reschedule: boo
         # (looked at as every record: a restraint missed once left the repeat out without a word; review of 499b243)
         if leg != "complex" or not is_there(lig_dir / f"repeat_{repeat}" / "complex" / RESTRAINT_FILE):
             continue
-        holo = size(lig_dir / "prep" / "prep.json", "n_atoms_complex")
-        apo = size(lig_dir / "prep" / "apo.json", "n_atoms")
-        # a size that cannot be read is no small system (review of 4b61933: read as 0, the receptor without the
-        # ligand got the workers of the smallest systems): the receptor without the ligand is taken as large as with
-        # it, and one of neither size is given the share of the largest systems (cufep.scheduler.oversubscription_for)
-        sizes = {HOLO: holo, APO: apo if apo is not None else holo}
+        # the size of the receptor without the ligand as the run prepared it (``apo_sizes``), else as its record gives
+        # it; one that is not known is no small system and gets the share of the largest systems
+        # (cufep.scheduler.oversubscription_for; reviews of 4b61933 and 14d4095: read as 0, or taken from the receptor
+        # with the ligand across a bound of the share, it got the workers of smaller systems)
+        apo = atom_count((apo_sizes or {}).get(name))
+        sizes = {HOLO: size(lig_dir / "prep" / "prep.json", "n_atoms_complex"),
+                 APO: apo if apo is not None else size(lig_dir / "prep" / "apo.json", "n_atoms")}
         jobs += [ReceptorLegJob(ligand=name, leg=which, repeat=repeat, lig_dir=str(lig_dir), devices=[],
                                 config=cfg_dict, production_ns=cfg.sampling.production("complex"),
                                 reschedule=reschedule, n_atoms=sizes[which]) for which in LEGS]

@@ -21,6 +21,7 @@ from cufep.workflow import (
     WorkflowError,
     _Log,
     as_diagnostic,
+    atom_count,
     check_before_jobs,
     check_given_schedule,
     check_interaction_inputs,
@@ -30,6 +31,8 @@ from cufep.workflow import (
     check_solvent_start_of_the_representative_frame,
     combine_ligand,
     ended_unseen,
+    ended_well,
+    keep_out_the_legs_not_run,
     legs_that_did_not_end_well,
     legs_with_a_result,
     ligand_directories,
@@ -37,12 +40,15 @@ from cufep.workflow import (
     never_raising,
     prepare_ligand,
     prepared_record,
+    record_exclusions_at_root,
     record_not_run,
     record_units_not_run,
     refresh_leg_result,
     select_names,
     settings_differences,
     stored_ligand_result,
+    units_not_run,
+    without_records,
 )
 
 
@@ -217,21 +223,26 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
     check_before_writing(resolved, ligands, selected, out_dir, reschedule, log)
     if part_of_set is None:
         write_run_record(out_dir, resolved, report, protein, log)
+    apo_sizes: dict[str, object] = {}
     for lig in ligands:
         if lig.name in to_run:
             prepare_ligand(resolved, lig, protein, lig_dirs[lig.name], membrane, resolved.solvation.box_shape, log)
             if confine:
-                # the receptor without the ligand, for the leg that confines it there (cufep.receptor_cycle)
-                prepare_apo(resolved, lig, protein, lig_dirs[lig.name], membrane, resolved.solvation.box_shape, log)
+                # the receptor without the ligand, for the leg that confines it there (cufep.receptor_cycle); its size,
+                # as prepared, gives the jobs that confine it their share of the GPUs (review of 14d4095)
+                info = prepare_apo(resolved, lig, protein, lig_dirs[lig.name], membrane, resolved.solvation.box_shape,
+                                   log)
+                apo_sizes[lig.name] = (info or {}).get("n_atoms") if isinstance(info, dict) else None
             check_before_jobs(resolved, lig_dirs[lig.name],             # before any job starts
                               {(r, leg) for name, r, leg in selected if name == lig.name})
 
     t_prepared = time.time()
     sizes = {name: prepared_record(lig_dirs[name]) for name in to_run}
-    # (a size that is not recorded is no small system: cufep.scheduler.oversubscription_for; review of 4b61933)
+    # (a size that is not recorded as a number of atoms is no small system: cufep.scheduler.oversubscription_for;
+    # reviews of 4b61933 and 14d4095)
     jobs = [LegJob(ligand=name, leg=leg, repeat=r, lig_dir=str(lig_dirs[name]), devices=[], config=cfg_dict,
                    production_ns=resolved.sampling.production(leg), reschedule=reschedule,
-                   n_atoms=sizes[name].get(f"n_atoms_{leg}") or None)
+                   n_atoms=atom_count(sizes[name].get(f"n_atoms_{leg}")))
             for name, r, leg in selected]
     log(f"{len(jobs)} job(s): {len(ligands)} ligand(s) x 2 legs x {repeats} repeat(s); per lambda window "
         f"{resolved.sampling.equilibration('complex'):g} ns equilibration and "
@@ -260,7 +271,7 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
 
     try:
         results, monitor, mps_used = run_batch(jobs)
-        confining = receptor_jobs(resolved, selected, lig_dirs, cfg_dict, reschedule)
+        confining = receptor_jobs(resolved, selected, lig_dirs, cfg_dict, reschedule, apo_sizes=apo_sizes)
         if confining:
             log(f"{len(confining)} job(s) that confine the receptor, with and without the ligand: "
                 f"{resolved.receptor_reorganization.windows} lambda windows each")
@@ -273,12 +284,18 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         # result their process could not set aside is not combined; review of 7703a82), and those it did not run are
         # recorded so beside them (review of 499b243)
         failed_ids: dict[str, dict] = {}
+        unrecorded: dict = {}
         for name, r, leg, why in not_ended_well():
             failed_now.setdefault(name, []).append(f"{leg} leg" + (f" of repeat {r}" if repeats > 1 else ""))
             failed_ids.setdefault(name, {})[(int(r), leg)] = why
             if why.startswith("not run in this run"):
-                record_not_run(lig_dirs[name], r, leg, why, log)
+                err = record_not_run(lig_dirs[name], r, leg, why, log)
+                if err is not None:
+                    unrecorded[Path(lig_dirs[name]) / f"repeat_{int(r)}" / leg] = err
             log(f"FAILED {name}/r{r}/{leg}: {why}")
+        # the failures that no record under their ligand could hold go to the root of the directory, and the legs that
+        # ended well in this run leave it (review of 14d4095)
+        record_exclusions_at_root(out_dir, {**unrecorded, **without_records(batches)}, ended_well(batches), log)
         # a run of some legs only leaves the timing of the whole run in place; a compound of a set leaves its own
         write_timing(out_dir, jobs, t_run, t_prepared, monitor, mps_used, log,
                      file_name=(f"timing/{part_of_set}.json" if part_of_set is not None
@@ -298,18 +315,18 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         # a ligand a run of the set did not run and this run did not run either gives no result (the record of the
         # directory, carried until a run runs it; review of d78e2a8: its earlier result came back in a run of another)
         # (a compound of a set: the set carries the compounds that did not run, as it combines them)
-        # a ligand leaves that record only when a run runs all its legs: one that ran some of them would combine them
-        # with the others of the run before (an independent review of 4b61933)
-        whole = {name for name in to_run
-                 if {(r, leg) for r in range(repeats) for leg in ("complex", "solvent")}
-                 <= {(r, leg) for n, r, leg in selected if n == name}}
-        not_run = record_units_not_run(out_dir, whole, {}, log) if part_of_set is None else {}
-        summary = [{"ligand": lig.name, "n_repeats": 0, "warnings": [], "not_part_of_this_run": lig.name not in to_run,
-                    "failed_legs": [f"not run in this run: {not_run[lig.name]}"
-                                    + ("; this run ran some of its legs only" if lig.name in to_run else "")]}
-                   if lig.name in not_run
-                   else combine_ligand(lig_dirs[lig.name], lig.name, repeats, resolved,
-                                       failed_now=failed_ids.get(lig.name)) if lig.name in to_run
+        # a ligand of that record that this run runs leaves it (a compound of a set: as the set combines it), and each
+        # leg of its directory that this run does not run keeps the exclusion, recorded beside it (review of 14d4095: a
+        # run of one repeat or one leg took it out, and its other repeats of a run before were combined with the new)
+        for name, why in units_not_run(out_dir).items():
+            if name in to_run:
+                record_exclusions_at_root(out_dir, keep_out_the_legs_not_run(
+                    lig_dirs[name], {(r, leg) for n, r, leg in planned if n == name}, why, log), [], log)
+        not_run = record_units_not_run(out_dir, to_run, {}, log) if part_of_set is None else {}
+        summary = [combine_ligand(lig_dirs[lig.name], lig.name, repeats, resolved, failed_now=failed_ids.get(lig.name))
+                   if lig.name in to_run
+                   else {"ligand": lig.name, "n_repeats": 0, "warnings": [], "not_part_of_this_run": True,
+                         "failed_legs": [f"not run in this run: {not_run[lig.name]}"]} if lig.name in not_run
                    else stored_ligand_result(lig_dirs[lig.name], lig.name) for lig in ligands]
         for s in summary:
             # legs that this run was to do and that failed; the command ends with an error because of them
@@ -340,7 +357,7 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         # independent review of 4bdb3df: a compound whose timing could not be written was taken as not run), and the
         # legs of the run that did not end well go with it, settled before (review of 499b243)
         exc.jobs_ended = True
-        exc.failed_legs = _failed_lines(not_ended_well(), lig_dirs, log)
+        exc.failed_legs = _failed_lines(not_ended_well(), lig_dirs, log, out_dir, batches)
         raise
 
 
@@ -439,17 +456,24 @@ def write_run_record(out_dir: Path, resolved: Config, report, protein, log=print
     protein.write_pdb(out_dir / "protein_prepared.pdb")
 
 
-def _failed_lines(legs, lig_dirs: dict, log) -> list:
+def _failed_lines(legs, lig_dirs: dict, log, out_dir: Path, batches) -> list:
     """The legs that did not end well (:func:`cufep.workflow.legs_that_did_not_end_well`) as the lines of a run that
-    name their legs (:class:`cufep.workflow.FailedLeg`), those not run recorded so beside them; for a run that
-    raises after its jobs (cufep.benchmarks.configs)."""
-    from cufep.workflow import FailedLeg, record_not_run
+    name their legs (:class:`cufep.workflow.FailedLeg`), those not run recorded so beside them, and those that no
+    record under their ligand could hold at the root of the directory; for a run that raises after its jobs
+    (cufep.benchmarks.configs)."""
+    from cufep.workflow import FailedLeg, ended_well, record_exclusions_at_root, record_not_run, without_records
 
-    lines = []
+    lines, unrecorded = [], {}
     for name, repeat, leg, why in legs:
         if why.startswith("not run in this run") and name in lig_dirs:
-            record_not_run(lig_dirs[name], repeat, leg, why, log)
+            err = record_not_run(lig_dirs[name], repeat, leg, why, log)
+            if err is not None:
+                unrecorded[Path(lig_dirs[name]) / f"repeat_{int(repeat)}" / leg] = err
         lines.append(FailedLeg(f"{name}: {leg} leg of repeat {repeat}: {why[:300]}", name, repeat, leg))
+    try:
+        record_exclusions_at_root(out_dir, {**unrecorded, **without_records(batches)}, ended_well(batches), log)
+    except Exception as exc:  # noqa: BLE001  (the run raises already; the lines name the legs for the set)
+        log(f"the record of the failures at the root could not be written ({type(exc).__name__}: {exc})")
     return lines
 
 

@@ -2431,11 +2431,9 @@ def test_a_run_of_one_ligand_shows_the_others_as_their_legs_give_them(tmp_path, 
     assert all(b.name not in str(d) for d in refreshed + plotted)
 
 
-@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
-def test_a_run_of_some_legs_of_a_ligand_that_did_not_run_keeps_it_out(tmp_path, monkeypatch, ligands):
-    """An independent review of 4b61933: a ligand that a set did not run left the record of the units not run with a
-    run of one of its legs (``--leg solvent``), and its other leg, of a run before, would be combined with it. It
-    leaves the record only with a run of all its legs."""
+def _a_run_of_some_legs(tmp_path, monkeypatch, ligands, repeats: int, solvent: str = "ends well"):
+    """`cufep run` of the first ligand (A) with ``repeats``, its jobs as a scheduler returns them: each leg ends well,
+    or the solvent leg raises (``solvent: raises``) or gives no free energy (``no free energy``)."""
     from pathlib import Path
 
     import cufep.run as driver
@@ -2446,18 +2444,25 @@ def test_a_run_of_some_legs_of_a_ligand_that_did_not_run_keeps_it_out(tmp_path, 
     a = ligands[0]
     out = tmp_path / "out"
     cfg = Config.model_validate({"system": {"protein": str(tmp_path / "p.pdb"), "ligand": "l.sdf"},
-                                 "output": {"dir": str(out)}, "resources": {"gpus": []}, "sampling": {"repeats": 1},
-                                 "solvation": {"box_shape": "dodecahedron"}})
+                                 "output": {"dir": str(out)}, "resources": {"gpus": []},
+                                 "sampling": {"repeats": repeats}, "solvation": {"box_shape": "dodecahedron"}})
 
     class Protein:
         def write_pdb(self, path):
             Path(path).write_text("ATOM")
 
     def jobs_of_a(jobs, *args, **kwargs):
-        for job in jobs:                # what a scheduler returns: one result for every job, each leg ended well
-            job.leg_dir.mkdir(parents=True, exist_ok=True)
-            workflow.write_leg_result(job.leg_dir, _leg_result(4.184 if job.leg == "complex" else 0.0, leg=job.leg))
-        return [job.identity() for job in jobs]
+        results = []
+        for job in jobs:
+            workflow.begin_leg(job.leg_dir, job)                        # as the scheduler begins a leg
+            if job.leg == "solvent" and solvent == "raises":
+                results.append(workflow.write_leg_error(job.leg_dir, "the MD of this leg failed (injected)", job))
+                continue
+            value = None if job.leg == "solvent" and solvent == "no free energy" else (
+                4.184 if job.leg == "complex" else 0.0)
+            workflow.write_leg_result(job.leg_dir, _leg_result(value, leg=job.leg))
+            results.append(job.identity())
+        return results
 
     monkeypatch.setattr(driver, "plan", lambda cfg, log, ligands=None: (cfg.model_copy(deep=True), AutoReport(),
                                                                          Protein(), [a]))
@@ -2466,17 +2471,55 @@ def test_a_run_of_some_legs_of_a_ligand_that_did_not_run_keeps_it_out(tmp_path, 
     monkeypatch.setattr(driver, "write_timing", lambda *args, **kwargs: None)
     monkeypatch.setattr(driver, "refresh_leg_result", lambda *args, **kwargs: "current")
     monkeypatch.setattr(driver, "plot_repeat", lambda *args, **kwargs: None)
-    (out / a.name / "prep").mkdir(parents=True)
+    (out / a.name / "prep").mkdir(parents=True, exist_ok=True)
     (out / a.name / "prep" / "prep.json").write_text(json.dumps({"n_atoms_complex": 10, "n_atoms_solvent": 5}))
+    return driver, cfg, out, a
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+@pytest.mark.parametrize("solvent", ["ends well", "raises", "no free energy"])
+def test_a_run_of_some_legs_of_a_ligand_that_did_not_run_keeps_its_other_legs_out(tmp_path, monkeypatch, ligands,
+                                                                                  solvent):
+    """Reviews of 4b61933 and 14d4095 (P1): a ligand that a set did not run (A) is run again with ``--leg solvent``.
+    Its complex leg of a run before is never combined with the new solvent leg; A leaves the record of the units not
+    run with that leg kept out, beside it; and the command ends with an error where the leg it ran failed or gave no
+    free energy (14d4095 ended with 0, the binding free energy withheld)."""
+    from cufep import workflow
+
+    driver, cfg, out, a = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1, solvent)
+    _write_ligand_legs(out / a.name, [-2.0])                             # A's legs of a run before
     workflow.record_units_not_run(out, [], {a.name: "its file could not be read"})
     summary = driver._run(cfg, out, False, lambda m: None, only_ligands=[a.name], only_legs=["solvent"])
     entry = next(s for s in summary if s["ligand"] == a.name)
-    assert entry.get("dg_bind") is None and entry["failed_legs"][0].startswith(
-        "not run in this run: its file could not be read")
-    assert workflow.units_not_run(out) == {a.name: "its file could not be read"}
-    summary = driver._run(cfg, out, False, lambda m: None, only_ligands=[a.name])             # all its legs
+    assert entry.get("dg_bind") is None and [0, "complex"] in entry["failed_leg_ids"]
     assert workflow.units_not_run(out) == {}
-    assert next(s for s in summary if s["ligand"] == a.name)["dg_bind"] == pytest.approx(-1.0)
+    assert workflow.leg_state(out / a.name / "repeat_0" / "complex")[1]["error"].startswith(
+        "not run since a run did not run its ligand: its file could not be read")
+    failed = driver.failed_legs(summary)
+    assert (failed == []) if solvent == "ends well" else (failed and "solvent leg" in failed[0])
+    # its complex leg run again: A is combined again
+    summary = driver._run(cfg, out, False, lambda m: None, only_ligands=[a.name], only_legs=["complex"])
+    entry = next(s for s in summary if s["ligand"] == a.name)
+    if solvent == "ends well":
+        assert entry["dg_bind"] == pytest.approx(-1.0) and entry["failed_leg_ids"] == []
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_a_run_of_fewer_repeats_of_a_ligand_that_did_not_run_keeps_its_other_repeats_out(tmp_path, monkeypatch,
+                                                                                         ligands):
+    """Review of 14d4095 (P1): A, with three repeats of a run before, was left out by a set; a run of A with one
+    repeat took it out of the record, and the set of three repeats then combined A from the new repeat and the two of
+    the run before (-1.000 with -12 and -13: -8.667 kcal/mol). The repeats it did not run stay out, leg by leg."""
+    from cufep import workflow
+
+    driver, cfg, out, a = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1)
+    _write_ligand_legs(out / a.name, [-5.0, -12.0, -13.0])              # A's three repeats of a run before
+    workflow.record_units_not_run(out, [], {a.name: "its file could not be read"})
+    driver._run(cfg, out, False, lambda m: None, only_ligands=[a.name])
+    assert workflow.units_not_run(out) == {}
+    again = workflow.combine_ligand(out / a.name, a.name, 3, cfg)       # as a set of three repeats combines A
+    assert again["dg_bind"] == pytest.approx(-1.0) and again["n_repeats"] == 1
+    assert sorted(map(tuple, again["failed_leg_ids"])) == [(r, leg) for r in (1, 2) for leg in ("complex", "solvent")]
 
 
 def test_a_ligand_not_part_of_a_run_keeps_its_own_repeats_and_analysis_settings(tmp_path):

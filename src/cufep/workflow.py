@@ -4030,6 +4030,18 @@ def is_there(path: Path) -> bool:
     return presence(path)[0] != "absent"
 
 
+def atom_count(value) -> int | None:
+    """A number of atoms as a record gives it: a positive whole number (an int, or a text or a float of one); None
+    where it is not one (not known: review of 14d4095, a text of a number made the share of the GPUs raise)."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = int(str(value).strip()) if isinstance(value, str) else int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if number > 0 and (not isinstance(value, float) or value == number) else None
+
+
 def prepared_record(lig_dir: Path) -> dict:
     """``prep/prep.json`` of a ligand, read as every record is (:func:`_confirmed_look`); one that cannot be read in
     READ_ATTEMPTS attempts raises WorkflowError, before any job of the run starts."""
@@ -4098,6 +4110,72 @@ def failure_record(leg_dir: Path) -> Path:
     return Path(leg_dir).with_name(Path(leg_dir).name + ".excluded.json")
 
 
+#: the record, at the root of an output directory, of the failures of legs that no record under the directory of their
+#: ligand or edge could hold: written by the process of a run (under the lock of the directory), read by
+#: :func:`leg_state` as the records of a failure are, and a leg leaves it when a run ends it well (review of 14d4095:
+#: with every record under the directory of a ligand refused, a later analysis combined the earlier result again)
+ROOT_EXCLUSIONS = "excluded_legs.json"
+
+
+def output_root_of(leg_dir: Path) -> Path:
+    """The output directory a leg directory is in: ``<root>/<ligand>/repeat_<n>/<leg>`` of `cufep run`, or
+    ``<root>/edges/<edge>/repeat_<n>/<leg>`` of `cufep rbfe run` ("edges" is a reserved name of an output
+    directory, :data:`OUTPUT_ROOT_NAMES`)."""
+    leg_dir = Path(leg_dir)
+    return leg_dir.parents[3] if len(leg_dir.parents) > 3 and leg_dir.parents[2].name == "edges" \
+        else leg_dir.parents[2]
+
+
+def _root_exclusion(leg_dir: Path) -> tuple[str, dict | None]:
+    """The failure of ``leg_dir`` in the record at the root of its output directory (:data:`ROOT_EXCLUSIONS`), read as
+    every record: ("read", the error), ("absent", None) or ("unreadable", None)."""
+    leg_dir = Path(leg_dir)
+    if len(leg_dir.parents) < 3:
+        return "absent", None
+    root = output_root_of(leg_dir)
+    state, data = _confirmed_look(root / ROOT_EXCLUSIONS)
+    if state != "read":
+        return state, None
+    entry = (data.get("legs") or {}).get(leg_dir.relative_to(root).as_posix())
+    return ("read", entry) if isinstance(entry, dict) else ("absent", None)
+
+
+def record_exclusions_at_root(out_dir: Path, failed: dict, ended_well, log=print) -> None:
+    """The record at the root of ``out_dir`` (:data:`ROOT_EXCLUSIONS`): the legs whose failure no record of their own
+    holds are added (``failed``: leg directory -> error), the legs a run has ended well are removed (``ended_well``);
+    written where it changes, tried as every record, and one that cannot be written or read raises (the run makes no
+    table without it)."""
+    log = never_raising(log)
+    path = Path(out_dir) / ROOT_EXCLUSIONS
+    state, data = _confirmed_look(path)
+    if state == "unreadable":
+        raise WorkflowError(f"{path} cannot be read: the failures it records would be combined from what their "
+                            "directories hold")
+    legs = dict((data or {}).get("legs") or {})
+    before = dict(legs)
+    for leg_dir in ended_well:
+        legs.pop(Path(leg_dir).relative_to(out_dir).as_posix(), None)
+    for leg_dir, err in failed.items():
+        legs[Path(leg_dir).relative_to(out_dir).as_posix()] = {
+            k: v for k, v in dict(err).items() if k not in ("traceback",)}
+    if legs != before:
+        tried(lambda: _write_json(path, {"legs": legs}), f"the write of {ROOT_EXCLUSIONS}", log)
+
+
+def without_records(batches) -> dict:
+    """The legs of the batches of a run (``batches``: (jobs, their results)) that failed with no record of the failure
+    written (``not_written``): leg directory -> error, for the record at the root
+    (:func:`record_exclusions_at_root`)."""
+    return {Path(job.leg_dir): result for jobs, results in batches for job, result in zip(jobs, results)
+            if "error" in result and result.get("not_written")}
+
+
+def ended_well(batches) -> list[Path]:
+    """The legs of the batches of a run that ended with a result: they leave the record at the root."""
+    return [Path(job.leg_dir) for jobs, results in batches for job, result in zip(jobs, results)
+            if "error" not in result]
+
+
 def failure_records(leg_dir: Path) -> tuple[Path, Path]:
     """The copies of the error of a leg outside its directory: beside it (:func:`failure_record`), and one directory
     higher, in the directory of its ligand or edge (``repeat_<n>.<leg>.excluded.json``). Each is written with the
@@ -4129,8 +4207,8 @@ def write_leg_error(leg_dir: Path, message: str, job=None, trace: str | None = N
     not_done: dict[str, str] = {}
     try:
         leg_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        not_done["mkdir"] = str(exc)[:300]
+    except OSError as error:
+        not_done["mkdir"] = str(error)[:300]
     err = dict(_leg_identity(leg_dir, job), error=message)
     if getattr(job, "start_id", None):
         err["start_id"] = job.start_id                  # the start this error is of (begin_leg)
@@ -4161,8 +4239,8 @@ def write_leg_error(leg_dir: Path, message: str, job=None, trace: str | None = N
             (leg_dir / "result.json").replace(leg_dir / "result.unreadable.json")
         except FileNotFoundError:
             pass                                       # (moved by an attempt before, or not there)
-        except OSError as exc:
-            not_done["result.json kept aside"] = str(exc)[:300]
+        except OSError as error:
+            not_done["result.json kept aside"] = str(error)[:300]
         if _look_at(leg_dir / "result.unreadable.json")[0] != "absent":
             err["result_kept_as"] = "result.unreadable.json"
     if drop_result:
@@ -4173,8 +4251,8 @@ def write_leg_error(leg_dir: Path, message: str, job=None, trace: str | None = N
         if state == "read" and (mine is None or there.get("start_id") == mine):
             try:
                 (leg_dir / "result.json").unlink(missing_ok=True)
-            except OSError as exc:
-                not_done["result.json removed"] = str(exc)[:300]   # (the records below say the leg failed)
+            except OSError as error:
+                not_done["result.json removed"] = str(error)[:300]   # (the records below say the leg failed)
         elif state != "absent":
             not_done["result.json removed"] = "not of this start, or not read: left where it is"
     if not_done:
@@ -4190,8 +4268,8 @@ def write_leg_error(leg_dir: Path, message: str, job=None, trace: str | None = N
         try:
             created = tried(lambda: _write_json_if_absent(leg_dir / "error.json", err), "the write of the error",
                             quiet)
-        except OSError as exc:
-            created, not_written["error.json"] = True, str(exc)[:300]
+        except OSError as error:
+            created, not_written["error.json"] = True, str(error)[:300]
         if not created:
             # an error the process wrote is there: it is the record of the leg, and its copy is the process's own
             there = _read_json(leg_dir / "error.json")
@@ -4201,13 +4279,13 @@ def write_leg_error(leg_dir: Path, message: str, job=None, trace: str | None = N
     else:
         try:
             tried(lambda: _write_json(leg_dir / "error.json", err), "the write of the error", quiet)
-        except OSError as exc:
-            not_written["error.json"] = str(exc)[:300]
+        except OSError as error:
+            not_written["error.json"] = str(error)[:300]
     for record in failure_records(leg_dir):
         try:
             tried(lambda record=record: _write_json(record, err), "the write of a copy of the error", quiet)
-        except OSError as exc:
-            not_written[record.name] = str(exc)[:300]
+        except OSError as error:
+            not_written[record.name] = str(error)[:300]
     if len(not_written) == 1 + len(failure_records(leg_dir)):
         raise OSError(f"no record of the failure of {leg_dir} could be written ({not_written})")
     if not_written:
@@ -4278,15 +4356,18 @@ def leg_state(leg_dir: Path, expect_record: bool = False) -> tuple[str, dict | N
                     unreadable=name)
 
     there = [key for key in records if read[key] is not None or last[key] == "unreadable"]
-    if there:
+    # the record at the root of the output directory, of a failure no record under the ligand or edge could hold
+    at_root, rooted = _root_exclusion(leg_dir)
+    if there or at_root != "absent":
         if read["error"] is not None:
             return "failed", read["error"]
-        for key in there:
-            if read[key] is not None:
-                copy = {k: v for k, v in read[key].items() if k != "result_sha256"}
+        for copy in [read[key] for key in there if read[key] is not None] + [rooted or None]:
+            if copy is not None:
+                copy = {k: v for k, v in copy.items() if k != "result_sha256"}
                 return "failed", dict(identity, **{**copy, "error": copy.get("error") or "the leg failed"},
                                       failed_by_record=True)
-        return "failed", dict(cannot_be_read(files[there[0]].name), failed_by_record=True)
+        return "failed", dict(cannot_be_read(files[there[0]].name if there else ROOT_EXCLUSIONS),
+                              failed_by_record=True)
     result, error = read["result"], read["error"]
     if result is not None and error is not None:      # both: the later counts
         return ("finished", result) if _newer(files["result"], files["error"]) else ("failed", error)
@@ -6802,16 +6883,41 @@ def legs_that_did_not_end_well(planned, jobs, results) -> list[tuple[str, int, s
     return out
 
 
-def record_not_run(lig_dir: Path, repeat: int, leg: str, why: str, log=print) -> None:
+def record_not_run(lig_dir: Path, repeat: int, leg: str, why: str, log=print) -> dict | None:
     """Record a leg that a run was to run and did not run as failed, beside its directory and in it
     (:func:`write_leg_error`): what it holds of an earlier run is never combined with the legs of this run (review of
-    499b243); its earlier result stays where it is. One that cannot be recorded is told to ``log``."""
+    499b243); its earlier result stays where it is. Returns the error where no record of it could be written (told to
+    ``log``), for the record at the root (:func:`record_exclusions_at_root`), else None."""
     log = never_raising(log)            # (no decision depends on a line of the log)
     leg_dir = Path(lig_dir) / f"repeat_{int(repeat)}" / leg
+    message = why if why.startswith("not run") else f"not run in this run: {why}"
     try:
-        write_leg_error(leg_dir, f"not run in this run: {why}", drop_result=False)
+        write_leg_error(leg_dir, message, drop_result=False)
+        return None
     except Exception as exc:  # noqa: BLE001
         log(f"{leg_dir}: that it did not run could not be recorded ({type(exc).__name__}: {exc})")
+        return {"leg": leg, "repeat": int(repeat), "error": message, "not_written": str(exc)[:300]}
+
+
+def keep_out_the_legs_not_run(unit_dir: Path, ran, why: str, log=print) -> dict:
+    """A unit (a ligand, an edge) that leaves the record of the units not run because a run runs some of its legs:
+    each leg its directory holds that this run does not run (``ran``: (repeat, leg)) keeps the exclusion, recorded
+    beside it (:func:`record_not_run`): an earlier result of it is never combined with the legs of this run (review of
+    14d4095: a run of one repeat, or of one leg, took the unit out of the record, and its other repeats of a run before
+    were combined with the new one). Returns the legs whose exclusion could not be recorded there (leg directory ->
+    error), for the record at the root."""
+    ran = {(int(r), str(leg)) for r, leg in ran}
+    unrecorded = {}
+    for leg_dir in sorted(p for p in Path(unit_dir).glob("repeat_*/*") if p.is_dir()):
+        repeat = leg_dir.parent.name.removeprefix("repeat_")
+        if not repeat.isdigit() or (int(repeat), leg_dir.name) in ran:
+            continue
+        unit = "edge" if leg_dir.parents[2].name == "edges" else "ligand"
+        err = record_not_run(unit_dir, int(repeat), leg_dir.name, f"not run since a run did not run its {unit}: {why}",
+                             log)
+        if err is not None:
+            unrecorded[leg_dir] = err
+    return unrecorded
 
 
 def ended_unseen(job, why: str, log=print) -> dict:

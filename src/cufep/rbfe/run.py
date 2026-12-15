@@ -31,14 +31,18 @@ from cufep.workflow import (
     _Log,
     any_water_moves_differ,
     ended_unseen,
+    ended_well,
     is_there,
+    keep_out_the_legs_not_run,
     never_raising,
+    record_exclusions_at_root,
     record_units_not_run,
     select_ligands,
     units_not_run,
     water_moves_of_leg,
     water_moves_text,
     water_values_recorded,
+    without_records,
 )
 
 
@@ -532,27 +536,37 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
     # lost them, and the ddG was made of this run's complex leg and an earlier solvent leg). A batch that does not
     # return is settled from the records of each of its legs (review of 4b61933)
     failed_now: list = []
+    batches: list = []
     try:
         try:
             results, monitor, mps_used = execute_jobs(jobs, gpus, rcfg.resources.oversubscription_factor, log)
         except BaseException as exc:
-            failed_now = failed_jobs([ended_unseen(job, f"its batch did not return ({type(exc).__name__}: {exc})",
-                                                   log) for job in jobs])
+            settled = [ended_unseen(job, f"its batch did not return ({type(exc).__name__}: {exc})", log)
+                       for job in jobs]
+            batches.append((jobs, settled))
+            failed_now = failed_jobs(settled)
             raise
+        batches.append((jobs, results))
         failed_now = failed_jobs(results)
+        # the failures that no record under their edge could hold go to the root of the directory, and the legs that
+        # ended well in this run leave it (review of 14d4095)
+        record_exclusions_at_root(out_dir, without_records(batches), ended_well(batches), log)
         for line in failed_now:
             log(f"FAILED {line}")
         write_timing(out_dir, jobs, t_run, t_prepared, monitor, mps_used, log,
                      file_name="timing.json" if part_of_set is None else f"timing/{part_of_set}.json")
-        # an edge leaves the record of the units not run only when a run runs both its legs: one that ran one of them
-        # would combine it with the other of the run before (an independent review of 4b61933)
-        whole = not only_legs or {"complex", "solvent"} <= set(only_legs)
+        # an edge of that record that this run runs leaves it (an edge of a set: as the set combines it), and each leg
+        # of its directory that this run does not run keeps the exclusion, recorded beside it (review of 14d4095)
+        for name, why in units_not_run(out_dir).items():
+            if name in {edge_name(a, b) for a, b in selected}:
+                ran = {(job.repeat, job.leg) for job in jobs if job.edge == name}
+                record_exclusions_at_root(out_dir, keep_out_the_legs_not_run(out_dir / "edges" / name, ran, why, log),
+                                          [], log)
         # the legs of this run that failed are failed whatever their directories hold (review of 7703a82)
         summary = combine_network(out_dir, [lig.name for lig in ligands], edges, repeats, experiment,
                                   failures=failed_now,
                                   # (an edge of a set: the set carries the edges that did not run, as it combines them)
-                                  not_run=record_units_not_run(out_dir, [edge_name(a, b) for a, b in selected
-                                                                         if whole], {}, log)
+                                  not_run=record_units_not_run(out_dir, [edge_name(a, b) for a, b in selected], {}, log)
                                   if part_of_set is None else {})
         # what the exit code of `cufep rbfe run` says: whether a job of this run failed (review of PR #17)
         summary["failed_in_this_run"] = failed_now
@@ -567,6 +581,10 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
         # legs of the run that did not end well go with it (review of 499b243)
         exc.jobs_ended = True
         exc.failed_legs = list(failed_now)
+        try:
+            record_exclusions_at_root(out_dir, without_records(batches), ended_well(batches), log)
+        except Exception as error:  # noqa: BLE001  (the run raises already; its lines name the legs for the set)
+            log(f"the record of the failures at the root could not be written ({type(error).__name__}: {error})")
         raise
 
 
