@@ -705,7 +705,7 @@ def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str]
         return summary
     from cufep.rbfe.run import analyse_directory, write_results
 
-    summary = analyse_directory(out_dir, failed)
+    summary = analyse_directory(out_dir, failed, not_run)
     summary["failed_in_this_run"] = list(failed)
     write_results(out_dir, summary)
     return summary

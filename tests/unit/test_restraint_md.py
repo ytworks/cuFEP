@@ -577,3 +577,27 @@ def test_a_trajectory_given_up_among_the_answers_ends_the_stage_before_a_refusal
                                       poll_seconds=30.0)
     assert "failed at every time step" in str(caught.value) and not starts_the_leg_again(caught.value)
     assert any("CUDA_ERROR_MPS_SERVER_NOT_READY" in line for line in lines)            # the other cause is told
+
+
+def test_a_trajectory_that_ended_without_a_word_again_ends_the_stage_before_a_refusal_of_the_server(
+        tmp_path, monkeypatch):
+    """Review of 32bf6ba (P2): a trajectory run once more already ended again without a word, and another reported
+    that the MPS server took no Context of it (807); with both processes ended, the leg was started again only where
+    the 807 was read first: the ends without a word were passed over as the stage ended. They are read as in the
+    stage, and the trajectory that has no attempt left ends it."""
+    from dataclasses import replace
+
+    import job_doubles
+
+    from cufep.backends.base import starts_the_leg_again
+
+    monkeypatch.setattr(restraint_md, "_trajectory_process", job_doubles.trajectory_process_fault_and_refused)
+    tasks = tasks_in(tmp_path, n=2, production_ns=0.004)
+    # trajectory 1 was run once more already (kept beside it, as a process of the leg before left it)
+    restraint_md.keep_the_lowered_step(replace(tasks[1], notes=restraint_md._once_more(tasks[1]).notes))
+    here = restraint_md.trajectory_file(tmp_path, 0).parent
+    (here / "both").write_text("dies")
+    with pytest.raises(restraint_md.TrajectoryError, match="MD 1 for the restraint ended without a result") as caught:
+        restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lambda line: None,
+                                      poll_seconds=30.0)
+    assert not starts_the_leg_again(caught.value)

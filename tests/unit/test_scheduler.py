@@ -674,3 +674,12 @@ def test_jobs_that_ask_for_workers_they_cannot_give_back_each_get_their_share():
     assert share == 10 and workers(share) == [10] * 6
     assert workers(10 ** 6)[3:] == [1, 1, 1]                      # what taking every free slot did
     assert scheduler.pinned_share(64, 1) == 64 and scheduler.pinned_share(4, 6) == 1
+
+
+def test_a_result_of_bytes_that_are_no_utf8_fails_its_leg_alone(tmp_path, monkeypatch):
+    """Review of 32bf6ba (P1): a result.json with two bytes that are no UTF-8 raised a UnicodeDecodeError in the
+    scheduler, which stopped every job of the run, a leg that ran well among them (exit code 143)."""
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.faulting_job)
+    jobs = _jobs(tmp_path, ["garbles", "fault-0"])
+    results = scheduler.run_jobs(jobs, [0, 1], log=lambda line: None, mps=False)
+    assert "could not be read in 3 attempts" in results[0]["error"] and "error" not in results[1]

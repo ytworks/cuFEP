@@ -106,6 +106,18 @@ Open items:
 
 ## Change Log
 
+### 2026-12-15 — [amendment] The recovery after the owner's reviews of 16f5af5 to 32bf6ba
+- What: the complex leg of an edge asks the scheduler whether its solvent leg ended for good and then stops for good;
+  the scheduler sends nothing unasked, tries its records three times and ends only the leg whose record it cannot
+  write; a leg that failed in a run is left out of that and every later combination while it holds the same file
+  (`<leg>.excluded.json`), and counts as failed; the end of a job reads its records directly, keeps what it read and
+  never removes or writes over a record; the MD for a restraint keeps lowered steps and ends for good on a trajectory
+  with no attempt left.
+- Why: four reviews of the owner on PR #36 (2026-12-15), each finding reproduced in the code.
+- Verified: each finding is a unit test that fails on the reviewed commit and passes on the fix; the whole unit
+  suite: see Current Status. GPU tests not run.
+- Refs: PR #36 (00ed004 to the fixes of the review of 32bf6ba); `docs/protocol.md` (failures during a run).
+
 ### 2026-12-15 — [amendment] The recovery on cuPotential after the owner's reviews of ed26a1b to 2f195c1
 - What: a Context the MPS server refuses (807) is made again at the same time step, every 10 s, 61 times, then the leg
   goes on in a new process; a time step lowered after an unstable run is kept beside its MD as it is lowered (the

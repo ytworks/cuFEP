@@ -472,10 +472,14 @@ def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inli
         # an MD that failed at every time step, were dropped for a refusal of the MPS server of another trajectory,
         # and the leg was started again). Every cause is told to the log.
         for_good = None
-        for slot, (_process, pipe, task) in running.items():
+        for slot, (process, pipe, task) in running.items():
             try:
+                # as the stage reads a process that has ended (review of 32bf6ba: one that ended without a word was
+                # passed over, and a trajectory run once more already was not given up)
                 word = last_word(pipe, 0.0)
-                if word is not None and word[0] != "died":
+                if word is None and not process.is_alive():
+                    word = last_word(pipe, 0.0) or ("died",)
+                if word is not None:
                     answer(task, word, devices[slot])
             except TrajectoryError as exc:
                 log(f"{task.what}, read as the stage ends: {str(exc)[:300]}")

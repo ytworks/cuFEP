@@ -1147,3 +1147,28 @@ def test_a_leg_that_failed_in_this_run_gives_no_ddg_whatever_its_directory_holds
     assert edge["ddg"] == pytest.approx(5.0)
     assert edge["repeats"][0]["missing"] == ["solvent"]
     assert combine_network(tmp_path, ["a", "b"], [("a", "b")], 2, {})["edges"][0]["ddg"] == pytest.approx(4.0)
+
+
+def test_an_edge_leg_left_out_by_a_run_stays_out_and_an_edge_that_did_not_run_gives_nothing(tmp_path):
+    """Review of 32bf6ba (P1): `cufep rbfe analyze --write` gave the ddG of the earlier result of a leg its run had
+    left out (3.000 kcal/mol): the record that the run leaves it out holds for every later combination, while the leg
+    holds that file. And in a set of edges, an edge that did not run in this run (its file could not be read) gave
+    the ddG of an earlier run next to the edges of this one; it gives none, and says why."""
+    from cufep.rbfe.run import combine_network, result_lines
+    from cufep.workflow import exclude_failed_legs
+
+    _write_legs(tmp_path, "a~b", 0, _leg_result(1.0), _leg_result(-2.0))
+    _write_legs(tmp_path, "a~b", 1, _leg_result(5.0), _leg_result(0.0))
+    _write_legs(tmp_path, "b~c", 0, _leg_result(5.0), _leg_result(0.0))
+    _write_legs(tmp_path, "b~c", 1, _leg_result(5.0), _leg_result(0.0))
+    exclude_failed_legs(tmp_path / "edges" / "a~b", {(0, "solvent"): "its start could not be recorded"},
+                        lambda line: None)
+    summary = combine_network(tmp_path, ["a", "b", "c"], [("a", "b"), ("b", "c")], 2, {})
+    edges = {e["edge"]: e for e in summary["edges"]}
+    assert edges["a~b"]["ddg"] == pytest.approx(5.0) and edges["a~b"]["repeats"][0]["missing"] == ["solvent"]
+    summary = combine_network(tmp_path, ["a", "b", "c"], [("a", "b"), ("b", "c")], 2, {},
+                              not_run={"a~b": "its configuration file could not be read"})
+    edges = {e["edge"]: e for e in summary["edges"]}
+    assert "ddg" not in edges["a~b"] and edges["b~c"]["ddg"] == pytest.approx(5.0)
+    assert any("a~b: no ddG; not run in this run: its configuration file could not be read" in line
+               for line in result_lines(summary))

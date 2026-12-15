@@ -151,7 +151,8 @@ def faulting_job(job):
     """A leg as the scheduler runs it. Named 'fault-<k>': its process ends with the fault of a kernel of the plugin,
     after which it cannot use the GPU again, while it has been started again fewer than k times, then with a result;
     'given-up': ends with work that failed on as many new workers as it may be given; 'other-error': ends with an
-    error of another kind. Counts its starts, and records whether each start was asked to set the windows aside
+    error of another kind; 'garbles': leaves a result.json of bytes that are no UTF-8. Counts its starts, and
+    records whether each start was asked to set the windows aside
     (``reschedule``), in the leg directory."""
     from cufep.sampling.hrex import GIVEN_UP
     from cufep.workflow import write_leg_error, write_leg_result
@@ -164,6 +165,9 @@ def faulting_job(job):
         record.write(f"{job.reschedule}\n")
     fault = "Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)"
     # the error and the exception it is decided from, as a leg writes them (write_leg_error(..., exc=exc))
+    if job.ligand == "garbles":                # a result.json of bytes that are no UTF-8
+        (leg / "result.json").write_bytes(b"\xff\xfe{")
+        return {}
     if job.ligand == "other-error":
         exc = ValueError("a mistake of cuFEP")
         write_leg_error(leg, f"ValueError: {exc}", job, exc=exc)
@@ -273,6 +277,9 @@ def trajectory_process_fault_and_refused(conn, task, device, parent_pid: int) ->
         restraint_md._trajectory_process(conn, task, device, parent_pid)
         return
     if task.index == 1:
+        if (here / "both").read_text().strip() == "dies":           # ends without a word
+            (here / "sent_1").write_text("")
+            os._exit(1)
         if (here / "both").read_text().strip() == "every step":
             conn.send(("error", "EquilibrationError: MD 1 for the restraint failed at every time step tried "
                                 "([4.0, 2.0]): EquilibrationError: energy became non-finite\nTraceback ..."))
