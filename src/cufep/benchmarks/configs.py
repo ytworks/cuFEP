@@ -620,9 +620,6 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                 if ahead.name != name:                 # not started while the one before ran
                     ahead.start(name, config[name].model_dump(mode="json"))
                 message, row["prepared_ahead_seconds"] = ahead.wait()
-            following = next((n for n in chosen[k + 1:] if ahead_needed[n]), None)
-            if following is not None and ahead.name is None:   # prepared while this one runs
-                ahead.start(following, config[following].model_dump(mode="json"))
             row["prepared_ahead"], row["error"] = message.get("done"), message.get("error")
             log(f"benchmark {index['benchmark']}: {name} ({k + 1} of {len(chosen)}): "
                 + (f"FAILED: {row['error']}; the next goes on" if row["error"] else f"{row['prepared_ahead']}"))
@@ -630,9 +627,14 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                 reason = row["error"] if name not in config else f"the preparation failed: {row['error']}"
                 failed.append(f"{name}: {reason}")
                 not_run[name] = reason
-                # kept at once, with those of the runs before, under the lock of the set: an interruption later in
-                # the set does not lose it (review of d32b816)
+                # kept at once, with those of the runs before, under the lock of the set, before anything else of the
+                # set starts: an interruption, or the preparation of the next that fails, does not lose it (reviews of
+                # d32b816 and 3a6c3ed)
                 record_units_not_run(out_dir, [], {name: reason}, log)
+            following = next((n for n in chosen[k + 1:] if ahead_needed[n]), None)
+            if following is not None and ahead.name is None:   # prepared while this one runs
+                ahead.start(following, config[following].model_dump(mode="json"))
+            if row["error"]:
                 continue
             stale = out_dir / "timing" / f"{name}.json"
             # the timing of an earlier run is not this run's (a diagnostic: what fails of it fails nothing; review of
@@ -644,8 +646,10 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
             try:
                 failed += RUN_COMPOUND(protocol, name, config[name], out_dir, experiment_values, log, planned=planned)
                 # a compound leaves the record of the units not run only where its run ended, its legs not run kept
-                # out leg by leg (review of 7d6831a: one whose run raised before that was taken out as well)
+                # out leg by leg (review of 7d6831a: one whose run raised before that was taken out as well); at once,
+                # under the lock of the set (review of 3a6c3ed: an interruption in the next compound kept it out)
                 ran.append(name)
+                record_units_not_run(out_dir, [name], {}, log)
             except Exception as exc:  # noqa: BLE001  one compound does not stop the others
                 failed.append(f"{name}: {type(exc).__name__}: {exc}")
                 # the legs of its run that did not end well, as the run settled them before it raised: the combination
@@ -664,11 +668,13 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                     record_units_not_run(out_dir, [], added, log)
                 log(f"benchmark {index['benchmark']}: {name} FAILED: {type(exc).__name__}: {exc}")
             except BaseException as exc:
-                # an interruption: what its run handed over to be kept not run is kept before it goes on (review of
-                # d32b816: it was lost, and a later analysis combined an earlier leg)
-                kept = getattr(exc, "kept_not_run", None) or {}
-                if kept:
-                    record_units_not_run(out_dir, [], kept, log)
+                # an interruption: what its run handed over to be kept not run, and the compound itself where it was
+                # interrupted before its jobs ended, is kept before it goes on (reviews of d32b816 and 3a6c3ed: it was
+                # lost, and a later analysis combined an earlier leg)
+                kept = dict(getattr(exc, "kept_not_run", None) or {})
+                if not getattr(exc, "jobs_ended", False):
+                    kept[name] = f"its run was interrupted ({type(exc).__name__}) before its jobs ended"
+                record_units_not_run(out_dir, [], kept, log)
                 raise
             row["run_seconds"] = time.time() - t_run
             row["run"] = as_diagnostic(lambda stale=stale: json.loads(stale.read_text()) if stale.exists() else None,

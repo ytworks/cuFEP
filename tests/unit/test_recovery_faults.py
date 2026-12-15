@@ -1121,7 +1121,7 @@ def test_a_ligand_directory_that_cannot_be_looked_into_ends_the_count_of_its_rep
     assert not thread.is_alive(), "the count of the repeats did not end"
     out = box["out"]
     assert out["n_repeats"] == 0 and out.get("dg_bind") is None
-    assert "repeat_0 of its directory could not be looked at" in out["warnings"][0]
+    assert "its directory could not be listed" in out["warnings"][0]       # (listed before any repeat is looked at)
 
 
 def test_a_failure_whose_records_in_and_beside_the_leg_are_refused_is_kept_for_later_analyses(tmp_path, monkeypatch):
@@ -1839,3 +1839,150 @@ def test_a_leg_that_confines_the_receptor_without_a_free_energy_fails_a_run_of_t
     assert [0, APO] in out["failed_leg_ids"]
     out["selected_legs"], out["n_repeats_planned"] = [[0, "complex"], [0, APO], [0, HOLO]], 1
     assert failed_legs([out]) == [f"lig: {APO} leg failed or has no free energy"]
+
+
+# ======== the review of the owner of 3a6c3ed ========
+@pytest.mark.parametrize("where", ["the preparation of the next fails", "its run is interrupted before its jobs",
+                                   "the next is interrupted after it ran"])
+def test_a_set_keeps_its_record_of_the_compounds_not_run_wherever_it_stops(tmp_path, monkeypatch, where):
+    """Review of 3a6c3ed (P1): a set stopped (the preparation of the next compound failed as it started, or an
+    interruption) before what it knew of the compounds not run was kept: a compound whose file could not be read came
+    back with its earlier result, one interrupted before its jobs came back, and one left out before whose run had
+    ended stayed out (its new result dropped). Each is kept, or taken out, as it is known."""
+    import test_benchmarks as tb
+
+    from cufep.benchmarks import configs
+    from cufep.workflow import units_not_run
+
+    assert tb._subset_files(tmp_path).exit_code == 0
+    out = (tmp_path / "out").resolve()
+    first, second = [c["name"] for c in configs.read_index(out)["compounds"]][:2]
+    if where == "the preparation of the next fails":
+        (out / "configs" / f"{first}.yaml").unlink()                    # its file cannot be read
+    if where == "the next is interrupted after it ran":
+        workflow.record_units_not_run(out, [], {first: "its file could not be read (a set before)"})
+
+    def run_compound(protocol, name, cfg, out_dir, experiment, log, planned=None):
+        if name == first and where == "its run is interrupted before its jobs":
+            raise KeyboardInterrupt()
+        if name == second:
+            raise KeyboardInterrupt()
+        return []
+
+    class Ahead(configs._Ahead):
+        def start(self, name, data):
+            if where == "the preparation of the next fails" and name == second:
+                raise OSError(errno.EIO, "Input/output error (injected)")
+            return super().start(name, data)
+
+    monkeypatch.setattr(configs, "PREFETCH", job_doubles.prefetch_double)
+    monkeypatch.setattr(configs, "RUN_COMPOUND", run_compound)
+    monkeypatch.setattr(configs, "_Ahead", Ahead)
+    monkeypatch.setattr(configs, "prepared_already", lambda *args, **kwargs: False)
+    with pytest.raises((KeyboardInterrupt, OSError)):
+        configs.run_files(out, only=[first, second], log=lambda line: None)
+    if where == "the next is interrupted after it ran":
+        assert first not in units_not_run(out)
+    else:
+        assert first in units_not_run(out)
+
+
+def test_a_repeat_missing_once_from_a_listing_is_kept_out(tmp_path, monkeypatch):
+    """Review of 3a6c3ed (P1): the repeats of a unit released from the record of the units not run were those of one
+    listing; one that missed repeat_2 left its legs of a run before to be combined (-7 for -1 kcal/mol). Listings are
+    taken together."""
+    import os
+
+    lig = tmp_path / "run" / "lig"
+    for r in range(3):
+        for leg, dg in (("complex", 160.0 + r), ("solvent", 80.0)):
+            d = lig / f"repeat_{r}" / leg
+            d.mkdir(parents=True)
+            write_leg_result(d, _abfe_leg(dg, leg))
+    real_listdir = os.listdir
+    injected = []
+
+    def listdir(path="."):
+        names = real_listdir(path)
+        if str(path) == str(lig) and not injected:
+            injected.append(1)
+            return [n for n in names if n != "repeat_2"]
+        return names
+
+    monkeypatch.setattr(os, "listdir", listdir)
+    unrecorded = workflow.keep_out_the_legs_not_run(lig, {(0, "complex"), (0, "solvent")}, "not run (injected)",
+                                                    planned=1)
+    monkeypatch.setattr(os, "listdir", real_listdir)
+    assert injected and unrecorded == {}
+    assert [leg_state(lig / f"repeat_{r}" / "complex")[0] for r in range(3)] == ["finished", "failed", "failed"]
+
+
+def test_a_stored_ligand_without_its_combination_counts_every_repeat_it_has(tmp_path):
+    """Review of 3a6c3ed (P1): a ligand not part of a run, without its combined result, was combined over the repeats
+    up to the first missing number: with repeat_0 and repeat_2 it was -1 for the mean of two, -7. Every repeat it
+    lists is counted."""
+    from cufep.workflow import KCAL, stored_ligand_result
+
+    lig = tmp_path / "lig"
+    for r, dg_bind in ((0, -1.0), (2, -13.0)):
+        for leg, value in (("complex", -dg_bind * KCAL), ("solvent", 0.0)):
+            d = lig / f"repeat_{r}" / leg
+            d.mkdir(parents=True)
+            write_leg_result(d, _abfe_leg(value, leg))
+    out = stored_ligand_result(lig, "lig")
+    assert out["n_repeats"] == 2 and out["dg_bind"] == pytest.approx(-7.0)
+
+
+def test_a_record_at_the_root_not_read_at_a_start_touches_nothing_of_the_leg(tmp_path, monkeypatch):
+    """Review of 3a6c3ed (P1): the record at the root (of another leg) could not be read three times as a leg began:
+    its earlier result had been set aside, and the start was recorded as failed (error.json). The record is read
+    first; one that cannot be read stops the run (RootRecordError), and nothing of the leg changes."""
+    job = _job(tmp_path, "lig", leg="complex")
+    job.leg_dir.mkdir(parents=True)
+    write_leg_result(job.leg_dir, _abfe_leg(160.0, "complex"))
+    workflow.record_exclusions_at_root(tmp_path, {tmp_path / "other" / "repeat_0" / "solvent": {"error": "x"}}, [])
+    before = {p.name: p.read_bytes() for p in job.leg_dir.iterdir()}
+    target = tmp_path / workflow.ROOT_EXCLUSIONS
+    real_read = pathlib.Path.read_text
+    injected = []
+
+    def read_text(self, *args, **kwargs):
+        if str(self) == str(target):
+            injected.append(1)
+            raise OSError(errno.EIO, "Input/output error (injected)", str(self))
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", read_text)
+    monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
+    with pytest.raises(workflow.RootRecordError):
+        run_safely(job, lambda job: write_leg_result(job.leg_dir, _abfe_leg(161.0, "complex")) or {})
+    monkeypatch.setattr(pathlib.Path, "read_text", real_read)
+    assert injected, "the fault was not injected"
+    assert {p.name: p.read_bytes() for p in job.leg_dir.iterdir()} == before
+    assert not any(record.exists() for record in workflow.failure_records(job.leg_dir))
+
+
+def test_the_legs_that_confine_the_receptor_are_held_to_the_restraint_of_their_complex_leg(tmp_path):
+    """Review of 3a6c3ed (P2): with the solvent leg not there, a leg receptor_apo that confined the receptor by another
+    restraint than its complex leg was no failed leg (exit code 0); and a leg receptor_apo of an earlier run that no
+    complex leg needs (the complex leg not confined) was given as failed for a standard error of null."""
+    import test_receptor_cycle as rc
+
+    from cufep.receptor_cycle import APO, HOLO
+
+    confined = tmp_path / "confined"
+    rc._other_legs(confined, 0, "w")
+    (confined / "repeat_0" / "solvent" / "result.json").unlink()        # the solvent leg not there
+    for name, digest in ((APO, "x"), (HOLO, "w")):
+        d = confined / "repeat_0" / name
+        d.mkdir(parents=True)
+        write_leg_result(d, {"leg": name, "delta_g": 3.0, "delta_g_error": 0.2, "receptor_restraint_sha256": digest,
+                             "units": "kJ/mol"})
+    assert [0, APO] in combine_ligand(confined, "lig", 1, publish=False)["failed_leg_ids"]
+    plain = tmp_path / "plain"
+    rc._other_legs(plain, 0, None)                                      # a complex leg that did not confine it
+    d = plain / "repeat_0" / APO
+    d.mkdir(parents=True)
+    write_leg_result(d, {"leg": APO, "delta_g": 3.0, "delta_g_error": None, "units": "kJ/mol"})
+    out = combine_ligand(plain, "lig", 1, publish=False)
+    assert out["failed_leg_ids"] == [] and out.get("dg_bind") is not None

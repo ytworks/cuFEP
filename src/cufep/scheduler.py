@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from cufep.engine.jobs import Job
 from cufep.workflow import (
     JobControl,
+    RootRecordError,
     atom_count,
     begin_leg,
     ended_unseen,
@@ -491,6 +492,8 @@ def run_jobs(jobs: list[Job], gpus: list, log=print, oversubscription="auto", mp
             job.devices, job.inline = [None], True
             try:
                 results.append(job.runner()(job))
+            except RootRecordError:
+                raise                       # (the record at the root stops the run: review of 3a6c3ed)
             except Exception as exc:  # noqa: BLE001
                 # the end of a job is its own: what an exception that left its runner leaves is read from the records
                 # of its start, and the jobs after it run (an independent review of 4b61933: a line of a failed leg

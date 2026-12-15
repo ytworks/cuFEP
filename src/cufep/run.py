@@ -12,12 +12,13 @@ from cufep.benchmarks.runner import LEG_FLAGS, flags_of
 from cufep.config.auto import AutoReport, resolve
 from cufep.config.schema import CommonConfig, Config, check_configuration, dump_config, read_settings
 from cufep.files import publish_text, publish_with
-from cufep.receptor_cycle import check_before_a_run, prepare_apo, receptor_jobs, receptor_legs_of
+from cufep.receptor_cycle import check_before_a_run, prepare_apo, receptor_jobs, receptor_leg_problem, receptor_legs_of
 from cufep.scheduler import GpuMonitor, run_jobs
 from cufep.workflow import (
     KCAL,
     SETTINGS_ADDED,
     LegJob,
+    RootRecordError,
     WorkflowError,
     _Log,
     as_diagnostic,
@@ -174,13 +175,18 @@ def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, res
     to_run = {name for name, _, _ in selected}
     repeats = resolved.sampling.repeats
     try:
+        # a ligand left out (the record of the units not run) combines none of the legs a run before left: they are
+        # not held to this run (the prepared systems and what this run uses still are; review of 3a6c3ed: a solvent
+        # leg at 298.15 K was refused because of a complex leg at 315 K that was never to be combined)
+        left_out = units_not_run(out_dir)
         for lig in ligands:
             if lig.name not in to_run:
                 continue
             mine = {(r, leg) for name, r, leg in selected if name == lig.name}
             info = check_prepared(resolved, lig, lig_dirs[lig.name], membrane, resolved.solvation.box_shape,
                                   lambda message: None)
-            check_partner_legs(lig_dirs[lig.name], lig.name, mine, repeats, resolved, info)
+            if lig.name not in left_out:
+                check_partner_legs(lig_dirs[lig.name], lig.name, mine, repeats, resolved, info)
             check_before_a_run(resolved, lig, lig_dirs[lig.name], sorted({r for r, leg in mine if leg == "complex"}),
                                membrane, resolved.solvation.box_shape, reschedule)
             if info is not None:
@@ -273,6 +279,8 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
     def run_batch(batch: list) -> tuple[list, object, bool]:
         try:
             out = execute_jobs(batch, gpus, resolved.resources.oversubscription_factor, log)
+        except RootRecordError:
+            raise                       # (the record at the root stops the run: nothing of the batch is settled)
         except BaseException as exc:
             batches.append((list(batch), [ended_unseen(job, f"its batch did not return ({type(exc).__name__}: {exc})",
                                                        log) for job in batch]))
@@ -363,6 +371,12 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
                     state, data = leg_state(lig_dirs[name] / f"repeat_{r}" / leg)
                     if state != "finished" or leg_gives_no_free_energy(leg, data):
                         ids.add((r, leg))
+                    elif leg.startswith("receptor_"):
+                        # (and by the restraint of the complex leg of its repeat: review of 3a6c3ed)
+                        c_state, c_data = leg_state(lig_dirs[name] / f"repeat_{r}" / "complex")
+                        wanted = c_data.get("receptor_restraint_sha256") if c_state == "finished" else None
+                        if wanted is not None and receptor_leg_problem(data, wanted) is not None:
+                            ids.add((r, leg))
             return sorted([int(r), leg] for r, leg in ids)
 
         summary = [combine_ligand(lig_dirs[lig.name], lig.name, repeats, resolved, failed_now=failed_ids.get(lig.name))
@@ -383,13 +397,21 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         if part_of_set is None:
             write_summary(out_dir, summary, ligands)
         for lig in ligands:
-            if lig.name not in to_run:
+            # (a ligand that stays left out gets no figure; of one left out before, a leg this run did not run gets
+            # none; nothing is written or removed through a link: review of 3a6c3ed)
+            if lig.name not in to_run or lig.name in not_run:
                 continue
+            ran_here = {(r, leg) for n, r, leg in planned if n == lig.name}
             for r in range(repeats):
+                repeat_dir = lig_dirs[lig.name] / f"repeat_{r}"
                 try:
-                    plot_repeat(lig_dirs[lig.name] / f"repeat_{r}")
+                    if repeat_dir.is_symlink():
+                        continue
+                    plot_repeat(repeat_dir)
                     # what a restraint chosen from interactions rests on (no figure for another selection)
-                    plot_interactions(lig_dirs[lig.name] / f"repeat_{r}" / "complex")
+                    if not (repeat_dir / "complex").is_symlink() and (
+                            lig.name not in left_out or (r, "complex") in ran_here):
+                        plot_interactions(repeat_dir / "complex")
                 except Exception as exc:  # noqa: BLE001  a figure never fails a run
                     log(f"WARNING: no analysis figure for {lig.name}, repeat {r}: {type(exc).__name__}: {exc}")
         for s in summary:
@@ -397,6 +419,8 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
             for w in s.get("warnings", []):
                 log(f"  warning: {w}")
         return summary
+    except RootRecordError:
+        raise                           # (the record at the root stops the run: no leg of it is recorded)
     except BaseException as exc:
         # what raises once the jobs have ended is no unit that did not run (cufep.benchmarks.configs: an
         # independent review of 4bdb3df: a compound whose timing could not be written was taken as not run), and the

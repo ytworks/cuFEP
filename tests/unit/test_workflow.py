@@ -2647,6 +2647,24 @@ def test_a_leg_of_a_ligand_left_out_that_the_run_did_not_run_is_not_analysed_aga
     assert analysed == ["solvent"]
 
 
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_a_leg_of_a_ligand_left_out_that_the_run_did_not_run_keeps_its_figures_and_holds_no_run_back(
+        tmp_path, monkeypatch, ligands):
+    """Review of 3a6c3ed (P1): A, left out by a set, run again with ``--leg solvent``: the figure of its complex leg
+    (left out, not run) was removed, also through a link; and the run was refused because that complex leg, never to
+    be combined, had been run at 315 K. A leg left out that the run does not run is neither drawn nor held to it."""
+    from cufep import workflow
+
+    driver, cfg, out, a = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1)
+    _write_ligand_legs(out / a.name, [-2.0])
+    complex_dir = out / a.name / "repeat_0" / "complex"
+    workflow.write_leg_result(complex_dir, dict(_leg_result(4.184), temperature_K=315.0))
+    (complex_dir / "interactions.png").write_bytes(b"\x89PNG of the run before")
+    workflow.record_units_not_run(out, [], {a.name: "its file could not be read"})
+    driver._run(cfg, out, False, lambda m: None, only_ligands=[a.name], only_legs=["solvent"])
+    assert (complex_dir / "interactions.png").read_bytes() == b"\x89PNG of the run before"
+
+
 def test_a_ligand_not_part_of_a_run_keeps_its_own_repeats_and_analysis_settings(tmp_path):
     """The read-only combination of a ligand that a run does not include uses the repeats and the analysis record
     of the run that combined it, not those of the run in progress; one without a result of its own is combined over

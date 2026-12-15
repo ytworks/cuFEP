@@ -27,6 +27,7 @@ from cufep.workflow import (
     WATER_MOVES,
     WATER_RULE,
     WATER_VALUES,
+    RootRecordError,
     WorkflowError,
     _Log,
     any_water_moves_differ,
@@ -541,6 +542,8 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
     try:
         try:
             results, monitor, mps_used = execute_jobs(jobs, gpus, rcfg.resources.oversubscription_factor, log)
+        except RootRecordError:
+            raise                       # (the record at the root stops the run: nothing of the batch is settled)
         except BaseException as exc:
             settled = [ended_unseen(job, f"its batch did not return ({type(exc).__name__}: {exc})", log)
                        for job in jobs]
@@ -587,6 +590,8 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
         for line in result_lines(summary):
             log(line)
         return summary
+    except RootRecordError:
+        raise                           # (the record at the root stops the run: no leg of it is recorded)
     except BaseException as exc:
         # what raises once the jobs have ended is no unit that did not run (cufep.benchmarks.configs: an
         # independent review of 4bdb3df: a compound whose timing could not be written was taken as not run), and the
