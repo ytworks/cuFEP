@@ -106,6 +106,13 @@ Open items:
 
 ## Change Log
 
+### 2026-12-15 — [amendment] An independent review of d9d4dc2: a set knows that a compound's run returned
+- What: an interruption after a compound's run had ended no longer records it as not run (the set takes it out by
+  its own knowledge that the run returned, or the run marks an error raised after it ended).
+- Verified: the whole unit suite on d9d4dc2, 1305 passed; the reproduction (two places) fails on d9d4dc2 and passes
+  on 7963da0; the whole unit suite on 7963da0: running.
+- Refs: PR #36 (7963da0); `docs/protocol.md` (failures during a run).
+
 ### 2026-12-15 — [amendment] The recovery after the owner's review of 3a6c3ed: a set keeps its record as it learns it
 - What: a set keeps a compound not run before it prepares the next and before an interruption, and releases one as
   soon as its run ended; repeats come from several listings and the stored plan; a start reads the root record

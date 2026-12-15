@@ -1580,7 +1580,8 @@ belong together:
   its complex leg (only where that leg confined it), also for a unit that stays left out. A set
   keeps a compound not run as soon as it knows it (before it prepares the next; one interrupted
   before its jobs ended too, before the interruption goes on) and takes one out of that record as
-  soon as its run has ended; a run whose failures no record could hold, not even at the root, keeps
+  soon as its run has ended, by what it knows of that (its run returned, or an error came after its
+  run ended), also where an interruption comes then; a run whose failures no record could hold, not even at the root, keeps
   its units in it. Where the estimate of the network cannot be made,
   the edges are given with the reason. The reader reads `result.json` and `error.json` directly
   (bytes that are no UTF-8 are a record that cannot be read), three times in all a second apart
