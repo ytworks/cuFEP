@@ -318,39 +318,21 @@ def test_a_pre_equilibration_begins_at_2_fs_in_a_new_process_only_where_its_reco
     It goes once the MD is made, and the file says how it was made."""
     import json
 
-    import openmm.app as app
+    from cufep.workflow import fatal_gpu_error_record
 
-    from cufep.config.schema import Config
-    from cufep.workflow import fatal_gpu_error_record, run_pre_equilibration
-
-    system, positions, box = lj_particles()
-    topology = app.Topology()
-    chain = topology.addChain()
-    for _ in range(8):
-        topology.addAtom("C", app.element.carbon, topology.addResidue("LIG", chain))
-    prep = {"topology": topology, "positions": np.asarray(positions), "box": np.asarray(box),
-            "solute": list(range(8)), "ligand": list(range(8))}
     began: list[tuple[float, int]] = []
 
-    def pre_equilibrate(system, positions, box, frame_atoms, settings, device, log):
+    def pre_equilibrate(system, positions, box, frame_atoms, settings, device, log, on_lowered=None):
         began.append((settings.timestep_fs, settings.seed))
         if len(began) == 1:
             raise equilibrate.NewProcessNeeded("pre-equilibration at 4 fs failed with an error after which this "
                                                "process cannot use the GPU again (CUDA_ERROR_LAUNCH_FAILED)", 2.0)
-        return equilibrate.EquilibrationResult(
-            positions=np.asarray(positions), velocities=np.zeros((8, 3)), box=np.asarray(box),
-            frames=np.zeros((4, 8, 3)), frame_boxes=np.repeat(np.asarray(box)[None], 4, axis=0),
-            frame_atoms=list(range(8)), timestep_fs=settings.timestep_fs, notes=[], pocket_waters=np.array([]),
-            area_nm2=np.array([]))
+        return made(positions, box, settings)
 
     monkeypatch.setattr(equilibrate, "pre_equilibrate", pre_equilibrate)
-    cfg = Config.model_validate({"system": {"protein": "protein.pdb", "ligand": "ligand.sdf"},
-                                 "backend": {"platform": "Reference"}})
     equil = tmp_path / "equil.npz"
     record = fatal_gpu_error_record(equil)
-
-    def run(seed):
-        run_pre_equilibration(cfg, "solvent", prep, system, "isotropic", {}, seed, equil, None, lambda line: None)
+    run = pre_equilibration_of_eight_atoms(equil)
 
     with pytest.raises(equilibrate.NewProcessNeeded):
         run(12)
@@ -362,6 +344,70 @@ def test_a_pre_equilibration_begins_at_2_fs_in_a_new_process_only_where_its_reco
     with np.load(equil) as data:
         assert float(data["timestep_fs"]) == 2.0
         assert "made at 2 fs in a new process" in json.loads(str(data["notes"]))[0]
+
+
+def made(positions, box, settings):
+    """The result of a plain MD of eight atoms at the time step of ``settings``."""
+    return equilibrate.EquilibrationResult(
+        positions=np.asarray(positions), velocities=np.zeros((8, 3)), box=np.asarray(box),
+        frames=np.zeros((4, 8, 3)), frame_boxes=np.repeat(np.asarray(box)[None], 4, axis=0),
+        frame_atoms=list(range(8)), timestep_fs=settings.timestep_fs, notes=[], pocket_waters=np.array([]),
+        area_nm2=np.array([]))
+
+
+def pre_equilibration_of_eight_atoms(equil):
+    """``run(seed)``: the pre-equilibration of the solvent leg of eight atoms (:func:`run_pre_equilibration`) into
+    ``equil``."""
+    import openmm.app as app
+
+    from cufep.config.schema import Config
+    from cufep.workflow import run_pre_equilibration
+
+    system, positions, box = lj_particles()
+    topology = app.Topology()
+    chain = topology.addChain()
+    for _ in range(8):
+        topology.addAtom("C", app.element.carbon, topology.addResidue("LIG", chain))
+    prep = {"topology": topology, "positions": np.asarray(positions), "box": np.asarray(box),
+            "solute": list(range(8)), "ligand": list(range(8))}
+    cfg = Config.model_validate({"system": {"protein": "protein.pdb", "ligand": "ligand.sdf"},
+                                 "backend": {"platform": "Reference"}})
+
+    def run(seed):
+        run_pre_equilibration(cfg, "solvent", prep, system, "isotropic", {}, seed, equil, None, lambda line: None)
+
+    return run
+
+
+def test_a_pre_equilibration_keeps_its_lowered_time_step_as_it_is_lowered(tmp_path, monkeypatch):
+    """Review of 2f195c1 (P2, the same rule as the MD for the restraint): the time step lowered to 2 fs after an
+    unstable run at 4 fs was recorded only where the process then raised NewProcessNeeded; a process that ended
+    otherwise during the MD at 2 fs left no record, and the new process began at 4 fs again. It is kept as it is
+    lowered, and it goes once the MD is made."""
+    import json
+
+    from cufep.workflow import fatal_gpu_error_record
+
+    began: list[float] = []
+
+    def pre_equilibrate(system, positions, box, frame_atoms, settings, device, log, on_lowered=None):
+        began.append(settings.timestep_fs)
+        if len(began) == 1:                      # unstable at 4 fs, lowered; the process ends during the MD at 2 fs
+            on_lowered(2.0, "EquilibrationError: energy became non-finite")
+            raise SystemExit(143)
+        return made(positions, box, settings)
+
+    monkeypatch.setattr(equilibrate, "pre_equilibrate", pre_equilibrate)
+    equil = tmp_path / "equil.npz"
+    record = fatal_gpu_error_record(equil)
+    run = pre_equilibration_of_eight_atoms(equil)
+    with pytest.raises(SystemExit):
+        run(12)
+    assert json.loads(record.read_text())["timestep_fs"] == 2.0
+    run(12)                                        # the new process
+    assert began == [4.0, 2.0] and not record.exists()
+    with np.load(equil) as data:
+        assert float(data["timestep_fs"]) == 2.0
 
 
 def test_a_context_the_mps_server_does_not_take_is_made_again_at_the_same_time_step(other_backend, monkeypatch):

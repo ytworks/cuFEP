@@ -875,6 +875,37 @@ def test_a_leg_whose_process_was_killed_is_a_failed_leg(tmp_path):
     assert leg_state(lig / "repeat_2" / "complex") == ("missing", None)
 
 
+def test_a_result_that_could_not_be_read_for_a_moment_is_not_deleted(tmp_path, monkeypatch):
+    """Review of 2f195c1: the first read of the result.json of a leg that had ended well failed for a moment (an
+    I/O error); the leg was taken for one without a result and its valid result was deleted. A result that is there
+    is read again, and one that stays unreadable is kept as result.unreadable.json beside the error."""
+    from cufep import workflow
+    from cufep.workflow import record_ended_job, write_leg_result
+
+    monkeypatch.setattr(workflow.time, "sleep", lambda seconds: None)
+    real = workflow._read_json
+    failures = {"left": 1}
+
+    def read(path):
+        if path.name == "result.json" and failures["left"] > 0:
+            failures["left"] -= 1
+            return None                                    # as a read that failed with an OSError
+        return real(path)
+
+    monkeypatch.setattr(workflow, "_read_json", read)
+    job = LegJob(ligand="lig", leg="complex", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
+                 production_ns=5.0)
+    job.leg_dir.mkdir(parents=True)
+    write_leg_result(job.leg_dir, _leg_result(161.0))
+    assert record_ended_job(job, 0)["delta_g_decouple"] == 161.0          # read again: the result
+    assert (job.leg_dir / "result.json").exists() and not (job.leg_dir / "error.json").exists()
+    failures["left"] = workflow.READ_ATTEMPTS                             # unreadable at every read
+    err = record_ended_job(job, 0)
+    assert "could not be read in 3 attempts" in err["error"] and err["result_kept_as"] == "result.unreadable.json"
+    assert json.loads((job.leg_dir / "result.unreadable.json").read_text())["delta_g_decouple"] == 161.0
+    assert not (job.leg_dir / "result.json").exists()
+
+
 def test_commands_end_with_an_error_when_a_leg_failed(tmp_path, monkeypatch):
     import yaml
     from click.testing import CliRunner

@@ -212,9 +212,55 @@ def test_a_leg_whose_process_cannot_use_the_gpu_again_is_started_again_in_a_new_
     # a leg not started again says so for good, also to a leg that waits for it (review of a0b838d)
     ended = {job.ligand: json.loads((job.leg_dir / "error.json").read_text()) for job in jobs[1:]}
     assert ended["fault-9"]["new_process"] is False
+    # the reason is decided by the leg as it writes its error (review of 2f195c1, P3: a leg at its last start was
+    # recorded as one whose error does not call for a new process)
     assert ended["fault-9"]["not_started_again"] == "no start of the leg is left"
     assert all(ended[name]["new_process"] is False for name in ("given-up", "other-error"))
+    assert all(ended[name]["not_started_again"] == "its error does not call for a new process"
+               for name in ("given-up", "other-error"))
     assert sum("was started again in a new process" in line for line in lines) == 4
+
+
+def test_a_record_that_cannot_be_written_again_stops_no_other_leg(tmp_path, monkeypatch):
+    """Review of 2f195c1 (P1): the record of a leg not started again was written again by the scheduler; a write of
+    it that failed (an I/O error) reached the scheduler, which stopped every job of the run (exit code 143), and a
+    second read that failed replaced the error and its traceback with 'could not be read (None)'. The scheduler uses
+    the record it read, writes it again only where it said the leg would start again, and a write that fails is
+    logged: the other legs end as they would."""
+    from cufep import workflow
+
+    real = workflow._write_json
+
+    def write(path, data):
+        if Path(path).name == "error.json" and data.get("not_started_again") == "no start of the leg is left" \
+                and "late-" in str(path):
+            raise OSError(5, "Input/output error (injected)")
+        return real(path, data)
+
+    monkeypatch.setattr(workflow, "_write_json", write)
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.faulting_job)
+    # the job processes are spawned and have JOB_ATTEMPTS = 3: the record of the leg says it starts again, and the
+    # scheduler, here with one start, does not start it again; it writes the record for good, and that write fails
+    monkeypatch.setattr(scheduler, "JOB_ATTEMPTS", 1)
+    jobs = _jobs(tmp_path, ["late-fault-9", "fault-0"])
+    lines = []
+    results = scheduler.run_jobs(jobs, [0], log=lines.append, mps=False)
+    by = {job.ligand: result for job, result in zip(jobs, results)}
+    assert "error" not in by["fault-0"]                                     # the other leg ended as it would
+    assert "CUDA_ERROR_LAUNCH_FAILED" in by["late-fault-9"]["error"]        # and this one failed, once
+    assert int((jobs[0].leg_dir / "starts").read_text()) == 1
+    on_disk = json.loads((jobs[0].leg_dir / "error.json").read_text())
+    assert "CUDA_ERROR_LAUNCH_FAILED" in on_disk["error"]                   # the error as the leg wrote it
+    # where the write works: the record read is written with the decision, its error and traceback as they were;
+    # a record that says false already is not written
+    monkeypatch.setattr(workflow, "_write_json", real)
+    read = dict(on_disk, traceback="Traceback (most recent call last): ...")
+    workflow.error_for_good(jobs[0], read, "no start of the leg is left", lines.append)
+    again = json.loads((jobs[0].leg_dir / "error.json").read_text())
+    assert again == dict(read, new_process=False, not_started_again="no start of the leg is left")
+    workflow.error_for_good(jobs[0], dict(again, error="another text"), "no start of the leg is left")
+    assert json.loads((jobs[0].leg_dir / "error.json").read_text()) == again
+    assert any("could not be written again" in line for line in lines)
 
 
 

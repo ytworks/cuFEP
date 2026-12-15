@@ -42,6 +42,10 @@ WAIT_SECONDS = 20.0
 #: a file that is published whole (a new process of the leg removes it) is not read half; one that stays unreadable
 #: is damaged (review of 502b183: the complex leg waited for ever)
 UNREADABLE_LOOKS = 3
+#: how many looks the error of the solvent leg may say that the leg is started again in a new process (new_process)
+#: before the complex leg fails: the scheduler starts it at once, or says it does not (cufep.workflow.error_for_good);
+#: a record that could not be written so is not waited for longer (review of 2f195c1). cuFEP's own number: 30 min
+RESTART_LOOKS = 90
 #: how the windows that a leg does not choose itself get the configurations of their replicas: from the end of the
 #: pre-equilibration, minimised in their own state (OpenFE's 5000 steps of minimisation) and a short MD in it
 PRE_EQUILIBRATION_START = "the end of the pre-equilibration, minimised in each window"
@@ -464,7 +468,7 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
     from cufep.alchemy.schedule import Schedule
 
     solvent = Path(edge_dir) / f"repeat_{repeat}" / "solvent"
-    told, unreadable = False, 0
+    told, unreadable, restarting = False, 0, 0
     while True:
         if (solvent / "schedule.yaml").exists() and (solvent / "start_configs.npz").exists():
             schedule = Schedule.load(solvent / "schedule.yaml")
@@ -490,8 +494,14 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
             if ended is not None and not ended.get("new_process"):
                 raise WorkflowError("the solvent leg of this edge failed before it had its windows "
                                     f"({solvent / 'error.json'})")
+            if ended is not None and ended.get("new_process"):
+                restarting += 1
+                if restarting >= RESTART_LOOKS:
+                    raise WorkflowError(f"the solvent leg of this edge says it is started again in a new process "
+                                        f"({solvent / 'error.json'}), and no new process began in {restarting} looks "
+                                        f"{WAIT_SECONDS:g} s apart")
         else:
-            unreadable = 0                         # not there: removed as the leg starts again, or not written yet
+            unreadable = restarting = 0            # not there: removed as the leg starts again, or not written yet
         if not told:
             log("waiting for the lambda windows of the solvent leg (lambda_schedule.adaptive.legs: solvent)")
             told = True

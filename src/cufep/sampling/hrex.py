@@ -433,15 +433,24 @@ class WindowPool:
             return i, WorkerError(f"lambda precalculation on device {self.workers[v].device}: {msg[1]}")
 
         def before_stopping(v: int) -> None:
-            """A worker of the device that is stopped with a failed one: its answer counts, an unfinished window
-            goes to its new worker."""
+            """A worker of the device that is stopped with a failed one: its answer counts; a worker that had died
+            by itself before it is stopped has failed with its window, which counts (review of 2f195c1: its end was
+            taken for one by the parent and its window ran a sixth time); a window that a living worker had not
+            finished goes to its new worker without counting."""
             if v not in busy:
                 return
             worker = self.workers[v]
             try:
                 msg = worker.parent.recv() if worker.parent.poll(0) else None
+                died = msg is None and not worker.proc.is_alive()
             except (EOFError, OSError):
-                msg = None
+                msg, died = None, True
+            if died:
+                i = busy.pop(v)
+                started.pop(v, None)
+                count(i, WorkerError(f"a worker of the lambda precalculation died (device {worker.device})"))
+                retry[v] = i
+                return
             if msg is None:
                 retry[v] = busy.pop(v)
                 started.pop(v, None)

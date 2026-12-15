@@ -204,10 +204,19 @@ def run_trajectory(task: TrajectoryTask, device, log=print) -> dict:
     system = mm.XmlSerializer.deserialize(task.system_xml)
     seed, barostat_seed = trajectory_seeds(task.settings.seed, task.index)
     start = (np.asarray(task.positions), np.asarray(task.velocities), np.asarray(task.box))
+
+    def lowered(dt: float, why) -> None:
+        # kept beside the trajectory as it is lowered, before the MD at the new step: whatever ends this process
+        # later (the MPS server takes no Context of it, the runner stops it), a new process of the leg begins at the
+        # step it reached (reviews of a0b838d and 2f195c1: it went back to 4 fs, and of two only one was kept)
+        keep_the_lowered_step(replace(task, timestep_fs=dt, notes=[
+            *task.notes, f"{task.what} was lowered to {dt:g} fs after an unstable run at {float(task.timestep_fs):g} "
+                         f"fs ({str(why)[:200]})"]))
+
     result = with_time_step_recovery(
         lambda dt: unrestrained_md(system, start, task.frame_atoms, task.settings, dt, device, log, what=task.what,
                                    seed=seed, barostat_seed=barostat_seed),
-        task.timestep_fs, log, what=task.what)
+        task.timestep_fs, log, what=task.what, on_lowered=lowered)
     notes = [*task.notes, *result.notes]
     times = frame_times_ps(result.frames.shape[0], task.settings.production_ns, task.settings.frame_interval_ps,
                            result.timestep_fs)
@@ -235,10 +244,8 @@ def _trajectory_process(conn, task: TrajectoryTask, device, parent_pid: int) -> 
         conn.send(("done", summary))
     except Exception as exc:  # noqa: BLE001 - every failure is reported to the job
         try:
-            # the time step the MD has reached where it could not go on in this process (lowered after an unstable
-            # run, cufep.sampling.equilibrate.NewProcessNeeded): a new process begins there (review of a0b838d)
-            conn.send(("error", f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=6)}",
-                       {"timestep_fs": getattr(exc, "timestep_fs", None)}))
+            # (a time step lowered here and not gone on with is kept beside the trajectory by run_trajectory)
+            conn.send(("error", f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=6)}"))
         except Exception:  # noqa: BLE001
             pass
     finally:
@@ -345,7 +352,11 @@ def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inli
     on_a_gpu = any(device is not None for device in devices)
     if inline or not devices or (not on_a_gpu and (len(devices) < 2 or len(tasks) < 2)):
         device = devices[0] if devices else None
-        return [run_trajectory(task, device, log) for task in tasks]
+        summaries = []
+        for task in tasks:
+            summaries.append(run_trajectory(task, device, log))
+            lowered_step_record(task.path).unlink(missing_ok=True)      # it has done its work
+        return summaries
     def last_word(pipe, wait: float):
         """What a process said of how its trajectory ended, if it has; its lines for the log are passed on."""
         try:
@@ -397,16 +408,6 @@ def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inli
                     if again is None:
                         # made again in a new process already: that the leg is not started again for it (review of
                         # ed26a1b: it went back to 4 fs in a new process of the leg, six times in all)
-                        reached = (ended[2] or {}).get("timestep_fs") if len(ended) > 2 else None
-                        if (reached is not None and float(reached) < float(task.timestep_fs)
-                                and not needs_a_new_process(ended[1])):
-                            # the process lowered the time step itself after an unstable run, and then could not go
-                            # on (the MPS server took no Context of it): the new process of the leg begins at that
-                            # step (review of a0b838d: it went back to 4 fs)
-                            keep_the_lowered_step(replace(task, timestep_fs=float(reached), notes=[
-                                *task.notes, f"{task.what} was lowered to {float(reached):g} fs after an unstable run "
-                                             f"at {float(task.timestep_fs):g} fs, and its process could not go on "
-                                             f"({ended[1].splitlines()[0][:200]})"]))
                         given_up = f" ({GIVEN_UP})" if needs_a_new_process(ended[1]) else ""
                         raise TrajectoryError(f"{task.what} failed (device {devices[slot]}){given_up}: {ended[1]}")
                     log(f"{task.what} failed with an error after which its process could not use the GPU again; it is "

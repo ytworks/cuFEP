@@ -566,7 +566,7 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                     running[i]["conn"].close()
                     del running[i]
                     # a process that was killed wrote nothing: record that in the leg's files
-                    res = record_ended_job(jobs[i], proc.exitcode)
+                    res = record_ended_job(jobs[i], proc.exitcode, log)
                     if starts_again(res) and len(jobs[i].recoveries) < JOB_ATTEMPTS - 1:
                         note = (f"the process of the leg ended with an error after which it could not use the GPU "
                                 f"again ({str(res['error']).splitlines()[0][:300]}); the leg was started again in a "
@@ -581,11 +581,12 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                         if running:
                             rebalance(f"{jobs[i].tag} is started again")
                         continue
-                    if "error" in res:
-                        # not started again: its error says so for good, also to a leg that waits for it (the
-                        # complex leg of an edge waits for the windows of its solvent leg; review of a0b838d)
-                        res = error_for_good(jobs[i], "no start of the leg is left" if starts_again(res) else
-                                             "its error does not call for a new process")
+                    if "error" in res and res.get("new_process"):
+                        # its record says it is started again, and the scheduler does not (no start left by its own
+                        # count): the record says so for good, also to a leg that waits for it (the complex leg of an
+                        # edge waits for the windows of its solvent leg; reviews of a0b838d and 2f195c1). The leg
+                        # recorded the reason itself in every other case (write_leg_error)
+                        res = error_for_good(jobs[i], res, "no start of the leg is left", log)
                     state = "FAILED: " + res["error"] if "error" in res else "finished"
                     log(f"{jobs[i].tag} {state} ({(time.time() - t0) / 60:.1f} min since start)")
                     if running:

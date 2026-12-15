@@ -2205,10 +2205,14 @@ class _PoolWorker:
     """A worker of the lambda precalculation without a process (for :class:`WindowPool`): it answers a window at
     once, with the error of a fatal GPU error while ``fail[window]`` is above 0 and with a refusal of the water moves
     for a window in ``moves_refused``; a start is refused by the MPS server while ``refuse`` is above 0; the next
-    ``dead`` workers made have ended before they take a window. ``sent`` counts the windows each worker was given."""
+    ``dead`` workers made have ended before they take a window; a worker given a window of ``die`` (while its count
+    is above 0) ends without an answer, as a process that dies does (its pipe then reads EOF); one given a window of
+    ``hold`` (likewise) lives on without an answer. ``sent`` counts the windows each worker was given."""
 
     made: list = []
     fail: dict = {}
+    die: dict = {}
+    hold: dict = {}
     moves_refused: set = set()
     refuse = 0
     dead = 0
@@ -2218,17 +2222,28 @@ class _PoolWorker:
         self.device, self.worker_id, self.stopped, self.replies, self.start = device, worker_id, False, [], start
         self.ended = _PoolWorker.dead > 0
         _PoolWorker.dead -= 1 if self.ended else 0
+        self.died = False
         self.proc = SimpleNamespace(is_alive=lambda: not self.stopped and not self.ended)
-        self.parent = SimpleNamespace(send=self._send, poll=lambda timeout: bool(self.replies),
-                                      recv=lambda: self.replies.pop(0))
+        self.parent = SimpleNamespace(send=self._send, poll=lambda timeout: bool(self.replies) or self.died,
+                                      recv=self._recv)
         _PoolWorker.made.append(self)
+
+    def _recv(self):
+        if self.replies:
+            return self.replies.pop(0)
+        raise EOFError("the worker has died")
 
     def _send(self, message):
         if self.ended:
             raise BrokenPipeError("the worker has ended")
         k = message[1]["window"]
         _PoolWorker.sent.append((k, self.worker_id))
-        if _PoolWorker.fail.get(k, 0) > 0:
+        if _PoolWorker.die.get(k, 0) > 0:
+            _PoolWorker.die[k] -= 1
+            self.ended = self.died = True
+        elif _PoolWorker.hold.get(k, 0) > 0:
+            _PoolWorker.hold[k] -= 1
+        elif _PoolWorker.fail.get(k, 0) > 0:
             _PoolWorker.fail[k] -= 1
             self.replies.append(("error", "Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)"))
         elif k in _PoolWorker.moves_refused:
@@ -2247,11 +2262,12 @@ class _PoolWorker:
         self.stopped = True
 
 
-def _pool(spec, devices, fail=None, refuse=0, dead=0, moves_refused=(), lines=None, holds=None):
+def _pool(spec, devices, fail=None, refuse=0, dead=0, moves_refused=(), lines=None, holds=None, die=None, hold=None):
     from cufep.sampling.hrex import WindowPool
 
     _PoolWorker.made, _PoolWorker.sent, _PoolWorker.refuse, _PoolWorker.dead = [], [], 0, 0
     _PoolWorker.fail, _PoolWorker.moves_refused = dict(fail or {}), set(moves_refused)
+    _PoolWorker.die, _PoolWorker.hold = dict(die or {}), dict(hold or {})
     pool = WindowPool(spec, devices, log=(lines.append if lines is not None else lambda message: None), holds=holds)
     _PoolWorker.refuse, _PoolWorker.dead = refuse, dead
     return pool
@@ -2320,6 +2336,30 @@ def test_the_answers_of_the_workers_stopped_with_a_failed_one_count(tiny_leg, mo
         # and the leg is not started again for it, though it was raised from a fault and a refusal of the MPS
         # server (review of 7da8871: three starts of the leg)
         assert not starts_the_leg_again(caught.value)
+
+
+def test_a_worker_that_died_with_its_window_before_it_is_stopped_with_a_failed_one_counts(tiny_leg, monkeypatch):
+    """Review of 2f195c1: on one GPU worker A failed (719) and its new worker was refused by the MPS server (807);
+    worker B, stopped with it, had died with its window after it took it, and its end was taken for one by the
+    parent: the window was not counted as failed, and with four more failures of B's window it ran a sixth time. A
+    worker that had died by itself counts as a failure of its window; a living one stopped with an unfinished window
+    does not, and its window is computed by its new worker."""
+    import cufep.sampling.hrex as hrex
+
+    monkeypatch.setattr(hrex, "_Process", _PoolWorker)
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    spec, _pos, _box = tiny_leg
+    tasks = [{"window": k} for k in range(2)]
+    pool = _pool(spec, [0, 0], fail={0: 1}, refuse=1, die={1: 5})
+    with pytest.raises(WorkerError, match="lambda precalculation failed 5 times .*died"):
+        pool.run(tasks)
+    assert [k for k, _ in _PoolWorker.sent].count(1) == 5
+    pool = _pool(spec, [0, 0], fail={0: 1}, refuse=1, die={1: 4})
+    assert [r["window"] for r in pool.run(tasks)] == [0, 1]                 # the fifth attempt is computed
+    # B alive with its window unfinished when it is stopped with A: its new worker computes it, no failure counted
+    pool = _pool(spec, [0, 0], fail={0: 1}, refuse=1, hold={1: 1})
+    results = pool.run(tasks)
+    assert [r["window"] for r in results] == [0, 1] and [k for k, _ in _PoolWorker.sent].count(1) == 2
 
 
 def test_a_worker_that_had_ended_before_it_took_its_window_is_no_failure_of_the_window(tiny_leg, monkeypatch):

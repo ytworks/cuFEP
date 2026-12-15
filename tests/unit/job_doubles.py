@@ -128,13 +128,17 @@ def faulting_job(job):
     with open(leg / "reschedule", "a") as record:
         record.write(f"{job.reschedule}\n")
     fault = "Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)"
+    # the error and the exception it is decided from, as a leg writes them (write_leg_error(..., exc=exc))
     if job.ligand == "other-error":
-        write_leg_error(leg, "ValueError: a mistake of cuFEP", job)
+        exc = ValueError("a mistake of cuFEP")
+        write_leg_error(leg, f"ValueError: {exc}", job, exc=exc)
     elif job.ligand == "given-up":
-        write_leg_error(leg, f"WorkerError: worker 3 failed 5 times from the same configurations at iteration 7 "
-                             f"({GIVEN_UP}): worker 9 (device 0): {fault}", job)
-    elif len(job.recoveries) < int(job.ligand.split("-")[1]):
-        write_leg_error(leg, fault, job)
+        exc = RuntimeError(f"worker 3 failed 5 times from the same configurations at iteration 7 ({GIVEN_UP}): "
+                           f"worker 9 (device 0): {fault}")
+        write_leg_error(leg, f"WorkerError: {exc}", job, exc=exc)
+    elif len(job.recoveries) < int(job.ligand.rsplit("-", 1)[1]):
+        exc = Exception(fault.removeprefix("Exception: "))
+        write_leg_error(leg, fault, job, exc=exc)
     else:
         write_leg_result(leg, {"ligand": job.ligand, "leg": job.leg, "repeat": job.repeat,
                                "recoveries": list(job.recoveries)})
@@ -169,18 +173,31 @@ def trajectory_process_fault_then_refused(conn, task, device, parent_pid: int) -
 
 
 def trajectory_process_lowered_then_refused(conn, task, device, parent_pid: int) -> None:
-    """Stands in for the process of a trajectory of the MD for a restraint that was unstable at 4 fs, lowered itself
-    to 2 fs and then had every Context refused by the MPS server (trajectory 0 above 2 fs), and runs as that process
-    does otherwise. Every time step it was asked for is written to 'asked'."""
-    from cufep.sampling import restraint_md
+    """Stands in for the process of a trajectory of the MD for a restraint, and runs as that process does
+    (``restraint_md._trajectory_process``, with its recovery), with an MD that, while the file 'refuse' is beside the
+    trajectories, is unstable at 4 fs and has every Context at 2 fs refused by the MPS server (two attempts); the
+    refusals come once every trajectory of the directory has lowered its time step (as two processes that both
+    report their error before they end). Every time step it was asked for is written to 'asked'."""
+    import time
+
+    import openmm as mm
+
+    from cufep.sampling import equilibrate, hrex, restraint_md
 
     here = Path(task.path).parent
     with open(here / "asked", "a") as asked:
         asked.write(f"{task.index} {float(task.timestep_fs):g}\n")
-    if task.index == 0 and float(task.timestep_fs) > 2.0:
-        conn.send(("error", "NewProcessNeeded: MD 0 for the restraint at 2 fs: the MPS server took no Context of it "
-                            "in 61 attempts (CUDA_ERROR_MPS_SERVER_NOT_READY (807))\nTraceback ...",
-                   {"timestep_fs": 2.0}))
-        conn.close()
-        return
+    if (here / "refuse").exists():
+        hrex.START_WAIT_S, hrex.START_ATTEMPTS = 0.0, 2
+        trajectories = int((here / "refuse").read_text())
+
+        def md(system, start, frame_atoms, settings, dt_fs, device, log, **kwargs):
+            if dt_fs > 2.0:
+                raise equilibrate.EquilibrationError(f"energy became non-finite during {kwargs.get('what')}")
+            end = time.time() + 60.0
+            while len(list(here.glob("*.lowered.json"))) < trajectories and time.time() < end:
+                time.sleep(0.05)
+            raise mm.OpenMMException("Error initializing CUDA: CUDA_ERROR_MPS_SERVER_NOT_READY (807)")
+
+        restraint_md.unrestrained_md = md
     restraint_md._trajectory_process(conn, task, device, parent_pid)

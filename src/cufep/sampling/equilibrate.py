@@ -358,12 +358,13 @@ def _production(system, backend, start, frame_atoms, settings: EquilibrationSett
 
 def pre_equilibrate(system: mm.System, positions, box, frame_atoms: list[int],
                     settings: EquilibrationSettings | None = None, device: int | None = None,
-                    log=print) -> EquilibrationResult:
-    """Minimise and equilibrate the fully interacting system (see the module docstring)."""
+                    log=print, on_lowered=None) -> EquilibrationResult:
+    """Minimise and equilibrate the fully interacting system (see the module docstring); ``on_lowered`` as
+    :func:`with_time_step_recovery` takes it."""
     settings = settings or EquilibrationSettings()
     return with_time_step_recovery(
         lambda dt: _run_once(system, positions, box, frame_atoms, settings, dt, device, log),
-        float(settings.timestep_fs or 4.0), log)
+        float(settings.timestep_fs or 4.0), log, on_lowered=on_lowered)
 
 
 #: the time step an unstable plain MD is made again at (fs)
@@ -380,7 +381,8 @@ class NewProcessNeeded(EquilibrationError):
         self.timestep_fs = float(timestep_fs)
 
 
-def with_time_step_recovery(run, first_fs: float, log, what: str = "pre-equilibration") -> EquilibrationResult:
+def with_time_step_recovery(run, first_fs: float, log, what: str = "pre-equilibration",
+                            on_lowered=None) -> EquilibrationResult:
     """``run(time step in fs)`` at ``first_fs`` and, if that fails and is above 2 fs, once more at
     2 fs from its start; the notes of the result say that the time step was lowered. ``what``
     names the MD in the log and in the error of a run that fails at every time step. A failure
@@ -393,7 +395,9 @@ def with_time_step_recovery(run, first_fs: float, log, what: str = "pre-equilibr
     :mod:`cufep.sampling.hrex`); the last refusal is raised as :class:`NewProcessNeeded` with the
     time step it was asked at, so that a time step lowered after an unstable run stays lowered in the
     new process (review of a0b838d), and the leg goes on in a new process (review of 502b183: one refusal
-    lowered the pre-equilibration and the MD for the restraint to 2 fs)."""
+    lowered the pre-equilibration and the MD for the restraint to 2 fs). ``on_lowered(time step, why)`` is
+    called as the time step is lowered, before the MD is made at it: what calls this keeps the lowered
+    step for a new process at once, whatever ends this one later (review of 2f195c1)."""
     from cufep.sampling import hrex
 
     first = float(first_fs)
@@ -401,6 +405,8 @@ def with_time_step_recovery(run, first_fs: float, log, what: str = "pre-equilibr
     last: str | None = None
     for i, dt in enumerate(attempts):
         refusals = 0
+        if i > 0 and on_lowered is not None:
+            on_lowered(float(dt), last)
         while True:
             try:
                 result = run(float(dt))

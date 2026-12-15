@@ -448,21 +448,26 @@ def test_a_trajectory_that_began_at_2_fs_keeps_its_one_new_process_across_proces
 def test_a_trajectory_lowered_in_its_process_and_then_refused_begins_at_the_lowered_step_in_a_new_process(
         tmp_path, monkeypatch):
     """Review of a0b838d (P2): the process of a trajectory lowered it to 2 fs after an unstable run and then had its
-    Context refused in all attempts; the new process of the leg made it at 4 fs again. The process says the time
-    step it reached, and it is kept beside the trajectory."""
+    Context refused in all attempts; the new process of the leg made it at 4 fs again. Review of 2f195c1 (P2): with
+    two trajectories that both did so, the first answer was kept and the other process stopped, so one began at 4 fs
+    again ([2, 4] or [4, 2] fs). The process of each trajectory keeps its step beside it as it lowers it."""
     import job_doubles
 
     from cufep.backends.base import starts_the_leg_again
 
     monkeypatch.setattr(restraint_md, "_trajectory_process", job_doubles.trajectory_process_lowered_then_refused)
+    here = restraint_md.trajectory_file(tmp_path, 0).parent
+    here.mkdir(parents=True, exist_ok=True)
+    (here / "refuse").write_text("2")
     with pytest.raises(restraint_md.TrajectoryError, match="CUDA_ERROR_MPS_SERVER_NOT_READY") as caught:
         restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lambda line: None)
     assert starts_the_leg_again(caught.value)
-    here = restraint_md.trajectory_file(tmp_path, 0).parent
     (here / "asked").unlink()
+    (here / "refuse").unlink()
     summaries = restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None],
                                               lambda line: None)
-    asked = (here / "asked").read_text().split("\n")
-    assert "0 2" in asked and "0 4" not in asked                                 # no 4 fs for it in the new process
-    assert summaries[0]["timestep_fs"] == 2.0                                     # trajectory 0 at the step reached
-    assert any("was lowered to 2 fs after an unstable run" in note for note in summaries[0]["notes"])
+    asked = (here / "asked").read_text().split()
+    assert sorted(asked) == ["0", "1", "2", "2"]                                  # no 4 fs in the new process
+    assert [s["timestep_fs"] for s in summaries] == [2.0, 2.0]                     # each at the step it reached
+    assert all(any("was lowered to 2 fs after an unstable run" in note for note in s["notes"]) for s in summaries)
+    assert not list(here.glob("*.lowered.json"))                                   # gone once they are made

@@ -3868,14 +3868,18 @@ def write_leg_result(leg_dir: Path, result: dict) -> None:
     (leg_dir / STARTED_FILE).unlink(missing_ok=True)
 
 
-def write_leg_error(leg_dir: Path, message: str, job=None, trace: str | None = None, exc=None) -> dict:
+def write_leg_error(leg_dir: Path, message: str, job=None, trace: str | None = None, exc=None,
+                    keep_result: bool = False) -> dict:
     """Record that a leg has failed; returns what was written to ``error.json``. With the exception ``exc``, the
     record says whether the leg is started again in a new process (``new_process``): where the error calls for it
     (:func:`cufep.backends.base.starts_the_leg_again`, decided from the exception and those it was raised from), a
     scheduler runs the leg (``job.control``) and the leg has starts left (``cufep.scheduler.JOB_ATTEMPTS``). The
     scheduler starts it again exactly then, and a leg that waits for this one (the complex leg of an edge for the
     windows of its solvent leg) waits on while it says so: true is a leg that goes on, false a failure for good
-    (review of 7da8871)."""
+    (review of 7da8871). Where it is false, ``not_started_again`` says which of the three it was, decided here
+    (review of 2f195c1: a leg at its last start was recorded as one whose error does not call for it). A
+    ``result.json`` that is there and could not be read is kept as ``result.unreadable.json`` (``keep_result``),
+    not deleted (review of 2f195c1)."""
     from cufep.backends.base import starts_the_leg_again
 
     leg_dir.mkdir(parents=True, exist_ok=True)
@@ -3885,13 +3889,26 @@ def write_leg_error(leg_dir: Path, message: str, job=None, trace: str | None = N
 
         scheduled = job is not None and getattr(job, "control", None) is not None and not getattr(job, "inline", False)
         starts_left = len(getattr(job, "recoveries", None) or []) < JOB_ATTEMPTS - 1
-        err["new_process"] = bool(scheduled and starts_left and starts_the_leg_again(exc))
+        if not starts_the_leg_again(exc):
+            why = "its error does not call for a new process"
+        elif not scheduled:
+            why = "no scheduler runs the leg"
+        elif not starts_left:
+            why = "no start of the leg is left"
+        else:
+            why = None
+        err["new_process"] = why is None
+        if why is not None:
+            err["not_started_again"] = why
     if trace:
         err["traceback"] = trace
     before = _read_json(leg_dir / "result.previous.json")
     if before is not None:
         err["previous_result"] = {"file": "result.previous.json", "production_ns": before.get("production_ns"),
                                   "delta_g_decouple_kJ_mol": before.get("delta_g_decouple")}
+    if keep_result and (leg_dir / "result.json").exists():
+        (leg_dir / "result.json").replace(leg_dir / "result.unreadable.json")
+        err["result_kept_as"] = "result.unreadable.json"
     (leg_dir / "result.json").unlink(missing_ok=True)       # no result of a run that failed
     _write_json(leg_dir / "error.json", err)
     (leg_dir / STARTED_FILE).unlink(missing_ok=True)
@@ -3947,34 +3964,62 @@ def read_result(job: LegJob) -> dict:
     return {**job.identity(), "error": "the job process ended without writing a result (killed?)"}
 
 
-def record_ended_job(job: LegJob, exit_code: int | None) -> dict:
-    """What a job process that has ended left behind, read once (review of a0b838d: a second read that failed made
-    the scheduler skip a start the first read had called for); if it left neither a result nor an error, that it
-    died is written to ``error.json`` (with its exit code), so that the files of the leg say the same as the
-    scheduler that saw it."""
+#: how often the record of a leg whose process has ended is read before it counts as unreadable, a second apart
+#: (review of 2f195c1: one read that failed for a moment made a finished leg's result be deleted)
+READ_ATTEMPTS = 3
+
+
+def record_ended_job(job: LegJob, exit_code: int | None, log=print) -> dict:
+    """What a job process that has ended left behind, read once for the decision of the scheduler (review of
+    a0b838d: a second read that failed made the scheduler skip a start the first read had called for); a
+    ``result.json`` that is there and cannot be read is read again, :data:`READ_ATTEMPTS` times, and kept if it stays
+    unreadable (review of 2f195c1). If the process left neither a result nor an error, that it died is written to
+    ``error.json`` (with its exit code), so that the files of the leg say the same as the scheduler that saw it. A
+    write that fails is told to ``log`` and the error is returned as decided: it stops no other leg (review of
+    2f195c1)."""
     state, data = leg_state(job.leg_dir)
+    for _attempt in range(READ_ATTEMPTS - 1):
+        if state == "finished" or not (job.leg_dir / "result.json").exists():
+            break
+        time.sleep(1.0)
+        state, data = leg_state(job.leg_dir)
     if state == "finished":
         return data
     if not (job.leg_dir / "error.json").exists():
-        signal = "" if exit_code is None or exit_code >= 0 else f", killed by signal {-exit_code}"
-        return write_leg_error(job.leg_dir, f"the job process ended without a result (exit code {exit_code}{signal})",
-                               job)
+        if (job.leg_dir / "result.json").exists():
+            message, keep = (f"result.json of this leg could not be read in {READ_ATTEMPTS} attempts; it is kept as "
+                             "result.unreadable.json"), True
+        else:
+            signal = "" if exit_code is None or exit_code >= 0 else f", killed by signal {-exit_code}"
+            message, keep = f"the job process ended without a result (exit code {exit_code}{signal})", False
+        try:
+            return write_leg_error(job.leg_dir, message, job, keep_result=keep)
+        except OSError as exc:
+            log(f"{getattr(job, 'tag', job.leg_dir)}: its error could not be written ({exc})")
+            return dict(_leg_identity(job.leg_dir, job), error=message, not_written=str(exc)[:300])
     if not isinstance(data, dict) or "error" not in data:
         data = {"error": f"error.json of this leg is no record of an error ({str(data)[:200]})"}
     return dict(_leg_identity(job.leg_dir, job), **data)
 
 
-def error_for_good(job: LegJob, why: str) -> dict:
-    """The error of a leg that the scheduler does not start again (:mod:`cufep.scheduler`): ``new_process`` false in
-    its ``error.json``, with the reason, so that a leg that waits for this one (the complex leg of an edge) ends
-    instead of waiting for a start that does not come (review of a0b838d). An error that cannot be read is written
-    anew with what is known."""
-    current = _read_json(job.leg_dir / "error.json") if (job.leg_dir / "error.json").exists() else None
-    err = dict(current) if isinstance(current, dict) and "error" in current else dict(
-        _leg_identity(job.leg_dir, job), error=f"the error of this leg could not be read ({str(current)[:200]})")
+def error_for_good(job: LegJob, ended: dict, why: str, log=print) -> dict:
+    """The error of a leg that the scheduler does not start again although the record it read (``ended``) says it
+    would be (``new_process`` true; :mod:`cufep.scheduler`): written again from that record, with ``new_process``
+    false and the reason, so that a leg that waits for this one (the complex leg of an edge) ends instead of waiting
+    for a start that does not come (review of a0b838d). Nothing is read again, and a record that says false already
+    is not written (review of 2f195c1: a read that failed replaced the error with 'could not be read'). A write that
+    fails is told to ``log`` and returns the record as it was decided: it stops no other leg (review of 2f195c1:
+    it stopped every job of the run), and the leg that waits gives up after its own limit."""
+    err = dict(ended)
+    if not err.get("new_process"):
+        return err
     err["new_process"] = False
     err["not_started_again"] = why
-    _write_json(job.leg_dir / "error.json", err)
+    try:
+        _write_json(job.leg_dir / "error.json", err)
+    except OSError as exc:
+        log(f"{getattr(job, 'tag', job.leg_dir)}: its error could not be written again ({exc}); a leg that waits for "
+            "it gives up after its own limit")
     return err
 
 
@@ -4149,16 +4194,21 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
     t0 = time.perf_counter()
     from cufep.sampling.equilibrate import NewProcessNeeded
 
-    try:
-        eq = pre_equilibrate(system, prep["positions"], prep["box"], prep["solute"], settings, device, log)
-    except NewProcessNeeded as exc:
-        # for the new process of the leg (cufep.scheduler.execute_jobs): the time step it begins with
-        # a time step lowered after an unstable run (or after the fault, which is how a blow-up shows on the
-        # plugin) stays lowered, also where the process then could not go on for a refusal of the MPS server
-        # (review of a0b838d); a refusal at the time step asked lowers nothing
-        if exc.timestep_fs < asked_first:
+    def keep_lowered(dt: float, why) -> None:
+        # for a new process of the leg (cufep.scheduler.execute_jobs): the time step it begins with. A time step
+        # lowered after an unstable run (or after the fault, which is how a blow-up shows on the plugin) stays
+        # lowered whatever ends this process later, a refusal of the MPS server included (reviews of a0b838d and
+        # 2f195c1: it is kept as it is lowered); a refusal at the time step asked lowers nothing
+        if float(dt) < asked_first:
             _write_json(record, {"what": what, "made_with": made_with, "asked_fs": asked_first,
-                                 "timestep_fs": exc.timestep_fs, "error": str(exc)[:1000]})
+                                 "timestep_fs": float(dt), "error": str(why)[:1000]})
+
+    try:
+        eq = pre_equilibrate(system, prep["positions"], prep["box"], prep["solute"], settings, device, log,
+                             on_lowered=keep_lowered)
+    except NewProcessNeeded as exc:
+        # a fault lowers the time step for the new process without a run at it in this one
+        keep_lowered(exc.timestep_fs, exc)
         raise
     if lowered_in_a_new_process:
         eq.notes.append(f"{what} made at {first:g} fs in a new process: the process before ended with an error after "
@@ -4187,8 +4237,10 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
                 # (alchemical_box)
                 **({} if eq.mean_box is None else {"mean_box": np.asarray(eq.mean_box, dtype=float)}))
     log(f"{what} done in {time.perf_counter() - t0:.0f} s (time step {eq.timestep_fs:g} fs)")
-    # the record of a process before has done its work: the file made now says how it was made
-    if lowered_in_a_new_process:
+    # the record of a lowered time step of this MD (of a process before, or kept in this one as it was lowered) has
+    # done its work: the file made now says how it was made; a record of an MD of other settings is left as it is
+    kept = _read_json(record) if record.exists() else None
+    if kept is not None and kept.get("made_with") == made_with and float(kept.get("asked_fs", -1.0)) == asked_first:
         record.unlink(missing_ok=True)
 
 
