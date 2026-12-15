@@ -1631,8 +1631,10 @@ belong together:
   answered alone; nothing is sent to a job that did not ask) and then stops for good, whatever
   error the solvent leg had. It reads the solvent leg with the one reader of the state of a leg
   before it takes any window: a failure for good (also one recorded only in the copies of its
-  error) ends it whatever windows the directory holds, and windows count only where they were
-  written after the start of the solvent leg in the directory. On the CPU no leg is started again:
+  error) ends it whatever windows the directory holds. Where the windows are determined again in
+  the run (`--reschedule`), only windows written after the start of the solvent leg in the
+  directory count; else the solvent leg goes on from the windows it has, and they count at once.
+  On the CPU no leg is started again:
   a record that says so ends the wait at once, and a solvent leg that ran before and left no
   windows ends it after three looks. At the end of the MD for the restraint the answers of the other
   trajectories are read (a process that ended without a word as well), and one that failed for
