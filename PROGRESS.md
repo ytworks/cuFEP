@@ -106,6 +106,14 @@ Open items:
 
 ## Change Log
 
+### 2026-12-15 — [amendment] An independent review of 7963da0: a set writes a compound not run ahead of its run
+- What: a set writes each compound in `not_run.json` ahead of its run and takes it out as its run ends for the set
+  (one rule for an error and an interruption: returned, an error after it, or jobs ended with the legs not run kept
+  out); a set stopped anywhere, also by SIGTERM, leaves it not run.
+- Verified: the whole unit suite on 7963da0, 1308 passed; the 3 reproductions fail on 7963da0 and pass on 5bf8154;
+  the whole unit suite on 5bf8154: running.
+- Refs: PR #36 (5bf8154); `docs/protocol.md` (failures during a run).
+
 ### 2026-12-15 — [amendment] An independent review of d9d4dc2: a set knows that a compound's run returned
 - What: an interruption after a compound's run had ended no longer records it as not run (the set takes it out by
   its own knowledge that the run returned, or the run marks an error raised after it ended).
