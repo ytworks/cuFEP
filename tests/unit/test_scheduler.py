@@ -160,19 +160,25 @@ def _wait_for(condition, timeout=60.0):
 
 @pytest.mark.parametrize("name", ["polite", "stubborn"])
 def test_a_scheduler_that_fails_stops_its_jobs_before_it_returns(tmp_path, monkeypatch, name):
-    """Review of PR 1 (P1): an exception in the scheduler right after a job had started (here: the log that
-    reports the start fails) released the lock of the output directory while the job went on writing there."""
+    """Review of PR 1 (P1): an exception in the scheduler right after a job had started released the lock of the
+    output directory while the job went on writing there. The exception is one of the scheduler itself, as the GPUs
+    are given out after the start (a line of its log never raises since the review of 499b243)."""
     monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.heartbeat_job)
     monkeypatch.setattr(scheduler, "STOP_GRACE_SECONDS", 2.0)
     jobs = _jobs(tmp_path, [name])
+    real_allocate = scheduler.allocate
+    calls = []
 
-    def log(message):
-        if message.startswith("started"):
-            _wait_for(lambda: (jobs[0].leg_dir / "heartbeat").exists())
-            raise OSError("the log cannot be written")
+    def allocate(gpus, demands, strict=False):
+        if not strict and not calls:            # the GPUs given out again right after the job started
+            calls.append(1)
+            assert _wait_for(lambda: (jobs[0].leg_dir / "heartbeat").exists())
+            raise OSError("the GPUs cannot be given out")
+        return real_allocate(gpus, demands, strict=strict)
 
-    with pytest.raises(OSError, match="the log cannot be written"):
-        scheduler.run_jobs(jobs, [0], log=log, mps=False)
+    monkeypatch.setattr(scheduler, "allocate", allocate)
+    with pytest.raises(OSError, match="the GPUs cannot be given out"):
+        scheduler.run_jobs(jobs, [0], log=lambda message: None, mps=False)
     leg = jobs[0].leg_dir
     assert _gone(int((leg / "pid").read_text()))       # gone, not only asked to go
     beat = (leg / "heartbeat").read_text()

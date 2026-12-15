@@ -902,3 +902,332 @@ def test_one_failed_read_of_a_stored_ligand_result_keeps_its_repeats(tmp_path, m
     monkeypatch.setattr(pathlib.Path, "read_text", real_read)
     assert injected, "the fault was not injected"
     assert faulty["n_repeats"] == clean["n_repeats"] == 1 and faulty.get("dg_bind") == clean.get("dg_bind")
+
+
+# ======== the review of the owner of 4b61933, and an independent review of 4b61933 ========
+@pytest.mark.parametrize("op", ["unlink", "mkdir"])
+def test_one_fault_in_the_begin_of_the_second_start_does_not_end_a_719_leg(tmp_path, monkeypatch, op):
+    """Review of 4b61933 (P1) and an independent review of it: a leg whose first start ends with a 719 fault is
+    started again; the making of its directory and the removal of the record of the failure of its first start were
+    not tried as the other operations of begin_leg are, and one EIO there failed the leg for good after one start."""
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.safely_faulting)
+    jobs = [_job(tmp_path, "fault-1")]
+    leg = jobs[0].leg_dir
+    record = workflow.failure_record(leg)
+    injected = []
+    real_unlink, real_mkdir = pathlib.Path.unlink, pathlib.Path.mkdir
+
+    def unlink(self, *args, **kwargs):
+        # the record of the failure of the first start, as the begin_leg of the second start removes it
+        if str(self) == str(record) and self.exists() and not injected:
+            injected.append(("unlink", str(self)))
+            raise OSError(errno.EIO, "Input/output error (injected)", str(self))
+        return real_unlink(self, *args, **kwargs)
+
+    def mkdir(self, *args, **kwargs):
+        # the directory of the leg, as the begin_leg of the second start makes sure of it
+        if str(self) == str(leg) and record.exists() and not injected:
+            injected.append(("mkdir", str(self)))
+            raise OSError(errno.EIO, "Input/output error (injected)", str(self))
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, op, {"unlink": unlink, "mkdir": mkdir}[op])
+    results = scheduler.run_jobs(jobs, [0], log=lambda m: None, mps=False)
+    monkeypatch.undo()
+    assert injected, "the fault was not injected"
+    assert int((leg / "starts").read_text()) == 2, "the leg with a 719 fault was not started again"
+    assert "error" not in results[0] and leg_state(leg)[0] == "finished"
+
+
+def test_one_failed_removal_of_the_record_of_an_earlier_failure_does_not_keep_a_leg_from_running(tmp_path,
+                                                                                                monkeypatch):
+    """An independent review of 4b61933: a leg that failed in an earlier run is run again (on the CPU); one EIO on
+    the removal of the record of its earlier failure kept it from running."""
+    job = _job(tmp_path, "lig", leg="complex")
+    job.leg_dir.mkdir(parents=True)
+    workflow.write_leg_error(job.leg_dir, "failed in an earlier run", drop_result=False)
+    record = workflow.failure_record(job.leg_dir)
+    real_unlink = pathlib.Path.unlink
+    injected = []
+
+    def unlink(self, *args, **kwargs):
+        if str(self) == str(record) and not injected:
+            injected.append(str(self))
+            raise OSError(errno.EIO, "Input/output error (injected)", str(self))
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "unlink", unlink)
+    monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
+    ran = []
+
+    def run(job):
+        ran.append(1)
+        write_leg_result(job.leg_dir, _abfe_leg(160.0, "complex"))
+        return {}
+
+    out = run_safely(job, run)
+    monkeypatch.undo()
+    assert injected, "the fault was not injected"
+    assert ran == [1] and "error" not in out and leg_state(job.leg_dir)[0] == "finished"
+
+
+def test_one_line_of_a_failed_leg_that_cannot_be_printed_stops_no_leg_after_it_on_the_cpu(tmp_path, monkeypatch):
+    """Review of 4b61933 (P2) and an independent review of it: on the CPU (the legs one after the other in this
+    process) the line printed for a failed leg failed once (EIO, a broken pipe); the OSError left the runner, and the
+    leg after it never ran."""
+    import builtins
+
+    def run_leg(job):
+        if job.ligand == "a":
+            raise ValueError("a failure of this leg")
+        write_leg_result(job.leg_dir, {"ligand": job.ligand, "leg": job.leg, "repeat": 0, "delta_g_decouple": 80.0})
+        return {"ligand": job.ligand}
+
+    monkeypatch.setattr(workflow, "run_leg", run_leg)
+    real_print = builtins.print
+    injected = []
+
+    def print_(*args, **kwargs):
+        if args and "FAILED" in str(args[0]) and not injected:
+            injected.append(str(args[0]))
+            raise OSError(errno.EIO, "Input/output error (injected)")
+        return real_print(*args, **kwargs)
+
+    monkeypatch.setattr(builtins, "print", print_)
+    jobs = [_job(tmp_path, "a"), _job(tmp_path, "b")]
+    results = scheduler.run_jobs(jobs, [None], log=lambda m: None, mps=False)
+    monkeypatch.undo()
+    assert injected, "the fault was not injected"
+    assert "a failure of this leg" in results[0]["error"] and "error" not in results[1]
+    assert leg_state(jobs[0].leg_dir)[0] == "failed" and leg_state(jobs[1].leg_dir)[0] == "finished"
+
+
+def test_a_process_that_cannot_be_started_ends_its_leg_alone(tmp_path, monkeypatch):
+    """An independent review of 4b61933: the start of the process of one job failed, and every job of the run was
+    stopped. It is tried as every record is written, and one that still fails ends that leg alone, recorded."""
+    import multiprocessing.context as mpc
+
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.safely_faulting)
+    jobs = [_job(tmp_path, "fault-0"), _job(tmp_path, "nostart-0")]
+    real_start = mpc.SpawnProcess.start
+    attempts = []
+
+    def start(self):
+        if self._args[0].ligand == "nostart-0":
+            attempts.append(1)
+            raise OSError(errno.EAGAIN, "Resource temporarily unavailable (injected)")
+        return real_start(self)
+
+    monkeypatch.setattr(mpc.SpawnProcess, "start", start)
+    results = scheduler.run_jobs(jobs, [0, 1], log=lambda m: None, mps=False)
+    monkeypatch.undo()
+    assert len(attempts) == workflow.READ_ATTEMPTS
+    assert "error" not in results[0] and "could not be started" in results[1]["error"]
+    assert leg_state(jobs[0].leg_dir)[0] == "finished" and leg_state(jobs[1].leg_dir)[0] == "failed"
+
+
+def test_a_batch_that_does_not_return_keeps_the_legs_that_finished_in_it(tmp_path, monkeypatch):
+    """Review of 4b61933 (P1): with receptor_reorganization.mode confine_release, the batch of the legs that confine
+    the receptor was interrupted after the legs of one repeat had finished in it, with this run's start; every leg of
+    the batch was recorded as not run, and the finished repeat was lost (1 repeat to 0). A batch that does not return
+    is settled from the records of each of its legs: one that finished in it counts, one never begun did not run."""
+    import test_receptor_cycle as rc
+
+    from cufep import run as driver
+    from cufep.config.auto import AutoReport
+    from cufep.receptor_cycle import APO, HOLO, RESTRAINT_FILE, receptor_leg_result
+    from cufep.workflow import begin_leg, failed_in_this_run, ligand_directories
+
+    cfg = rc._config(**rc.ON, sampling={"repeats": 2})
+    out_dir = tmp_path / "run"
+    lig_dir = ligand_directories(out_dir, ["lig"])["lig"]
+    (lig_dir / "prep").mkdir(parents=True)
+    (lig_dir / "prep" / "prep.json").write_text(json.dumps({"n_atoms_complex": 100, "n_atoms_solvent": 50}))
+    (lig_dir / "prep" / "apo.json").write_text(json.dumps({"n_atoms": 90}))
+    for r in range(2):                  # an earlier run: every leg, the receptor confined by the restraint "w"
+        rc._other_legs(lig_dir, r, "w")
+        for name, seed in ((APO, 5 + 2 * r), (HOLO, 6 + 2 * r)):
+            leg_dir = lig_dir / f"repeat_{r}" / name
+            rc._confining_leg(leg_dir, 0.2, seed, n=400)
+            write_leg_result(leg_dir, receptor_leg_result(leg_dir, cfg, {
+                "ligand": "lig", "leg": name, "repeat": r, "backend": "openmm", "notes": [],
+                "receptor_restraint_sha256": "w"}))
+    batches = []
+
+    def execute_jobs(jobs, gpus, factor, log):
+        batches.append({(job.repeat, job.leg) for job in jobs})
+        if len(batches) == 1:           # this run's complex and solvent legs end well, confined by the same restraint
+            for job in jobs:
+                result = json.loads((job.leg_dir / "result.json").read_text())
+                if job.leg == "complex":
+                    (job.leg_dir / RESTRAINT_FILE).write_text("{}")
+                write_leg_result(job.leg_dir, dict(result, delta_g_decouple=result["delta_g_decouple"] + 1.0))
+            return [{"ligand": job.ligand, "leg": job.leg, "repeat": job.repeat} for job in jobs], _Monitor(), False
+        # the legs of repeat 0 begin (as the scheduler begins a leg) and finish; the run is interrupted before those
+        # of repeat 1 begin
+        for job in jobs:
+            if job.repeat == 0:
+                begin_leg(job.leg_dir, job)
+                write_leg_result(job.leg_dir, json.loads((job.leg_dir / "result.previous.json").read_text()))
+        raise RuntimeError("the run was interrupted (injected)")
+
+    for name in ("check_before_writing", "prepare_ligand", "prepare_apo", "check_before_jobs"):
+        monkeypatch.setattr(driver, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(driver, "execute_jobs", execute_jobs)
+    with pytest.raises(RuntimeError, match="interrupted") as raised:
+        driver._run(cfg, out_dir, False, lambda line: None, part_of_set="lig",
+                    planned=(cfg, AutoReport(), None, [SimpleNamespace(name="lig")]))
+    assert batches[1] == {(r, leg) for r in range(2) for leg in (APO, HOLO)}
+    assert set(failed_in_this_run(raised.value.failed_legs, "lig")) == {(1, APO), (1, HOLO)}
+    assert [leg_state(lig_dir / f"repeat_{r}" / name)[0] for r in range(2) for name in (APO, HOLO)] == [
+        "finished", "finished", "failed", "failed"]
+    out = combine_ligand(lig_dir, "lig", 2, publish=False)
+    assert out["n_repeats"] == 1 and sorted(map(tuple, out["failed_leg_ids"])) == [(1, APO), (1, HOLO)]
+
+
+@pytest.mark.parametrize("how", ["a file", "no permission"])
+def test_a_ligand_directory_that_cannot_be_looked_into_ends_the_count_of_its_repeats(tmp_path, monkeypatch, how):
+    """Review of 4b61933 (P1): with `--ligand A`, the directory of B was a file, or could not be looked into; every
+    number of a repeat was taken as there, and the count of B's repeats never ended (repeat_7 when it was stopped),
+    nor did the run of A. The count stops where a repeat cannot be looked at, and B is shown without a result, with
+    the reason."""
+    import os
+    import threading
+
+    from cufep.workflow import stored_ligand_result
+
+    if how == "no permission" and os.geteuid() == 0:
+        pytest.skip("a directory without permission is looked into by root")
+    b = tmp_path / "b"
+    if how == "a file":
+        b.write_text("not a directory")
+    else:
+        for r in range(2):
+            for leg, dg in (("complex", 160.0 + r), ("solvent", 80.0)):
+                d = b / f"repeat_{r}" / leg
+                d.mkdir(parents=True)
+                write_leg_result(d, _abfe_leg(dg, leg))
+        b.chmod(0)
+    monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
+    box = {}
+    thread = threading.Thread(target=lambda: box.update(out=stored_ligand_result(b, "b")), daemon=True)
+    thread.start()
+    thread.join(60)
+    if how == "no permission":
+        b.chmod(0o755)
+    assert not thread.is_alive(), "the count of the repeats did not end"
+    out = box["out"]
+    assert out["n_repeats"] == 0 and out.get("dg_bind") is None
+    assert "repeat_0 of its directory could not be looked at" in out["warnings"][0]
+
+
+def test_a_failure_whose_records_in_and_beside_the_leg_are_refused_is_kept_for_later_analyses(tmp_path, monkeypatch):
+    """Review of 4b61933 (P1, RBFE): the earlier result of a solvent leg could not be set aside, and its error and
+    the copy beside the leg were both refused; the run left the edge out, but `cufep rbfe analyze --write` then wrote
+    its ddG again (3.000 kcal/mol). The error has a third copy, in the directory of the edge, read by every reader
+    until the leg runs again."""
+    from pathlib import Path
+
+    import test_rbfe_network as rn
+
+    from cufep.rbfe.run import rewrite_results
+
+    run = tmp_path / "run"
+    rn._run_directory(run, {"a~b": (-12.0, -10.5), "b~c": (-8.0, -9.0)})
+    leg = run / "edges" / "a~b" / "repeat_0" / "solvent"
+    refused = {leg / "error.json", workflow.failure_record(leg)}
+    real = workflow._write_json
+    injected = []
+
+    def write_json(path, data):
+        if Path(path) in refused:
+            injected.append(str(path))
+            raise OSError(errno.EACCES, "Permission denied (injected)", str(path))
+        return real(path, data)
+
+    monkeypatch.setattr(workflow, "_write_json", write_json)
+    monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
+    try:
+        workflow.write_leg_error(leg, "the start of this leg could not be recorded (injected); it was not started",
+                                 drop_result=False)
+    except OSError:
+        pass                            # (4b61933: no record written; the failure in the memory of the run alone)
+    monkeypatch.setattr(workflow, "_write_json", real)
+    assert injected, "the fault was not injected"
+    written = rewrite_results(run)      # `cufep rbfe analyze --write`, no fault
+    assert "ddg" not in written["edges"][0] and written["edges"][1].get("ddg") is not None
+
+
+def test_a_failure_whose_records_in_and_beside_the_leg_are_refused_stays_out_of_a_stored_result(tmp_path,
+                                                                                                monkeypatch):
+    """Review of 4b61933 (P1, ABFE): a failed leg of ligand A whose error and copy beside the leg were refused was
+    left out of A in its run alone; a later run of B alone showed A with that leg again (2 repeats became 3)."""
+    from pathlib import Path
+
+    from cufep.config.schema import AnalysisConfig
+    from cufep.workflow import stored_ligand_result
+
+    lig = tmp_path / "a"
+    for r in range(3):
+        for leg, dg in (("complex", 160.0 + 8.0 * r), ("solvent", 80.0)):
+            d = lig / f"repeat_{r}" / leg
+            d.mkdir(parents=True)
+            write_leg_result(d, _abfe_leg(dg, leg))
+    leg = lig / "repeat_2" / "complex"
+    refused = {leg / "error.json", workflow.failure_record(leg)}
+    real = workflow._write_json
+    injected = []
+
+    def write_json(path, data):
+        if Path(path) in refused:
+            injected.append(str(path))
+            raise OSError(errno.EACCES, "Permission denied (injected)", str(path))
+        return real(path, data)
+
+    monkeypatch.setattr(workflow, "_write_json", write_json)
+    monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
+    try:
+        workflow.write_leg_error(leg, "the MD of this leg failed (injected)", drop_result=False)
+    except OSError:
+        pass
+    monkeypatch.setattr(workflow, "_write_json", real)
+    assert injected, "the fault was not injected"
+    failed_now = {(2, "complex"): "the MD of this leg failed (injected)"}
+    stored = combine_ligand(lig, "a", 3, AnalysisConfig(), publish=True, failed_now=failed_now)   # A's run
+    later = stored_ligand_result(lig, "a")                                                         # a run of B
+    assert stored["n_repeats"] == 2 and later["n_repeats"] == 2 and later.get("dg_bind") == stored.get("dg_bind")
+
+
+def test_a_size_that_cannot_be_read_is_no_small_system(tmp_path, monkeypatch):
+    """Review of 4b61933 (P2): the size of the receptor without the ligand that could not be read was 0, and the
+    automatic share of the GPUs gave a system of 100,000 atoms the workers of the smallest (8 for 4). The size of the
+    receptor with the ligand stands for it; one of neither size gets the share of the largest systems."""
+    from cufep import receptor_cycle
+    from cufep.receptor_cycle import APO, HOLO
+    from cufep.scheduler import oversubscription_for
+
+    lig = tmp_path / "lig"
+    (lig / "prep").mkdir(parents=True)
+    (lig / "prep" / "prep.json").write_text(json.dumps({"n_atoms_complex": 100_000}))
+    (lig / "prep" / "apo.json").write_text("{ not a record")
+    (lig / "repeat_0" / "complex").mkdir(parents=True)
+    (lig / "repeat_0" / "complex" / receptor_cycle.RESTRAINT_FILE).write_text("{}")
+    cfg = SimpleNamespace(receptor_reorganization=SimpleNamespace(mode="confine_release"),
+                          sampling=SimpleNamespace(production=lambda leg: 1.0))
+    monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
+    jobs = receptor_cycle.receptor_jobs(cfg, [("lig", 0, "complex")], {"lig": lig}, {}, False)
+    assert {job.leg: job.n_atoms for job in jobs} == {APO: 100_000, HOLO: 100_000}
+    assert oversubscription_for(100_000) == 4 and oversubscription_for(None) == oversubscription_for(500_000) == 2
+
+
+def test_a_timing_of_a_leg_without_phases_fails_no_run(tmp_path):
+    """Review of 4b61933 (P2): a timing of a leg whose phases were null raised an AttributeError past the guard of
+    the timing of the run. A timing decides nothing, whatever it raises."""
+    from cufep import run as driver
+
+    job = _job(tmp_path, "lig")
+    job.leg_dir.mkdir(parents=True)
+    (job.leg_dir / "timing.json").write_text(json.dumps({"phases": None}))
+    lines = []
+    driver.write_timing(tmp_path, [job], 0.0, 0.0, _Monitor(), False, lines.append)
+    assert any(line.startswith("timing: not made (AttributeError") for line in lines)

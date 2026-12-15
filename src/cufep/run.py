@@ -20,6 +20,7 @@ from cufep.workflow import (
     LegJob,
     WorkflowError,
     _Log,
+    as_diagnostic,
     check_before_jobs,
     check_given_schedule,
     check_interaction_inputs,
@@ -28,12 +29,14 @@ from cufep.workflow import (
     check_prepared,
     check_solvent_start_of_the_representative_frame,
     combine_ligand,
+    ended_unseen,
     legs_that_did_not_end_well,
     legs_with_a_result,
     ligand_directories,
     ligands_of_run,
     never_raising,
     prepare_ligand,
+    prepared_record,
     record_not_run,
     record_units_not_run,
     refresh_leg_result,
@@ -224,33 +227,44 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
                               {(r, leg) for name, r, leg in selected if name == lig.name})
 
     t_prepared = time.time()
-    sizes = {name: json.loads((lig_dirs[name] / "prep" / "prep.json").read_text()) for name in to_run}
+    sizes = {name: prepared_record(lig_dirs[name]) for name in to_run}
+    # (a size that is not recorded is no small system: cufep.scheduler.oversubscription_for; review of 4b61933)
     jobs = [LegJob(ligand=name, leg=leg, repeat=r, lig_dir=str(lig_dirs[name]), devices=[], config=cfg_dict,
                    production_ns=resolved.sampling.production(leg), reschedule=reschedule,
-                   n_atoms=int(sizes[name].get(f"n_atoms_{leg}", 0)))
+                   n_atoms=sizes[name].get(f"n_atoms_{leg}") or None)
             for name, r, leg in selected]
     log(f"{len(jobs)} job(s): {len(ligands)} ligand(s) x 2 legs x {repeats} repeat(s); per lambda window "
         f"{resolved.sampling.equilibration('complex'):g} ns equilibration and "
         f"{resolved.sampling.production('complex'):g} ns production (complex leg)")
-    results, monitor, mps_used = execute_jobs(jobs, gpus, resolved.resources.oversubscription_factor, log)
     # what this run is to run: its legs, and the legs that confine the receptor of every repeat whose complex leg it
     # runs (receptor_reorganization.mode: confine_release; their batch comes after the complex legs, which make the
     # restraint they switch on, cufep.receptor_cycle). What of it did not end well is settled as each batch returns,
-    # before anything that may fail (review of 499b243)
+    # before anything that may fail (review of 499b243); a batch that does not return is settled from the records of
+    # each of its legs (review of 4b61933: the legs that had finished in it were recorded as not run)
     planned = [*selected, *receptor_legs_of(resolved, selected)]
-    batches = [(list(jobs), list(results))]
+    batches: list[tuple[list, list]] = []
 
     def not_ended_well() -> list[tuple[str, int, str, str]]:
         return legs_that_did_not_end_well(planned, [j for js, _ in batches for j in js],
                                           [r for _, rs in batches for r in rs])
 
+    def run_batch(batch: list) -> tuple[list, object, bool]:
+        try:
+            out = execute_jobs(batch, gpus, resolved.resources.oversubscription_factor, log)
+        except BaseException as exc:
+            batches.append((list(batch), [ended_unseen(job, f"its batch did not return ({type(exc).__name__}: {exc})",
+                                                       log) for job in batch]))
+            raise
+        batches.append((list(batch), list(out[0])))
+        return out
+
     try:
+        results, monitor, mps_used = run_batch(jobs)
         confining = receptor_jobs(resolved, selected, lig_dirs, cfg_dict, reschedule)
         if confining:
             log(f"{len(confining)} job(s) that confine the receptor, with and without the ligand: "
                 f"{resolved.receptor_reorganization.windows} lambda windows each")
-            more, _monitor, more_mps = execute_jobs(confining, gpus, resolved.resources.oversubscription_factor, log)
-            batches.append((list(confining), list(more)))
+            more, _monitor, more_mps = run_batch(confining)
             results, jobs, mps_used = results + more, jobs + confining, mps_used or more_mps
         # the legs this command was to run, the legs that confine the receptor among them
         ran = list(planned)
@@ -284,11 +298,18 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         # a ligand a run of the set did not run and this run did not run either gives no result (the record of the
         # directory, carried until a run runs it; review of d78e2a8: its earlier result came back in a run of another)
         # (a compound of a set: the set carries the compounds that did not run, as it combines them)
-        not_run = record_units_not_run(out_dir, to_run, {}, log) if part_of_set is None else {}
-        summary = [combine_ligand(lig_dirs[lig.name], lig.name, repeats, resolved, failed_now=failed_ids.get(lig.name))
-                   if lig.name in to_run
-                   else {"ligand": lig.name, "n_repeats": 0, "warnings": [], "not_part_of_this_run": True,
-                         "failed_legs": [f"not run in this run: {not_run[lig.name]}"]} if lig.name in not_run
+        # a ligand leaves that record only when a run runs all its legs: one that ran some of them would combine them
+        # with the others of the run before (an independent review of 4b61933)
+        whole = {name for name in to_run
+                 if {(r, leg) for r in range(repeats) for leg in ("complex", "solvent")}
+                 <= {(r, leg) for n, r, leg in selected if n == name}}
+        not_run = record_units_not_run(out_dir, whole, {}, log) if part_of_set is None else {}
+        summary = [{"ligand": lig.name, "n_repeats": 0, "warnings": [], "not_part_of_this_run": lig.name not in to_run,
+                    "failed_legs": [f"not run in this run: {not_run[lig.name]}"
+                                    + ("; this run ran some of its legs only" if lig.name in to_run else "")]}
+                   if lig.name in not_run
+                   else combine_ligand(lig_dirs[lig.name], lig.name, repeats, resolved,
+                                       failed_now=failed_ids.get(lig.name)) if lig.name in to_run
                    else stored_ligand_result(lig_dirs[lig.name], lig.name) for lig in ligands]
         for s in summary:
             # legs that this run was to do and that failed; the command ends with an error because of them
@@ -503,10 +524,9 @@ def write_timing(out_dir: Path, jobs, t_run: float, t_prepared: float, monitor, 
     """Where the time went: per phase and per job, and how busy the GPUs were (``file_name``). A record of where the
     time went and nothing more: one that cannot be made is told to ``log`` and fails no run (the test policy: timing
     decides nothing; an independent review of 4bdb3df: one write that failed made a finished compound not run)."""
-    try:
-        _write_timing(out_dir, jobs, t_run, t_prepared, monitor, mps_used, log, file_name)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        log(f"timing: not written ({type(exc).__name__}: {exc})")
+    # (whatever it raises: review of 4b61933, a timing of a leg with no phases raised an AttributeError past it)
+    as_diagnostic(lambda: _write_timing(out_dir, jobs, t_run, t_prepared, monitor, mps_used, log, file_name),
+                  "timing", log)
 
 
 def _write_timing(out_dir: Path, jobs, t_run: float, t_prepared: float, monitor, mps_used: bool, log,

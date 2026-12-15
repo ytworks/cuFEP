@@ -30,6 +30,8 @@ from cufep.workflow import (
     WorkflowError,
     _Log,
     any_water_moves_differ,
+    ended_unseen,
+    is_there,
     never_raising,
     record_units_not_run,
     select_ligands,
@@ -332,10 +334,12 @@ def leg_being_run(leg_dir: Path) -> bool:
     """Whether a run began the leg and did not finish it: its marker of a started leg is there (the run was
     stopped), or the error of a leg that failed. Such a leg has no result, which is an ordinary state of a
     directory; ``result.previous.json`` does not say it, since it stays when the leg has finished again (sixth
-    review of PR #21)."""
-    from cufep.workflow import STARTED_FILE
+    review of PR #21). Its records are looked at as every record, the copies of its error outside its directory
+    among them (review of 4b61933)."""
+    from cufep.workflow import STARTED_FILE, failure_records, is_there
 
-    return (Path(leg_dir) / STARTED_FILE).exists() or (Path(leg_dir) / "error.json").exists()
+    return any(is_there(path) for path in (Path(leg_dir) / STARTED_FILE, Path(leg_dir) / "error.json",
+                                           *failure_records(leg_dir)))
 
 
 def check_results_combined(out_dir: Path, edges, selected, only_legs, repeats: int) -> None:
@@ -394,7 +398,7 @@ def check_results_combined(out_dir: Path, edges, selected, only_legs, repeats: i
     for a, b in edges:
         name = edge_name(a, b)
         edge_dir, files = out_dir / "edges" / name, []
-        if not (edge_dir / "prep" / "prep.json").exists() and list(edge_dir.glob("repeat_*/*/result.json")):
+        if not is_there(edge_dir / "prep" / "prep.json") and list(edge_dir.glob("repeat_*/*/result.json")):
             files.append("prep/prep.json")
         held = had.get(name) or {}
         read = set(repeats_read(held))
@@ -405,7 +409,7 @@ def check_results_combined(out_dir: Path, edges, selected, only_legs, repeats: i
                 leg_dir = edge_dir / f"repeat_{repeat}" / leg
                 if sampled(name, leg):
                     continue
-                if not (leg_dir / "result.json").exists():
+                if not is_there(leg_dir / "result.json"):          # (looked at as every record)
                     if entry is not None and not leg_being_run(leg_dir):
                         files.append(f"repeat_{repeat}/{leg}/result.json")
                     continue
@@ -523,21 +527,32 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
         f"{rcfg.sampling.equilibration('complex'):g} ns equilibration and "
         f"{rcfg.sampling.production_text()} ns production")
     gpus = list(rcfg.resources.gpus) if rcfg.resources.gpus else [None]
-    results, monitor, mps_used = execute_jobs(jobs, gpus, rcfg.resources.oversubscription_factor, log)
     # the legs of this run that did not end well, settled as the batch returns, before anything that may fail (a line
     # of the log, the analysis): they go with an error raised later too (review of 499b243: a failed line of the log
-    # lost them, and the ddG was made of this run's complex leg and an earlier solvent leg)
-    failed_now = failed_jobs(results)
+    # lost them, and the ddG was made of this run's complex leg and an earlier solvent leg). A batch that does not
+    # return is settled from the records of each of its legs (review of 4b61933)
+    failed_now: list = []
     try:
+        try:
+            results, monitor, mps_used = execute_jobs(jobs, gpus, rcfg.resources.oversubscription_factor, log)
+        except BaseException as exc:
+            failed_now = failed_jobs([ended_unseen(job, f"its batch did not return ({type(exc).__name__}: {exc})",
+                                                   log) for job in jobs])
+            raise
+        failed_now = failed_jobs(results)
         for line in failed_now:
             log(f"FAILED {line}")
         write_timing(out_dir, jobs, t_run, t_prepared, monitor, mps_used, log,
                      file_name="timing.json" if part_of_set is None else f"timing/{part_of_set}.json")
+        # an edge leaves the record of the units not run only when a run runs both its legs: one that ran one of them
+        # would combine it with the other of the run before (an independent review of 4b61933)
+        whole = not only_legs or {"complex", "solvent"} <= set(only_legs)
         # the legs of this run that failed are failed whatever their directories hold (review of 7703a82)
         summary = combine_network(out_dir, [lig.name for lig in ligands], edges, repeats, experiment,
                                   failures=failed_now,
                                   # (an edge of a set: the set carries the edges that did not run, as it combines them)
-                                  not_run=record_units_not_run(out_dir, [edge_name(a, b) for a, b in selected], {}, log)
+                                  not_run=record_units_not_run(out_dir, [edge_name(a, b) for a, b in selected
+                                                                         if whole], {}, log)
                                   if part_of_set is None else {})
         # what the exit code of `cufep rbfe run` says: whether a job of this run failed (review of PR #17)
         summary["failed_in_this_run"] = failed_now
@@ -1048,9 +1063,9 @@ def files_gone(out_dir: Path, edge: dict, combined: int | None = None) -> list[s
     repeats = [r for r in repeats_read(edge) if combined is None or r < combined]
     # (a leg that a run began and did not finish has no result: the state of the directory, as for a run)
     missing = [f"repeat_{r}/{leg}/result.json" for r in repeats for leg in ("complex", "solvent")
-               if not (edge_dir / f"repeat_{r}" / leg / "result.json").exists()
+               if not is_there(edge_dir / f"repeat_{r}" / leg / "result.json")
                and not leg_being_run(edge_dir / f"repeat_{r}" / leg)]
-    if not (edge_dir / "prep" / "prep.json").exists():
+    if not is_there(edge_dir / "prep" / "prep.json"):
         missing.append("prep/prep.json")
     if not repeats and not list(edge_dir.glob("repeat_*/*/result.json")):
         missing.insert(0, "repeat_*/*/result.json")

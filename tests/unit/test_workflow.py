@@ -2361,7 +2361,16 @@ def test_a_run_of_one_ligand_shows_the_others_as_their_legs_give_them(tmp_path, 
         driver, "plan", lambda cfg, log, ligands=None: (cfg.model_copy(deep=True), AutoReport(), Protein(), [a, b])
     )
     monkeypatch.setattr(driver, "prepare_ligand", lambda *args, **kwargs: None)
-    monkeypatch.setattr(driver, "run_jobs", lambda jobs, *args, **kwargs: [])
+
+    def jobs_of_a(jobs, *args, **kwargs):
+        # what a scheduler returns, one result for every job it is given: A's legs end well (review of 4b61933: a
+        # stand-in that returned no result for its jobs made them legs the run did not run)
+        for job in jobs:
+            job.leg_dir.mkdir(parents=True, exist_ok=True)
+            workflow.write_leg_result(job.leg_dir, _leg_result(-4.184 if job.leg == "complex" else 0.0, leg=job.leg))
+        return [job.identity() for job in jobs]
+
+    monkeypatch.setattr(driver, "run_jobs", jobs_of_a)
     monkeypatch.setattr(driver, "write_timing", lambda *args, **kwargs: None)
     refreshed = []
     monkeypatch.setattr(
@@ -2420,6 +2429,54 @@ def test_a_run_of_one_ligand_shows_the_others_as_their_legs_give_them(tmp_path, 
     assert entry["dg_bind"] == pytest.approx(-3.0) and entry["n_repeats"] == 3 and entry["failed_leg_ids"] == []
     assert row["dg_bind_kcal_mol"] == "-3.000"
     assert all(b.name not in str(d) for d in refreshed + plotted)
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_a_run_of_some_legs_of_a_ligand_that_did_not_run_keeps_it_out(tmp_path, monkeypatch, ligands):
+    """An independent review of 4b61933: a ligand that a set did not run left the record of the units not run with a
+    run of one of its legs (``--leg solvent``), and its other leg, of a run before, would be combined with it. It
+    leaves the record only with a run of all its legs."""
+    from pathlib import Path
+
+    import cufep.run as driver
+    from cufep import workflow
+    from cufep.config.auto import AutoReport
+    from cufep.config.schema import Config
+
+    a = ligands[0]
+    out = tmp_path / "out"
+    cfg = Config.model_validate({"system": {"protein": str(tmp_path / "p.pdb"), "ligand": "l.sdf"},
+                                 "output": {"dir": str(out)}, "resources": {"gpus": []}, "sampling": {"repeats": 1},
+                                 "solvation": {"box_shape": "dodecahedron"}})
+
+    class Protein:
+        def write_pdb(self, path):
+            Path(path).write_text("ATOM")
+
+    def jobs_of_a(jobs, *args, **kwargs):
+        for job in jobs:                # what a scheduler returns: one result for every job, each leg ended well
+            job.leg_dir.mkdir(parents=True, exist_ok=True)
+            workflow.write_leg_result(job.leg_dir, _leg_result(4.184 if job.leg == "complex" else 0.0, leg=job.leg))
+        return [job.identity() for job in jobs]
+
+    monkeypatch.setattr(driver, "plan", lambda cfg, log, ligands=None: (cfg.model_copy(deep=True), AutoReport(),
+                                                                         Protein(), [a]))
+    monkeypatch.setattr(driver, "prepare_ligand", lambda *args, **kwargs: None)
+    monkeypatch.setattr(driver, "run_jobs", jobs_of_a)
+    monkeypatch.setattr(driver, "write_timing", lambda *args, **kwargs: None)
+    monkeypatch.setattr(driver, "refresh_leg_result", lambda *args, **kwargs: "current")
+    monkeypatch.setattr(driver, "plot_repeat", lambda *args, **kwargs: None)
+    (out / a.name / "prep").mkdir(parents=True)
+    (out / a.name / "prep" / "prep.json").write_text(json.dumps({"n_atoms_complex": 10, "n_atoms_solvent": 5}))
+    workflow.record_units_not_run(out, [], {a.name: "its file could not be read"})
+    summary = driver._run(cfg, out, False, lambda m: None, only_ligands=[a.name], only_legs=["solvent"])
+    entry = next(s for s in summary if s["ligand"] == a.name)
+    assert entry.get("dg_bind") is None and entry["failed_legs"][0].startswith(
+        "not run in this run: its file could not be read")
+    assert workflow.units_not_run(out) == {a.name: "its file could not be read"}
+    summary = driver._run(cfg, out, False, lambda m: None, only_ligands=[a.name])             # all its legs
+    assert workflow.units_not_run(out) == {}
+    assert next(s for s in summary if s["ligand"] == a.name)["dg_bind"] == pytest.approx(-1.0)
 
 
 def test_a_ligand_not_part_of_a_run_keeps_its_own_repeats_and_analysis_settings(tmp_path):

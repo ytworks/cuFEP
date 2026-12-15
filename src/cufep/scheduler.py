@@ -41,10 +41,12 @@ from cufep.engine.jobs import Job
 from cufep.workflow import (
     JobControl,
     begin_leg,
+    ended_unseen,
     error_for_good,
     never_raising,
     read_result,
     record_ended_job,
+    tried,
     write_leg_error,
 )
 
@@ -161,6 +163,10 @@ def oversubscription_for(n_atoms: int, setting="auto", mps: bool = True) -> int:
         return 1
     if setting != "auto":
         return max(1, int(setting))
+    if n_atoms is None:
+        # a size that could not be read is no small system: the share of the largest (review of 4b61933: a size read
+        # as 0 gave a job of 100,000 atoms the workers of the smallest systems)
+        return 2
     if n_atoms <= 10_000:
         return 16
     if n_atoms <= 60_000:
@@ -471,7 +477,13 @@ def run_jobs(jobs: list[Job], gpus: list, log=print, oversubscription="auto", mp
         results = []                                   # no GPU: one job at a time, in this process
         for job in jobs:
             job.devices, job.inline = [None], True
-            results.append(job.runner()(job))
+            try:
+                results.append(job.runner()(job))
+            except Exception as exc:  # noqa: BLE001
+                # the end of a job is its own: what an exception that left its runner leaves is read from the records
+                # of its start, and the jobs after it run (an independent review of 4b61933: a line of a failed leg
+                # that could not be printed stopped every leg after it)
+                results.append(ended_unseen(job, f"its runner raised {type(exc).__name__}: {exc}", log))
         return results
     gpus = list(gpus)
     max_running = max_running or max(2, len(gpus))
@@ -546,6 +558,20 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
         log(f"{jobs[i].tag} {state} ({(time.time() - t0) / 60:.1f} min since start)")
         after(f"{jobs[i].tag} ended")
 
+    def start_failed(i: int, error: str) -> None:
+        """A job whose start failed (its records, its process): its error is the record of the leg, newer than any
+        result an earlier run left there and could not be set aside, so that every reader takes the leg as failed
+        (leg_state; review of cba59d4); the earlier result is left where it is. It ends this job alone."""
+        job = jobs[i]
+        try:
+            # (each write tried READ_ATTEMPTS times there)
+            decided[i] = write_leg_error(job.leg_dir, error, job, drop_result=False)
+        except OSError as again:
+            log(f"{job.tag}: its error could not be written ({again})")
+            decided[i] = {**job.identity(), "error": error, "not_written": str(again)[:300]}
+        ended_for_good[os.path.realpath(str(job.leg_dir))] = error
+        log(f"{job.tag} FAILED: {error}")
+
     def after(reason: str) -> None:
         """The GPUs given out again once a job has ended or is to start again: what fails here is logged, and the
         next pass gives them out (rebalance runs as jobs start and ask)."""
@@ -587,28 +613,36 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                     # (each of its operations tried three times there: one level of attempts; review of 499b243)
                     begin_leg(job.leg_dir, job)
                 except OSError as exc:
-                    error = f"the start of this leg could not be recorded ({exc}); it was not started"
-                    # the error is the record of the leg, newer than any result an earlier run left there and could
-                    # not be set aside: every reader takes the leg as failed (leg_state; review of cba59d4). The
-                    # earlier result is left where it is
-                    try:
-                        # (each write tried READ_ATTEMPTS times there)
-                        decided[i] = write_leg_error(job.leg_dir, error, job, drop_result=False)
-                    except OSError as again:
-                        log(f"{job.tag}: its error could not be written ({again})")
-                        decided[i] = {**job.identity(), "error": error, "not_written": str(again)[:300]}
-                    ended_for_good[os.path.realpath(str(job.leg_dir))] = error
-                    log(f"{job.tag} FAILED: {error}")
+                    start_failed(i, f"the start of this leg could not be recorded ({exc}); it was not started")
                     # one start whose records were tried again per pass: the requests of the jobs that run are read
                     # before the next (review of 498d0eb: 80 such starts in a row kept a request for GPUs unanswered
                     # longer than its limit)
                     break
                 running[i] = {"phase": "serial", "max_workers": 1, "work": 1.0, "devices": [device],
                               "waiting_for_devices": False, "proc": None, "conn": None}
-                parent, child = ctx.Pipe()
-                proc = ctx.Process(target=_entry, args=(job, child, os.getpid(), JOB_FUNCTION))
-                running[i].update(proc=proc, conn=parent)       # known before it starts: stopped on any failure
-                proc.start()
+                parent = child = None
+                try:
+                    # the process of the job, started as every record is written (tried three times): one that cannot
+                    # be started ends this leg alone (an independent review of 4b61933: it stopped every job of the run)
+                    parent, child = tried(ctx.Pipe, f"{job.tag}: the pipe of its process", log)
+
+                    def start(i=i, job=job, parent=parent, child=child) -> None:
+                        proc = ctx.Process(target=_entry, args=(job, child, os.getpid(), JOB_FUNCTION))
+                        running[i].update(proc=proc, conn=parent)   # known before it starts: stopped on any failure
+                        proc.start()
+
+                    tried(start, f"{job.tag}: the start of its process", log)
+                except Exception as exc:  # noqa: BLE001
+                    running.pop(i, None)
+                    for end in (parent, child):
+                        try:
+                            if end is not None:
+                                end.close()
+                        except OSError:
+                            pass
+                    start_failed(i, f"its process could not be started ({type(exc).__name__}: {exc}); it was not "
+                                    "started")
+                    break
                 child.close()
                 log(f"started {job.tag} on GPU {device} ({len(running)} running, {len(waiting)} waiting)")
                 rebalance(f"{job.tag} started")

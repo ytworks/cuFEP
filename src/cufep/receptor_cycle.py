@@ -493,10 +493,11 @@ def receptor_jobs(cfg, selected, lig_dirs: dict, cfg_dict: dict, reschedule: boo
         return []
     from cufep.workflow import _confirmed_look, is_there
 
-    def size(path: Path, key: str) -> int:
-        # (the number of atoms gives the jobs their share of the GPUs: read as every record; one not read is 0)
+    def size(path: Path, key: str) -> int | None:
+        # (the number of atoms gives the jobs their share of the GPUs: read as every record; None where not read)
         state, data = _confirmed_look(path)
-        return int((data or {}).get(key, 0)) if state == "read" else 0
+        value = (data or {}).get(key) if state == "read" else None
+        return int(value) if isinstance(value, int | float) and value > 0 else None
 
     jobs = []
     for name, repeat, leg in selected:
@@ -504,9 +505,13 @@ def receptor_jobs(cfg, selected, lig_dirs: dict, cfg_dict: dict, reschedule: boo
         # (looked at as every record: a restraint missed once left the repeat out without a word; review of 499b243)
         if leg != "complex" or not is_there(lig_dir / f"repeat_{repeat}" / "complex" / RESTRAINT_FILE):
             continue
-        sizes = {HOLO: size(lig_dir / "prep" / "prep.json", "n_atoms_complex"),
-                 APO: size(lig_dir / "prep" / "apo.json", "n_atoms")}
+        holo = size(lig_dir / "prep" / "prep.json", "n_atoms_complex")
+        apo = size(lig_dir / "prep" / "apo.json", "n_atoms")
+        # a size that cannot be read is no small system (review of 4b61933: read as 0, the receptor without the
+        # ligand got the workers of the smallest systems): the receptor without the ligand is taken as large as with
+        # it, and one of neither size is given the share of the largest systems (cufep.scheduler.oversubscription_for)
+        sizes = {HOLO: holo, APO: apo if apo is not None else holo}
         jobs += [ReceptorLegJob(ligand=name, leg=which, repeat=repeat, lig_dir=str(lig_dir), devices=[],
                                 config=cfg_dict, production_ns=cfg.sampling.production("complex"),
-                                reschedule=reschedule, n_atoms=int(sizes[which])) for which in LEGS]
+                                reschedule=reschedule, n_atoms=sizes[which]) for which in LEGS]
     return jobs
