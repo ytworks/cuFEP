@@ -350,7 +350,8 @@ def as_earlier_version(hrex_dir, counts: bool = True) -> Path:
     """Rewrite the samples of a leg as the versions before the manifest wrote them: one samples.h5 that
     holds everything, with extendable datasets (frames in compressed chunks of 8), its attributes as HDF5
     attributes (dicts and lists as JSON text), and the counts dataset of the previous version (``counts``)
-    or none (the versions before it). The manifest and the segments are removed. Returns samples.h5."""
+    or none (the versions before it). The manifest and the segments are removed, and the record of the start
+    numbers, which versions before 2026-12-15 did not write. Returns samples.h5."""
     import json
 
     import h5py
@@ -361,7 +362,7 @@ def as_earlier_version(hrex_dir, counts: bool = True) -> Path:
     d = Path(hrex_dir)
     data = read_samples(d)
     attrs = data.pop("attrs")
-    for path in [*d.glob("segment_*"), d / "manifest.json", d / "samples.h5"]:
+    for path in [*d.glob("segment_*"), d / "manifest.json", d / "samples.h5", d / "starts.json"]:
         if path.exists():
             path.unlink()
     n, k, s = data["u"].shape
