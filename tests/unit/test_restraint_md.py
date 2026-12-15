@@ -95,24 +95,22 @@ def test_the_frames_of_the_first_part_are_left_out_by_their_time(timestep_fs, fr
     assert whole.after(0.0).frames.shape[0] == 2 * frames
 
 
-def test_a_trajectory_recovers_as_every_plain_md_does_and_its_file_says_so(tmp_path, other_backend):
-    """The backend of the leg runs a trajectory; if it fails, stock OpenMM runs it and the file of
-    the trajectory records that backend and the note; without a fallback nothing else runs it."""
+def test_a_trajectory_runs_on_the_backend_of_the_leg_and_a_failure_there_is_not_repeated_on_stock_openmm(
+        tmp_path, other_backend):
+    """The backend of the leg runs a trajectory; a run that fails there is repeated at 2 fs on the same backend and
+    never on stock OpenMM (the owner's decision of 2026-12-15, issue #37), whatever ``backend.fallback`` says."""
     restraint_md.run_trajectories(tasks_in(tmp_path / "plugin", n=1, md_backend="cupotential"), [None],
                                   lambda line: None)
     assert restraint_md.read_trajectories(tmp_path / "plugin", 1).backends == ["cupotential"]
     assert other_backend.contexts == 1
     other_backend.fail = True
     lines = []
-    restraint_md.run_trajectories(tasks_in(tmp_path / "failed", n=1, md_backend="cupotential"), [None], lines.append)
-    read = restraint_md.read_trajectories(tmp_path / "failed", 1)
-    assert read.backends == ["openmm"]
-    assert read.notes == ["the MD 0 for the restraint failed on cupotential and was repeated on stock OpenMM"]
-    assert lines == ["MD 0 for the restraint failed on cupotential (the plugin stopped); repeating it on stock OpenMM"]
     with pytest.raises(Exception, match="the plugin stopped"):
-        restraint_md.run_trajectories(tasks_in(tmp_path / "none", n=1, md_backend="cupotential", fallback="none"),
-                                      [None], lambda line: None)
-    assert not restraint_md.trajectory_file(tmp_path / "none", 0).exists()
+        restraint_md.run_trajectories(tasks_in(tmp_path / "failed", n=1, md_backend="cupotential"), [None],
+                                      lines.append)
+    assert lines == ["MD 0 for the restraint at 4 fs failed: the plugin stopped",
+                     "MD 0 for the restraint at 2 fs failed: the plugin stopped"]
+    assert not restraint_md.trajectory_file(tmp_path / "failed", 0).exists()      # stock OpenMM would have run it
 
 
 def test_an_unstable_trajectory_is_repeated_at_2_fs_and_its_file_says_so(tmp_path, monkeypatch):
@@ -134,11 +132,11 @@ def test_an_unstable_trajectory_is_repeated_at_2_fs_and_its_file_says_so(tmp_pat
     assert read.time_ps.tolist() == pytest.approx([0.2, 0.4, 0.5])
 
 
-def test_a_process_that_reports_an_error_stops_the_others_and_one_that_dies_is_repeated_on_stock_openmm(
+def test_a_process_that_reports_an_error_stops_the_others_and_one_that_dies_is_run_once_more_on_its_backend(
         tmp_path, monkeypatch):
-    """An error in the process of a trajectory ends the stage with what it said. A process that
-    ends without a word is a failure of the backend: the trajectory runs once more on stock OpenMM
-    if the configuration allows that, and its note says so; otherwise the stage ends."""
+    """An error in the process of a trajectory ends the stage with what it said. A process that ends without a word
+    is run once more in a new process on the same backend, never on stock OpenMM (the owner's decision of
+    2026-12-15), and its note says so; a second such end ends the stage."""
     broken = tasks_in(tmp_path / "broken", n=2)
     broken[1].system_xml = "<not a system/>"
     with pytest.raises(restraint_md.TrajectoryError, match="MD 1 for the restraint failed"):
@@ -146,18 +144,16 @@ def test_a_process_that_reports_an_error_stops_the_others_and_one_that_dies_is_r
 
     # what the job does when a process has died, without killing one: the task it runs next
     task = tasks_in(tmp_path / "died", n=1, md_backend="cupotential")[0]
-    again = restraint_md._on_stock_openmm(task)
-    assert again.settings.md_backend == "openmm" and again.index == task.index and again.path == task.path
-    assert again.notes == ["the process of MD 0 for the restraint ended without a result on cupotential; it was "
-                           "repeated on stock OpenMM"]
-    assert restraint_md._on_stock_openmm(again) is None                              # once only
-    none = tasks_in(tmp_path / "died", n=1, md_backend="cupotential", fallback="none")[0]
-    assert restraint_md._on_stock_openmm(none) is None
+    again = restraint_md._once_more(task)
+    assert again.settings.md_backend == "cupotential" and again.index == task.index and again.path == task.path
+    assert again.notes == ["the process of MD 0 for the restraint ended without a result on cupotential; it was run "
+                           "once more on the same backend"]
+    assert restraint_md._once_more(again) is None                                    # once only
 
 
 def test_a_process_that_dies_is_seen_and_its_trajectory_is_run_again(tmp_path, monkeypatch):
     """A process killed in the middle of its trajectory (as a crash of the plugin ends it): the job
-    notices, and runs the trajectory again on stock OpenMM, in a new process."""
+    notices, and runs the trajectory once more in a new process on the same backend (never on stock OpenMM)."""
     import multiprocessing as mp
     import os
     import signal
@@ -190,14 +186,14 @@ def test_a_process_that_dies_is_seen_and_its_trajectory_is_run_again(tmp_path, m
 
     monkeypatch.setattr(restraint_md.mp, "get_context", lambda method: Context)
     lines = []
-    # the plugin is not in the processes (no fixture reaches them): "cupotential" cannot run there and
-    # stock OpenMM runs trajectory 1; trajectory 0 is the one whose process died
+    # the plugin is not in the processes (no fixture reaches them): "cupotential" cannot run there, which is found
+    # before each run, and stock OpenMM runs the trajectories; trajectory 0 is the one whose process died, and its
+    # task is run once more as it was, on the backend of the leg
     summaries = restraint_md.run_trajectories(tasks, [None, None], lines.append)
-    assert (0, "openmm") in started and started.count((0, "cupotential")) == 1
-    assert "the process of MD 0 for the restraint ended without a result; repeating the trajectory on stock OpenMM" \
-        in lines
-    assert summaries[0]["notes"] == ["the process of MD 0 for the restraint ended without a result on cupotential; "
-                                     "it was repeated on stock OpenMM"]
+    assert started.count((0, "cupotential")) == 2 and (0, "openmm") not in started
+    assert "the process of MD 0 for the restraint ended without a result; running the trajectory once more" in lines
+    assert summaries[0]["notes"][0] == ("the process of MD 0 for the restraint ended without a result on cupotential; "
+                                        "it was run once more on the same backend")
     assert restraint_md.read_trajectories(tmp_path, 2).frames.shape[0] == 2 * 20
 
 

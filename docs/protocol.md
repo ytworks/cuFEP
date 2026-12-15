@@ -284,10 +284,9 @@ and the correction for releasing it are the ABFE's.
    `membrane.equilibration_ns` to close around the protein, with the solute held (the
    owner's decision of 2026-11-21: after 10 ns of free MD two runs of the A2A example had
    the ligand in two states and chose two restraints). The alchemical run starts where the
-   pre-equilibration ends, in every case. If that backend cannot run the system, or the run fails on it, stock
-   OpenMM runs it from the same start and the log and the result say so; with
-   `backend.fallback: none` it does not, and the leg stops with the reason, as its alchemical
-   run does. This MD and the MD from which a restraint is chosen run in the precision of
+   pre-equilibration ends, in every case. If that backend cannot run the system (found before the run, as constraints
+   the integrator of the plugin cannot solve), stock OpenMM runs it and the log and the result say so; with
+   `backend.fallback: none` it does not, and the leg stops with the reason. A run that fails on its backend is repeated at 2 fs on the same backend, never on stock OpenMM (the owner's decision of 2026-12-15). This MD and the MD from which a restraint is chosen run in the precision of
    the alchemical run (`backend.precision`), single too; where double is asked, the plugin,
    which does not have it, runs in mixed precision. Versions before 2026-11-21 ran them in
    mixed precision where single was asked, and a pre-equilibration they made with
@@ -1483,11 +1482,15 @@ belong together:
 - Workers are started by one function for the replica exchange, the lambda precalculation and a
   change of GPUs: if one does not start, every worker that was started is stopped before the
   error is raised, and the workers and the GPUs the sampler names agree.
-- A leg is repeated on stock OpenMM (`backend.fallback`) only after a failure of the backend:
-  a worker that died, hung, did not start, or failed twice from the same configurations, or an
-  error of OpenMM. Not after a failure to store the samples, and not if the leg had samples
-  from an earlier run (a leg that is continued): its samples stay in `hrex/` and the leg fails
-  with what to do. What a failed cuPotential run left is kept in
+- A failure during the run of a leg (a replica that became non-finite, a fault of a kernel, a
+  worker that died, hung or did not start) is recovered on the backend of the leg and is never
+  repeated on stock OpenMM (the owner's decision of 2026-12-15, issue #37: the faults of the plugin
+  came with replicas that became non-finite, and stock OpenMM gave "Particle coordinate is NaN"
+  on the same legs). The work of a failed worker is done again from the same configurations on a
+  new worker of its device with a new random stream, five times in all at most (cuFEP's own
+  number); then the leg fails with the reason. `backend.fallback` decides only what runs a System
+  the plugin cannot run, found before the run (constraints its integrator cannot solve). Earlier
+  versions repeated a failed leg on stock OpenMM and kept what the failed run left in
   `hrex_failed_cupotential/`, `hrex_failed_cupotential_2/`, ...
 - The number of MD steps of an iteration and the numbers of iterations of the equilibration
   and the production follow one rule for the run and for every check of stored samples
@@ -1624,7 +1627,8 @@ exchanged.
   windows and writes the result back.
 - When all workers have finished, the job exchanges lambda windows between replicas and
   commits the iteration. Only energies and window indices pass between processes. If a
-  worker dies, its input is still intact; it is restarted once and the iteration repeated.
+  worker fails, its input is still intact; it is restarted and the iteration repeated, five times in all at
+  most, on cuPotential (never on stock OpenMM). The same holds for a window of the lambda precalculation.
   A worker that the MPS server does not take when it starts (after a fatal GPU error on a
   device the server takes no new client until every client of that device has left) is
   started again after 10 s, 61 starts at most (up to 600 s of waiting, about ten times the

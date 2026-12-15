@@ -1,6 +1,7 @@
 """Replica mixing, MBAR, storage and an inline replica-exchange run on the CPU."""
 import json
 import pathlib
+from types import SimpleNamespace
 
 import numpy as np
 import openmm as mm
@@ -16,7 +17,7 @@ from cufep.analysis.mbar import (
     stage_boundaries,
     statistical_inefficiency,
 )
-from cufep.sampling.hrex import ReplicaExchangeSampler, mix_replicas
+from cufep.sampling.hrex import ReplicaExchangeSampler, WorkerError, mix_replicas
 from cufep.sampling.storage import LegStorage, read_samples
 from cufep.sampling.worker import LegSpec
 
@@ -2138,11 +2139,95 @@ def test_a_worker_that_ends_before_or_after_it_is_ready_is_a_failure_of_a_worker
     assert late.wait_ready(30.0) == "a worker that ends"
     late.proc.join(30)
     pool = WindowPool.__new__(WindowPool)
-    pool.workers, pool.log = [late], (lambda message: None)
-    with pytest.raises(WorkerError, match="lambda precalculation"):
+    pool.workers, pool.log, pool.spec = [late], (lambda message: None), SimpleNamespace(name="leg")
+    # its replacements end as well: the window fails five times, and the leg with it
+    pool._make, pool._next_worker_id = (lambda device, number: worker(_ready_then_exit, number)), 9
+    with pytest.raises(WorkerError, match="lambda precalculation failed 5 times"):
         pool.run([{"window": 0}], window_timeout=30.0)
     with pytest.raises(WorkerError, match="worker 8 .device 0. died"):
         late.result(5.0)
+    for made in pool.workers:
+        made.proc.join(30)
+
+
+class _PoolWorker:
+    """A worker of the lambda precalculation without a process (for :class:`WindowPool`): it answers a window at
+    once, with the error of a fatal GPU error while ``fail[window]`` is above 0; a start is refused by the MPS
+    server while ``refuse`` is above 0."""
+
+    made: list = []
+    fail: dict = {}
+    refuse = 0
+
+    def __init__(self, ctx, spec, device, names, worker_id, start=0):
+        self.device, self.worker_id, self.stopped, self.replies = device, worker_id, False, []
+        self.proc = SimpleNamespace(is_alive=lambda: not self.stopped)
+        self.parent = SimpleNamespace(send=self._send, poll=lambda timeout: bool(self.replies),
+                                      recv=lambda: self.replies.pop(0))
+        _PoolWorker.made.append(self)
+
+    def _send(self, message):
+        k = message[1]["window"]
+        if _PoolWorker.fail.get(k, 0) > 0:
+            _PoolWorker.fail[k] -= 1
+            self.replies.append(("error", "Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)"))
+        else:
+            self.replies.append(("done", {"window": k, "worker": self.worker_id}))
+
+    def wait_ready(self, timeout):
+        if _PoolWorker.refuse > 0:
+            _PoolWorker.refuse -= 1
+            raise WorkerError(f"worker {self.worker_id} failed to start: OpenMMException: Error initializing CUDA: "
+                              "CUDA_ERROR_MPS_SERVER_NOT_READY (807)")
+        return "ready"
+
+    def stop(self):
+        self.stopped = True
+
+
+def test_a_window_whose_worker_fails_is_run_again_on_a_new_worker_and_a_second_failure_is_raised(tiny_leg,
+                                                                                                 monkeypatch):
+    """Issue #37 (ejm_46 of the benchmark of issue #34): a fatal GPU error of the plugin in one window of the
+    lambda precalculation sent the whole complex leg to stock OpenMM; the exchange replaces such a worker and
+    computes its replicas again. A window whose worker fails is now run again on a new worker of its device, and
+    only its fifth failure ends the leg. When the MPS server refuses the new
+    worker, the other workers of the device are replaced with it and their windows are given out again."""
+    import cufep.sampling.hrex as hrex
+    from cufep.sampling.hrex import WindowPool
+
+    monkeypatch.setattr(hrex, "_Process", _PoolWorker)
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    spec, _pos, _box = tiny_leg
+    tasks = [{"window": k} for k in range(6)]
+
+    # window 2 fails once: it is computed on a new worker of device 1, the others are not touched
+    _PoolWorker.made, _PoolWorker.fail, _PoolWorker.refuse = [], {2: 1}, 0
+    lines: list[str] = []
+    pool = WindowPool(spec, [0, 0, 1], log=lines.append)
+    results = pool.run(tasks)
+    assert [r["window"] for r in results] == list(range(6)) and results[2]["worker"] != 2   # the first free one
+    assert [w.stopped for w in _PoolWorker.made] == [False, False, True, False]
+    assert _PoolWorker.made[3].device == 1
+    assert sum("restarting it and running its window again" in line for line in lines) == 1
+    assert sum("worker 2 restarted as worker 3" in line for line in lines) == 1
+
+    # window 0 fails and the first start of its replacement is refused: the other worker of device 0 is
+    # stopped and replaced too, and its window (1) is computed again by a new worker
+    _PoolWorker.made, _PoolWorker.fail, _PoolWorker.refuse = [], {0: 1}, 0
+    lines.clear()
+    pool = WindowPool(spec, [0, 0, 1], log=lines.append)
+    _PoolWorker.refuse = 1
+    results = pool.run(tasks)
+    assert [r["window"] for r in results] == list(range(6))
+    assert results[0]["worker"] not in (0, 1) and results[1]["worker"] not in (0, 1)     # not the stopped ones
+    assert [w.stopped for w in _PoolWorker.made[:3]] == [True, True, False]
+    assert sum("the other 1 worker(s) of this leg on device 0 are stopped" in line for line in lines) == 1
+
+    # the same window fails five times: raised, and the leg fails with it (never repeated on stock OpenMM)
+    _PoolWorker.made, _PoolWorker.fail, _PoolWorker.refuse = [], {4: 5}, 0
+    pool = WindowPool(spec, [0, 0, 1], log=lambda message: None)
+    with pytest.raises(WorkerError, match="lambda precalculation failed 5 times: lambda precalculation on device"):
+        pool.run(tasks)
 
 
 def test_workers_that_started_are_stopped_when_another_does_not(tmp_path, tiny_leg, monkeypatch):
@@ -2184,11 +2269,7 @@ def test_a_final_checkpoint_that_cannot_be_stored_is_no_failure_of_the_backend(t
     """Review of PR 1: the last checkpoint could not be stored; the error was a SamplerError, which run_leg
     took for a failure of cuPotential: it set the samples aside and repeated the whole leg on stock OpenMM.
     A failure of the storage is a StorageError, with the earlier checkpoint and its samples kept."""
-    import openmm as mm
-
-    from cufep.sampling.hrex import SamplerError, WorkerError
-    from cufep.sampling.storage import StorageBusyError, StorageError
-    from cufep.workflow import backend_fallback_refusal
+    from cufep.sampling.storage import StorageError
 
     spec, pos, box = tiny_leg
     with ReplicaExchangeSampler(spec, tmp_path / "hrex", devices=[None], inline=True, log=lambda m: None) as s:
@@ -2202,54 +2283,21 @@ def test_a_final_checkpoint_that_cannot_be_stored_is_no_failure_of_the_backend(t
             s.run(3, record_stride=2, checkpoint_stride=100)
         assert s.storage.read_checkpoint()["iteration"] == 2 and s.storage.n_stored == 2
         monkeypatch.undo()
-    # what run_leg makes of each kind of error
-    assert backend_fallback_refusal(StorageError("disk full"), "cupotential", "openmm", False) \
-        == "not a failure of the backend"
-    busy = StorageBusyError("held")
-    assert backend_fallback_refusal(busy, "cupotential", "openmm", False) == "not a failure of the backend"
-    assert backend_fallback_refusal(SamplerError("the checkpoint does not match"), "cupotential", "openmm", False) \
-        == "not a failure of the backend"
-    assert backend_fallback_refusal(WorkerError("worker 3 died"), "cupotential", "openmm", False) is None
-    assert backend_fallback_refusal(mm.OpenMMException("CUDA error"), "cupotential", "openmm", False) is None
-    assert (
-        backend_fallback_refusal(WorkerError("died"), "cupotential", "openmm", True)
-        == "the leg had samples from an earlier run"
-    )
-    # what such a leg says: its samples keep it on cuPotential. It says nothing of its pre-equilibration, which
-    # for a soluble complex with the default selection of the restraint ran on stock OpenMM alone (the sixth pass
-    # of Codex: the message said that the pre-equilibration was made on cuPotential)
-    from cufep.workflow import leg_with_samples_stays_on_its_backend
-
-    said = leg_with_samples_stays_on_its_backend(WorkerError("worker 3 died"))
-    assert "worker 3 died" in said and "the samples of this leg were made on cuPotential" in said
-    assert "pre-equilibration" not in said
-    assert (
-        backend_fallback_refusal(WorkerError("died"), "openmm", "openmm", False)
-        == "the leg runs on stock OpenMM already"
-    )
-    assert backend_fallback_refusal(WorkerError("died"), "cupotential", "none", False) == "backend.fallback is none"
-    assert backend_fallback_refusal(OSError("disk"), "cupotential", "openmm", False) == "not a failure of the backend"
 
 
-def test_the_samples_of_a_failed_backend_run_are_kept_and_archived(tmp_path):
-    """The samples of every cuPotential run that failed are kept (earlier ones were deleted), and they go
-    with the leg into previous_<n>/."""
-    from cufep.workflow import archive_leg, set_aside_failed_backend
+def test_the_samples_of_a_failed_backend_run_of_an_earlier_version_go_with_the_leg_into_its_archive(tmp_path):
+    """Versions before 2026-12-15 repeated a failed cuPotential leg on stock OpenMM and kept what the failed runs
+    left in hrex_failed_cupotential/, _2/, ...; those directories go with the leg into previous_<n>/."""
+    from cufep.workflow import FAILED_BACKEND_DIR, archive_leg
 
     leg = tmp_path / "leg"
-    for n in range(3):
-        (leg / "hrex").mkdir(parents=True)
-        (leg / "hrex" / "samples.h5").write_text(f"run {n}")
-        (leg / "schedule.yaml").write_text(f"schedule {n}")
-        kept = set_aside_failed_backend(leg)
-        assert kept.name == ("hrex_failed_cupotential" if n == 0 else f"hrex_failed_cupotential_{n + 1}")
-        assert (kept / "samples.h5").read_text() == f"run {n}" and (
-            kept / "schedule.yaml"
-        ).read_text() == f"schedule {n}"
-        assert not (leg / "hrex").exists() and not (leg / "schedule.yaml").exists()
+    for name in (FAILED_BACKEND_DIR, f"{FAILED_BACKEND_DIR}_2", f"{FAILED_BACKEND_DIR}_3"):
+        (leg / name).mkdir(parents=True)
+        (leg / name / "samples.h5").write_text(name)
     previous = archive_leg(leg)
     assert sorted(p.name for p in previous.iterdir()) == ["hrex_failed_cupotential", "hrex_failed_cupotential_2",
                                                           "hrex_failed_cupotential_3"]
+    assert (previous / "hrex_failed_cupotential_2" / "samples.h5").read_text() == "hrex_failed_cupotential_2"
 
 
 HOLD_SAMPLES = ("import sys, h5py\n"

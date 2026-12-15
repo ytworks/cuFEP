@@ -69,8 +69,11 @@ if __name__ == "__main__":
     scheduler_main(sys.argv[1], sys.argv[2:])
 
 
-def window_worker(conn, seconds: float) -> None:
-    """Stands in for a worker of the lambda precalculation: every window takes ``seconds``."""
+def window_worker(conn, seconds: float, ready: bool = False) -> None:
+    """Stands in for a worker of the lambda precalculation: every window takes ``seconds``. ``ready``: it says
+    first that it is ready, as a worker does that the pool starts (a replacement of a failed one)."""
+    if ready:
+        conn.send(("ready", "a worker of the precalculation"))
     while True:
         try:
             message = conn.recv()

@@ -41,14 +41,17 @@ def test_a_backend_that_cannot_run_the_system_leaves_the_md_to_stock_openmm(othe
                             "not for the plugin)"]
 
 
-def test_an_md_that_fails_on_the_backend_is_repeated_on_stock_openmm_and_says_so(other_backend):
+def test_an_md_that_fails_on_the_backend_is_repeated_at_2_fs_on_it_and_never_on_stock_openmm(other_backend):
+    """The owner's decision of 2026-12-15 (issue #37): a run that fails on the plugin is not one of the plugin (its
+    faults came with NaN, which stock OpenMM gave on the same legs), so it is not repeated on stock OpenMM; it is
+    repeated at 2 fs on the same backend, and a run that fails there too is an error that names both."""
     system, positions, box = lj_particles()
     other_backend.fail = True
     lines = []
-    result = equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(), None, lines.append)
-    assert result.frames.shape[0] == 4 and result.timestep_fs == 4.0
-    assert result.notes == ["the pre-equilibration MD failed on cupotential and was repeated on stock OpenMM"]
-    assert lines == ["pre-equilibration MD failed on cupotential (the plugin stopped); repeating it on stock OpenMM"]
+    with pytest.raises(equilibrate.EquilibrationError, match=r"failed at every time step tried .*the plugin stopped"):
+        equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(), None, lines.append)
+    assert lines == ["pre-equilibration at 4 fs failed: the plugin stopped",
+                     "pre-equilibration at 2 fs failed: the plugin stopped"]   # stock OpenMM would have run it
 
 
 def test_an_unstable_md_is_repeated_once_at_2_fs_and_says_so(monkeypatch):
@@ -127,17 +130,6 @@ def test_without_a_fallback_a_backend_that_cannot_run_the_md_stops_the_leg(other
     # with the fallback of the default, stock OpenMM runs it
     assert equilibrate.pre_equilibrate(system, positions, box, list(range(8)), configured(), None,
                                        lines.append).backend == "openmm"
-
-
-def test_without_a_fallback_an_md_that_fails_on_the_backend_is_not_repeated_on_stock_openmm(other_backend):
-    system, positions, box = lj_particles()
-    other_backend.fail = True
-    lines = []
-    with pytest.raises(equilibrate.EquilibrationError, match=r"failed at every time step tried .*the plugin stopped"):
-        equilibrate.pre_equilibrate(system, positions, box, list(range(8)), configured("none"), None, lines.append)
-    assert lines[0] == ("pre-equilibration MD failed on cupotential (the plugin stopped); backend.fallback is none, "
-                        "so it is not repeated on stock OpenMM")
-    assert not [line for line in lines if "repeating it on stock OpenMM" in line]
 
 
 def test_the_plain_md_runs_the_backend_in_the_precision_of_the_alchemical_run(other_backend):
@@ -276,42 +268,34 @@ def _raised_in_the_plugin(message: str) -> Exception:
     raise AssertionError("no exception")
 
 
-def test_an_error_of_the_plugins_kernels_is_a_failure_of_the_backend_wherever_it_is_raised(other_backend, monkeypatch):
-    """Stage A of issue #34: a kernel of the plugin died (``Exception: Error invoking kernel:
-    CUDA_ERROR_LAUNCH_FAILED (719)``, raised by the step of the plugin's integrator). In a worker it was a failure
-    of the backend and the leg was repeated on stock OpenMM; in the process of the leg itself it was a plain
-    exception, "not a failure of the backend", and the leg failed. One rule now, for the leg and for its plain MD."""
+def test_an_error_of_the_plugins_kernels_is_an_unstable_run_repeated_at_2_fs_on_the_plugin(other_backend, monkeypatch):
+    """Stage A of issue #34 and the owner's decision of 2026-12-15: a kernel of the plugin died (``Exception: Error
+    invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)``, raised by the step of the plugin's integrator). It is an error
+    of the engine (``raised_by_a_backend``), and in the plain MD a run that blew up: it is repeated at 2 fs on the
+    plugin, never on stock OpenMM (the faults came with NaN, which stock OpenMM gave on the same legs)."""
     import openmm as mm
 
     from cufep.backends.base import raised_by_a_backend
-    from cufep.sampling.hrex import WorkerError
-    from cufep.workflow import backend_fallback_refusal
 
     died = _raised_in_the_plugin("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
     assert type(died) is Exception and raised_by_a_backend(died) and raised_by_a_backend(mm.OpenMMException("x"))
     assert not raised_by_a_backend(Exception("Error invoking kernel")) and not raised_by_a_backend(OSError("disk"))
     assert not raised_by_a_backend(ValueError("a mistake of cuFEP"))
-    # the leg: repeated on stock OpenMM, as for a worker that failed; not with samples, not without a fallback
-    assert backend_fallback_refusal(died, "cupotential", "openmm", False) is None
-    assert backend_fallback_refusal(WorkerError("worker 3 died"), "cupotential", "openmm", False) is None
-    assert backend_fallback_refusal(Exception("Error invoking kernel"), "cupotential", "openmm", False) == \
-        "not a failure of the backend"
-    assert backend_fallback_refusal(died, "cupotential", "openmm", True) == "the leg had samples from an earlier run"
-    assert backend_fallback_refusal(died, "cupotential", "none", False) == "backend.fallback is none"
-    assert backend_fallback_refusal(died, "openmm", "openmm", False) == "the leg runs on stock OpenMM already"
-    # the plain MD of a leg: the same error in the MD on the plugin is repeated on stock OpenMM
     system, positions, box = lj_particles()
     run = equilibrate._production
+    ran_on: list[tuple[str, float]] = []
 
-    def production(system, backend, *args, **kwargs):
-        if backend.name == "cupotential":
+    def production(system, backend, start, frame_atoms, settings, dt_fs, *args, **kwargs):
+        ran_on.append((backend.name, dt_fs))
+        if backend.name == "cupotential" and dt_fs > 2.0:
             raise _raised_in_the_plugin("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
-        return run(system, backend, *args, **kwargs)
+        return run(system, backend, start, frame_atoms, settings, dt_fs, *args, **kwargs)
 
     monkeypatch.setattr(equilibrate, "_production", production)
     lines = []
     result = equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(), None, lines.append)
-    assert result.notes == ["the pre-equilibration MD failed on cupotential and was repeated on stock OpenMM"]
+    assert ran_on == [("cupotential", 4.0), ("cupotential", 2.0)]
+    assert result.notes == ["time step lowered automatically to 2 fs after an unstable run at 4 fs"]
     assert "CUDA_ERROR_LAUNCH_FAILED" in lines[0]
     # an exception that is neither of the engine nor of the MD is raised as it is
 

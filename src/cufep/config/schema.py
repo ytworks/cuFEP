@@ -102,7 +102,8 @@ class ForceFieldConfig(_Section):
 
 class BackendConfig(_Section):
     name: Literal["cupotential", "openmm"] = "cupotential"
-    #: backend used when the default one is unavailable or fails for a leg
+    #: backend used when the default one is unavailable or cannot run a System (found before the run, as
+    #: constraints the integrator of the plugin cannot solve); a failure during a run is not repeated on it
     fallback: Literal["openmm", "none"] = "openmm"
     precision: Literal["mixed", "single", "double"] = "mixed"
     platform: Literal["CUDA", "CPU", "Reference", "OpenCL"] = "CUDA"

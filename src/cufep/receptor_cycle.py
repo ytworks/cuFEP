@@ -290,7 +290,6 @@ def run_receptor_leg(job: ReceptorLegJob) -> dict:
         open_leg,
         record_of_kept_windows,
         refuse_samples_without_windows,
-        with_fallback,
     )
     from cufep.engine.protocol import CONFINE
     from cufep.mps import thread_percentage
@@ -414,7 +413,7 @@ def run_receptor_leg(job: ReceptorLegJob) -> dict:
                           cfg.model_copy(update={"analysis": analysis_of_leg(cfg, job.leg).analysis}), log,
                           run.timing, run.timed, ckpt_stride), schedule
 
-    (samples, schedule), backend_name = with_fallback(run, backend_name, run_with)
+    samples, schedule = run_with(backend_name)      # a failure is not repeated on stock OpenMM (owner, 2026-12-15)
 
     # ---- 5. analysis -----------------------------------------------------------------------------
     t_analysis = time.perf_counter()

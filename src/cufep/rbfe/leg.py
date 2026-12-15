@@ -493,7 +493,6 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         refuse_samples_without_windows,
         starts_as_a_precalculation,
         starts_from,
-        with_fallback,
     )
     from cufep.engine.protocol import stage_state
     from cufep.mps import thread_percentage
@@ -672,7 +671,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         return sample_leg(spec, leg_dir / "hrex", job, configs, n_equil, n_equil + n_prod, rcfg, log, run.timing,
                           run.timed, ckpt_stride), schedule
 
-    (samples, schedule), backend_name = with_fallback(run, backend_name, run_with)
+    samples, schedule = run_with(backend_name)      # a failure is not repeated on stock OpenMM (owner, 2026-12-15)
 
     # ---- 5. analysis ---------------------------------------------------------------------------------
     t_analysis = time.perf_counter()
@@ -751,8 +750,8 @@ def records_of_the_equil(leg_dir: Path) -> list[tuple[str, str]]:
     made from the file are wherever cuFEP has put them:
 
     * in the leg directory: its windows and its replica exchange, and those of a cuPotential run that failed,
-      which the leg keeps in ``hrex_failed_cupotential*/`` when it is repeated on stock OpenMM
-      (:func:`cufep.workflow.set_aside_failed_backend`);
+      which versions before 2026-12-15 kept in ``hrex_failed_cupotential*/`` when they repeated the leg on stock
+      OpenMM (:data:`cufep.workflow.FAILED_BACKEND_DIR`);
     * the same in every archive of the leg (``previous_<n>/``, and ``.previous_<n>.partial/`` of a set-aside that
       was interrupted) that holds a copy of the pre-equilibration identical to the file, byte for byte:
       ``--reschedule`` copies the file into the archive before it moves the records there

@@ -4,15 +4,16 @@ Follows OpenFE's ABFE protocol: minimise, NVT, NPT, then an NPT production run w
 frames are used for the restraint search. Minimisation, NVT and NPT run on stock OpenMM
 (the cuPotential plugin is reported to fail on unminimised coordinates). The production
 run, which is the long part and cannot be spread over GPUs, runs on the backend of the leg
-(``md_backend``); if that backend cannot run the system or fails, it is repeated on stock
-OpenMM and the fact is recorded, unless ``backend.fallback`` is ``none``: then nothing else runs
-it and the leg stops with the reason, as the alchemical run of the leg does.
+(``md_backend``); if that backend cannot run the system (found before it starts, as constraints the
+integrator of the plugin cannot solve), stock OpenMM runs it and the fact is recorded, unless
+``backend.fallback`` is ``none``: then nothing else runs it and the leg stops with the reason. A run
+that fails on its backend is not repeated on stock OpenMM (the owner's decision of 2026-12-15).
 
 Time step: 4 fs with hydrogen mass repartitioning by default. If the run blows up it is
-repeated once from the minimised structure at 2 fs and the fact is recorded.
+repeated once from the minimised structure at 2 fs on the same backend and the fact is recorded.
 
 Every unrestrained MD of the fully interacting system goes through :func:`unrestrained_md` (the
-backend of the leg and the repeat on stock OpenMM) and :func:`with_time_step_recovery` (the
+backend of the leg) and :func:`with_time_step_recovery` (the
 repeat at 2 fs), so that the pre-equilibration and the MD from which a restraint is chosen
 (:mod:`cufep.sampling.restraint_md`) choose their backend and recover by one rule.
 """
@@ -204,12 +205,11 @@ def unrestrained_md(system, start, frame_atoms, settings: EquilibrationSettings,
     """An unrestrained NPT run of the fully interacting system from ``start`` (positions,
     velocities, box) on the backend of the leg, ``settings.md_backend``.
 
-    If that backend cannot run the System, stock OpenMM runs it; if the run fails on that backend,
-    it is repeated from ``start`` on stock OpenMM, and the log and the notes of the result say so.
-    With ``settings.fallback`` "none" (``backend.fallback``) stock OpenMM runs neither: a backend
-    that cannot run the System is a :class:`~cufep.backends.base.BackendError`, and the error of a
-    run that fails is passed on (review of the plan of 2026-11-21: this recovery took no notice of
-    the setting, which the alchemical run of the same leg obeys). ``what`` names the MD in those
+    If that backend cannot run the System (it says so before the run), stock OpenMM runs it, and the
+    log and the notes of the result say so; with ``settings.fallback`` "none" (``backend.fallback``)
+    that is a :class:`~cufep.backends.base.BackendError`. The error of a run that fails on its backend
+    is passed on, never repeated on stock OpenMM (the owner's decision of 2026-12-15: a NaN is no
+    failure of the plugin); :func:`with_time_step_recovery` repeats it at 2 fs. ``what`` names the MD in those
     lines. The backend runs in the precision the alchemical run would give it
     (:func:`~cufep.backends.base.backend_precision`). The result records the backend that ran it.
     """
@@ -236,22 +236,11 @@ def unrestrained_md(system, start, frame_atoms, settings: EquilibrationSettings,
             log(f"{what} on stock OpenMM ({settings.md_backend} cannot run it: {str(exc)[:150]})")
             notes.append(f"the {what} ran on stock OpenMM: {settings.md_backend} cannot run it ({str(exc)[:150]})")
             md_backend = stock
-    try:
-        return _production(system, md_backend, start, frame_atoms, settings, dt_fs, device, log, notes, seed,
-                           barostat_seed, held_at)
-    except Exception as exc:  # noqa: BLE001  classified here; everything that is not a failure of the MD is raised
-        if not (isinstance(exc, EquilibrationError) or raised_by_a_backend(exc)):
-            raise
-        if md_backend is stock:
-            raise
-        if settings.fallback == "none":
-            log(f"{what} failed on {settings.md_backend} ({str(exc)[:150]}); backend.fallback is none, so it is not "
-                "repeated on stock OpenMM")
-            raise
-        log(f"{what} failed on {settings.md_backend} ({str(exc)[:150]}); repeating it on stock OpenMM")
-        notes.append(f"the {what} failed on {settings.md_backend} and was repeated on stock OpenMM")
-        return _production(system, stock, start, frame_atoms, settings, dt_fs, device, log, notes, seed,
-                           barostat_seed, held_at)
+    # a run that fails is not repeated on stock OpenMM (the owner's decision of 2026-12-15: a failure during the
+    # calculation, a NaN above all, is not one of the plugin); with_time_step_recovery repeats it at 2 fs on the
+    # same backend
+    return _production(system, md_backend, start, frame_atoms, settings, dt_fs, device, log, notes, seed,
+                       barostat_seed, held_at)
 
 
 #: how the note of earlier versions about a bilayer that had not settled began (a verdict with levels of

@@ -6,8 +6,8 @@ the pre-equilibration of the System at the first end (:func:`pre_equilibrated`),
 (:func:`chosen_backend`), the lambda windows with the start configurations of their replicas (stored, chosen by a
 precalculation of adaptive lambda scheduling, :func:`adaptive_windows`, or given and started from a configuration,
 :func:`starts_from`, or as a precalculation starts its windows, :func:`starts_as_a_precalculation`), the replica
-exchange (:func:`cufep.workflow.sample_leg`), the repetition of the whole leg on stock OpenMM when the cuPotential
-plugin fails (:func:`with_fallback`), and the analysis of its samples
+exchange (:func:`cufep.workflow.sample_leg`; a failure during it is recovered on the backend of the leg and never
+repeated on stock OpenMM, the owner's decision of 2026-12-15), and the analysis of its samples
 (:func:`path_result`): the free energy along the path of the leg (``delta_g``), its standard error, the checks of
 the analysis and the windows. What a protocol adds (the restraint of the ABFE, the hybrid topology of a relative
 leg) and how it names its result are its own.
@@ -291,36 +291,6 @@ def starts_from(run: LegRun, start_spec, schedule, start: tuple, system, n_atoms
         done = [run_window(ctx, integ, task, mover, interval_steps) for task in tasks]
         del ctx, integ, mover
     return [d["config"] for d in done]
-
-
-def with_fallback(run: LegRun, backend_name: str, run_with):
-    """``run_with(backend_name)``; if the cuPotential plugin fails in a leg that may be repeated, what the failed run
-    left is set aside and the whole leg is run again on stock OpenMM (samples of two backends are never mixed).
-    Returns ``(what run_with returned, the backend that made it)``."""
-    from cufep.sampling.storage import stored_conditions
-    from cufep.workflow import (
-        WorkflowError,
-        backend_fallback_refusal,
-        leg_with_samples_stays_on_its_backend,
-        set_aside_failed_backend,
-    )
-
-    # a leg that has samples from an earlier run is continued, never repeated from its start
-    had_samples = stored_conditions(run.leg_dir / "hrex")[0] > 0
-    try:
-        return run_with(backend_name), backend_name
-    except Exception as exc:  # noqa: BLE001  classified here; everything that is not repeated is raised
-        refusal = backend_fallback_refusal(exc, backend_name, run.cfg.backend.fallback, had_samples)
-        if refusal is not None:
-            if refusal == "the leg had samples from an earlier run":
-                raise WorkflowError(leg_with_samples_stays_on_its_backend(exc)) from exc
-            raise
-        kept = set_aside_failed_backend(run.leg_dir)
-        run.log(f"cuPotential run failed ({str(exc)[:300]}); repeating this leg on stock OpenMM; what the failed run "
-                f"left is kept in {kept.name}/")
-        run.notes.append("the cuPotential run failed; the whole leg was repeated on stock OpenMM "
-                         f"(samples from the two backends are never mixed; the failed run is kept in {kept.name}/)")
-        return run_with("openmm"), "openmm"
 
 
 def goes_on_from_its_samples(leg_dir: Path) -> bool:

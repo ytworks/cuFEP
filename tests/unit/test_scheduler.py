@@ -7,6 +7,7 @@ import random
 import signal
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -324,17 +325,21 @@ def _pool_of(seconds, n_workers=1):
     from cufep.sampling.hrex import WindowPool, _Process
 
     ctx = mp.get_context("spawn")
-    workers = []
-    for k in range(n_workers):
+
+    def worker(device, k, ready=False):
         parent, child = ctx.Pipe()
-        proc = ctx.Process(target=job_doubles.window_worker, args=(child, seconds))
+        proc = ctx.Process(target=job_doubles.window_worker, args=(child, seconds, ready))
         proc.start()
         child.close()
         made = _Process.__new__(_Process)
-        made.parent, made.proc, made.device, made.worker_id, made.start = parent, proc, 0, k, 0
-        workers.append(made)
+        made.parent, made.proc, made.device, made.worker_id, made.start = parent, proc, device, k, 0
+        return made
+
     pool = WindowPool.__new__(WindowPool)
-    pool.workers, pool.log = workers, (lambda message: None)
+    pool.workers, pool.log = [worker(0, k) for k in range(n_workers)], (lambda message: None)
+    # a worker that failed is replaced by one of the same kind (WindowPool.run)
+    pool.spec, pool._next_worker_id = SimpleNamespace(name="leg"), n_workers
+    pool._make = lambda device, k: worker(device, k, ready=True)
     return pool
 
 
@@ -351,7 +356,8 @@ def test_the_precalculation_limit_is_one_of_a_window_not_of_the_batch():
             w.stop()
     slow = _pool_of(3.0)
     try:
-        with pytest.raises(WorkerError, match="did not finish within 1 s of its start"):
+        # the window is run again on new workers, and its fifth time over the limit is raised
+        with pytest.raises(WorkerError, match="failed 5 times: a window .* did not finish within 1 s of its start"):
             slow.run([{"window": 0}], window_timeout=1.0)
     finally:
         for w in slow.workers:

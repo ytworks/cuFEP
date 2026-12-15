@@ -12,7 +12,7 @@ frame every 10 ps, the first 1 ns of each not analysed). This module runs those 
 * It is a plain MD of the leg like the unrestrained part of the pre-equilibration and goes
   through the same functions (:func:`cufep.sampling.equilibrate.unrestrained_md`,
   :func:`~cufep.sampling.equilibrate.with_time_step_recovery`): the backend, precision and
-  fallback of the configuration, the repeat on stock OpenMM and at 2 fs, each said in the log and
+  fallback of the configuration for a System the plugin cannot run, the repeat at 2 fs, each said in the log and
   in the notes of the trajectory.
 * A trajectory is one file, published in one step when it is complete
   (``restraint_md/trajectory_<k>.npz``): the frames of the solute atoms, their boxes and times,
@@ -255,14 +255,15 @@ def published_summary(task: TrajectoryTask) -> dict | None:
         return None
 
 
-def _on_stock_openmm(task: TrajectoryTask) -> TrajectoryTask | None:
-    """The task of a trajectory whose process died, to be run once more on stock OpenMM; None if the
-    configuration allows no fallback or stock OpenMM was running it already."""
-    if task.settings.md_backend == "openmm" or task.settings.fallback == "none":
+def _once_more(task: TrajectoryTask) -> TrajectoryTask | None:
+    """The task of a trajectory whose process died, to be run once more in a new process on the same backend;
+    None if it was run once more already. It is not run on stock OpenMM (the owner's decision of 2026-12-15: a
+    failure during the calculation is not one of the plugin)."""
+    note = f"the process of {task.what} ended without a result on {task.settings.md_backend}; it was run once " \
+           "more on the same backend"
+    if note in task.notes:
         return None
-    note = f"the process of {task.what} ended without a result on {task.settings.md_backend}; it was repeated on " \
-           "stock OpenMM"
-    return replace(task, settings=replace(task.settings, md_backend="openmm"), notes=[*task.notes, note])
+    return replace(task, notes=[*task.notes, note])
 
 
 def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inline: bool = False,
@@ -272,9 +273,9 @@ def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inli
     With ``inline`` or fewer than two entries in ``devices`` the trajectories run one after the
     other in this process, on the first device. Otherwise there is one process per entry of
     ``devices`` at a time (a GPU listed n times runs n at once, under NVIDIA MPS), each running one
-    trajectory, until all are done. A process that ends without a result is a failure of the
-    backend: its trajectory is run once more on stock OpenMM if the configuration has that
-    fallback and the note of the trajectory says so; otherwise, and for an error that the process
+    trajectory, until all are done. A process that ends without a result is run once more in a new
+    process on the same backend (never on stock OpenMM: the owner's decision of 2026-12-15), and the note of
+    the trajectory says so; after a second such end, and for an error that the process
     reports, the others are stopped and :class:`TrajectoryError` is raised. There is no limit on
     the time of a trajectory: its length is a setting.
     """
@@ -333,11 +334,11 @@ def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inli
                 elif published_summary(task) is not None:
                     done[task.index] = published_summary(task)
                 else:
-                    again = _on_stock_openmm(task)
+                    again = _once_more(task)
                     if again is None:
                         raise TrajectoryError(f"the process of {task.what} ended without a result (device "
                                               f"{devices[slot]})")
-                    log(f"the process of {task.what} ended without a result; repeating the trajectory on stock OpenMM")
+                    log(f"the process of {task.what} ended without a result; running the trajectory once more")
                     pending.insert(0, again)
     finally:
         for process, pipe, _task in running.values():

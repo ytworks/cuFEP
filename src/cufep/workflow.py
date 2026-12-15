@@ -3686,62 +3686,10 @@ LEG_RUN_FILES = ("schedule.yaml", "start_configs.npz", "hrex", "hrex_failed_cupo
                  "result.previous.json", "timing.json")
 
 
-#: where the samples of a cuPotential run that failed are kept: the first of these names that is free
+#: where earlier versions kept the samples of a cuPotential run that failed, before they repeated the leg on stock
+#: OpenMM (no longer: a failure during a calculation is recovered on its backend, the owner's decision of 2026-12-15);
+#: a leg directory of such a version holds them under this name or this name with _<n>
 FAILED_BACKEND_DIR = "hrex_failed_cupotential"
-
-
-def set_aside_failed_backend(leg_dir: Path) -> Path:
-    """Move the samples, lambda windows and start configurations of a leg whose cuPotential run
-    failed into ``hrex_failed_cupotential/`` (or ``hrex_failed_cupotential_<n>/`` if that is
-    taken), so that the leg can start anew on stock OpenMM. Nothing is deleted."""
-    dest, n = leg_dir / FAILED_BACKEND_DIR, 1
-    while dest.exists():
-        n += 1
-        dest = leg_dir / f"{FAILED_BACKEND_DIR}_{n}"
-    if (leg_dir / "hrex").exists():
-        (leg_dir / "hrex").rename(dest)
-    dest.mkdir(exist_ok=True)
-    for name in ("schedule.yaml", "start_configs.npz"):
-        if (leg_dir / name).exists():
-            (leg_dir / name).rename(dest / name)
-    return dest
-
-
-def backend_fallback_refusal(exc: BaseException, backend_name: str, fallback: str, had_samples: bool) -> str | None:
-    """Whether a leg whose run raised ``exc`` is repeated on stock OpenMM: None if it is, else why not.
-
-    Only a failure of the backend is a reason: a worker that failed, hung or did not start
-    (:class:`cufep.sampling.hrex.WorkerError`), or an error of OpenMM or of the plugin in the controller
-    (:func:`cufep.backends.base.raised_by_a_backend`). A leg that already had samples before this run is not
-    repeated from its start automatically: that would set its finished samples aside.
-    """
-    from cufep.backends.base import raised_by_a_backend
-    from cufep.sampling.hrex import WorkerError
-
-    if not (isinstance(exc, WorkerError) or raised_by_a_backend(exc)):
-        return "not a failure of the backend"
-    if backend_name != "cupotential":
-        return "the leg runs on stock OpenMM already"
-    if fallback == "none":
-        return "backend.fallback is none"
-    if had_samples:
-        return "the leg had samples from an earlier run"
-    return None
-
-
-def leg_with_samples_stays_on_its_backend(exc: BaseException) -> str:
-    """What a leg says whose cuPotential run failed and which had samples from an earlier run
-    (:func:`backend_fallback_refusal`): it is not repeated on stock OpenMM from its start. What
-    keeps it on cuPotential is its samples, which were made there (a leg with samples goes on with
-    the backend they were made with). Its pre-equilibration can have run on stock OpenMM alone: that
-    of a soluble complex whose restraint is chosen from interactions ends with the NPT that holds
-    the solute (the sixth pass of Codex: the message said the pre-equilibration was made on
-    cuPotential, where ``equil.npz`` of the TYK2 example names stock OpenMM)."""
-    return (f"the cuPotential run of this leg failed ({str(exc)[:300]}). The leg had samples from an earlier "
-            "run, so it is not repeated on stock OpenMM from its start: its samples and checkpoint are left "
-            "in hrex/. Run the leg again to continue it on cuPotential, or run the calculation on stock "
-            "OpenMM (backend.name: openmm) in a new output.dir: the samples of this leg were made on "
-            "cuPotential, and samples of the two backends are never mixed")
 
 
 #: the prepared complex in the bilayer of a ligand whose complex leg has its alchemical run in water
@@ -4283,7 +4231,6 @@ def run_leg(job: LegJob) -> dict:
         precalculation_start_record,
         refuse_samples_without_windows,
         starts_as_a_precalculation,
-        with_fallback,
     )
     from cufep.mps import thread_percentage
     from cufep.sampling.storage import stored_conditions
@@ -4755,7 +4702,7 @@ def run_leg(job: LegJob) -> dict:
             origin_not_recorded.append(windows_origin_of(leg_dir))
         return samples, schedule
 
-    (samples, schedule), backend_name = with_fallback(run, backend_name, run_with)
+    samples, schedule = run_with(backend_name)      # a failure is not repeated on stock OpenMM (owner, 2026-12-15)
 
     # ---- 6. analysis ------------------------------------------------------------------------------
     t_analysis = time.perf_counter()

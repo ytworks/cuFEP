@@ -41,7 +41,7 @@ forcefield:
   ligand_charges: am1bcc          # am1bcc | am1bcc-nagl
 backend:
   name: cupotential               # cupotential | openmm
-  fallback: openmm                # openmm | none
+  fallback: openmm                # openmm | none: what runs a System the plugin cannot run (found before the run)
   precision: mixed                # mixed | single | double (the plugin has no double: it runs in mixed then)
   platform: CUDA
 thermodynamics:

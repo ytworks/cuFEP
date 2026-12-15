@@ -27,9 +27,10 @@ def raised_by_a_backend(exc: BaseException) -> bool:
     """Whether an exception is an error of the engine that runs the MD: an ``OpenMMException`` (OpenMM's own
     wrapper raises it), or any exception raised from the module of the cuPotential plugin, whose wrapper raises
     a plain ``Exception`` for an error of its kernels (``Exception: Error invoking kernel:
-    CUDA_ERROR_LAUNCH_FAILED`` from the step of its integrator). One rule for every place that decides whether
-    a failed calculation is repeated on stock OpenMM: a leg whose plugin died in the process of the leg itself
-    was a failed leg, where one whose plugin died in a worker was repeated (stage A of issue #34)."""
+    CUDA_ERROR_LAUNCH_FAILED`` from the step of its integrator). Such an error of a plain MD is a run that blew up:
+    it is repeated at 2 fs on the same backend (:func:`cufep.sampling.equilibrate.with_time_step_recovery`), never
+    on stock OpenMM (the owner's decision of 2026-12-15: the faults of the plugin came with NaN, which stock OpenMM
+    gave on the same legs)."""
     if isinstance(exc, mm.OpenMMException):
         return True
     tb, last = exc.__traceback__, None
