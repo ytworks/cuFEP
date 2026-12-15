@@ -492,8 +492,11 @@ def run_jobs(jobs: list[Job], gpus: list, log=print, oversubscription="auto", mp
             job.devices, job.inline = [None], True
             try:
                 results.append(job.runner()(job))
-            except RootRecordError:
-                raise                       # (the record at the root stops the run: review of 3a6c3ed)
+            except RootRecordError as exc:
+                # the record at the root stops the run (review of 3a6c3ed); what was decided of the jobs before goes
+                # with it, so that the run keeps out only what it began and did not settle (review of f73730c)
+                exc.settled = list(zip(jobs, results))
+                raise
             except Exception as exc:  # noqa: BLE001
                 # the end of a job is its own: what an exception that left its runner leaves is read from the records
                 # of its start, and the jobs after it run (an independent review of 4b61933: a line of a failed leg
@@ -718,7 +721,13 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                             ended_for_good[os.path.realpath(str(jobs[i].leg_dir))] = error
                     break
             time.sleep(poll_seconds)
-    except BaseException:
+    except BaseException as exc:
+        if isinstance(exc, RootRecordError):
+            # what was decided of each job before the record at the root stopped the run goes with it (not a job that
+            # is to start again, nor one that runs and is stopped now): the run keeps out only what it began and did
+            # not settle (review of f73730c: a ligand whose legs had all ended well was kept out, and a failure no
+            # record could hold was lost)
+            exc.settled = [(jobs[i], decided[i]) for i in sorted(decided)]
         stop_jobs(running, jobs, log)
         raise
     finally:

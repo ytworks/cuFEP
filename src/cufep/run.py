@@ -49,8 +49,10 @@ from cufep.workflow import (
     record_not_run,
     record_units_not_run,
     refresh_leg_result,
+    refuse_links_on_the_way,
     select_names,
     settings_differences,
+    split_at_a_stop,
     stored_ligand_result,
     units_not_run,
     without_records,
@@ -179,6 +181,12 @@ def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, res
     to_run = {name for name, _, _ in selected}
     repeats = resolved.sampling.repeats
     try:
+        # what the run is to write, from the output directory down (the directory of each ligand it runs, its prepared
+        # systems, each repeat and leg it runs, those that confine the receptor among them): no link, before anything
+        # is prepared or set aside (review of f73730c)
+        refuse_links_on_the_way(out_dir, [*(lig_dirs[name] / "prep" for name in sorted(to_run)),
+                                          *(lig_dirs[name] / f"repeat_{r}" / leg
+                                            for name, r, leg in [*selected, *receptor_legs_of(resolved, selected)])])
         # a ligand left out (the record of the units not run) combines none of the legs a run before left: they are
         # not held to this run (the prepared systems and what this run uses still are; review of 3a6c3ed: a solvent
         # leg at 298.15 K was refused because of a complex leg at 315 K that was never to be combined)
@@ -294,8 +302,12 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
         current[:] = list(batch)
         try:
             out = execute_jobs(batch, gpus, resolved.resources.oversubscription_factor, log)
-        except RootRecordError:
-            raise                       # (the record at the root stops the run: nothing of the batch is settled)
+        except RootRecordError as exc:
+            # the record at the root stops the run: the jobs of the batch the scheduler decided before it count as a
+            # batch that returned, the others are the batch being run (review of f73730c)
+            decided, current[:] = split_at_a_stop(exc, batch)
+            batches.append(decided)
+            raise
         except BaseException as exc:
             batches.append((list(batch), [ended_unseen(job, f"its batch did not return ({type(exc).__name__}: {exc})",
                                                        log) for job in batch]))

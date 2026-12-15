@@ -41,7 +41,9 @@ from cufep.workflow import (
     read_root_exclusions,
     record_exclusions_at_root,
     record_units_not_run,
+    refuse_links_on_the_way,
     select_ligands,
+    split_at_a_stop,
     units_not_run,
     water_moves_of_leg,
     water_moves_text,
@@ -350,7 +352,8 @@ def leg_being_run(leg_dir: Path) -> bool:
                                            *failure_records(leg_dir)))
 
 
-def check_results_combined(out_dir: Path, edges, selected, only_legs, repeats: int) -> None:
+def check_results_combined(out_dir: Path, edges, selected, only_legs, repeats: int,
+                           left_out: dict[str, str] | None = None) -> None:
     """Before a run writes anything: the results it will combine at its end without sampling them must still be
     what the directory made them from. The run writes a summary of all edges when it ends, as `cufep rbfe analyze
     --write` does, and what is gone is not compared there: an edge whose repeats the summary refused a ddG for
@@ -373,14 +376,18 @@ def check_results_combined(out_dir: Path, edges, selected, only_legs, repeats: i
     that cannot be read (a truncated file) was looked at only for a complex leg of a repeat the summary read; the
     run sampled the other edge and failed when it combined the results. Where the summary
     cannot be read, the ddG that ``edges.csv`` holds of the edges this run does not run must be those their legs
-    give (:func:`tables_changed`). Raises WorkflowError."""
+    give (:func:`tables_changed`). The legs of an edge left out before the run (``left_out``) that it does not sample
+    are not combined (they are kept out), and are not held to anything here (review of f73730c). Raises
+    WorkflowError."""
     out_dir = Path(out_dir)
     kept = read_summary(out_dir / "summary.json")
     had = {e["edge"]: e for e in stored_edges(kept)}
     chosen = {edge_name(a, b) for a, b in selected}
+    left_out = dict(left_out or {})
 
     def sampled(name: str, leg: str) -> bool:
-        return name in chosen and (not only_legs or leg in only_legs)
+        # (or not combined: a leg of an edge left out before that the run does not sample stays out)
+        return (name in chosen and (not only_legs or leg in only_legs)) or name in left_out
 
     if kept is None:
         # no summary that can be read: the tables are the record of every edge with a leg this run does not
@@ -457,24 +464,38 @@ def run_rbfe(rcfg: RbfeConfig, reschedule: bool = False, log=None, only_edges=No
 
 
 def check_before_writing(rcfg: RbfeConfig, out_dir: Path, ligands, edges, selected, only_legs, reschedule: bool,
-                         log) -> None:
-    """Before a run writes anything, for every edge of the network (``edges``) and those it runs (``selected``): every
-    prepared edge, those it runs and those whose results it combines (second review of PR #17: an edge of another
-    protein was combined), the pre-equilibrations, the windows and samples its legs would go on from, and the results
-    it combines without sampling them. A refused run keeps the record of the run whose results the directory holds
-    (review of PR #17). A benchmark set makes them for its whole network before its first edge runs
-    (:mod:`cufep.benchmarks.configs`)."""
+                         log, left_out: dict[str, str] | None = None) -> None:
+    """Before a run writes anything, for every edge of the network (``edges``) and those it runs (``selected``): what
+    it is to write is no link (:func:`cufep.workflow.refuse_links_on_the_way`); every prepared edge, those it runs and
+    those whose results it combines (second review of PR #17: an edge of another protein was combined), the
+    pre-equilibrations, the windows and samples its legs would go on from, and the results it combines without
+    sampling them. An edge left out before the run (``left_out``, else the record of the directory as it is) that the
+    run does not run is neither combined nor held to it, and of one it runs only the legs it runs are (review of
+    f73730c: a damaged result of an edge left out stopped a run of another). A refused run keeps the record of the run
+    whose results the directory holds (review of PR #17). A benchmark set makes them for its whole network before its
+    first edge runs (:mod:`cufep.benchmarks.configs`)."""
     from cufep.rbfe.prep import prepared_edge
 
+    out_dir = Path(out_dir)
+    # what the run is to write, from the output directory down (edges/, the directory of each edge it runs, its
+    # prepared systems, each repeat and leg it runs): no link, before anything is prepared or set aside (review of
+    # f73730c)
+    refuse_links_on_the_way(out_dir, [*(out_dir / "edges" / edge_name(a, b) / "prep" for a, b in selected),
+                                      *(out_dir / "edges" / edge_name(a, b) / f"repeat_{r}" / leg
+                                        for a, b in selected for r in range(rcfg.sampling.repeats)
+                                        for leg in ("solvent", "complex") if not only_legs or leg in only_legs)])
+    left_out = units_not_run(out_dir) if left_out is None else left_out
+    chosen = {edge_name(a, b) for a, b in selected}
+    combined = [(a, b) for a, b in edges if edge_name(a, b) in chosen or edge_name(a, b) not in left_out]
     by_name = {lig.name: lig for lig in ligands}
     prepared = {edge_name(a, b): prepared_edge(rcfg, by_name[a], by_name[b], out_dir / "edges" / edge_name(a, b),
-                                               rcfg.solvation.box_shape) for a, b in edges}
+                                               rcfg.solvation.box_shape) for a, b in combined}
     check_pre_equilibrations(rcfg, out_dir, selected, prepared, only_legs)
     if not reschedule:
         # (with --reschedule the windows and samples of the legs are set aside: they start anew)
         check_legs_have_their_windows(out_dir, selected, rcfg.sampling.repeats, only_legs)
         check_legs_reuse(rcfg, out_dir, selected, prepared, only_legs, log)
-    check_results_combined(out_dir, edges, selected, only_legs, rcfg.sampling.repeats)
+    check_results_combined(out_dir, combined, selected, only_legs, rcfg.sampling.repeats, left_out=left_out)
 
 
 def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None, only_legs=None,
@@ -518,7 +539,7 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
     check_windows_of_the_solvent_leg(rcfg, out_dir, selected, only_legs)
     by_name = {lig.name: lig for lig in ligands}
     box_shape = rcfg.solvation.box_shape
-    check_before_writing(rcfg, out_dir, ligands, edges, selected, only_legs, reschedule, log)
+    check_before_writing(rcfg, out_dir, ligands, edges, selected, only_legs, reschedule, log, left_out=left_out)
     experiment = (experiment_of(rcfg, ligands) if experiment is None
                   else {lig.name: float(experiment[lig.name]) for lig in ligands if lig.name in experiment})
     if part_of_set is None:
@@ -547,20 +568,27 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
     # return is settled from the records of each of its legs (review of 4b61933)
     failed_now: list = []
     batches: list = []
+    current: list = list(jobs)         # the batch being run, until it returns or is settled
     recorded_all = False               # what the batch left is all recorded (the record at the root written after it)
     kept_out = False                   # (the legs of a left-out edge that this run does not run are kept out)
     try:
         try:
             results, monitor, mps_used = execute_jobs(jobs, gpus, rcfg.resources.oversubscription_factor, log)
-        except RootRecordError:
-            raise                       # (the record at the root stops the run: nothing of the batch is settled)
+        except RootRecordError as exc:
+            # the record at the root stops the run: the jobs the scheduler decided before it count as a batch that
+            # returned, the others are the batch being run (review of f73730c)
+            decided, current = split_at_a_stop(exc, jobs)
+            batches.append(decided)
+            raise
         except BaseException as exc:
             settled = [ended_unseen(job, f"its batch did not return ({type(exc).__name__}: {exc})", log)
                        for job in jobs]
             batches.append((jobs, settled))
+            current = []
             failed_now = failed_jobs(settled)
             raise
         batches.append((jobs, results))
+        current = []
         failed_now = failed_jobs(results)
         # the failures that no record under their edge could hold go to the root of the directory, and the legs that
         # ended well in this run leave it (review of 14d4095)
@@ -611,7 +639,7 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
         # this run)
         if part_of_set is None and not recorded_all:
             keep_out_what_a_stop_leaves_mixed(out_dir, [(job.edge, job.repeat, job.leg) for job in jobs], batches,
-                                              [] if batches else jobs, log)
+                                              current, log)
         raise
     except BaseException as exc:
         # what raises once the jobs have ended is no unit that did not run (cufep.benchmarks.configs: an

@@ -4222,6 +4222,15 @@ def ended_well(batches) -> list[Path]:
             if "error" not in result]
 
 
+def split_at_a_stop(exc, batch) -> tuple[tuple[list, list], list]:
+    """What the scheduler decided of the jobs of ``batch`` before the record at the root stopped it (``settled`` of the
+    RootRecordError, :mod:`cufep.scheduler`), as a batch that returned ((jobs, results)), and the jobs of it it did not
+    decide (the batch being run, for :func:`units_a_stop_leaves_mixed`; review of f73730c)."""
+    settled = list(getattr(exc, "settled", None) or [])
+    done = [job for job, _result in settled]
+    return (done, [result for _job, result in settled]), [job for job in batch if not any(job is d for d in done)]
+
+
 def units_a_stop_leaves_mixed(planned, batches, current=(), recorded=()) -> dict[str, str]:
     """The units (ligands, edges) of a run that the record at the root of its directory stopped
     (:class:`RootRecordError`) before what its batches left was all recorded (the record at the root written after
@@ -7082,6 +7091,32 @@ def repeat_numbers_listed(unit_dir: Path) -> set[int] | None:
     return numbers
 
 
+def refuse_links_on_the_way(out_dir: Path, paths) -> None:
+    """Every directory from the output directory down to each of ``paths`` (what a run is to write: the directory of a
+    unit, its prepared systems, each repeat and leg it runs), looked at as every record without following a link
+    (:func:`_kind_of`): one that is a link, no directory, or that cannot be told stops the run before anything is
+    prepared or set aside (WorkflowError); one that is not there is made by the run. Review of f73730c: with the solvent
+    leg of a ligand a link to that of another, the run set aside and replaced the result of the other."""
+    out_dir = Path(out_dir)
+    looked: dict[Path, str] = {}
+    refused: list[str] = []
+    for path in paths:
+        here = out_dir
+        for part in Path(path).relative_to(out_dir).parts:
+            here = here / part
+            if here not in looked:
+                looked[here] = _kind_of(here)
+                if looked[here] not in ("directory", "absent"):
+                    refused.append(f"{here} ({looked[here]})")
+            if looked[here] != "directory":
+                break                               # (nothing below one that is not there, or refused)
+    if refused:
+        raise WorkflowError("a directory the run is to write is a link, no directory, or cannot be looked at: "
+                            + "; ".join(refused[:5]) + (" ..." if len(refused) > 5 else "")
+                            + ". Nothing was written: the run writes nothing through a link; make it a directory of "
+                            "this output directory, or run in a new output.dir")
+
+
 def keep_out_the_legs_not_run(unit_dir: Path, ran, why: str, log=print, planned: int = 0) -> dict | None:
     """A unit (a ligand, an edge) that leaves the record of the units not run because a run runs some of its legs:
     each of its legs that this run does not run (``ran``: (repeat, leg)) keeps the exclusion, recorded beside it
@@ -7626,10 +7661,11 @@ def stored_ligand_result(lig_dir: Path, name: str) -> dict:
                                   "shown as its legs give it now, with the repeats and the analysis settings of the "
                                   "run that combined it; its result.json is unchanged")
         return dict(out, not_part_of_this_run=True, combined_again_from_legs=True)
-    # a result of an earlier version: its repeats are those it names, else those its directory holds
+    # a result of an earlier version: its repeats are those it names, by their numbers (review of f73730c: of repeats 0
+    # and 1000 every number between was made), else those its directory holds
     named = _repeats_named(stored)
     if named is not None:
-        numbers, whose = list(range(named)), "its result names"
+        numbers, whose = named, "its result names"
     else:
         numbers, why = repeats_there()
         if why is not None:
@@ -7646,9 +7682,9 @@ def stored_ligand_result(lig_dir: Path, name: str) -> dict:
     return dict(out, not_part_of_this_run=True, combined_again_from_legs=True)
 
 
-def _repeats_named(stored: dict) -> int | None:
-    """How many repeats a ligand result of an earlier version covers: one more than the highest
-    repeat it names (in its repeats, its failed legs or its warnings), None if it names none."""
+def _repeats_named(stored: dict) -> list[int] | None:
+    """The repeats a ligand result of an earlier version covers: the numbers it names (in its repeats, its failed legs
+    or its warnings), each once, as they are; None if it names none."""
     import re
 
     named = [int(p["repeat"]) for p in stored.get("repeats") or [] if isinstance(p, dict) and "repeat" in p]
@@ -7657,7 +7693,7 @@ def _repeats_named(stored: dict) -> int | None:
         match = re.match(r"repeat (\d+) ", str(warning))
         if match:
             named.append(int(match.group(1)))
-    return max(named) + 1 if named else None
+    return sorted(set(named)) if named else None
 
 
 def _same_combination(stored: dict, again: dict) -> bool:
