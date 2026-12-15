@@ -106,6 +106,13 @@ Open items:
 
 ## Change Log
 
+### 2026-12-15 — [amendment] An independent review of 9dca64f: a look at a leg tells absence as every record
+- What: the looks of the release take a path as not there only where three looks find nothing, and as one that
+  cannot be told only where three fail otherwise (one I/O error left a ligand that ran in full out).
+- Verified: the whole unit suite on 9dca64f, 1287 passed; the reproduction fails on 9dca64f and passes on 59c47da;
+  the whole unit suite on 59c47da: running.
+- Refs: PR #36 (59c47da); `docs/protocol.md` (failures during a run).
+
 ### 2026-12-15 — [amendment] The recovery after the owner's review of 7d6831a: one root, a checked record, legs alone
 - What: the record at the root is read and written in the one output directory of a leg (an edge under
   `edges/<a>~<b>`); it is checked as the lock of every command is taken (a damaged one stops the command, nothing
