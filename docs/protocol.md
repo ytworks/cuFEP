@@ -1519,8 +1519,9 @@ belong together:
   edge (`repeat_<n>.<leg>.excluded.json`), with the id of its start and `new_process`; each
   write is tried three times, and those that still cannot be written are said in the result while
   one stands for them; a failure that no record under its ligand or edge can hold is recorded by
-  the process of the run at the root of the output directory (`excluded_legs.json`), which the
-  reader reads as well, until a run ends the leg well. The reader takes the copies first: the leg failed, whatever
+  the process of the run at the root of the output directory (`excluded_legs.json`, looked for in
+  the layout of either kind of run), which the reader reads as well, until a new start of the leg
+  (in the process of the run) or a run that ends it well removes it. The reader takes the copies first: the leg failed, whatever
   its directory holds (an earlier result its run could not set aside, an error not written, of the
   same time or not seen for a moment), until a new start of the leg (after its earlier result is
   set aside) or a new result removes them; a result made again from the samples does not. Every
@@ -1561,8 +1562,9 @@ belong together:
   run raised) gives no result and says why, also in later runs of other units and in `cufep rbfe
   analyze`, until a run runs it (`not_run.json` in the directory, read as the records of a leg;
   one that cannot be read stops the tables); each leg of its directory that that run does not run
-  (another leg, another repeat) then keeps the exclusion, recorded beside it, and the exit code of
-  the run is that of the legs it ran. Where the estimate of the network cannot be made,
+  (another leg, another repeat) then keeps the exclusion, recorded beside it; the legs are listed
+  and looked at as every record, and where one cannot be told the unit stays in the record as a
+  whole. The exit code of the run is that of the legs it ran. Where the estimate of the network cannot be made,
   the edges are given with the reason. The reader reads `result.json` and `error.json` directly
   (bytes that are no UTF-8 are a record that cannot be read), three times in all a second apart
   while one is there and cannot be read; a result that could not be read in every attempt is kept

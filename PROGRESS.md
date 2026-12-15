@@ -106,6 +106,13 @@ Open items:
 
 ## Change Log
 
+### 2026-12-15 — [amendment] An independent review of 537b7a5: the record at the root, the release, both layouts
+- What: a new start removes a leg's entry at the root (it could never end well again); the release lists and looks at
+  the legs of a unit as every record, else the unit stays not run as a whole; the root record is looked for in both
+  layouts (an ABFE directory named "edges" was read as a relative run).
+- Verified: its 3 reproductions fail on 537b7a5 and pass on 802ff96; the whole unit suite on 802ff96: running.
+- Refs: PR #36 (802ff96); `docs/protocol.md` (failures during a run).
+
 ### 2026-12-15 — [amendment] The recovery after the owner's review of 14d4095: exclusions leg by leg and at the root
 - What: a unit a run takes out of `not_run.json` keeps every leg of its directory the run does not run excluded, beside
   it (the rule "a run of all its legs" of 40648db is gone; the exit code is that of the legs the run ran); a failure
