@@ -106,6 +106,16 @@ Open items:
 
 ## Change Log
 
+### 2026-12-16 — [amendment] The owner's review of f73730c: what the scheduler decided goes with a stop; no links
+- What: the scheduler hands what it decided of each job over with a RootRecordError, so a stop keeps out only what
+  began and is unsettled (a failure no record holds among it); a run refuses a link, no directory or an unknown kind
+  on the way to anything it writes, before anything is prepared or set aside; a set keeps unreadable files right
+  after its checks and writes its record with one retry on every path; an RBFE run holds no left-out edge it does not
+  run to its checks; an earlier version's result is combined over the repeat numbers it names.
+- Verified: 16 reproductions, all fail on f73730c and pass on 9a2e7aa; the modules of recovery, sets and the
+  scheduler, 410 passed; the whole unit suite on 9a2e7aa: running.
+- Refs: PR #36 (9a2e7aa); `docs/protocol.md` (failures during a run).
+
 ### 2026-12-15 — [amendment] The owner's review of a75d8a3: a stopped run keeps what it began out; the set's record
 - What: a run stopped by the record at the root before its batches are recorded keeps each unit it began and did not
   settle not run, and a set stops there; only units left out before the run (a set: as it found its record) are kept

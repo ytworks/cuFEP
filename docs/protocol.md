@@ -1528,8 +1528,14 @@ belong together:
   written, never taken as a failure of a leg (a start reads it once, before it touches anything of
   its leg, and takes the leg out of the record as it read it); a run it stops before what its
   batches left is all recorded keeps every ligand or edge whose legs it began to change and did not
-  settle, or whose failure no record holds, not run as a whole (`not_run.json`) before it raises,
-  and a unit none of whose legs began keeps what it has; a set stops there. The end of a job reads the records of its own start alone. The reader takes the copies first: the leg failed, whatever
+  settle, or whose failure no record holds, not run as a whole (`not_run.json`) before it raises
+  (what the scheduler had decided of each job, on the CPU or in a job process, goes with the stop
+  and is settled), and a unit none of whose legs began keeps what it has; a set stops there. Before
+  anything is prepared or set aside, every directory from the output directory down to what a run
+  writes (the directory of each ligand or edge it runs, `edges/`, its prepared systems, each repeat
+  and leg it runs, the legs that confine the receptor among them) is looked at without following a
+  link: one that is a link, no directory, or that cannot be told refuses the run. The end of a job
+  reads the records of its own start alone. The reader takes the copies first: the leg failed, whatever
   its directory holds (an earlier result its run could not set aside, an error not written, of the
   same time or not seen for a moment), until a new start of the leg (after its earlier result is
   set aside) or a new result removes them; a result made again from the samples does not. Every
@@ -1580,19 +1586,21 @@ belong together:
   leg of it the run did not run is neither analysed again, nor drawn, nor held to the conditions of
   the run), and where one is a link or cannot be told (nothing there only where three looks found
   nothing) the unit stays in the record as a whole; a ligand without its combined result is
-  combined over the repeats its listings give, by their own numbers. The exit code of the
+  combined over the repeats its listings give, by their own numbers, and one with a result of an
+  earlier version over the repeat numbers that result names. An edge in that record that a run does
+  not run is not held to the checks of the results the run combines. The exit code of the
   run is that of the legs it ran, a leg of any kind that gave no free energy among them (whether or
   not its repeat can be combined), and a leg that confines the receptor by another restraint than
   its complex leg (only where that leg confined it), also for a unit that stays left out. A set
-  keeps a compound not run as soon as it knows it (those whose files cannot be read before any
-  compound is prepared; one whose preparation failed before it prepares the next; the next one whose
-  preparation could not start, before it stops), writes every compound in that record ahead of its
-  own preparation and run (a set stopped in between, also by SIGTERM or SIGKILL, leaves it not run;
-  one only being prepared ahead is not written) and takes it out as soon as its run has ended for
-  the set: its run returned,
+  keeps a compound not run as soon as it knows it (those chosen whose files cannot be read as soon as
+  its checks have passed, before it looks whether any compound is prepared; one whose preparation
+  failed before it prepares the next; the next one whose preparation could not start, before it
+  stops), writes every compound in that record ahead of its own preparation and run (a set stopped
+  in between, also by SIGTERM or SIGKILL, leaves it not run; one only being prepared ahead is not
+  written) and takes it out as soon as its run has ended for the set: its run returned,
   an error came after its run ended, or its jobs ended with the legs of a compound left out before
-  that the run did not run kept out leg by leg (one rule for an error and an interruption; an
-  interruption as it is taken out takes it out all the same); a run whose failures no record could hold, not even at the root, keeps
+  that the run did not run kept out leg by leg (one rule for a run that returned, an error and an
+  interruption; an interruption as the record is written writes it all the same); a run whose failures no record could hold, not even at the root, keeps
   its units in it. Where the estimate of the network cannot be made,
   the edges are given with the reason. The reader reads `result.json` and `error.json` directly
   (bytes that are no UTF-8 are a record that cannot be read), three times in all a second apart
