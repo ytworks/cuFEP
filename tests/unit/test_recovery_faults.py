@@ -2617,3 +2617,46 @@ def test_the_legs_of_a_unit_under_a_link_stay_out_whole_and_nothing_is_written_t
     assert workflow.keep_out_the_legs_not_run(unit, {(0, "complex"), (0, "solvent")}, "a run before (injected)",
                                               planned=1) is None
     assert {p: p.read_bytes() for p in elsewhere.rglob("*") if p.is_file()} == shown
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_a_run_stopped_by_the_record_at_its_root_after_its_legs_are_recorded_keeps_out_nothing(tmp_path, monkeypatch,
+                                                                                             ligands):  # noqa: F811
+    """The independent check of 3327a46: a run whose batches had ended, and whose failure that no record under its
+    ligand could hold had gone to the record at the root, was stopped by that record later (as the run combined A):
+    A was kept not run as a whole, and its repeat that ended well in this run (-1.0) was not shown. What the batches
+    left is all recorded then: nothing is kept out, and the failure stays at the root."""
+    from cufep.workflow import KCAL, RootRecordError, units_not_run
+
+    driver, cfg, out, a = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 2)
+    c = ligands[2]
+    planned = driver.plan
+    monkeypatch.setattr(driver, "plan", lambda cfg, log, ligands=None: (*planned(cfg, log)[:3], [a, c]))
+    (out / c.name / "prep").mkdir(parents=True)
+    (out / c.name / "prep" / "prep.json").write_text(json.dumps({"n_atoms_complex": 10, "n_atoms_solvent": 5}))
+    armed, injected = [], []
+    _root_record_unreadable_when(monkeypatch, out / workflow.ROOT_EXCLUSIONS, armed, injected)
+
+    def jobs_of_the_run(jobs, *args, **kwargs):
+        results = []
+        for job in jobs:
+            if (job.repeat, job.leg) == (0, "solvent"):          # its start failed, and no record of it was written
+                results.append({**job.identity(), "error": "the start of this leg could not be recorded (injected)",
+                                "not_written": "Permission denied (injected)"})
+                continue
+            workflow.begin_leg(job.leg_dir, job)
+            write_leg_result(job.leg_dir, _abfe_leg(KCAL if job.leg == "complex" else 0.0, job.leg))
+            results.append(job.identity())
+        return results
+
+    monkeypatch.setattr(driver, "run_jobs", jobs_of_the_run)
+    monkeypatch.setattr(driver, "write_timing", lambda *args, **kwargs: armed.append(1))    # after the root record
+    with pytest.raises(RootRecordError):
+        driver._run(cfg, out, False, lambda line: None, only_ligands=[a.name])
+    assert injected, "the fault was not injected"
+    armed.clear()
+    monkeypatch.setattr(driver, "write_timing", lambda *args, **kwargs: None)
+    assert a.name not in units_not_run(out)
+    assert workflow.leg_state(out / a.name / "repeat_0" / "solvent")[0] == "failed"         # (kept at the root)
+    rows = {s["ligand"]: s for s in driver._run(cfg, out, False, lambda line: None, only_ligands=[c.name])}
+    assert rows[a.name]["n_repeats"] == 1 and rows[a.name]["dg_bind"] == pytest.approx(-1.0)

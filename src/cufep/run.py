@@ -282,6 +282,8 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
     planned = [*selected, *receptor_legs_of(resolved, selected)]
     batches: list[tuple[list, list]] = []
     current: list = []                 # the batch being run, until it returns or is settled
+    recorded: set = set()              # the legs not run that are recorded so beside them
+    recorded_all = False               # all the batches left is recorded (the record at the root written after them)
     kept_out = False                   # (the legs of a left-out ligand that this run does not run are kept out)
 
     def not_ended_well() -> list[tuple[str, int, str, str]]:
@@ -326,10 +328,13 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
                 err = record_not_run(lig_dirs[name], r, leg, why, log)
                 if err is not None:
                     unrecorded[Path(lig_dirs[name]) / f"repeat_{int(r)}" / leg] = err
+                else:
+                    recorded.add((name, int(r), leg))
             log(f"FAILED {name}/r{r}/{leg}: {why}")
         # the failures that no record under their ligand could hold go to the root of the directory, and the legs that
         # ended well in this run leave it (review of 14d4095)
         record_exclusions_at_root(out_dir, {**unrecorded, **without_records(batches)}, ended_well(batches), log)
+        recorded_all = True
         # a run of some legs only leaves the timing of the whole run in place; a compound of a set leaves its own
         write_timing(out_dir, jobs, t_run, t_prepared, monitor, mps_used, log,
                      file_name=(f"timing/{part_of_set}.json" if part_of_set is not None
@@ -436,12 +441,13 @@ def _run(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=None, o
                 log(f"  warning: {w}")
         return summary
     except RootRecordError:
-        # the record at the root stops the run: nothing more of it is settled, combined or written, but the ligands
-        # whose legs it began to change and did not settle are kept not run as a whole first (a compound of a set: the
-        # set has it there ahead of its run); one none of whose legs began keeps what it has (review of a75d8a3: the
-        # complex leg of this run was combined with the solvent leg of a run before)
-        if part_of_set is None:
-            keep_out_what_a_stop_leaves_mixed(out_dir, planned, batches, current, log)
+        # the record at the root stops the run: nothing more of it is settled, combined or written, but, where what its
+        # batches left is not all recorded yet, the ligands whose legs it began to change and did not settle are kept
+        # not run as a whole first (a compound of a set: the set has it there ahead of its run); one none of whose legs
+        # began keeps what it has (review of a75d8a3: the complex leg of this run was combined with the solvent leg of
+        # a run before)
+        if part_of_set is None and not recorded_all:
+            keep_out_what_a_stop_leaves_mixed(out_dir, planned, batches, current, log, recorded)
         raise
     except BaseException as exc:
         # what raises once the jobs have ended is no unit that did not run (cufep.benchmarks.configs: an

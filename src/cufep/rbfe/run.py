@@ -547,6 +547,7 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
     # return is settled from the records of each of its legs (review of 4b61933)
     failed_now: list = []
     batches: list = []
+    recorded_all = False               # what the batch left is all recorded (the record at the root written after it)
     kept_out = False                   # (the legs of a left-out edge that this run does not run are kept out)
     try:
         try:
@@ -564,6 +565,7 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
         # the failures that no record under their edge could hold go to the root of the directory, and the legs that
         # ended well in this run leave it (review of 14d4095)
         record_exclusions_at_root(out_dir, without_records(batches), ended_well(batches), log)
+        recorded_all = True
         for line in failed_now:
             log(f"FAILED {line}")
         write_timing(out_dir, jobs, t_run, t_prepared, monitor, mps_used, log,
@@ -602,11 +604,12 @@ def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None
             log(line)
         return summary
     except RootRecordError:
-        # the record at the root stops the run: nothing more of it is settled, combined or written, but the edges whose
-        # legs it began to change and did not settle are kept not run as a whole first (an edge of a set: the set has it
-        # there ahead of its run); one none of whose legs began keeps what it has (review of a75d8a3: the complex leg
-        # of an earlier run was combined with the solvent leg of this run)
-        if part_of_set is None:
+        # the record at the root stops the run: nothing more of it is settled, combined or written, but, where what its
+        # batch left is not all recorded yet, the edges whose legs it began to change and did not settle are kept not
+        # run as a whole first (an edge of a set: the set has it there ahead of its run); one none of whose legs began
+        # keeps what it has (review of a75d8a3: the complex leg of an earlier run was combined with the solvent leg of
+        # this run)
+        if part_of_set is None and not recorded_all:
             keep_out_what_a_stop_leaves_mixed(out_dir, [(job.edge, job.repeat, job.leg) for job in jobs], batches,
                                               [] if batches else jobs, log)
         raise

@@ -4222,39 +4222,41 @@ def ended_well(batches) -> list[Path]:
             if "error" not in result]
 
 
-def units_a_stop_leaves_mixed(planned, batches, current=()) -> dict[str, str]:
+def units_a_stop_leaves_mixed(planned, batches, current=(), recorded=()) -> dict[str, str]:
     """The units (ligands, edges) of a run that the record at the root of its directory stopped
-    (:class:`RootRecordError`, raised before anything more of the run is settled) that are kept not run as a whole
-    (:func:`record_units_not_run`), unit -> why: each whose legs the run began to change (a job of it begun:
-    ``start_id``) and of which a leg the run was to run (``planned``: (unit, repeat, leg)) was settled by no batch that
-    returned (``batches``: (jobs, results); the batch being run, ``current``, settled nothing); and each with a failure
-    that no record holds (``not_written``). What their directories hold would else be combined from the legs of two
-    runs, or with an earlier result whose failure no record holds (review of a75d8a3). A unit none of whose legs began
-    keeps what it has."""
+    (:class:`RootRecordError`) before what its batches left was all recorded (the record at the root written after
+    them) that are kept not run as a whole (:func:`record_units_not_run`), unit -> why: each whose legs the run began
+    to change (a job of it begun: ``start_id``) and of which a leg the run was to run (``planned``: (unit, repeat,
+    leg)) was settled neither by a batch that returned (``batches``: (jobs, results); the batch being run, ``current``,
+    settled nothing) nor by a record of the run (``recorded``: legs not run, recorded beside them); and each with a
+    failure that no record holds (``not_written``). What their directories hold would else be combined from the legs
+    of two runs, or with an earlier result whose failure no record holds (review of a75d8a3). A unit none of whose legs
+    began keeps what it has."""
     begun = {str(job.name) for job in current if getattr(job, "start_id", None)}
-    settled: dict[tuple[str, int, str], bool] = {}
+    settled = {(str(unit), int(repeat), str(leg)) for unit, repeat, leg in recorded}
     out: dict[str, str] = {}
     for jobs, results in batches:
         for job, result in zip(jobs, results):
             if getattr(job, "start_id", None):
                 begun.add(str(job.name))
-            lost = "error" in result and bool(result.get("not_written"))
-            settled[(str(job.name), int(job.repeat), str(job.leg))] = not lost
-            if lost:
+            if "error" in result and result.get("not_written"):
                 out[str(job.name)] = f"a failure of one of its legs could not be recorded: {result.get('error')}"[:300]
+            else:
+                settled.add((str(job.name), int(job.repeat), str(job.leg)))
     for unit, repeat, leg in planned:
-        if str(unit) in begun and str(unit) not in out and not settled.get((str(unit), int(repeat), str(leg))):
+        if str(unit) in begun and str(unit) not in out and (str(unit), int(repeat), str(leg)) not in settled:
             out[str(unit)] = (f"its run was stopped by the record at the root of the directory after legs of it had "
                               f"begun, and before its {leg} leg of repeat {int(repeat)} ended")
     return out
 
 
-def keep_out_what_a_stop_leaves_mixed(out_dir: Path, planned, batches, current=(), log=print) -> dict[str, str]:
+def keep_out_what_a_stop_leaves_mixed(out_dir: Path, planned, batches, current=(), log=print,
+                                      recorded=()) -> dict[str, str]:
     """The units of :func:`units_a_stop_leaves_mixed`, kept in the record of the units not run before the run that the
     record at its root stopped goes on raising (a run of its own; a set has its compound there ahead of its run). What
     fails of it is told to ``log``: the run raises already."""
     log = never_raising(log)
-    kept = units_a_stop_leaves_mixed(planned, batches, current)
+    kept = units_a_stop_leaves_mixed(planned, batches, current, recorded)
     if kept:
         try:
             record_units_not_run(out_dir, [], kept, log)
