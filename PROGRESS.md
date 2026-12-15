@@ -98,10 +98,24 @@ Open items:
 - `membrane.orientation: auto` stops unless two of its three methods agree within 15 degrees and
   5 A: a stop of cuFEP's own without a published basis. Kept as it is; waits for the owner's
   decision (`.claude/rules/fep-invariants.md`).
+- Recovery from failures (issue #37, 2026-12-15): on the backend of the leg, never on stock OpenMM (Change Log of
+  that day). Open: why configurations of the staged path become non-finite in its states 22-26 (dihedral terms of
+  the restraint on, distance and angles off); not verified on a GPU since the change.
 - The conda environment is not locked (`docker/environment.yml` pins OpenMM 8.4, CUDA 13.4,
   ProLIF 2.2.3 and MDAnalysis 2.11 only); a rebuild of the image can change other packages.
 
 ## Change Log
+
+### 2026-12-15 — [amendment] A failure during a calculation is recovered on cuPotential, never on stock OpenMM
+- What: stock OpenMM runs only a System the plugin cannot run, found before the run (now also constraints that need
+  CCMA). A failed worker's work is redone on new workers of its device (5 attempts, also in the ALS precalculation);
+  a process that cannot use the GPU again (CUDA's sticky errors) is replaced: plain MD at 2 fs in a new process, the
+  leg started again by the scheduler (3 starts, new random streams); refused workers are started for up to 600 s.
+- Why: the owner, 2026-12-15 (issue #37): the plugin faults came with replicas that became non-finite (states 22-26
+  of the staged path), stock OpenMM gave NaN on the same legs, and the default path (bench3, 198 legs) had neither.
+- Verified: unit tests of the changed modules; two reviews of the owner on PR #36 (12 findings, each with a test).
+  GPU tests not run. The cause of the non-finite configurations is open.
+- Refs: issue #37; PR #36 (48f8fbc, b5f706b, 8309f92, 33ead77); `docs/protocol.md`.
 
 ### 2026-12-14 — [amendment] Issue #34: the benchmark on the fixed table windows was an error and is stopped
 - What: corrects the entry "arm D goes to both full sets" below. Arm D changes more than the two settings the owner

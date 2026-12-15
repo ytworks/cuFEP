@@ -1488,7 +1488,19 @@ belong together:
   came with replicas that became non-finite, and stock OpenMM gave "Particle coordinate is NaN"
   on the same legs). The work of a failed worker is done again from the same configurations on a
   new worker of its device with a new random stream, five times in all at most (cuFEP's own
-  number); then the leg fails with the reason. `backend.fallback` decides only what runs a System
+  number); then the leg fails with the reason. A process that met an error after which it cannot use
+  the GPU again (CUDA's sticky errors, as 719, which a fault of a kernel of the plugin is) is not
+  used again: a worker is replaced; a trajectory of the MD for the restraint is made again in a new
+  process at 2 fs; a pre-equilibration records beside its file the time step for the next process
+  (2 fs; for the same settings, seed and first time step only, and gone once it is made); and the
+  leg itself is started again in a new process by the scheduler, three times in all at most, going on
+  from what it stored, without setting its windows aside again (`--reschedule` holds for its first
+  start), with a start number never given out before and so new random streams of its workers. A
+  process of a leg that holds a Context on a device whose MPS server refuses a new worker ends at
+  once (the server waits for it), after it has read what the other workers there answered. Work that
+  failed on five new workers does not start the leg again: one piece of work is tried at most five
+  times in one process of the leg, and fifteen in all only where processes before ended for a reason
+  of their own. The leg says each of these in its log and its notes. `backend.fallback` decides only what runs a System
   the plugin cannot run, found before the run (constraints its integrator cannot solve: those that need
   CCMA, as the plugin and OpenMM sort them; it solves only SETTLE and SHAKE clusters). Earlier
   versions repeated a failed leg on stock OpenMM and kept what the failed run left in
