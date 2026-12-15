@@ -1514,20 +1514,25 @@ belong together:
   that failed in a run is failed for every reader: the state of a leg has one reader, which the
   end of its job, the combinations of ABFE and RBFE, the stored result of a ligand, the analysis
   again from the samples and the figures all use, and one runner of every kind of leg, which
-  begins it and records its failure. Every error of a leg is written with a copy beside its
-  directory (`repeat_<n>/<leg>.excluded.json`, with the id of its start and `new_process`); each
-  write is tried three times, and one of the two that still cannot be written is said in the
-  result and the other stands for it. The reader takes the copy first: the leg failed, whatever
+  begins it and records its failure. Every error of a leg is written with two copies outside its
+  directory, beside it (`repeat_<n>/<leg>.excluded.json`) and in the directory of its ligand or
+  edge (`repeat_<n>.<leg>.excluded.json`), with the id of its start and `new_process`; each
+  write is tried three times, and those that still cannot be written are said in the result while
+  one stands for them. The reader takes the copies first: the leg failed, whatever
   its directory holds (an earlier result its run could not set aside, an error not written, of the
   same time or not seen for a moment), until a new start of the leg (after its earlier result is
-  set aside) or a new result removes it; a result made again from the samples does not. Every
+  set aside) or a new result removes them; a result made again from the samples does not. Every
   record (the stored result of a ligand, the restraint of a complex leg and the directory of a leg
   among them) is read or looked at directly, a read that fails is tried again a second apart, and a
-  file is not there only where three looks find none. A start has one id, given by the scheduler as it begins
+  file is not there only where three looks find none; a look that cannot tell in three attempts
+  ends what counts by it (the repeats of a stored result, which are not counted where the result
+  names them) and is said. A start has one id, given by the scheduler as it begins
   the leg and kept by its job process; the result of a leg names it, a result of another start
   does not count while a start is in the directory, and the end of a job reads the records of its
-  own start only. A start sets an earlier result aside and sees it gone (tried three times in all);
-  one
+  own start only. Every operation of a start (its directory, the setting aside of an earlier
+  result, the removal of the records of an earlier failure, its marker) is tried three times in
+  all, and so is the start of the process of its job, one that cannot be started ending that leg
+  alone; an earlier result
   it cannot set aside keeps the leg from starting and stays, and a run that fails removes a result
   of its own start only. A combination reads each leg once, for what it combines and for the
   digests it records, and the stored result of a ligand is compared with every leg it was combined
@@ -1544,10 +1549,14 @@ belong together:
   that did not end well (failed, or not run where a later batch, as that of the legs that confine
   the receptor, was not made or did not start) are settled as each batch returns, before anything
   that may fail: those not run are recorded failed beside their directories, and an error raised
-  later hands them all to the set, which leaves them out whatever their directories hold. A unit of a set
+  later hands them all to the set, which leaves them out whatever their directories hold. A batch
+  that does not return (its scheduler raised, or the run was interrupted), and a job whose runner
+  raised on the CPU, are settled from the records of the start of each leg: one that finished in it
+  counts, one that failed or ended without a result is failed, one never begun did not run and is
+  recorded so. A unit of a set
   (ligand or edge) that did not run (its file could not be read, its preparation failed, or its
   run raised) gives no result and says why, also in later runs of other units and in `cufep rbfe
-  analyze`, until a run runs it (`not_run.json` in the directory, read as the records of a leg;
+  analyze`, until a run runs all its legs (`not_run.json` in the directory, read as the records of a leg;
   one that cannot be read stops the tables). Where the estimate of the network cannot be made,
   the edges are given with the reason. The reader reads `result.json` and `error.json` directly
   (bytes that are no UTF-8 are a record that cannot be read), three times in all a second apart
@@ -1724,8 +1733,9 @@ exchanged.
   the iteration before the error stays.
 - Several workers share one GPU at the same time through NVIDIA MPS; cuFEP starts its own
   MPS daemon. The oversubscription factor is the number of workers of a job per GPU; it is
-  chosen from the size of the system (small systems leave most of a GPU idle). Without MPS
-  it is 1.
+  chosen from the size of the system (small systems leave most of a GPU idle); a system whose size
+  cannot be read gets the factor of the largest systems (the receptor without the ligand, the
+  size of the receptor with it). Without MPS it is 1.
 - All GPUs form one pool. A job that is in pre-equilibration or in the restraint search
   holds one worker. The rest is divided among the jobs that run the trajectories from which a
   restraint is chosen (`restraints.selection: interactions`, one worker per trajectory), that

@@ -106,6 +106,17 @@ Open items:
 
 ## Change Log
 
+### 2026-12-15 — [amendment] The recovery after the owner's review of 4b61933: batches settled from the records
+- What: a batch that does not return, and a job whose runner raised on the CPU, are settled from the records of the
+  start of each leg (finished in it counts, never begun is recorded not run); the error of a leg has a third copy, in
+  the directory of its ligand or edge; every operation of a start and the start of a job's process are tried three
+  times, one that fails ending that leg alone; a look that cannot tell ends the count of the repeats of a stored
+  result; an unreadable size gets the GPU share of the largest systems; a unit a set did not run leaves that record
+  only with a run of all its legs; no log line of the recovery raises; the timing is a diagnostic whatever it raises.
+- Why: the owner's review of 4b61933 (four P1, two P2, two tests broken by 4b61933) and an independent review of it.
+- Verified: the new tests pass on 40648db; whether they fail on 4b61933, and the whole unit suite: running.
+- Refs: PR #36; `docs/protocol.md` (failures during a run, GPU pool); `docs/configuration.md` (oversubscription).
+
 ### 2026-12-15 — [amendment] The recovery after the owner's review of 499b243: no log or timing decides
 - What: the legs a run was to run that did not end well (failed, or not run where a later batch, as the legs that
   confine the receptor, was not made or did not start) are settled as each batch returns, recorded failed beside
