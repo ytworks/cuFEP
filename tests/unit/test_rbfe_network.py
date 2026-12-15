@@ -1160,7 +1160,7 @@ def test_an_edge_leg_left_out_by_a_run_stays_out_and_an_edge_that_did_not_run_gi
     _write_legs(tmp_path, "a~b", 0, _leg_result(1.0), _leg_result(-2.0))
     _write_legs(tmp_path, "a~b", 1, _leg_result(5.0), _leg_result(0.0))
     _write_legs(tmp_path, "b~c", 0, _leg_result(5.0), _leg_result(0.0))
-    _write_legs(tmp_path, "b~c", 1, _leg_result(5.0), _leg_result(0.0))
+    _write_legs(tmp_path, "b~c", 1, _leg_result(6.0), _leg_result(0.0))
     exclude_failed_legs(tmp_path / "edges" / "a~b", {(0, "solvent"): "its start could not be recorded"},
                         lambda line: None)
     summary = combine_network(tmp_path, ["a", "b", "c"], [("a", "b"), ("b", "c")], 2, {})
@@ -1169,6 +1169,6 @@ def test_an_edge_leg_left_out_by_a_run_stays_out_and_an_edge_that_did_not_run_gi
     summary = combine_network(tmp_path, ["a", "b", "c"], [("a", "b"), ("b", "c")], 2, {},
                               not_run={"a~b": "its configuration file could not be read"})
     edges = {e["edge"]: e for e in summary["edges"]}
-    assert "ddg" not in edges["a~b"] and edges["b~c"]["ddg"] == pytest.approx(5.0)
+    assert "ddg" not in edges["a~b"] and edges["b~c"]["ddg"] == pytest.approx(5.5)
     assert any("a~b: no ddG; not run in this run: its configuration file could not be read" in line
                for line in result_lines(summary))

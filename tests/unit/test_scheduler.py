@@ -273,14 +273,18 @@ def test_a_leg_that_waits_is_told_the_end_of_a_leg_whose_error_could_not_be_writ
     job that runs and that starts later; a leg that waits for one that goes on is not told anything."""
     from cufep import workflow
 
-    real = workflow._write_json
+    real, real_if_absent = workflow._write_json, workflow._write_json_if_absent
 
-    def write(path, data):
-        if "/dies/" in str(path) and Path(path).name == "error.json":
-            raise OSError(5, "Input/output error (injected)")
-        return real(path, data)
+    def failing(write):
+        def written(path, data):
+            if "/dies/" in str(path) and Path(path).name == "error.json":
+                raise OSError(5, "Input/output error (injected)")
+            return write(path, data)
+        return written
 
-    monkeypatch.setattr(workflow, "_write_json", write)
+    # every way the scheduler writes the error of a leg (written only where there is none since 32bf6ba)
+    monkeypatch.setattr(workflow, "_write_json", failing(real))
+    monkeypatch.setattr(workflow, "_write_json_if_absent", failing(real_if_absent))
     monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.ends_or_waits)
     jobs = _jobs(tmp_path, ["dies", "waits-dies"])
     lines = []
@@ -330,7 +334,7 @@ def test_a_write_of_an_error_that_fails_once_is_tried_again(tmp_path, monkeypatc
     record left no record at all."""
     from cufep import workflow
 
-    real = workflow._write_json
+    real = workflow._write_json_if_absent           # how the scheduler writes the error of a leg that left none
     failures = {"left": 1}
     monkeypatch.setattr(workflow.time, "sleep", lambda seconds: None)
 
@@ -340,11 +344,12 @@ def test_a_write_of_an_error_that_fails_once_is_tried_again(tmp_path, monkeypatc
             raise OSError(5, "Input/output error (injected)")
         return real(path, data)
 
-    monkeypatch.setattr(workflow, "_write_json", write)
+    monkeypatch.setattr(workflow, "_write_json_if_absent", write)
     job = LegJob(ligand="lig", leg="solvent", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
                  production_ns=1.0)
     job.leg_dir.mkdir(parents=True)
     err = workflow.record_ended_job(job, -9, lambda line: None)
+    assert failures["left"] == 0                                   # the first write failed
     assert "not_written" not in err and json.loads((job.leg_dir / "error.json").read_text())["error"] == err["error"]
 
 
