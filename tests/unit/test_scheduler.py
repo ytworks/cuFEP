@@ -283,8 +283,9 @@ def test_a_leg_that_waits_is_told_the_end_of_a_leg_whose_error_could_not_be_writ
 
     def failing(write):
         def written(path, data):
-            # (the error and its copy beside the leg: neither can be written; review of 180eaec)
-            if "/dies/" in str(path) and Path(path).name in ("error.json", "solvent.excluded.json"):
+            # (the error and its copies outside the leg: none can be written; reviews of 180eaec and 4b61933)
+            if "/dies/" in str(path) and Path(path).name in ("error.json", "solvent.excluded.json",
+                                                             "repeat_0.solvent.excluded.json"):
                 raise OSError(5, "Input/output error (injected)")
             return write(path, data)
         return written

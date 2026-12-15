@@ -1161,7 +1161,8 @@ def test_a_failure_whose_records_in_and_beside_the_leg_are_refused_is_kept_for_l
 def test_a_failure_whose_records_in_and_beside_the_leg_are_refused_stays_out_of_a_stored_result(tmp_path,
                                                                                                 monkeypatch):
     """Review of 4b61933 (P1, ABFE): a failed leg of ligand A whose error and copy beside the leg were refused was
-    left out of A in its run alone; a later run of B alone showed A with that leg again (2 repeats became 3)."""
+    left out of A in its run alone; a later run of B alone, which combines A again from its legs (the set combines
+    every compound from its directory), showed A with that leg again (2 repeats became 3)."""
     from pathlib import Path
 
     from cufep.config.schema import AnalysisConfig
@@ -1194,8 +1195,10 @@ def test_a_failure_whose_records_in_and_beside_the_leg_are_refused_stays_out_of_
     assert injected, "the fault was not injected"
     failed_now = {(2, "complex"): "the MD of this leg failed (injected)"}
     stored = combine_ligand(lig, "a", 3, AnalysisConfig(), publish=True, failed_now=failed_now)   # A's run
-    later = stored_ligand_result(lig, "a")                                                         # a run of B
-    assert stored["n_repeats"] == 2 and later["n_repeats"] == 2 and later.get("dg_bind") == stored.get("dg_bind")
+    again = combine_ligand(lig, "a", 3, AnalysisConfig(), publish=False)     # a set's run of B: A from its legs
+    later = stored_ligand_result(lig, "a")                                   # `cufep run --ligand B`
+    assert stored["n_repeats"] == again["n_repeats"] == later["n_repeats"] == 2
+    assert again.get("dg_bind") == stored.get("dg_bind") == later.get("dg_bind")
 
 
 def test_a_size_that_cannot_be_read_is_no_small_system(tmp_path, monkeypatch):
