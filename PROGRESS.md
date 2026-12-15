@@ -106,6 +106,16 @@ Open items:
 
 ## Change Log
 
+### 2026-12-15 — [amendment] The recovery after the owner's review of d32b816: repeats across gaps, the root read
+- What: the release looks at every repeat run, planned or listed, across missing numbers; a record at the root that
+  cannot be read stops every reader (also `cufep rbfe analyze`) and is never a failure of a leg, and the end of a job
+  reads its own start alone; a set keeps a compound not run at once and before an interruption; one check of a free
+  energy for every kind of leg, the legs that confine the receptor too; unrun legs of a left-out ligand are not
+  analysed again.
+- Why: the owner's review of d32b816 (five P1, one P2).
+- Verified: 8 new tests fail on d32b816 and pass on c793447; the whole unit suite on c793447: running.
+- Refs: PR #36 (c793447); `docs/protocol.md` (failures during a run).
+
 ### 2026-12-15 — [amendment] An independent review of 9dca64f: a look at a leg tells absence as every record
 - What: the looks of the release take a path as not there only where three looks find nothing, and as one that
   cannot be told only where three fail otherwise (one I/O error left a ligand that ran in full out).
