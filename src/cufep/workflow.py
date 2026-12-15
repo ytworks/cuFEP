@@ -6421,18 +6421,12 @@ def refresh_leg_result(leg_dir: Path, analysis, log=print) -> str:
     # one replaces it in one step (review of PR 1: moved aside first, a failed write left the leg with
     # no result, and the next run read it as not finished)
     # the result made again is of the start the result it replaces is of (an independent review of 4bdb3df: without
-    # it, a marker of that start left beside it made the leg one interrupted). Both writes are tried as every record;
-    # one that still fails leaves the result in place, as one that could not be made again (review of 4b61933)
+    # it, a marker of that start left beside it made the leg one interrupted). Both writes are tried as every record
+    # (review of 4b61933); one that still fails is raised, and the result in place stays (review of PR 1)
     made = dict(result, start_id=data["start_id"]) if data.get("start_id") else result
-    try:
-        tried(lambda: publish(leg_dir / "result.replaced.json", lambda tmp: shutil.copy2(leg_dir / "result.json", tmp)),
-              "the copy of the result it replaces", lambda line: None)
-        tried(lambda: _write_json(leg_dir / "result.json", made), "the write of the result made again",
-              lambda line: None)
-    except OSError as exc:
-        log(f"{where}: the result of this leg is of another analysis ({analysis_differences(data, analysis)}); the "
-            f"one made again from its samples could not be written ({exc}), and it is left as it is")
-        return "stale"
+    tried(lambda: publish(leg_dir / "result.replaced.json", lambda tmp: shutil.copy2(leg_dir / "result.json", tmp)),
+          "the copy of the result it replaces", lambda line: None)
+    tried(lambda: _write_json(leg_dir / "result.json", made), "the write of the result made again", lambda line: None)
     log(f"{where}: the result of this leg was of another analysis ({analysis_differences(data, analysis)}); it has "
         "been made again from the samples, and the one it replaces is kept as result.replaced.json")
     return "reanalysed"
