@@ -464,11 +464,13 @@ class SolventLegEnded(WorkflowError):
     stops_the_leg = True
 
 
-def _windows_of_this_start(solvent: Path) -> bool:
-    """Whether the solvent leg has windows to give: both its files there, and written after the marker of a start in
-    its directory where there is one (a leg that runs now: windows a run before left, before it sets them aside, are
-    not its own; review of 97b74b9: the windows of a run before were taken by a complex leg whose windows were to be
-    determined again); compared to the nanosecond, a time that cannot be read is no newer."""
+def _windows_of_this_start(solvent: Path, again: bool) -> bool:
+    """Whether the solvent leg has windows to give: both its files there. Where the windows are determined again in
+    this run (``again``: --reschedule), they must also be written after the marker of the start in its directory,
+    where there is one: the windows a run before left, before the leg running now sets them aside, are not its own
+    (review of 97b74b9: they were taken by a complex leg whose windows were to be determined again); compared to the
+    nanosecond, a time that cannot be read is no newer. Otherwise the leg goes on from the windows it has, and they
+    are its own at once."""
     from cufep.workflow import STARTED_FILE
 
     files = [solvent / "schedule.yaml", solvent / "start_configs.npz"]
@@ -476,6 +478,8 @@ def _windows_of_this_start(solvent: Path) -> bool:
         times = [path.stat().st_mtime_ns for path in files]
     except OSError:
         return False
+    if not again:
+        return True
     try:
         started = (solvent / STARTED_FILE).stat().st_mtime_ns
     except FileNotFoundError:
@@ -485,14 +489,15 @@ def _windows_of_this_start(solvent: Path) -> bool:
     return all(t > started for t in times)
 
 
-def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None):
+def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None, again: bool = False):
     """The windows of the solvent leg of the edge, when it has them; waits for them. The solvent leg is read by the one
     reader of the state of a leg (:func:`cufep.workflow.leg_state`, its own records: its error and the copies of it
     outside its directory), before any window is taken: one that failed for good ends this leg, whatever windows its
     directory holds (review of 97b74b9: the windows of a run before were taken; a failure whose error.json could not be
-    written, recorded in its copies, kept this leg waiting). On the CPU the legs run one after the other, the solvent
-    leg of the repeat before this one: windows that are not there after UNREADABLE_LOOKS looks will not come, and this
-    leg ends (review of 97b74b9: it waited for ever)."""
+    written, recorded in its copies, kept this leg waiting). With ``again`` (the windows are determined again in this
+    run) only windows of the start of the solvent leg in its directory count (:func:`_windows_of_this_start`). On the
+    CPU the legs run one after the other, the solvent leg of the repeat before this one: windows that are not there
+    after UNREADABLE_LOOKS looks will not come, and this leg ends (review of 97b74b9: it waited for ever)."""
     from cufep.alchemy.schedule import Schedule
     from cufep.workflow import leg_state
 
@@ -527,7 +532,7 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
                                     f"{str(data.get('error'))[:300]})")
         else:
             unreadable = restarting = 0
-            if _windows_of_this_start(solvent):
+            if _windows_of_this_start(solvent, again):
                 schedule = Schedule.load(solvent / "schedule.yaml")
                 schedule.notes.append("the windows of the solvent leg (lambda_schedule.adaptive.legs: solvent)")
                 return schedule
@@ -728,7 +733,8 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                        **({"walk_ps": float(als.walk_ps)} if als.start_configurations == "walk" else {}),
                        "windows": "chosen by this precalculation"}
             else:
-                schedule = _schedule_from_solvent(rcfg, edge_dir, job.repeat, log, job.control)
+                schedule = _schedule_from_solvent(rcfg, edge_dir, job.repeat, log, job.control,
+                                                  again=bool(getattr(job, "reschedule", False)))
                 cfgs, made = starts_of_given_windows(schedule, backend)
                 how = {**made, "windows": "those of the solvent leg"}
             record = {**how, "settings": settings, "states": [s.to_dict() for s in schedule.states]}
