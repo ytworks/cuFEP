@@ -761,6 +761,35 @@ def test_a_leg_that_waits_for_its_solvent_leg_waits_while_that_leg_is_started_ag
         rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lines.append)
 
 
+def test_a_leg_that_waits_for_its_solvent_leg_ends_when_the_scheduler_tells_its_end(tmp_path, monkeypatch):
+    """Review of 16f5af5 (P1): the solvent leg ended without a record and its error could not be written; the
+    complex leg found no file and waited for ever. It ends when the scheduler tells it that the solvent leg ended for
+    good, and waits while it is not told and the solvent leg computes its windows (no file)."""
+    import cufep.rbfe.leg as rbfe_leg
+    from cufep.workflow import WorkflowError
+
+    solvent = tmp_path / "edge" / "repeat_0" / "solvent"
+    solvent.mkdir(parents=True)
+
+    class Control:
+        def __init__(self, told_after):
+            self.looks, self.told_after = 0, told_after
+
+        def leg_ended(self, leg_dir):
+            assert leg_dir == solvent
+            self.looks += 1
+            return "the job process ended without a result (exit code 3)" if self.looks > self.told_after else None
+
+        def serial(self):
+            pass
+
+    monkeypatch.setattr(rbfe_leg.time, "sleep", lambda seconds: None)
+    control = Control(told_after=200)                      # longer than every limit of the files
+    with pytest.raises(WorkflowError, match="is not started again .the scheduler: the job process ended without"):
+        rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lambda line: None, control)
+    assert control.looks == 201
+
+
 def test_a_leg_that_waits_for_its_solvent_leg_fails_when_the_error_of_that_leg_cannot_be_read(tmp_path, monkeypatch):
     """Review of 502b183 (P2): an error of the solvent leg that cannot be read (damaged) kept the complex leg waiting
     for ever. A file that is not there (removed as the solvent leg starts again) is waited for; one that is there and

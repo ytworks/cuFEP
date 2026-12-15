@@ -106,6 +106,17 @@ Open items:
 
 ## Change Log
 
+### 2026-12-15 — [amendment] The recovery on cuPotential after the owner's reviews of ed26a1b to 2f195c1
+- What: a Context the MPS server refuses (807) is made again at the same time step, every 10 s, 61 times, then the leg
+  goes on in a new process; a time step lowered after an unstable run is kept beside its MD as it is lowered (the
+  pre-equilibration, each trajectory of the MD for the restraint); `error.json` says `new_process` and, where false,
+  `not_started_again`; a record the scheduler cannot write stops no other leg; an unreadable `result.json` is read
+  again and kept as `result.unreadable.json`; a worker that died with its window counts as a failure of it.
+- Why: five reviews of the owner on PR #36 (2026-12-15), each finding reproduced in the code.
+- Verified: each finding is a unit test that fails on the reviewed commit and passes on 16f5af5 (the seventh review:
+  6 tests). GPU tests not run.
+- Refs: PR #36 (ed26a1b, 7da8871, 502b183, a0b838d, 2f195c1, 16f5af5); `docs/protocol.md` (failures during a run).
+
 ### 2026-12-15 — [amendment] A failure during a calculation is recovered on cuPotential, never on stock OpenMM
 - What: stock OpenMM runs only a System the plugin cannot run, found before the run (now also constraints that need
   CCMA). A failed worker's work is redone on new workers of its device (5 attempts, also in the ALS precalculation);

@@ -478,6 +478,20 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
     running: dict[int, dict] = {}
     ctx = mp.get_context("spawn")
     t0 = time.time()
+    # what was decided of every job that ended (its result or its error), returned as it was decided: a read of its
+    # files at the end that fails does not turn a result into a failure (review of 16f5af5)
+    decided: dict[int, dict] = {}
+    # the ends of legs not started again, told to every job that runs and that starts later: a leg that waits for
+    # another (the complex leg of an edge for the windows of its solvent leg) learns of its end even where its files
+    # could not say it (JobControl.leg_ended; review of 16f5af5)
+    ends: list[dict] = []
+
+    def tell(message: dict, conns) -> None:
+        for conn in conns:
+            try:
+                conn.send(message)
+            except (BrokenPipeError, OSError):
+                pass
 
     def demands() -> list[Demand]:
         return [Demand(job=i, phase=r["phase"], factor=jobs[i].oversubscription, max_workers=r["max_workers"],
@@ -532,6 +546,8 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                 running[i].update(proc=proc, conn=parent)       # known before it starts: stopped on any failure
                 proc.start()
                 child.close()
+                for message in ends:                            # the legs that ended for good before it started
+                    tell(message, [parent])
                 log(f"started {job.tag} on GPU {device} ({len(running)} running, {len(waiting)} waiting)")
                 rebalance(f"{job.tag} started")
             # messages from the jobs
@@ -587,6 +603,11 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                         # edge waits for the windows of its solvent leg; reviews of a0b838d and 2f195c1). The leg
                         # recorded the reason itself in every other case (write_leg_error)
                         res = error_for_good(jobs[i], res, "no start of the leg is left", log)
+                    decided[i] = res
+                    if "error" in res:
+                        message = {"ended": {"leg_dir": str(jobs[i].leg_dir), "error": str(res["error"])[:1000]}}
+                        ends.append(message)
+                        tell(message, [r["conn"] for r in running.values()])
                     state = "FAILED: " + res["error"] if "error" in res else "finished"
                     log(f"{jobs[i].tag} {state} ({(time.time() - t0) / 60:.1f} min since start)")
                     if running:
@@ -598,7 +619,7 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-    return [read_result(job) for job in jobs]
+    return [decided[i] if i in decided else read_result(job) for i, job in enumerate(jobs)]
 
 
 def _summary(devices: list[int]) -> str:

@@ -265,6 +265,79 @@ def test_a_record_that_cannot_be_written_again_stops_no_other_leg(tmp_path, monk
 
 
 
+@pytest.mark.parametrize("gpus", [[0, 1], [0]], ids=["while it waits", "started after the end"])
+def test_a_leg_that_waits_is_told_the_end_of_a_leg_whose_error_could_not_be_written(tmp_path, monkeypatch, gpus):
+    """Review of 16f5af5 (P1): the solvent leg of an edge ended without a record and the scheduler could not write
+    its error; the complex leg, which waits for the windows of that leg and reads its files, waited for ever (180
+    looks). A write is tried three times, and the scheduler tells the end of a leg it does not start again to every
+    job that runs and that starts later; a leg that waits for one that goes on is not told anything."""
+    from cufep import workflow
+
+    real = workflow._write_json
+
+    def write(path, data):
+        if "/dies/" in str(path) and Path(path).name == "error.json":
+            raise OSError(5, "Input/output error (injected)")
+        return real(path, data)
+
+    monkeypatch.setattr(workflow, "_write_json", write)
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.ends_or_waits)
+    jobs = _jobs(tmp_path, ["dies", "waits-dies"])
+    lines = []
+    results = scheduler.run_jobs(jobs, gpus, log=lines.append, mps=False)
+    assert "error" in results[0] and results[0].get("not_written") and not (jobs[0].leg_dir / "error.json").exists()
+    assert "error" not in results[1] and "ended without a result (exit code 3)" in results[1]["told"]
+    assert sum("the write of its error failed" in line for line in lines) == workflow.READ_ATTEMPTS - 1
+
+
+def test_a_write_of_an_error_that_fails_once_is_tried_again(tmp_path, monkeypatch):
+    """Review of 16f5af5 (P1): one I/O error in the first write of the error of a leg whose process ended without a
+    record left no record at all."""
+    from cufep import workflow
+
+    real = workflow._write_json
+    failures = {"left": 1}
+    monkeypatch.setattr(workflow.time, "sleep", lambda seconds: None)
+
+    def write(path, data):
+        if Path(path).name == "error.json" and failures["left"] > 0:
+            failures["left"] -= 1
+            raise OSError(5, "Input/output error (injected)")
+        return real(path, data)
+
+    monkeypatch.setattr(workflow, "_write_json", write)
+    job = LegJob(ligand="lig", leg="solvent", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
+                 production_ns=1.0)
+    job.leg_dir.mkdir(parents=True)
+    err = workflow.record_ended_job(job, -9, lambda line: None)
+    assert "not_written" not in err and json.loads((job.leg_dir / "error.json").read_text())["error"] == err["error"]
+
+
+def test_a_read_that_fails_once_changes_neither_a_start_nor_a_result(tmp_path, monkeypatch):
+    """Review of 16f5af5 (P2): the first read of the error of a leg that was to start again in a new process failed
+    once, and it was not started again; and a read of the files of every leg at the end that failed turned a leg
+    that had its result into a failure. An error that cannot be read is read again, and the scheduler returns what
+    it decided of each leg."""
+    from cufep import workflow
+
+    real = workflow._read_json
+    failures = {"left": 1}
+
+    def read(path):
+        if path.name == "error.json" and failures["left"] > 0:
+            failures["left"] -= 1
+            return None                                     # as a read that failed with an OSError
+        return real(path)
+
+    monkeypatch.setattr(workflow, "_read_json", read)
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.faulting_job)
+    monkeypatch.setattr(scheduler, "read_result", lambda job: {"error": "the files could not be read (injected)"})
+    jobs = _jobs(tmp_path, ["fault-1"])
+    results = scheduler.run_jobs(jobs, [0], log=lambda line: None, mps=False)
+    assert int((jobs[0].leg_dir / "starts").read_text()) == 2                 # started again once
+    assert "error" not in results[0] and len(results[0]["recoveries"]) == 1    # the result as it was decided
+
+
 def test_whether_a_leg_starts_again_is_decided_from_its_exception_and_recorded_with_its_error(tmp_path):
     """Review of ed26a1b: whether a leg starts again in a new process was read from the text of its error, and an
     error raised from the fault of a kernel that did not name it in its own text (``ValueError("MD failed") from

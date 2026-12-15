@@ -38,6 +38,7 @@ from cufep.files import publish_npz, publish_text
 from cufep.sampling.equilibrate import (
     LOWERED_TIMESTEP_FS,
     EquilibrationSettings,
+    NewProcessNeeded,
     unrestrained_md,
     with_time_step_recovery,
 )
@@ -213,10 +214,22 @@ def run_trajectory(task: TrajectoryTask, device, log=print) -> dict:
             *task.notes, f"{task.what} was lowered to {dt:g} fs after an unstable run at {float(task.timestep_fs):g} "
                          f"fs ({str(why)[:200]})"]))
 
-    result = with_time_step_recovery(
-        lambda dt: unrestrained_md(system, start, task.frame_atoms, task.settings, dt, device, log, what=task.what,
-                                   seed=seed, barostat_seed=barostat_seed),
-        task.timestep_fs, log, what=task.what, on_lowered=lowered)
+    try:
+        result = with_time_step_recovery(
+            lambda dt: unrestrained_md(system, start, task.frame_atoms, task.settings, dt, device, log,
+                                       what=task.what, seed=seed, barostat_seed=barostat_seed),
+            task.timestep_fs, log, what=task.what, on_lowered=lowered)
+    except NewProcessNeeded as exc:
+        if not needs_a_new_process(exc):
+            raise                                   # refused by the MPS server: the leg goes on in a new process
+        # an error after which this process cannot use the GPU again: that the trajectory is made once more in a new
+        # process at the lowered step is kept beside it here, as it fails, whatever happens to the process of the leg
+        # (review of 16f5af5: the answer of this process was not read when another ended the stage first)
+        if _at_the_lowered_step(as_recorded(task), str(exc)) is None:
+            raise TrajectoryError(f"{task.what} failed with an error after which its process could not use the GPU "
+                                  f"again, and it was made again in a new process once already ({GIVEN_UP}): "
+                                  f"{exc}") from exc
+        raise
     notes = [*task.notes, *result.notes]
     times = frame_times_ps(result.frames.shape[0], task.settings.production_ns, task.settings.frame_interval_ps,
                            result.timestep_fs)
@@ -323,10 +336,29 @@ def as_recorded(task: TrajectoryTask) -> TrajectoryTask:
         record = json.loads(lowered_step_record(task.path).read_text())
     except (OSError, ValueError):
         return task
-    if record.get("made_with") != json.loads(json.dumps(task.made_with)):
+    if not isinstance(record, dict) or record.get("made_with") != json.loads(json.dumps(task.made_with)):
         return task
     lowered = min(float(record.get("timestep_fs", task.timestep_fs)), float(task.timestep_fs))
-    return replace(task, timestep_fs=lowered, notes=list(record.get("notes") or task.notes))
+    # the notes of the record, and those of the task it has not (the history of the attempts made in this process of
+    # the leg after the record was written; review of 16f5af5: a trajectory run once more began at 4 fs again)
+    kept = list(record.get("notes") or [])
+    return replace(task, timestep_fs=lowered, notes=kept + [note for note in task.notes if note not in kept])
+
+
+def _made_again(task: TrajectoryTask) -> int:
+    """How often ``task`` was made again in a new process after an error after which its process could not use the
+    GPU again, as its notes say (:func:`_at_the_lowered_step`)."""
+    return sum(n.startswith(f"{task.what} failed on ") and "made again in a new process" in n for n in task.notes)
+
+
+def _again_after_a_fault(task: TrajectoryTask, error: str) -> TrajectoryTask | None:
+    """The task of a trajectory whose process reported an error after which it could not use the GPU again: as its
+    process recorded it as it failed (:func:`run_trajectory`), or recorded here where it did not; None if it was made
+    again so once already."""
+    current = as_recorded(task)
+    if _made_again(current) > _made_again(task):
+        return current
+    return _at_the_lowered_step(current, error)
 
 
 def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inline: bool = False,
@@ -374,6 +406,35 @@ def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inli
     pending = list(tasks)
     running: dict[int, tuple] = {}                         # position in devices -> (process, pipe, task)
     done: dict[int, dict] = {}
+
+    def answer(task: TrajectoryTask, ended: tuple, device) -> TrajectoryTask | None:
+        """What the last word of the process of ``task`` makes of the trajectory: done (None), the task to run again
+        (from the record beside it and the history of this process of the leg: review of 16f5af5), or raised."""
+        if ended[0] == "done":
+            lowered_step_record(task.path).unlink(missing_ok=True)      # it has done its work
+            done[task.index] = ended[1]
+            return None
+        if ended[0] == "error":
+            fault = needs_a_new_process(ended[1]) and GIVEN_UP not in ended[1]
+            again = _again_after_a_fault(task, ended[1]) if fault else None
+            if again is None:
+                # made again in a new process already: that the leg is not started again for it (review of
+                # ed26a1b: it went back to 4 fs in a new process of the leg, six times in all)
+                given_up = f" ({GIVEN_UP})" if fault else ""
+                raise TrajectoryError(f"{task.what} failed (device {device}){given_up}: {ended[1]}")
+            log(f"{task.what} failed with an error after which its process could not use the GPU again; it is made "
+                f"again in a new process at {again.timestep_fs:g} fs")
+            return again
+        summary = published_summary(task)
+        if summary is not None:
+            done[task.index] = summary
+            return None
+        again = _once_more(as_recorded(task))
+        if again is None:
+            raise TrajectoryError(f"the process of {task.what} ended without a result (device {device})")
+        log(f"the process of {task.what} ended without a result; running the trajectory once more")
+        return again
+
     try:
         while pending or running:
             for slot, device in enumerate(devices):
@@ -400,28 +461,20 @@ def run_trajectories(tasks: list[TrajectoryTask], devices: list, log=print, inli
                     process.join(5)
                 pipe.close()
                 del running[slot]
-                if ended[0] == "done":
-                    lowered_step_record(task.path).unlink(missing_ok=True)      # it has done its work
-                    done[task.index] = ended[1]
-                elif ended[0] == "error":
-                    again = _at_the_lowered_step(task, ended[1]) if needs_a_new_process(ended[1]) else None
-                    if again is None:
-                        # made again in a new process already: that the leg is not started again for it (review of
-                        # ed26a1b: it went back to 4 fs in a new process of the leg, six times in all)
-                        given_up = f" ({GIVEN_UP})" if needs_a_new_process(ended[1]) else ""
-                        raise TrajectoryError(f"{task.what} failed (device {devices[slot]}){given_up}: {ended[1]}")
-                    log(f"{task.what} failed with an error after which its process could not use the GPU again; it is "
-                        f"made again in a new process at {again.timestep_fs:g} fs")
+                again = answer(task, ended, devices[slot])
+                if again is not None:
                     pending.insert(0, again)
-                elif published_summary(task) is not None:
-                    done[task.index] = published_summary(task)
-                else:
-                    again = _once_more(task)
-                    if again is None:
-                        raise TrajectoryError(f"the process of {task.what} ended without a result (device "
-                                              f"{devices[slot]})")
-                    log(f"the process of {task.what} ended without a result; running the trajectory once more")
-                    pending.insert(0, again)
+    except BaseException:
+        # the stage ends here: what the other processes have said already counts first (review of 16f5af5: a
+        # trajectory whose process had reported the fault began at 4 fs again in the new process of the leg)
+        for slot, (_process, pipe, task) in running.items():
+            try:
+                word = last_word(pipe, 0.0)
+                if word is not None and word[0] != "died":
+                    answer(task, word, devices[slot])
+            except Exception:  # noqa: BLE001  the error that ends the stage is the one raised
+                pass
+        raise
     finally:
         for process, pipe, _task in running.values():
             if process.is_alive():

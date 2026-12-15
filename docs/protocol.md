@@ -1502,9 +1502,18 @@ belong together:
   times in one process of the leg, and fifteen in all only where processes before ended for a reason
   of their own; a trajectory given up after its new process failed too does not start the leg
   again either. Whether a leg starts again is decided from its exception and what it was raised
-  from, and recorded with its error (`new_process` in `error.json`). Before a pool of windows ends
+  from, and recorded with its error (`new_process` in `error.json`); where it does not, the error
+  says why (`not_started_again`: its error does not call for a new process, no scheduler runs the
+  leg, or no start of the leg is left). A time step lowered after an unstable run is kept beside
+  its MD as it is lowered (the pre-equilibration, each trajectory of the MD for the restraint), so
+  that a new process of the leg begins at it however the process before ended; the record goes
+  once that MD is made. A record the scheduler cannot write stops no other leg (it is logged), and
+  a `result.json` that cannot be read is read again, three times a second apart, and kept as
+  `result.unreadable.json` if it stays unreadable. Before a pool of windows ends
   with an error, the answers of its workers on every GPU are read, and a refusal of the water moves
-  among them is what stops the leg. The workers of a precalculation take the count of the starts of
+  among them is what stops the leg; a worker stopped with a failed one of its device that had died
+  with its window counts as a failure of that window, one still alive with it unfinished does not.
+  The workers of a precalculation take the count of the starts of
   the leg in a new process as the number of their start (0 as it is started); those of the replica
   exchange a number never given out before in the directory of its samples (`hrex/starts.json`; a
   record that cannot be read is refused). A leg given more workers on a device where it keeps one,

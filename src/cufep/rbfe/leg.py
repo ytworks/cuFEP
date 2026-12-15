@@ -474,6 +474,12 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
             schedule = Schedule.load(solvent / "schedule.yaml")
             schedule.notes.append("the windows of the solvent leg (lambda_schedule.adaptive.legs: solvent)")
             return schedule
+        # the scheduler tells the end of a leg it does not start again, also where its files could not say it
+        # (review of 16f5af5: an error that could not be written left this leg waiting for ever)
+        ended_for_good = control.leg_ended(solvent) if control is not None else None
+        if ended_for_good is not None:
+            raise WorkflowError("the solvent leg of this edge failed before it had its windows, and is not started "
+                                f"again (the scheduler: {ended_for_good[:300]})")
         if (solvent / "error.json").exists():
             # a solvent leg that the scheduler starts again in a new process goes on: its error says so
             # (new_process, cufep.workflow.write_leg_error); only one that failed for good ends this leg (review of

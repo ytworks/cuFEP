@@ -112,6 +112,27 @@ def trajectory_process_double(conn, task, device, parent_pid: int) -> None:
     restraint_md._trajectory_process(conn, task, device, parent_pid)
 
 
+def ends_or_waits(job):
+    """A leg as the scheduler runs it. Named 'dies': its process ends at once and writes nothing (killed). Named
+    'waits-<name>': it waits, up to 60 s, until the scheduler tells it that the leg <name> (the solvent leg of
+    repeat 0 of <name>) ended for good (``JobControl.leg_ended``), as the complex leg of an edge waits for its solvent
+    leg, and writes what it was told as its result; it fails if it is not told."""
+    from cufep.workflow import write_leg_error, write_leg_result
+
+    if job.ligand == "dies":
+        os._exit(3)
+    other = Path(job.lig_dir).parent / job.ligand.removeprefix("waits-") / "repeat_0" / "solvent"
+    end = time.time() + 60.0
+    while time.time() < end:
+        told = job.control.leg_ended(other)
+        if told is not None:
+            write_leg_result(Path(job.leg_dir), {"ligand": job.ligand, "told": told})
+            return {}
+        time.sleep(0.1)
+    write_leg_error(Path(job.leg_dir), "not told of the end of the leg it waits for in 60 s", job)
+    return {}
+
+
 def faulting_job(job):
     """A leg as the scheduler runs it. Named 'fault-<k>': its process ends with the fault of a kernel of the plugin,
     after which it cannot use the GPU again, while it has been started again fewer than k times, then with a result;
@@ -201,3 +222,49 @@ def trajectory_process_lowered_then_refused(conn, task, device, parent_pid: int)
 
         restraint_md.unrestrained_md = md
     restraint_md._trajectory_process(conn, task, device, parent_pid)
+
+
+def trajectory_process_lowered_then_dies(conn, task, device, parent_pid: int) -> None:
+    """Stands in for the process of a trajectory of the MD for a restraint, and runs as that process does, with an MD
+    that, for trajectory 0 while the file 'die' is beside the trajectories, is unstable at 4 fs and whose process
+    ends without a word at 2 fs (the file goes with it). Every time step it was asked for is written to 'asked'."""
+    from cufep.sampling import equilibrate, restraint_md
+
+    here = Path(task.path).parent
+    with open(here / "asked", "a") as asked:
+        asked.write(f"{task.index} {float(task.timestep_fs):g}\n")
+    if task.index == 0 and (here / "die").exists():
+        def md(system, start, frame_atoms, settings, dt_fs, device, log, **kwargs):
+            if dt_fs > 2.0:
+                raise equilibrate.EquilibrationError(f"energy became non-finite during {kwargs.get('what')}")
+            (here / "die").unlink()
+            os._exit(1)
+
+        restraint_md.unrestrained_md = md
+    restraint_md._trajectory_process(conn, task, device, parent_pid)
+
+
+def trajectory_process_fault_and_refused(conn, task, device, parent_pid: int) -> None:
+    """Stands in for the process of a trajectory of the MD for a restraint while the file 'both' is beside the
+    trajectories: trajectory 1 reports the fault of a kernel of the plugin (719) without a record of its own, then
+    trajectory 0 reports that the MPS server took no Context of it (807); runs as that process does otherwise. Every
+    time step it was asked for is written to 'asked'."""
+    from cufep.sampling import restraint_md
+
+    here = Path(task.path).parent
+    with open(here / "asked", "a") as asked:
+        asked.write(f"{task.index} {float(task.timestep_fs):g}\n")
+    if not (here / "both").exists():
+        restraint_md._trajectory_process(conn, task, device, parent_pid)
+        return
+    if task.index == 1:
+        conn.send(("error", "Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)\nTraceback ..."))
+        (here / "sent_1").write_text("")
+    else:
+        end = time.time() + 60.0
+        while not (here / "sent_1").exists() and time.time() < end:
+            time.sleep(0.02)
+        conn.send(("error", "NewProcessNeeded: MD 0 for the restraint at 4 fs: the MPS server took no Context of it "
+                            "in 61 attempts (CUDA_ERROR_MPS_SERVER_NOT_READY (807))\nTraceback ..."))
+    time.sleep(5.0)                                 # alive until the stage ends: it has said how it ended
+    conn.close()
