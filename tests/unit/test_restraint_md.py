@@ -400,8 +400,9 @@ def test_a_trajectory_lowered_to_2_fs_stays_there_when_its_process_is_refused_an
         tmp_path, monkeypatch):
     """Review of 7da8871 (P2): a trajectory that met the fault at 4 fs was made again at 2 fs in a new process; the
     MPS server refused that process, the leg was started again in a new process and the trajectory was made at 4 fs
-    again (three pairs of 4 and 2 fs with one seed). A refused process is started again after a while at the same
-    time step, and the lowered time step is kept beside the trajectory for a new process of the leg."""
+    again (three pairs of 4 and 2 fs with one seed). The process of a trajectory makes a refused Context again in
+    itself (cufep.sampling.equilibrate.with_time_step_recovery); one refused in all its attempts ends the stage, the
+    leg goes on in a new process, and the lowered time step is kept beside the trajectory for that new process."""
     import job_doubles
 
     from cufep.backends.base import starts_the_leg_again
@@ -417,7 +418,6 @@ def test_a_trajectory_lowered_to_2_fs_stays_there_when_its_process_is_refused_an
     with pytest.raises(restraint_md.TrajectoryError, match="CUDA_ERROR_MPS_SERVER_NOT_READY") as caught:
         restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lines.append)
     assert starts_the_leg_again(caught.value)                  # the leg goes on in a new process
-    assert sum("its process was not taken by the MPS server" in line for line in lines) >= 2
     first = (here / "asked").read_text().split("\n")
     (here / "asked").unlink()
     (here / "refuse").unlink()
@@ -426,7 +426,7 @@ def test_a_trajectory_lowered_to_2_fs_stays_there_when_its_process_is_refused_an
                                               lines.append)
     assert [s["timestep_fs"] for s in summaries] == [2.0, 2.0]
     assert sorted((here / "asked").read_text().split()) == ["0", "1", "2", "2"]      # no 4 fs in the new process
-    assert "0 4" in first and "0 2" in first
+    assert "0 4" in first and "1 4" in first and any(line.endswith(" 2") for line in first)
     assert not restraint_md.lowered_step_record(restraint_md.trajectory_file(tmp_path, 0)).exists()
 
 

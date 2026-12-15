@@ -285,6 +285,7 @@ def _at_the_lowered_step(task: TrajectoryTask, error: str) -> TrajectoryTask | N
     again = replace(task, timestep_fs=lowered, notes=[*task.notes, f"{note} ({error.splitlines()[0][:200]})"])
     # kept beside the file of the trajectory, so that a new process of the leg makes it at that step too and counts
     # this attempt (review of 7da8871: it went back to 4 fs when the leg was started again)
+    lowered_step_record(task.path).parent.mkdir(parents=True, exist_ok=True)
     publish_text(lowered_step_record(task.path), json.dumps({"made_with": json.loads(json.dumps(task.made_with)),
                                                              "timestep_fs": lowered, "notes": again.notes}))
     return again
