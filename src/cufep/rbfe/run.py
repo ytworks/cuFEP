@@ -379,50 +379,72 @@ def water_moves_lost(held, read) -> bool:
         held.get(key) is not None and read.get(key) is None for key in (*WATER_VALUES, WATER_RULE))
 
 
-def water_moves_changed(held, read) -> list[str]:
+def water_moves_changed(held, read, keys=(*WATER_VALUES, WATER_RULE)) -> list[str]:
     """What a summary holds of the grand canonical moves of water of a complex leg (``held``) that what is read of the
-    leg now (``read``) gives as another known value: ``name: held, read`` of each. A leg that is not run again does
-    not change its water: one whose record of its samples was replaced under it is no correction, and the summary is
-    not made again from it (review of 8913d6d: the manifest of a leg, replaced by one of another calculation, made the
-    network of the other water). A run of the leg changes it."""
+    leg now (``read``) gives as another known value, of the values named (``keys``): ``name: held, read`` of each. A
+    leg that is not run again does not change its water: one whose record of its samples was replaced under it is no
+    correction, and the summary is not made again from it (review of 8913d6d: the manifest of a leg, replaced by one of
+    another calculation, made the network of the other water). A run of the leg changes it."""
     if not (isinstance(held, dict) and isinstance(read, dict) and read.get("enabled")):
         return []
-    return [f"{key}: {held.get(key)} held, {read.get(key)} read" for key in (*WATER_VALUES, WATER_RULE)
+    return [f"{key}: {held.get(key)} held, {read.get(key)} read" for key in keys
             if held.get(key) is not None and read.get(key) is not None and held.get(key) != read.get(key)]
 
 
-def water_of_the_samples(result: dict | None) -> bool:
-    """Whether the values of the water of a complex leg are read from the record of its samples (a result of a version
-    before a result recorded them): only those can change under a leg that is not run again. A result that records
+def water_of_the_samples(result: dict) -> tuple[str, ...]:
+    """The values of the water of a complex leg that are read from the record of its samples, as
+    :func:`cufep.workflow.water_moves_of_leg` reads them: every one where its result records none, the rule of the
+    mover alone where the result records the values and not the rule (a version before the rule was recorded), none
+    where the result records them all. Only those can change under a leg that is not run again: a result that records
     them is the leg's own record, and a leg run again writes a new one with its values (an independent review of
     bec134b: a summary not yet written again after the complex legs ran with a corrected value of the water refused
-    the analysis and every later run)."""
-    return isinstance(result, dict) and not isinstance(result.get("water_moves"), dict)
+    the analysis and every later run; review of d3f7278: the rule of a result that records the values alone was taken
+    from a record of the samples replaced under it)."""
+    recorded = result.get("water_moves") if isinstance(result, dict) else None
+    if not isinstance(recorded, dict):
+        return (*WATER_VALUES, WATER_RULE)
+    if recorded.get("enabled") and WATER_RULE not in recorded:
+        return (WATER_RULE,)
+    return ()
 
 
 def water_record_changed(stored: dict, made: dict | None, edge_dir: Path | None = None) -> list[str]:
     """Of an edge of the summary a directory has (``stored``) and the same edge made again from the results of its
-    legs (``made``): its repeats, or the edge, whose values of the water the summary holds and that are read as other
-    values now (:func:`water_moves_changed`) from the record of the samples of a complex leg whose result does not
-    record them (:func:`water_of_the_samples`; the legs in ``edge_dir``)."""
+    legs (``made``): its repeats whose values of the water the summary holds and that are read as other values now
+    (:func:`water_moves_changed`) from the record of the samples of their complex leg (:func:`water_of_the_samples`;
+    the legs in ``edge_dir``). Where a value is read as another and the result of the leg cannot be read to tell where
+    it comes from, nothing is written (WorkflowError; review of d3f7278: one read of the result that failed took a
+    record of the samples replaced under the leg for the leg's own, and the network of another water was written)."""
     from cufep.workflow import leg_state
 
-    def of_the_samples(repeat: int) -> bool:
-        if edge_dir is None:
-            return True
-        state, result = leg_state(Path(edge_dir) / f"repeat_{int(repeat)}" / "complex")
-        return state == "finished" and water_of_the_samples(result)
+    def changes(repeat: int, held, read) -> list[str]:
+        changed = water_moves_changed(held, read)
+        if not changed or edge_dir is None:
+            return changed
+        directory = Path(edge_dir) / f"repeat_{int(repeat)}" / "complex"
+        state, result = leg_state(directory)
+        if state != "finished":
+            raise WorkflowError(f"the values of the water that the summary holds of {directory} are read as others now "
+                                f"({'; '.join(changed)}), and whether they are those of its result or of the record of "
+                                f"its samples cannot be told (the leg is {state}). Nothing was written")
+        return water_moves_changed(held, read, water_of_the_samples(result))
 
     again = {r["repeat"]: r for r in (made or {}).get("repeats") or [] if "repeat" in r}
-    out = [f"repeat_{repeat['repeat']}/complex/hrex ({'; '.join(changed)})" for repeat in stored.get("repeats") or []
-           for changed in [water_moves_changed(repeat.get("water_moves"),
-                                               (again.get(repeat.get("repeat")) or {}).get("water_moves"))]
-           if "ddg" in repeat and changed and of_the_samples(repeat["repeat"])]
-    of_repeats = any(isinstance(repeat.get("water_moves"), dict) for repeat in stored.get("repeats") or [])
-    changed = water_moves_changed((stored.get("conditions") or {}).get("water_moves"),
-                                  ((made or {}).get("conditions") or {}).get("water_moves"))
-    if not of_repeats and changed and any(of_the_samples(r) for r in again):
-        out.append(f"repeat_*/complex/hrex ({'; '.join(changed)})")
+    out = []
+    for entry in stored.get("repeats") or []:
+        if "ddg" not in entry:
+            continue
+        n = entry["repeat"]
+        changed = changes(n, entry.get("water_moves"), (again.get(n) or {}).get("water_moves"))
+        if changed:
+            out.append(f"repeat_{n}/complex/hrex ({'; '.join(changed)})")
+    # a summary that holds them of the edge alone, not of its repeats: each repeat read now is held to them
+    if not any(isinstance(entry.get("water_moves"), dict) for entry in stored.get("repeats") or []):
+        for n in sorted(again):
+            changed = changes(n, (stored.get("conditions") or {}).get("water_moves"),
+                              ((made or {}).get("conditions") or {}).get("water_moves"))
+            if changed:
+                out.append(f"repeat_{n}/complex/hrex ({'; '.join(changed)})")
     return out
 
 
@@ -533,8 +555,7 @@ def check_results_combined(out_dir: Path, edges, selected, only_legs, repeats: i
                     read = water_moves_of_leg(result, leg_dir)
                     if water_moves_lost(entry.get("water_moves"), read):
                         files.append(f"repeat_{repeat}/complex/hrex {WATER_RECORD}")
-                    changed = (water_moves_changed(entry.get("water_moves"), read)
-                               if water_of_the_samples(result) else [])
+                    changed = water_moves_changed(entry.get("water_moves"), read, water_of_the_samples(result))
                     if changed:
                         files.append(f"repeat_{repeat}/complex/hrex (the values of the water the summary holds of "
                                      f"the leg are read other now: {'; '.join(changed)})")
