@@ -1543,7 +1543,9 @@ belong together:
   the combination of a unit reads: its prepared systems, its stored result, the repeats it reads,
   every leg in them with all it holds (the manifest of the samples among it) and the records
   beside them, not a note or a repeat outside its plan; a leg kept out (the record of its failure
-  beside it) is read for its records alone, by the checks and the combination alike. This holds
+  beside it) is read for its records alone, by the checks and the combination alike. The paths a
+  combination opens are also looked at as built from the numbers of its repeats, whatever one
+  listing of a directory gives. This holds
   for each unit the run runs (not the legs of one left out as a whole that it does not run, which
   are kept out and never read) and for each it does not run that the tables of the directory give
   a free energy (every one, where its summary cannot be read in three attempts): the run is
@@ -1603,7 +1605,9 @@ belong together:
   with its legs. A record that cannot be written ahead is written back as it was read, and the run
   changes no leg. The process that holds the lock of the directory (a run, a set) keeps the
   record as it read it and what it did, and writes it whole: it is never decided from a read of
-  the file again. A unit of a set
+  the file again. A unit whose recorded legs a run settles is held to that run's checks, analysed
+  again and combined as one not left out; a compound of a set stopped after some of its legs began
+  is kept not run by the set with the legs it did not settle. A unit of a set
   (ligand or edge) that did not run (its file could not be read, its preparation failed, or its
   run raised) gives no result and says why, also in later runs of other units and in `cufep rbfe
   analyze`, until a run runs it (`not_run.json` in the directory, read as the records of a leg;
@@ -1650,10 +1654,12 @@ belong together:
   error) ends it whatever windows the directory holds. The windows a run determines again
   (`--reschedule`) are set aside as the scheduler begins their leg, before its process starts: the
   windows there are of the run, or those the solvent leg goes on from, and are taken at once (no
-  time of a file decides it). A solvent leg the scheduler does not run in this run gives none, and
-  the complex leg ends at once; a run of complex legs alone reads, before anything is set aside,
-  the windows each would take (no link, a schedule of the solvent leg, of the REST2 scale of the
-  run). On the CPU no leg is started again:
+  time of a file decides it). A solvent leg the scheduler does not run in this run gives what it
+  has, and is not waited for; a run of complex legs alone reads, before anything is set aside, the
+  windows each would take (no link from the output directory down, its solvent leg's directory
+  among it, a schedule of the solvent leg, of the REST2 scale of the run) and the state of the
+  solvent leg: one that failed, or waits to start again, refuses the run. The leg looks at the way
+  to the windows again before it reads them. On the CPU no leg is started again:
   a record that says so ends the wait at once, and a solvent leg that ran before and left no
   windows ends it after three looks. At the end of the MD for the restraint the answers of the other
   trajectories are read (a process that ended without a word as well), and one that failed for
@@ -1690,11 +1696,17 @@ belong together:
   leg takes it over, and before the run writes anything. Give a directory as written by `cufep
   benchmark freeze`, or the file of one leg together with `--leg`. `freeze` copies the schedules of
   the repeats as a run names them (`repeat_<n>`, no other directory), refuses two that would be
-  copied to one file, and writes nothing where its destination, or what leads to it, is a link.
+  copied to one file, and writes nothing where its destination, or what leads to it, is a link (a
+  destination given is looked at from the root of its path down).
 - A leg whose archive (`--reschedule`) was begun and not completed is not run as it is (ABFE and
   RBFE alike, before any other check of the leg): the run is refused until `--reschedule` is given
   again, which completes the archive. An archive never takes a file of a later run for its own:
   where the leg holds again a name the begun archive holds, nothing is moved and the run says so.
+  What it sets aside is looked at as every record (three looks), and what is there again is moved
+  into the same archive before it is completed; the scheduler sets aside once as it begins a leg,
+  and the leg's process does not again.
+- Values of the water (grand canonical moves) that a summary holds of a leg not run again are
+  never replaced by other values read now: the analysis and the run refuse, nothing written.
 - How the bilayer changed and how far the ligand was from its input pose are taken from the
   files of the leg whenever its result is made, as numbers. The notes with a verdict on them
   that earlier versions wrote into those files and into their results (whether the bilayer had
