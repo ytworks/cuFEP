@@ -3621,7 +3621,11 @@ def test_samples_of_unrecorded_conditions_must_be_what_the_run_asks_for(tmp_path
     )
 
     def config(**sections):
-        return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, **sections})
+        # the samples of this test are of the first path, whose three stages `bound` below has (the defaults are
+        # `staged` and `rotatable` since 2026-12-17, which a run would else report as a difference of the settings)
+        return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+                                      "alchemy": {"restraint_schedule": "sequential", "torsion_softening": "off"},
+                                      **sections})
 
     bound = [x.to_dict() for x in fixed_schedule(["restrain", "discharge", "vanish"],
                                                   {"restrain": 2, "discharge": 2, "vanish": 2}).states]

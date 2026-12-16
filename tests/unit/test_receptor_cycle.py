@@ -18,7 +18,11 @@ KCAL = 4.184
 
 
 def _config(**sections) -> Config:
-    return Config.model_validate({"system": {"protein": "protein.pdb", "ligand": "ligand.sdf"}, **sections})
+    """A configuration on the first path of cuFEP; `alchemy` given here is merged onto it (the defaults are
+    `staged` and `rotatable` since 2026-12-17, and a default run needs the prepared ligand for the torsions)."""
+    alchemy = {"restraint_schedule": "sequential", "torsion_softening": "off", **sections.pop("alchemy", {})}
+    return Config.model_validate({"system": {"protein": "protein.pdb", "ligand": "ligand.sdf"},
+                                  "alchemy": alchemy, **sections})
 
 
 ON = {"receptor_reorganization": {"mode": "confine_release"}}

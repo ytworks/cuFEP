@@ -449,7 +449,9 @@ def test_a_leg_that_is_only_told_its_overlap_matrix_gets_the_threshold_of_that_m
     ctx.setVelocitiesToTemperature(300.0, 5)
 
     def precalculation(adaptive, max_windows, threshold=None):
-        start = adaptive.initial_windows.for_leg("complex")["vanish"]
+        # the start this test measures the thresholds from, kept as it was: the default start of the complex leg
+        # is the 44 values of the table of the path `staged` since 2026-12-17, which end at other window counts
+        start = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0]
         return precalculation_of_harmonic_windows(
             ctx, integ, adaptive.matrix("complex"), max_windows=max_windows, start=start,
             threshold=adaptive.threshold("complex") if threshold is None else threshold)
@@ -1015,7 +1017,7 @@ def test_the_starts_from_the_decoupled_end_are_made_for_the_windows_the_precalcu
                                       decoupled_end={"sterics_at_most": 0.25, "end_md_ps": None})
                 made = [state.to_dict() for state in first_iteration_states(stages, initial, 101, scale)]
                 assert ran.value.args[0] == made
-                assert len(made) == (30 if initial == InitialWindows().for_leg("complex") else 9)
+                assert len(made) == (69 if initial == InitialWindows().for_leg("complex") else 9)
     finally:
         module.made_from_both_ends = original
 

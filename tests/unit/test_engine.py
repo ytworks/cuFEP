@@ -413,6 +413,9 @@ def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026
         from_a_right_angle, host, guest = min(choices)
         assert from_a_right_angle < 40.0, choices
         data = cfg.model_dump(mode="json")
+        # the windows of this test are the three stages of the first path (the default path `staged` since
+        # 2026-12-17 has no restrain stage, so its complex leg has one window fewer)
+        data["alchemy"] = {**data["alchemy"], "restraint_schedule": "sequential", "torsion_softening": "off"}
         data["restraints"] = {**data["restraints"], "selection": "manual", "host_atoms": host, "guest_atoms": guest}
         data["sampling"] = {**data["sampling"], "record_every_window": True, "pre_equilibration": {
             **data["sampling"]["pre_equilibration"],
