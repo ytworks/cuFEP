@@ -8213,7 +8213,11 @@ def water_moves_of_leg(result: dict, leg_dir: Path) -> dict:
     for the velocities of an inserted water (:data:`WATER_RULE`) is that of the result, or for a result of a
     version before it was recorded there, that of its samples; None (or no such key) where neither records one
     (third review of PR #21: the rule did not reach the result of a leg, and the results did not tell the edges
-    of the earlier mover). One reader for the absolute and the relative calculation."""
+    of the earlier mover). Whether the moves were made is the result's alone: the record of the samples gives the
+    values of the water and the rule, never that (an independent review of f65fcda: a record of samples without
+    the moves, put in the place of that of a leg whose result has their counts, made it a leg without them, and a
+    network of one water was written in place of a summary that gave none). One reader for the absolute and the
+    relative calculation."""
     from cufep.sampling.storage import recorded_conditions
 
     recorded = result.get("water_moves")
@@ -8224,10 +8228,12 @@ def water_moves_of_leg(result: dict, leg_dir: Path) -> dict:
     # from the record of the samples alone: a result is combined also where the parts of its samples were set
     # aside, which a reader of the samples refuses (fourth review of PR #21)
     of_samples = water_moves_of(recorded_conditions(Path(leg_dir) / "hrex"))
+    of_samples = of_samples if isinstance(of_samples, dict) and of_samples.get("enabled") else {}
     if isinstance(recorded, dict):
         # a result of a version that recorded the values of the water and not yet the rule of the mover
-        return {**recorded, WATER_RULE: (of_samples or {}).get(WATER_RULE)}
-    return of_samples if of_samples is not None else {"enabled": True}
+        return {**recorded, WATER_RULE: of_samples.get(WATER_RULE)}
+    # the counts of the moves: the leg made them, whatever the record of its samples says
+    return {**of_samples, "enabled": True}
 
 
 def water_values_recorded(moves: dict) -> bool:

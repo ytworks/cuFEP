@@ -881,7 +881,7 @@ def test_results_are_not_made_again_without_the_record_of_samples_that_their_sum
     of_the_edge = json.loads(before["summary.json"])
     del of_the_edge["edges"][0]["repeats"][0]["water_moves"]
     (run / "summary.json").write_text(json.dumps(of_the_edge))
-    with pytest.raises(WorkflowError, match="a~b: repeat_\\*/complex/hrex \\(the record of its samples"):
+    with pytest.raises(WorkflowError, match="a~b: repeat_0/complex/hrex \\(the record of its samples"):
         rewrite_results(run)
     (run / "summary.json").write_bytes(before["summary.json"])
     shutil.move(tmp_path / "aside", leg / "hrex")
