@@ -1073,6 +1073,9 @@ def test_the_restraint_stage_of_a_leg_fits_the_restraint_in_the_coordinates_of_t
     cfg, job, leg_dir, prep, eq = leg_inputs(tyk2, tmp_path, length_ns=2.0)
     data = cfg.model_dump(mode="json")
     data["restraints"].update(type="lddm", coordinates="spherical_euler", force_constants="fitted")
+    # the coordinates of the paper are fitted on the first path (the defaults are `staged` and `rotatable` since
+    # 2026-12-17, and `staged` carries the two parts of Boresch's restraint, which these coordinates are not)
+    data["alchemy"].update(restraint_schedule="sequential", torsion_softening="off")
     cfg = Config.model_validate(data)
     prep["protein"] = [i for i in range(len(pos)) if i not in set(ligand)]
     prep["system_xml"] = _system_xml(modeller.topology)

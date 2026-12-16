@@ -267,9 +267,14 @@ def test_the_springs_are_those_of_the_coordinates_of_the_unrestrained_complex():
 # ---- restraints.type: lddm in a calculation -------------------------------------------------------------------
 
 def _config(**sections):
+    """A configuration on the first path of cuFEP (`sequential`, no softening of the ligand's rotatable torsions),
+    which the restraint of the LDDM method is fitted on; `alchemy` given here is merged onto it (the defaults are
+    `staged` and `rotatable` since 2026-12-17, and the coordinates of the paper are refused with `staged`)."""
     from cufep.config.schema import Config
 
-    return Config.model_validate({"system": {"protein": "protein.pdb", "ligand": "ligand.sdf"}, **sections})
+    alchemy = {"restraint_schedule": "sequential", "torsion_softening": "off", **sections.pop("alchemy", {})}
+    return Config.model_validate({"system": {"protein": "protein.pdb", "ligand": "ligand.sdf"},
+                                  "alchemy": alchemy, **sections})
 
 
 def test_the_restraint_between_groups_is_a_setting_with_the_selection_it_is_fitted_to():
