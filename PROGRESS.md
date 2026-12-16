@@ -106,6 +106,16 @@ Open items:
 
 ## Change Log
 
+### 2026-12-16 — [amendment] The owner's review of d3f7278: where the water comes from, value by value
+- What: where each value of the water that a summary holds comes from is told as it is read: every value where the
+  result of the leg records none, the rule for the velocities of an inserted water alone where it records the values
+  and not the rule; where a value is read as another and the result cannot be read, nothing is written.
+- Why: three failed reads of a result wrote the network of another water (a +0.67, b -0.83, c +0.17 kcal/mol) with
+  no leg run again; a rule changed in the record of the samples of such a result was taken.
+- Verified: the reviewer's 9 cases (3 fail on d332327) and 83 tests of the water and the network pass on f65fcda;
+  whole unit suite of f65fcda running.
+- Refs: PR #36 (f65fcda); `docs/protocol.md` (running again in the same output directory).
+
 ### 2026-12-16 — [amendment] An independent review of bec134b: the water check refuses only values of the samples
 - What: values of the water that a summary holds and that legs not run again give as others are refused only where
   they are read from the record of the samples (a result that does not record them); a result that records them is
