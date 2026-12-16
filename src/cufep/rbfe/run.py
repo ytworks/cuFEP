@@ -391,19 +391,37 @@ def water_moves_changed(held, read) -> list[str]:
             if held.get(key) is not None and read.get(key) is not None and held.get(key) != read.get(key)]
 
 
-def water_record_changed(stored: dict, made: dict | None) -> list[str]:
+def water_of_the_samples(result: dict | None) -> bool:
+    """Whether the values of the water of a complex leg are read from the record of its samples (a result of a version
+    before a result recorded them): only those can change under a leg that is not run again. A result that records
+    them is the leg's own record, and a leg run again writes a new one with its values (an independent review of
+    bec134b: a summary not yet written again after the complex legs ran with a corrected value of the water refused
+    the analysis and every later run)."""
+    return isinstance(result, dict) and not isinstance(result.get("water_moves"), dict)
+
+
+def water_record_changed(stored: dict, made: dict | None, edge_dir: Path | None = None) -> list[str]:
     """Of an edge of the summary a directory has (``stored``) and the same edge made again from the results of its
     legs (``made``): its repeats, or the edge, whose values of the water the summary holds and that are read as other
-    values now (:func:`water_moves_changed`)."""
+    values now (:func:`water_moves_changed`) from the record of the samples of a complex leg whose result does not
+    record them (:func:`water_of_the_samples`; the legs in ``edge_dir``)."""
+    from cufep.workflow import leg_state
+
+    def of_the_samples(repeat: int) -> bool:
+        if edge_dir is None:
+            return True
+        state, result = leg_state(Path(edge_dir) / f"repeat_{int(repeat)}" / "complex")
+        return state == "finished" and water_of_the_samples(result)
+
     again = {r["repeat"]: r for r in (made or {}).get("repeats") or [] if "repeat" in r}
     out = [f"repeat_{repeat['repeat']}/complex/hrex ({'; '.join(changed)})" for repeat in stored.get("repeats") or []
            for changed in [water_moves_changed(repeat.get("water_moves"),
                                                (again.get(repeat.get("repeat")) or {}).get("water_moves"))]
-           if "ddg" in repeat and changed]
+           if "ddg" in repeat and changed and of_the_samples(repeat["repeat"])]
     of_repeats = any(isinstance(repeat.get("water_moves"), dict) for repeat in stored.get("repeats") or [])
     changed = water_moves_changed((stored.get("conditions") or {}).get("water_moves"),
                                   ((made or {}).get("conditions") or {}).get("water_moves"))
-    if not of_repeats and changed:
+    if not of_repeats and changed and any(of_the_samples(r) for r in again):
         out.append(f"repeat_*/complex/hrex ({'; '.join(changed)})")
     return out
 
@@ -515,7 +533,8 @@ def check_results_combined(out_dir: Path, edges, selected, only_legs, repeats: i
                     read = water_moves_of_leg(result, leg_dir)
                     if water_moves_lost(entry.get("water_moves"), read):
                         files.append(f"repeat_{repeat}/complex/hrex {WATER_RECORD}")
-                    changed = water_moves_changed(entry.get("water_moves"), read)
+                    changed = (water_moves_changed(entry.get("water_moves"), read)
+                               if water_of_the_samples(result) else [])
                     if changed:
                         files.append(f"repeat_{repeat}/complex/hrex (the values of the water the summary holds of "
                                      f"the leg are read other now: {'; '.join(changed)})")
@@ -1469,7 +1488,8 @@ def rewrite_results(out_dir: Path) -> dict:
             raise WorkflowError(not_made_again(stored, gone))
         # values of the water that the summary holds and that are read as other values now, the legs not run again:
         # a record replaced under a leg, which no analysis makes the summary from (review of 8913d6d)
-        changed = [(e["edge"], water_record_changed(e, made.get(e["edge"]))) for e in had]
+        changed = [(e["edge"], water_record_changed(e, made.get(e["edge"]), out_dir / "edges" / e["edge"]))
+                   for e in had]
         changed = [(edge, what) for edge, what in changed if what]
         if changed:
             shown = "; ".join(f"{edge}: {', '.join(what)}" for edge, what in changed[:3])
