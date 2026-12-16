@@ -262,8 +262,8 @@ cufep benchmark run tyk2 --tier smoke
 
 2 つの example は lambda window あたり 5 ns の production を設定しています (既定は 10 ns)。それ以外の
 設定は既定値で、リガンドごとに独立な計算を 3 回します。各 example のリガンドはそのベンチマークセットに
-入っており、この設定での全セットのベンチマーク計算 (コミット 8465a80、2026 年 12 月) では TYK2 ejm_31 が
--9.96 ± 0.33 kcal/mol、A2A 4e が -16.06 ± 0.57 kcal/mol でした (3 回の計算の平均 ± その標準偏差。
+入っており、この設定での全セットのベンチマーク計算 (コミット 502b183、2026 年 12 月) では TYK2 ejm_31 が
+-10.61 ± 0.69 kcal/mol、A2A 4e が -16.43 ± 0.15 kcal/mol でした (3 回の計算の平均 ± その標準偏差。
 [benchmarks/results](benchmarks/results/README.md))。complex leg を繰り返し計算した値どうしは、1 回の
 計算の標準誤差より大きく違います ([protocol: REST2](docs/protocol.md#rest2))。以前の既定値 (拘束を
 `restraints.selection: auto` で選び、complex leg の adaptive lambda scheduling を 15 window から
@@ -331,18 +331,18 @@ cuFEP を、実験値と、セットとともに公開されている FEP+ の�
 示します。結果のあるリガンドはすべて、NOT RELIABLE のものも含めて比較します。さらに NOT RELIABLE の
 リガンドとそれ以外を分けて比較し、NOT RELIABLE の leg がどこで overlap の基準を下回ったかを示します。
 
-既定の設定で全セットを流した最新の計算 (2026 年 12 月): 絶対計算はコミット 8465a80 でリガンドごとに 3 回、
-TYK2 は 16 リガンドすべて、A2A は 17 化合物すべてに結果があり、NOT RELIABLE は 1 つ (A2A 4m)。相対計算は
+既定の設定で全セットを流した最新の計算 (2026 年 12 月): 絶対計算はコミット 502b183 でリガンドごとに 3 回、
+TYK2 は 16 リガンドすべて、A2A は 17 化合物すべてに結果があり、NOT RELIABLE はありません。相対計算は
 コミット 172ef9f (TYK2、22 edge) と 773cb0f (A2A、21 edge) で、NOT RELIABLE の leg はありません。各手法を
 セットの化合物で中心化して (kcal/mol):
 
 | セット | 手法 | 中心化後の RMSE | Kendall τ |
 |---|---|---|---|
-| TYK2 | cuFEP、絶対 (3 回の平均) | 0.88 | 0.43 |
+| TYK2 | cuFEP、絶対 (3 回の平均) | 0.89 | 0.62 |
 | TYK2 | cuFEP、相対 | 0.59 | 0.68 |
 | TYK2 | FEP+ (公開値) | 0.47 | 0.81 |
 | TYK2 | OpenFE (公開値、相対) | 0.59 | 0.68 |
-| A2A | cuFEP、絶対 (3 回の平均) | 1.73 | 0.37 |
+| A2A | cuFEP、絶対 (3 回の平均) | 1.53 | 0.35 |
 | A2A | cuFEP、相対 | 1.58 | 0.62 |
 | A2A | FEP+ (公開値) | 1.08 | 0.59 |
 

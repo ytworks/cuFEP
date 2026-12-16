@@ -217,7 +217,7 @@ def test_checks_of_the_analysis_reach_the_leg_notes_and_the_ligand_result(tmp_pa
     from cufep.config.schema import Config
     from cufep.workflow import leg_quality, overlap_below_level, quality_warnings
 
-    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}})
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH})
     kcal = 4.184
     # kT is 0.59 kcal/mol: the halves of the steady leg differ by 0.5 kT, those of the other by 2.9 kT
     steady = {
@@ -289,7 +289,7 @@ def test_checks_of_the_analysis_reach_the_leg_notes_and_the_ligand_result(tmp_pa
     assert "error_ratio" not in verdict and "independent" not in verdict
     assert quality_warnings({"analysis": travelling}, cfg) == []
     # the levels are settings
-    lenient = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+    lenient = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH,
                                      "analysis": {"min_overlap": 0.01, "min_effective_samples": 10}})
     assert quality_warnings({"analysis": poor}, lenient) == []
     assert overlap_below_level({"analysis": poor}, lenient) == []
@@ -354,10 +354,21 @@ def test_a_leg_that_starts_anew_keeps_what_it_had(tmp_path):
     assert window_stage(windows, 7) == ("vanish", 0.5, 1.0) and window_stage(windows, 8) is None
 
 
-def _leg_result(dg, production_ns=5.0, leg="complex"):
-    return {"leg": leg, "delta_g_decouple": dg, "delta_g_mbar_error": 0.4, "restraint_release": 0.0, "lrc": 0.0,
-            "backend": "openmm", "analysis": {"stage_delta_g": {"vanish": dg}, "min_overlap": 0.2}, "n_states": 15,
-            "production_ns": production_ns, "notes": [], "units": "kJ/mol"}
+#: the path of the first versions (`alchemy.restraint_schedule: sequential`, no softening of the ligand's rotatable
+#: torsions): the legs and samples this module writes are of it, and its configurations say so, since the defaults
+#: are `staged` and `rotatable` since 2026-12-17 (a default run then needs the prepared ligand and is not combined
+#: with legs that kept those torsions)
+FIRST_PATH = {"restraint_schedule": "sequential", "torsion_softening": "off"}
+
+
+def _leg_result(dg, production_ns=5.0, leg="complex", torsion_softening=None):
+    """A leg result as a run writes it. ``torsion_softening``: the path of the ligand's rotatable torsions this leg
+    was sampled on, a condition of the cycle; None (the default here, as the legs these tests write are of the
+    first path) leaves the key out, which is read as ``off``."""
+    out = {"leg": leg, "delta_g_decouple": dg, "delta_g_mbar_error": 0.4, "restraint_release": 0.0, "lrc": 0.0,
+           "backend": "openmm", "analysis": {"stage_delta_g": {"vanish": dg}, "min_overlap": 0.2}, "n_states": 15,
+           "production_ns": production_ns, "notes": [], "units": "kJ/mol"}
+    return out if torsion_softening is None else dict(out, torsion_softening=torsion_softening)
 
 
 def test_legs_made_under_different_conditions_are_not_combined(tmp_path):
@@ -457,7 +468,7 @@ def test_legs_made_under_different_conditions_are_not_combined(tmp_path):
     from cufep.workflow import WorkflowError, check_partner_legs
 
     def config(temperature):
-        return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+        return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH,
                                       "thermodynamics": {"temperature_K": temperature}})
 
     write(tmp_path / "f", 0, "solvent", pressure_bar=1.0, **usual)
@@ -489,11 +500,11 @@ def test_legs_made_under_different_conditions_are_not_combined(tmp_path):
     ):
         check_partner_legs(tmp_path / "f", "lig", {(0, "complex")}, 1, config(298.15))
     shorter = Config.model_validate(
-        {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "analysis": {"lrc_cutoff_nm": 1.0}}
+        {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH, "analysis": {"lrc_cutoff_nm": 1.0}}
     )
     check_partner_legs(tmp_path / "f", "lig", {(0, "complex")}, 1, shorter)  # the same radius
     isotropic = Config.model_validate(
-        {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "analysis": {"lrc": "isotropic"}}
+        {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH, "analysis": {"lrc": "isotropic"}}
     )
     check_partner_legs(tmp_path / "f", "lig", {(0, "complex")}, 1, isotropic)                       # does not use it
 
@@ -550,7 +561,7 @@ def test_legs_whose_results_are_not_in_kj_per_mol_are_not_combined(tmp_path):
     from cufep import workflow
     from cufep.config.schema import Config
 
-    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}})
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH})
     lig = tmp_path / "mixed"
     earlier = combine_ligand(tmp_path / "kj", "lig", 1, cfg, publish=False)
     assert "dg_bind" in earlier
@@ -664,7 +675,7 @@ def test_repeats_whose_complex_legs_made_other_grand_canonical_moves_of_water_ar
     # repeats: its stored number is not shown, the ligand is combined again as this version combines
     from cufep.config.schema import Config
 
-    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}})
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH})
     earlier = combined("same", made, made, cfg=cfg)
     compared_then = [key for key in earlier["cycle_conditions"] if key != "water_moves"]
     lig = tmp_path / "mu"
@@ -696,7 +707,8 @@ def test_the_moves_of_water_of_a_leg_are_those_of_its_samples_and_are_held_to_a_
     )
 
     def config(**gcmc) -> Config:
-        return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "analysis": {"lrc": "none"},
+        return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+        "alchemy": FIRST_PATH, "analysis": {"lrc": "none"},
                                       "sampling": {"gcmc": gcmc} if gcmc else {}})
 
     def moving(mu: float) -> Config:
@@ -958,7 +970,8 @@ def test_commands_end_with_an_error_when_a_leg_failed(tmp_path, monkeypatch):
 
     cfg = tmp_path / "config.yaml"
     cfg.write_text(
-        yaml.safe_dump({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "output": {"dir": str(tmp_path / "out")}})
+        yaml.safe_dump({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+        "alchemy": FIRST_PATH, "output": {"dir": str(tmp_path / "out")}})
     )
     good = {"ligand": "a", "dg_bind": -9.0, "selected_legs": [[0, "complex"], [0, "solvent"]], "failed_leg_ids": []}
     bad = {"ligand": "b", "dg_bind": -8.0, "selected_legs": [[0, "complex"]], "failed_leg_ids": [[0, "complex"]]}
@@ -996,7 +1009,7 @@ def test_files_of_an_earlier_run_are_reused_only_for_the_same_input_and_settings
     shutil.copy(repo / "benchmarks/tyk2/inputs/tyk2_protein.pdb", protein)
 
     def config(**sections):
-        return Config.model_validate({"system": {"protein": str(protein), "ligand": "l.sdf"},
+        return Config.model_validate({"system": {"protein": str(protein), "ligand": "l.sdf"}, "alchemy": FIRST_PATH,
                                       "output": {"dir": str(tmp_path / "out")}, **sections})
 
     cfg, lig = config(), ligands[0]
@@ -1321,6 +1334,7 @@ def test_a_run_that_is_refused_leaves_the_record_of_the_directory_as_it_was(tmp_
 
     def config(**sections):
         return Config.model_validate({"system": {"protein": str(tmp_path / "p.pdb"), "ligand": "l.sdf"},
+        "alchemy": FIRST_PATH,
                                       "output": {"dir": str(out)}, "resources": {"gpus": []},
                                       "solvation": {"box_shape": "dodecahedron"}, **sections})
 
@@ -1359,7 +1373,7 @@ def test_a_run_that_is_refused_leaves_the_record_of_the_directory_as_it_was(tmp_
     assert (out / "protein_prepared.pdb").exists() and not list(out.glob("resolved_config.previous_*"))
 
     # another soft-core: refused before anything is written
-    other = config(alchemy={"softcore_alpha": 0.8})
+    other = config(alchemy={**FIRST_PATH, "softcore_alpha": 0.8})
     with pytest.raises(ConditionsError, match="alchemy.softcore_alpha: 0.5 -> 0.8.*They are left as they are"):
         driver._run(other, out, False, log.append)
     assert (out / "resolved_config.yaml").read_bytes() == record
@@ -1406,7 +1420,7 @@ def test_a_run_that_is_refused_leaves_the_record_of_the_directory_as_it_was(tmp_
     assert read_settings(out / "resolved_config.yaml")["analysis"]["detect_equilibration"] is False
     without(["alchemy"], "softcore_b", "annihilate_electrostatics")
     hrex.rename(hrex.parent / "kept")                # (its samples would refuse another soft-core)
-    driver._run(config(sampling=longer, alchemy={"softcore_b": 2}), out, False, log.append)
+    driver._run(config(sampling=longer, alchemy={**FIRST_PATH, "softcore_b": 2}), out, False, log.append)
     (hrex.parent / "kept").rename(hrex)
     assert previous() == ["resolved_config.previous_1.yaml", "resolved_config.previous_2.yaml"]
     assert "softcore_b" not in read_settings(out / "resolved_config.previous_2.yaml")["alchemy"]
@@ -1480,6 +1494,7 @@ def test_the_checkpoint_of_a_start_is_held_to_the_run_before_it_writes_where_the
 
     def config(**sections):
         return Config.model_validate({"system": {"protein": str(tmp_path / "p.pdb"), "ligand": "l.sdf"},
+        "alchemy": FIRST_PATH,
                                       "output": {"dir": str(out)}, "resources": {"gpus": []},
                                       "solvation": {"box_shape": "dodecahedron"}, **sections})
 
@@ -1503,7 +1518,7 @@ def test_the_checkpoint_of_a_start_is_held_to_the_run_before_it_writes_where_the
     storage.close()
     np.savez(hrex / "checkpoint.npz", iteration=0, extra=json.dumps({"rows": 0}))
     _schedule_of_the_samples(hrex.parent, first.sampling.rest2.scale)      # its windows, without their starts
-    other = config(alchemy={"softcore_alpha": 0.8})
+    other = config(alchemy={**FIRST_PATH, "softcore_alpha": 0.8})
     with pytest.raises(ConditionsError, match="wrote the checkpoint of its start \\(it has no samples yet\\) under "
                                               "other conditions than this run asks for \\(alchemy.softcore_alpha: "
                                               "0.5 -> 0.8\\). It is left as it is"):
@@ -1576,10 +1591,11 @@ def test_samples_without_a_record_of_their_settings_are_checked_before_anything_
 
     def config(**sections):
         return Config.model_validate({"system": {"protein": str(tmp_path / "p.pdb"), "ligand": "l.sdf"},
+        "alchemy": FIRST_PATH,
                                       "output": {"dir": str(out)}, "resources": {"gpus": []},
                                       "solvation": {"box_shape": "dodecahedron"}, **sections})
 
-    first, other = config(), config(alchemy={"softcore_alpha": 0.8})
+    first, other = config(), config(alchemy={**FIRST_PATH, "softcore_alpha": 0.8})
     assert first.alchemy.softcore_alpha == 0.5
     # the prepared solvent system of the ligand: a small water box in which one molecule is the ligand
     ff = app.ForceField("amber14/tip3p.xml")
@@ -1621,7 +1637,7 @@ def test_samples_without_a_record_of_their_settings_are_checked_before_anything_
     # (review of dd075d6: no test passed them from a Config to what runs; without that the record
     # of the samples would name a treatment the System did not have)
     assert not built.alch.annihilate_electrostatics and built.alch.softcore_b == 1
-    for sections in ({"annihilate_electrostatics": True}, {"softcore_b": 2}):
+    for sections in ({**FIRST_PATH, "annihilate_electrostatics": True}, {**FIRST_PATH, "softcore_b": 2}):
         changed = alchemical_leg(config(alchemy=sections), mm.XmlSerializer.deserialize(prep["system_xml"]), prep,
                                  box, None, False)
         assert changed.alch.annihilate_electrostatics is sections.get("annihilate_electrostatics", False)
@@ -1730,7 +1746,8 @@ def test_what_an_analysis_needs_from_the_samples_is_checked_in_one_place_before_
     )
 
     def config(**analysis):
-        return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "analysis": analysis})
+        return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+        "alchemy": FIRST_PATH, "analysis": analysis})
 
     leg = tmp_path / "lig" / "repeat_0" / "solvent"
     tail_leg(leg, radius=2.0)
@@ -1745,7 +1762,7 @@ def test_what_an_analysis_needs_from_the_samples_is_checked_in_one_place_before_
     assert shown["lrc_long_cutoff_nm"] == 2.0 and shown["lrc_cutoff_nm"] == 0.9 and shown["lrc_method"] == "reweight"
     for radius, refused in ((2.0, False), (3.0, True)):
         path = tmp_path / f"r{radius}.yaml"
-        path.write_text(yaml.safe_dump({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+        path.write_text(yaml.safe_dump({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH,
                                         "analysis": {"lrc_cutoff_nm": radius}}))
         out = CliRunner().invoke(main, ["analyze", str(leg), "--config", str(path)])
         assert (out.exit_code == 1) is refused
@@ -1796,7 +1813,7 @@ def test_the_run_and_the_check_of_stored_samples_count_iterations_by_one_rule():
     assert plan.steps_per_iteration == 833 and plan.iteration_ps == pytest.approx(2.499)
     assert (plan.n_equilibration, plan.n_production) == (400, 4000)
     assert iterations_for(0.0, 2.5, 1) == 1 and iterations_for(0.001, 2.5, 4) == 4
-    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH,
                                  "dynamics": {"timestep_fs": 3.0}, "sampling": {"equilibration_ns": 1.0}})
     attrs = {"temperature_K": 298.15, "iteration_ps": 833 * 3.0e-3, "n_equilibration_iterations": 400,
              "n_planned_iterations": 4400}
@@ -1806,7 +1823,7 @@ def test_the_run_and_the_check_of_stored_samples_count_iterations_by_one_rule():
     assert short == ["production per lambda window: the samples hold 3999 iterations (9.9935 ns) and 10 ns are 4000 "
                      "iterations (samples of unrecorded conditions are not added to)"]
     # an equilibration of 10 ns at 3 fs: 4000 iterations by the run's rule (4002 by the length an iteration had)
-    long = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+    long = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH,
                                   "dynamics": {"timestep_fs": 3.0}, "sampling": {"equilibration_ns": 10.0}})
     attrs = dict(attrs, n_equilibration_iterations=4000, n_planned_iterations=8000)
     assert unrecorded_samples_problems(attrs, 8000, Path("leg"), long, "solvent", 10.0, None, 3.0) == []
@@ -1837,7 +1854,7 @@ def test_one_state_of_a_leg_gives_one_answer_through_every_way_in(tmp_path, stat
     leg = lig / "repeat_0" / "complex"
     tail_leg(leg, lrc="none" if state == "no tail data" else "reweight",
              tail_in_production=state != "tail only in equilibration")
-    data = {"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+    data = {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH,
             "analysis": {"lrc_cutoff_nm": 3.0 if state == "other radius" else 2.0}}
     cfg = Config.model_validate(data)
     config_file = tmp_path / "config.yaml"
@@ -1904,7 +1921,7 @@ def test_the_check_before_a_run_takes_a_finished_leg_as_it_will_be_combined(tmp_
     from cufep.config.schema import Config
     from cufep.workflow import WorkflowError, analysis_record, check_partner_legs
 
-    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}})
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH})
 
     def finished(lig, temperature_in_samples, temperature_in_result, record=None):
         leg = lig / "repeat_0" / "complex"
@@ -1959,7 +1976,7 @@ def test_the_check_before_a_run_takes_a_finished_leg_as_it_will_be_combined(tmp_
     edit_attributes(partial / "hrex", remove=("lrc_s12",))
     (partial / "result.json").write_text((beyond / "result.json").read_text())
     isotropic = Config.model_validate(
-        {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "analysis": {"lrc": "isotropic"}}
+        {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH, "analysis": {"lrc": "isotropic"}}
     )
     with pytest.raises(WorkflowError, match="no Lennard-Jones sums of the ligand"):
         check_partner_legs(tmp_path / "f", "lig", {(0, "solvent")}, 1, isotropic)
@@ -2033,6 +2050,7 @@ def test_a_leg_is_not_continued_from_a_checkpoint_that_does_not_record_its_rows(
     from cufep.workflow import check_leg_reuse, old_checkpoint_refusal, prep_made_from, samples_settings
 
     cfg = Config.model_validate({"system": {"protein": str(tmp_path / "p.pdb"), "ligand": "l.sdf"},
+    "alchemy": FIRST_PATH,
                                  "sampling": {"equilibration_ns": 0.005, "production_ns": 0.01}})
     lig = ligands[0]
     lig_dir = tmp_path / "out" / lig.name
@@ -2119,7 +2137,8 @@ def test_a_complete_leg_is_analysed_with_the_boundary_of_this_run(tmp_path):
 
     leg = tmp_path / "lig" / "repeat_0" / "solvent"
     synthetic_leg(leg, n=120, n_equilibration=20)
-    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "analysis": {"lrc": "none"}})
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+    "alchemy": FIRST_PATH, "analysis": {"lrc": "none"}})
     run = {"ligand": "lig", "leg": "solvent", "repeat": 0, "backend": "openmm", "notes": []}
     old = leg_result_from_samples(leg, cfg, run)
     assert old["analysis"]["n_iterations_used"] == 100 and old["n_equilibration_iterations"] == 20
@@ -2350,6 +2369,7 @@ def test_a_run_of_one_ligand_shows_the_others_as_their_legs_give_them(tmp_path, 
     a, b = ligands[0], ligands[1]
     out = tmp_path / "out"
     cfg = Config.model_validate({"system": {"protein": str(tmp_path / "p.pdb"), "ligand": "l.sdf"},
+    "alchemy": FIRST_PATH,
                                  "output": {"dir": str(out)}, "resources": {"gpus": []},
                                  "solvation": {"box_shape": "dodecahedron"}})
 
@@ -2444,6 +2464,7 @@ def _a_run_of_some_legs(tmp_path, monkeypatch, ligands, repeats: int, solvent: s
     a = ligands[0]
     out = tmp_path / "out"
     cfg = Config.model_validate({"system": {"protein": str(tmp_path / "p.pdb"), "ligand": "l.sdf"},
+    "alchemy": FIRST_PATH,
                                  "output": {"dir": str(out)}, "resources": {"gpus": []},
                                  "sampling": {"repeats": repeats}, "solvation": {"box_shape": "dodecahedron"}})
 
@@ -2674,7 +2695,8 @@ def test_a_ligand_not_part_of_a_run_keeps_its_own_repeats_and_analysis_settings(
 
     lig = tmp_path / "b"
     _write_ligand_legs(lig, [-1.0, -2.0, -3.0, -4.0])
-    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "analysis": {"min_overlap": 0.05}})
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+    "alchemy": FIRST_PATH, "analysis": {"min_overlap": 0.05}})
     stored = workflow.combine_ligand(lig, "b", 3, cfg)                 # repeat 3 is not part of B's result
     assert stored["dg_bind"] == pytest.approx(-2.0)
     assert workflow.stored_ligand_result(lig, "b")["dg_bind"] == pytest.approx(-2.0)
@@ -2708,7 +2730,7 @@ def test_a_ligand_not_part_of_a_run_shows_the_verdicts_of_this_version(tmp_path,
 
     lig = tmp_path / "b"
     _write_ligand_legs(lig, [-1.0, -2.0, -3.0])
-    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}})
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH})
     stored = workflow.combine_ligand(lig, "b", 3, cfg)
     old_verdicts = ["repeat 0 complex: NOT CONVERGED: the two halves of the production differ by 2.5 kT",
                     "repeat 1 solvent: BAR between neighbouring lambda windows and MBAR differ by 1.2 kcal/mol"]
@@ -2781,7 +2803,8 @@ def test_validate_takes_the_lock_of_the_output_directory(tmp_path, monkeypatch):
         name = "lig"
 
     cfg = Config.model_validate(
-        {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "output": {"dir": str(tmp_path / "out")}}
+        {"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+        "alchemy": FIRST_PATH, "output": {"dir": str(tmp_path / "out")}}
     )
     monkeypatch.setattr(CuPotentialBackend, "available", staticmethod(lambda: (True, "")))
     monkeypatch.setattr(workflow, "ligands_of_run", lambda cfg, names=(): [Ligand()])
@@ -2885,7 +2908,7 @@ def test_the_windows_started_from_the_decoupled_end_are_those_of_the_decoupled_s
     assert len(complex_leg.states) == 30
     assert [decoupled_side(complex_leg.states, level) for level in (0.25, 0.2, 0.0, 0.95)] == [6, 5, 1, 14]
 
-    base = {"system": {"protein": "p.pdb", "ligand": "l.sdf"}}
+    base = {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH}
     given = {"mode": {"complex": "fixed", "solvent": "adaptive"}, "start_configurations": "precalculation"}
 
     def config(**end) -> Config:
@@ -2985,9 +3008,9 @@ def test_legs_with_and_without_annihilated_electrostatics_are_not_combined(tmp_p
     from cufep.sampling.storage import LegStorage
     from cufep.workflow import WorkflowError, check_partner_legs, combined_record, leg_result_from_samples
 
-    base = {"system": {"protein": "p.pdb", "ligand": "l.sdf"}}
+    base = {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH}
     default = Config.model_validate(base)
-    annihilating = Config.model_validate(dict(base, alchemy={"annihilate_electrostatics": True}))
+    annihilating = Config.model_validate(dict(base, alchemy={**FIRST_PATH, "annihilate_electrostatics": True}))
 
     def finished(lig, **fields):
         d = lig / "repeat_0" / "complex"
@@ -3104,7 +3127,8 @@ def test_lambda_windows_are_taken_over_only_with_the_system_and_the_windows_they
     )
 
     def config(**sections):
-        return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, **sections})
+        return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+        "alchemy": FIRST_PATH, **sections})
 
     default, stages, log = config(), ["discharge", "vanish"], []
     lig = tmp_path / "lig"
@@ -3145,7 +3169,7 @@ def test_lambda_windows_are_taken_over_only_with_the_system_and_the_windows_they
     with np.load(leg / "start_configs.npz") as data:
         arrays = {key: data[key] for key in ("positions", "boxes", "velocities")}
     np.savez(leg / "start_configs.npz", **arrays)
-    squared = config(alchemy={"softcore_b": 2})
+    squared = config(alchemy={**FIRST_PATH, "softcore_b": 2})
     check_leg_reuse(squared, lig, "solvent", 0, {"made_from": {}}, 5.0)
     got, configs, made = stored_windows(leg, "solvent", stages, windows_settings(squared), log.append)
     assert made == {} and "did not record the settings they were made with" in log[-1]
@@ -3179,7 +3203,7 @@ def test_lambda_windows_are_taken_over_only_with_the_system_and_the_windows_they
     # start configurations are not taken for them. A run with another System, which the check
     # before the run lets pass (it sees no windows yet), is then not refused in the leg either
     # (review of b9e7be2: it was, after the schedule had been written)
-    other = config(alchemy={"softcore_b": 2})
+    other = config(alchemy={**FIRST_PATH, "softcore_b": 2})
     schedule.save(tmp_path / "given.yaml", leg="solvent")
     check_leg_reuse(other, tmp_path / "again", "solvent", 0, {"made_from": {}}, 5.0)
     # (a given schedule of another REST2 scale than the run is refused before the leg takes it, by
@@ -3307,11 +3331,11 @@ def test_alchemy_settings_added_later_leave_the_record_of_earlier_samples_as_it_
     from cufep.config.schema import Config
     from cufep.workflow import electrostatics_annihilated, samples_settings, settings_differences
 
-    base = {"system": {"protein": "p.pdb", "ligand": "l.sdf"}}
+    base = {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH}
     default = samples_settings(Config.model_validate(base))
     assert default["alchemy"] == {"softcore_alpha": 0.5}                    # what stored samples hold
-    changed = samples_settings(Config.model_validate(dict(base, alchemy={"annihilate_electrostatics": True,
-                                                                         "softcore_b": 2, "softcore_alpha": 1.0})))
+    changed = samples_settings(Config.model_validate(dict(base, alchemy={
+        **FIRST_PATH, "annihilate_electrostatics": True, "softcore_b": 2, "softcore_alpha": 1.0})))
     assert changed["alchemy"] == {"softcore_alpha": 1.0, "softcore_b": 2, "annihilate_electrostatics": True}
     assert settings_differences(default, default) == []
     assert settings_differences(default, changed) == [

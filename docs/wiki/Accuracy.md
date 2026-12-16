@@ -5,7 +5,7 @@
 [RBFE](https://github.com/ytworks/cuFEP/wiki/Accuracy-RBFE)
 
 The latest results of cuFEP on the TYK2 (16 compounds) and A2A (17 compounds) benchmark sets, against experiment.
-ABFE: the mean of three calculations of 5 ns per ligand (commit 8465a80). RBFE: one calculation of 5 ns per edge
+ABFE: the mean of three calculations of 5 ns per ligand (commit 502b183). RBFE: one calculation of 5 ns per edge
 (TYK2 commit 172ef9f, A2A commit 773cb0f). Each method centred on the compounds of the set; 95 % bootstrap intervals
 in brackets.
 
@@ -13,12 +13,12 @@ in brackets.
 
 | set | method | compounds | RMSE after centring (kcal/mol) | Kendall tau | Pearson R^2 |
 |---|---|---|---|---|---|
-| TYK2 | cuFEP ABFE (5 ns x 3) | 16 | 0.88 [0.55, 1.12] | 0.43 [0.07, 0.76] | 0.55 [0.20, 0.85] |
+| TYK2 | cuFEP ABFE (5 ns x 3) | 16 | 0.89 [0.33, 1.21] | 0.62 [0.29, 0.91] | 0.52 [0.13, 0.93] |
 | TYK2 | cuFEP RBFE (5 ns x 1 per edge) | 16 | 0.59 [0.41, 0.70] | 0.68 [0.42, 0.89] | 0.80 [0.60, 0.92] |
 | TYK2 | FEP+ (published) | 16 | 0.47 [0.28, 0.63] | 0.81 [0.61, 0.96] | 0.86 [0.73, 0.96] |
 | TYK2 | OpenFE (published) | 16 | 0.59 [0.38, 0.72] | 0.68 [0.43, 0.88] | 0.80 [0.65, 0.93] |
 | TYK2 | Felis ABFE (paper, 5 ns x 3) |  | 0.82 | 0.68 | 0.69 |
-| A2A | cuFEP ABFE (5 ns x 3) | 17 | 1.73 [0.89, 2.30] | 0.37 [0.02, 0.66] | 0.27 [0.00, 0.68] |
+| A2A | cuFEP ABFE (5 ns x 3) | 17 | 1.53 [0.86, 1.93] | 0.35 [-0.03, 0.66] | 0.27 [0.01, 0.65] |
 | A2A | cuFEP RBFE (5 ns x 1 per edge) | 17 | 1.58 [0.77, 2.03] | 0.62 [0.36, 0.84] | 0.53 [0.09, 0.83] |
 | A2A | FEP+ (published) | 17 | 1.08 [0.58, 1.40] | 0.59 [0.28, 0.86] | 0.50 [0.08, 0.81] |
 | A2A | Felis ABFE (paper, 5 ns x 3) |  | 1.16 | 0.65 | 0.55 |

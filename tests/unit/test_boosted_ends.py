@@ -15,7 +15,10 @@ from cufep.config.schema import Config
 from cufep.sampling.storage import LegStorage, StorageError, path_samples, read_samples
 from cufep.workflow import boosted_scales, replica_states, samples_settings, with_boosted_starts
 
-BASE = {"system": {"protein": "p.pdb", "ligand": "l.sdf"}}
+# the boosted replicas are attached to the restrained coupled state, the end of the restrain stage, which
+# only the path `sequential` passes through (the default path is `staged` since 2026-12-17)
+BASE = {"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+        "alchemy": {"restraint_schedule": "sequential"}}
 
 
 def test_the_boosted_replicas_are_a_setting_of_the_complex_leg_with_rest2():

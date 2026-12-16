@@ -217,10 +217,14 @@ def test_names_that_are_no_path_are_refused():
 
 # ----------------------------------------------------------------------------- from the configuration to a leg
 def _config(**sections):
+    """A configuration on the first path of cuFEP (``sequential`` and no softening), which this module compares the
+    other paths with; ``alchemy`` given here is merged onto it (the defaults are `staged` and `rotatable` since
+    2026-12-17, the paths both benchmark sets were run with)."""
     from cufep.config.schema import Config
 
+    alchemy = {"restraint_schedule": "sequential", "torsion_softening": "off", **sections.pop("alchemy", {})}
     return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "resources": {"gpus": []},
-                                  **sections})
+                                  "alchemy": alchemy, **sections})
 
 
 @pytest.fixture(scope="module")

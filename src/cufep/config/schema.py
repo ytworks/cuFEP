@@ -29,6 +29,16 @@ Auto = Literal["auto"]
 RECOMMENDED_VANISH_COMPLEX = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0]
 RECOMMENDED_VANISH_SOLVENT = [0.0, 0.12, 0.24, 0.36, 0.48, 0.6, 0.7, 0.77, 0.85, 1.0]
 
+#: the start of the complex leg of adaptive lambda scheduling: the rows of the bound leg of Table
+#: S1 of Wu, König, Boresch and Cossins 2025, the table the path `staged` is read from. Coul (the
+#: discharge stage) rises from 0 to 1 in its rows 0 to 20, in steps of 0.05: 21 evenly spaced
+#: windows. vdW (the vanish stage) rises from 0 to 1 in its rows 20 to 63: these 44 values,
+#: rounded to the candidates. Run on both benchmark sets (2026-12-16)
+START_VANISH_COMPLEX = [0.0, 0.04, 0.08, 0.1, 0.13, 0.15, 0.18, 0.2, 0.22, 0.25, 0.27, 0.29, 0.32,
+                        0.34, 0.37, 0.39, 0.42, 0.44, 0.47, 0.5, 0.52, 0.55, 0.57, 0.59, 0.62,
+                        0.64, 0.66, 0.67, 0.69, 0.71, 0.72, 0.73, 0.74, 0.75, 0.76, 0.77, 0.79,
+                        0.8, 0.81, 0.83, 0.86, 0.89, 0.93, 1.0]
+
 #: A stage is given either as a number of lambda windows or as the lambda values themselves.
 StageWindows = int | list[float]
 
@@ -242,12 +252,14 @@ class AlchemyConfig(_Section):
     #: in a stage of its own (restrain), as cuFEP always did. staged: in two parts while the ligand goes, by the
     #: bound leg of Table S1 of Wu et al. 2025: the three dihedral terms with the charges and the first part of
     #: the Lennard-Jones interactions, the distance and the two angles with the rest of them. synchronous: the
-    #: whole restraint linearly with the progress of the leg
-    restraint_schedule: Literal["sequential", "staged", "synchronous"] = "sequential"
+    #: whole restraint linearly with the progress of the leg. staged is the default by the owner's decision of
+    #: 2026-12-17, the path both benchmark sets were run with (benchmarks/results/)
+    restraint_schedule: Literal["sequential", "staged", "synchronous"] = "staged"
     #: the proper torsions about the rotatable bonds of the ligand (:mod:`cufep.alchemy.torsions`). off: the
     #: force field's in every lambda window. rotatable: scaled to zero linearly with the progress of the leg, in
-    #: both legs (the same decoupled ligand at the end of both)
-    torsion_softening: Literal["off", "rotatable"] = "off"
+    #: both legs (the same decoupled ligand at the end of both). rotatable is the default by the owner's decision
+    #: of 2026-12-17, as above
+    torsion_softening: Literal["off", "rotatable"] = "rotatable"
 
     @field_validator("torsion_softening", mode="before")
     @classmethod
@@ -315,13 +327,16 @@ class WindowsConfig(_Section):
 
 
 class ComplexInitialWindows(_Section):
-    """The start of the complex leg: the recommended windows of mode fixed (``windows.complex``),
-    30 in all. The owner's choice of 2026-11-22 from three runs of each of three starts on the
-    TYK2 example (3, 5 and 9 evenly spaced windows until then; docs/configuration.md)."""
+    """The start of the complex leg: the rows of the bound leg of Table S1 of Wu, König, Boresch
+    and Cossins 2025 (:data:`START_VANISH_COMPLEX`), the table the default path ``staged`` is read
+    from: 21 windows for discharge and 44 values for vanish, after the 6 of restrain. The owner's
+    decision of 2026-12-17, with which both benchmark sets were run (``benchmarks/results/``);
+    the recommended windows of mode fixed (6, 11 and 15 values, 30 in all) were the start until
+    then, the owner's choice of 2026-11-22 (docs/configuration.md)."""
 
     restrain: StageWindows = 6
-    discharge: StageWindows = 11
-    vanish: StageWindows = Field(default_factory=lambda: list(RECOMMENDED_VANISH_COMPLEX))
+    discharge: StageWindows = 21
+    vanish: StageWindows = Field(default_factory=lambda: list(START_VANISH_COMPLEX))
 
     _check = field_validator("restrain", "discharge", "vanish")(_check_stage)
 

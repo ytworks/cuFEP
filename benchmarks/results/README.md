@@ -21,8 +21,8 @@ FEP+, OpenFE and another ABFE method are in the wiki:
 
 | set | directory | ligands with a result | calculation | report |
 |---|---|---|---|---|
-| TYK2 (`tyk2`) | [tyk2](tyk2) | 16 of 16 | 2026-12-03, commit 8465a80, 3 calculations per ligand | the one the run wrote |
-| A2A (`a2a`) | [a2a](a2a) | 17 of 17 | 2026-12-04, commit 8465a80, 3 calculations per ligand | the one the run wrote |
+| TYK2 (`tyk2`) | [tyk2](tyk2) | 16 of 16 | 2026-12-16, commit 502b183, 3 calculations per ligand | the one the run wrote |
+| A2A (`a2a`) | [a2a](a2a) | 17 of 17 | 2026-12-17, commit 502b183, 3 calculations per ligand | the one the run wrote |
 
 - Report: the one the run wrote at its end; `cufep benchmark report <set> <directory>` of commit 773cb0f gives the same
   `benchmark_report.md` and `benchmark_report.csv` again from the run's `summary.json`.
@@ -31,10 +31,13 @@ FEP+, OpenFE and another ABFE method are in the wiki:
   calculations), `benchmark_report_ligands.png` (each ligand, and the signed errors), `summary.csv` and
   `summary.json` (the result of every ligand and of each of its calculations, with their legs, checks and messages),
   `resolved_config.yaml`.
-- A2A 4m is NOT RELIABLE: in the complex leg of its third calculation the first two lambda windows of the restrain
-  stage overlap by 0.019. It is compared with experiment like the others.
-- The records before these (one calculation per ligand, commit e77a6c5, 2026-11-22) are in the tree of commit
-  773cb0f.
+- No ligand of either set is NOT RELIABLE.
+- These runs are the defaults of 2026-12-17: the Boresch restraint comes on by the table of the path `staged`
+  (`alchemy.restraint_schedule`), the proper torsions about the rotatable bonds are softened
+  (`alchemy.torsion_softening: rotatable`), and the complex leg of adaptive lambda scheduling starts from the rows
+  of that table (`lambda_schedule.adaptive.initial_windows.complex`). The records before these (the defaults until
+  then, commit 8465a80, 2026-12-03 and 2026-12-04) are in the tree of commit e997e87; the one-calculation records
+  before them (commit e77a6c5) in the tree of commit 773cb0f.
 
 ## Relative binding free energies
 
