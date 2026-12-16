@@ -143,3 +143,84 @@ def test_a_repeat_whose_water_was_not_recorded_is_not_held_to_the_values_of_its_
     after = _attempt(tmp_path, action, repeats=2)
     if action == "write":
         assert after["dg"] == before["dg"]
+
+
+def _begun_solvent(tmp_path, edge: str = "a~b"):
+    """The solvent leg of repeat 0 of an edge, begun by a run that was stopped."""
+    solvent = tmp_path / "edges" / edge / "repeat_0" / "solvent"
+    workflow.begin_leg(solvent)
+    return solvent
+
+
+def _counts_with_samples(tmp_path, mu: float = -6.09) -> None:
+    """The complex legs of both edges: results with the counts of the moves alone, their samples recording ``mu``."""
+    for edge, dg in (("a~b", -12.0), ("b~c", -8.0)):
+        leg = tmp_path / "edges" / edge / "repeat_0" / "complex"
+        (leg / "result.json").write_text(json.dumps(_counts_only(dg)))
+        _manifest(leg, _moves(mu=mu))
+
+
+@pytest.mark.parametrize("other", ["begun", "failed"])
+def test_a_repeat_whose_solvent_leg_has_no_result_is_still_held_to_its_water(tmp_path, other):
+    """An independent review of 22e8bc0: the analysis read what the edge made again holds of each repeat, which holds
+    the water only while the repeat has a ddG. With the record of the samples of the complex leg of repeat 0
+    replaced (-6.09 to -5.0 kcal/mol) and the solvent leg of that repeat begun by a stopped run (or failed), the
+    repeat had no ddG: the run refused, the analysis wrote a summary without the water of the repeat, and once the
+    solvent leg had finished again the next analysis took the replaced value. Both refuse, and nothing is written."""
+    _run_directory(tmp_path, {"a~b": (-12.0, -10.5), "b~c": (-8.0, -9.0)})
+    _counts_with_samples(tmp_path)
+    assert run.rewrite_results(tmp_path)["dg"] is not None
+    saved = _tables(tmp_path)
+    _manifest(tmp_path / "edges" / "a~b" / "repeat_0" / "complex", _moves(mu=-5.0))
+    solvent = tmp_path / "edges" / "a~b" / "repeat_0" / "solvent"
+    if other == "begun":
+        workflow.begin_leg(solvent)
+    else:
+        (solvent / "error.json").write_text(json.dumps({"error": "boom"}))
+    for action in ("write", "reuse"):
+        with pytest.raises(workflow.WorkflowError, match="a~b: repeat_0/complex/hrex"):
+            _attempt(tmp_path, action)
+    assert _tables(tmp_path) == saved
+
+
+def test_a_summary_whose_conditions_are_not_a_record_is_refused_and_does_not_crash(tmp_path):
+    """An independent review of 22e8bc0: a summary of an edge without the water of its repeats whose ``conditions``
+    are not a record (a string) made both entry points raise AttributeError. Such a summary cannot be read."""
+    _run_directory(tmp_path, {"a~b": (-12.0, -10.5), "b~c": (-8.0, -9.0)})
+    _counts_with_samples(tmp_path)
+    run.rewrite_results(tmp_path)
+    summary = json.loads((tmp_path / "summary.json").read_text())
+    for edge in summary["edges"]:
+        for repeat in edge["repeats"]:
+            repeat.pop("water_moves", None)
+        edge["conditions"] = "x"
+    (tmp_path / "summary.json").write_text(json.dumps(summary))
+    for action in ("write", "reuse"):
+        try:
+            _attempt(tmp_path, action)
+        except workflow.WorkflowError:
+            pass
+
+
+def test_a_repeat_named_true_among_those_without_the_values_is_not_repeat_one(tmp_path):
+    """An independent review of 22e8bc0: ``water_values_not_recorded: [true]`` counted as repeat 1 (True is an int in
+    Python), so the values the summary holds of the edge were not compared for repeat 1 and a record of its samples
+    replaced under its complex leg was taken. The repeats of a summary are numbers; nothing is written."""
+    _run_directory(tmp_path, {"a~b": (-12.0, -10.5), "b~c": (-8.0, -9.0)})
+    (tmp_path / "resolved_config.yaml").write_text(yaml.safe_dump({"sampling": {"repeats": 2}}))
+    for edge, dg in (("a~b", -12.0), ("b~c", -8.0)):
+        _write_legs(tmp_path, edge, 1, _counts_only(dg), _with_moves(-10.5 if edge == "a~b" else -9.0, NO_MOVES))
+        _manifest(tmp_path / "edges" / edge / "repeat_1" / "complex", _moves(mu=-6.09))
+    run.rewrite_results(tmp_path)
+    summary = json.loads((tmp_path / "summary.json").read_text())
+    for edge in summary["edges"]:
+        for repeat in edge["repeats"]:
+            repeat.pop("water_moves", None)
+        edge["water_values_not_recorded"] = [True]
+    (tmp_path / "summary.json").write_text(json.dumps(summary))
+    saved = _tables(tmp_path)
+    _manifest(tmp_path / "edges" / "a~b" / "repeat_1" / "complex", _moves(mu=-5.0))
+    for action in ("write", "reuse"):
+        with pytest.raises(workflow.WorkflowError, match="a~b: repeat_1/complex/hrex"):
+            _attempt(tmp_path, action, repeats=2)
+    assert _tables(tmp_path) == saved
