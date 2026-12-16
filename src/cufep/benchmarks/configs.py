@@ -659,16 +659,17 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
     ran: list[str] = []                              # compounds whose run ended
     timings: list[dict] = []
 
-    def keep(ran_now: list[str], kept: dict[str, str]) -> None:
+    def keep(ran_now: list[str], kept: dict[str, str], legs: dict | None = None) -> None:
         # the record of the units not run as the run of a compound leaves it (the compound taken out where its run
         # ended, what is to be kept not run kept), at once under the lock of the set; an interruption as it is written
         # writes it all the same before it goes on: one rule for a run that returned, an error and an interruption
         # (an independent review of 7963da0; review of f73730c: an interruption as the record was read after an error
         # raised once the run had ended left the compound out); the one rule of a run of its own too
+        # (with the legs a stopped run of a compound did not settle, where it handed them over: review of 8913d6d)
         try:
-            record_units_not_run(out_dir, ran_now, kept, log, record=record)
+            record_units_not_run(out_dir, ran_now, kept, log, record=record, legs=legs)
         except BaseException:
-            record_units_not_run(out_dir, ran_now, kept, log, record=record)
+            record_units_not_run(out_dir, ran_now, kept, log, record=record, legs=legs)
             raise
 
     try:
@@ -764,7 +765,7 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                     kept.setdefault(name, left_out.get(name) or
                                     f"its run ended with {type(exc).__name__}: {str(exc)[:300]}")
                 not_run.update(kept)
-                keep([name] if ended else [], kept)
+                keep([name] if ended else [], kept, getattr(exc, "kept_legs", None))
                 if ended:
                     ran.append(name)
                 log(f"benchmark {index['benchmark']}: {name} FAILED: {type(exc).__name__}: {exc}")
@@ -777,7 +778,7 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
                 if not ended:
                     kept.setdefault(name, left_out.get(name) or
                                     f"its run was interrupted ({type(exc).__name__}) before it ended")
-                keep([name] if ended else [], kept)
+                keep([name] if ended else [], kept, getattr(exc, "kept_legs", None))
                 raise
             if returned:
                 # a compound leaves the record of the units not run only where its run ended, its legs not run kept

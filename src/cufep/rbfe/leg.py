@@ -485,9 +485,10 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
     legs run one after the other, the solvent leg of the repeat before this one: windows that are not there after
     UNREADABLE_LOOKS looks will not come, and this leg ends (review of 97b74b9: it waited for ever)."""
     from cufep.alchemy.schedule import Schedule
-    from cufep.workflow import leg_state
+    from cufep.workflow import leg_state, link_on_the_way
 
     solvent = Path(edge_dir) / f"repeat_{repeat}" / "solvent"
+    root = Path(edge_dir).parents[1] if Path(edge_dir).parent.name == "edges" else Path(edge_dir)
     told, unreadable, restarting, idle = False, 0, 0, 0
     while True:
         # the scheduler tells the end of a leg it does not start again, also where its files could not say it
@@ -496,7 +497,21 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
         if ended_for_good is not None:
             raise SolventLegEnded("the solvent leg of this edge failed before it had its windows, and is not started "
                                 f"again (the scheduler: {ended_for_good[:300]})")
+        # the way to its windows, from the output directory down, before anything of them is read (review of
+        # 8913d6d: the windows of a solvent leg whose directory was a link to another place were taken)
+        link = next((p for p in (link_on_the_way(root, solvent / name)
+                                 for name in ("schedule.yaml", "start_configs.npz")) if p), None)
+        if link is not None:
+            raise SolventLegEnded(f"the windows of the solvent leg of this edge are not of this output directory: "
+                                  f"{link}")
         state, data = leg_state(solvent, root=False)
+        # a solvent leg the scheduler does not run in this run gives what it has now, and nothing later: no start of it
+        # is waited for (review of 8913d6d: a complex leg waited 89 looks for a start that never came)
+        of_this_run = getattr(control, "leg_of_this_run", None)
+        alone = of_this_run is not None and of_this_run(solvent) is False
+        if alone and state == "failed" and not data.get("interrupted"):
+            raise SolventLegEnded(f"the solvent leg of this edge failed and is not run in this run ({solvent}: "
+                                f"{str(data.get('error'))[:300]}): run it too")
         if state == "failed" and not data.get("interrupted"):
             if data.get("unreadable"):
                 unreadable += 1
@@ -522,8 +537,7 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
                 schedule = Schedule.load(solvent / "schedule.yaml")
                 schedule.notes.append("the windows of the solvent leg (lambda_schedule.adaptive.legs: solvent)")
                 return schedule
-            of_this_run = getattr(control, "leg_of_this_run", None)
-            if of_this_run is not None and of_this_run(solvent) is False:
+            if alone:
                 raise SolventLegEnded(f"the solvent leg of this edge ({solvent}) has no windows and is not run in this "
                                     "run: run it too (lambda_schedule.adaptive.legs: solvent)")
             if control is None or state == "finished":

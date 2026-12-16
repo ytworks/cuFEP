@@ -205,6 +205,13 @@ def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, res
         # not held to this run (the prepared systems and what this run uses still are; review of 3a6c3ed: a solvent
         # leg at 298.15 K was refused because of a complex leg at 315 K that was never to be combined)
         left_out = units_not_run(out_dir) if left_out is None else left_out
+        # a ligand a stopped run left with legs that this run settles is combined at its end, all its legs: those it
+        # does not run are held to this run and analysed again as those of a ligand not left out (review of 8913d6d: a
+        # complex leg at 315 K was combined with this run's solvent leg at 298.15 K)
+        planned_here = {(name, int(r), leg) for name, r, leg in [*selected, *receptor_legs_of(resolved, selected)]}
+        settled = {name for name, legs in (left_legs or {}).items()
+                   if legs <= {(r, leg) for n, r, leg in planned_here if n == name}}
+        left_out = {k: v for k, v in left_out.items() if k not in settled}
         # what the run is to write, from the output directory down, and all it holds (the directory of each ligand it
         # runs, its prepared systems, each repeat and leg it runs, those that confine the receptor among them, and the
         # legs of those ligands it analyses again: all but those of a ligand left out that it does not run): no link,
@@ -349,6 +356,10 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
     # before anything that may fail (review of 499b243); a batch that does not return is settled from the records of
     # each of its legs (review of 4b61933: the legs that had finished in it were recorded as not run)
     planned = [*selected, *receptor_legs_of(resolved, selected)]
+    # (a ligand a stopped run left with legs that this run settles: all its legs are analysed again and combined at the
+    # end, as those of a ligand not left out; review of 8913d6d)
+    settled_here = {name for name, legs in base.legs.items()
+                    if legs <= {(int(r), leg) for n, r, leg in planned if n == name}}
     batches: list[tuple[list, list]] = []
     current: list = []                 # the batch being run, until it returns or is settled
     recorded: set = set()              # the legs not run that are recorded so beside them
@@ -446,7 +457,7 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
             ran_here = {(r, leg) for n, r, leg in planned if n == lig.name}
             for r in range(repeats):
                 for leg in legs_with_a_result(lig_dirs[lig.name], r):
-                    if lig.name in left_out and (r, leg) not in ran_here:
+                    if lig.name in left_out and lig.name not in settled_here and (r, leg) not in ran_here:
                         continue
                     refresh_leg_result(lig_dirs[lig.name] / f"repeat_{r}" / leg, resolved, log)
         # a ligand a run of the set did not run and this run did not run either gives no result (the record of the
@@ -540,7 +551,7 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
                     plot_repeat(repeat_dir)
                     # what a restraint chosen from interactions rests on (no figure for another selection)
                     if _kind_of(repeat_dir / "complex") == "directory" and (
-                            lig.name not in left_out or (r, "complex") in ran_here):
+                            lig.name not in left_out or lig.name in settled_here or (r, "complex") in ran_here):
                         plot_interactions(repeat_dir / "complex")
                 except Exception as exc:  # noqa: BLE001  a figure never fails a run
                     log(f"WARNING: no analysis figure for {lig.name}, repeat {r}: {type(exc).__name__}: {exc}")
@@ -572,6 +583,12 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
                                               recorded)
         # (the ligands whose failure no record could hold stay out as not run: review of 7d6831a)
         exc.kept_not_run = {**(getattr(exc, "kept_not_run", None) or {}), **kept}
+        if part_of_set is not None:
+            # a set keeps a ligand whose legs this run began and did not settle not run, with those legs (review of
+            # 8913d6d: a set stopped between the legs of a unit combined the leg of this run with one of a run before)
+            stopped = NotRunRecord().after(planned, batches, recorded=recorded, at_root=not kept)
+            exc.kept_not_run = {**stopped.units, **exc.kept_not_run}
+            exc.kept_legs = {**(getattr(exc, "kept_legs", None) or {}), **stopped.legs}
         if part_of_set is None and not kept_out:
             # the ligands of the run leave the record it wrote ahead of its first job where it settled them; those it
             # began to change keep the legs it did not settle, those it had not begun keep what they had, and those
@@ -873,34 +890,59 @@ __all__ = ["plan", "run", "failed_legs", "waiting_for_partner", "KCAL"]
 
 
 def ligands_with_a_value(out_dir: Path) -> set[str] | None:
-    """The ligands that the summary of a directory (``summary.json`` as a run writes it) gives a binding free energy: as
-    every record is read, absent only where three looks find none, read again a second apart while it is there and
-    cannot be read; None where it cannot be read or is no summary (then every ligand is taken to have one: an
-    independent review of 830e8ff, one failed read let a link take a ligand out of the tables). A run refuses, before it
-    writes anything, a link in what the combination of such a ligand reads that the run does not run, and the writer of
-    the tables refuses to write them without it (review of 098f16a)."""
+    """The ligands that the tables of a directory give a binding free energy: ``summary.json`` and ``summary.csv`` as a
+    run writes them, one after the other (a stop between the two leaves them of two runs, and one may be gone: review
+    of 8913d6d, a free energy that the table held and the summary did not was lost), each read as every record is,
+    absent only where three looks find none, read again a second apart while it is there and cannot be read; the
+    ligands of either. None where one is there and cannot be read, or is no table (then every ligand is taken to have
+    one: an independent review of 830e8ff, one failed read let a link take a ligand out of the tables). A run refuses,
+    before it writes anything, a link in what the combination of such a ligand reads that the run does not run, and
+    the writer of the tables refuses to write them without it (review of 098f16a)."""
+    import csv
+    import io
     import json
 
     from cufep.workflow import READ_ATTEMPTS, _kind_of
 
-    path = Path(out_dir) / "summary.json"
-    kind = _kind_of(path)
-    if kind == "absent":
-        return set()
-    if kind != "file":
+    def text_of(name: str) -> str | None:
+        path = Path(out_dir) / name
+        kind = _kind_of(path)
+        if kind == "absent":
+            return ""
+        if kind != "file":
+            return None
+        for attempt in range(READ_ATTEMPTS):
+            try:
+                return path.read_text()
+            except (OSError, ValueError):
+                if attempt == READ_ATTEMPTS - 1:
+                    return None
+                time.sleep(1.0)
         return None
-    for attempt in range(READ_ATTEMPTS):
+
+    found: set[str] = set()
+    text = text_of("summary.json")
+    if text is None:
+        return None
+    if text:
         try:
-            rows = json.loads(path.read_text())
-            break
-        except (OSError, ValueError):
-            if attempt == READ_ATTEMPTS - 1:
-                return None
-            time.sleep(1.0)
-    if not isinstance(rows, list):
+            rows = json.loads(text)
+        except ValueError:
+            return None
+        if not isinstance(rows, list):
+            return None
+        found |= {str(row["ligand"]) for row in rows if isinstance(row, dict) and "ligand" in row
+                  and row.get("dg_bind") is not None}
+    text = text_of("summary.csv")
+    if text is None:
         return None
-    return {str(row["ligand"]) for row in rows if isinstance(row, dict) and "ligand" in row
-            and row.get("dg_bind") is not None}
+    if text:
+        try:
+            found |= {row["ligand"] for row in csv.DictReader(io.StringIO(text))
+                      if row.get("ligand") and (row.get("dg_bind_kcal_mol") or "").strip()}
+        except (csv.Error, KeyError):
+            return None
+    return found
 
 
 def refuse_tables_that_lose_ligands(out_dir: Path, summary: list[dict]) -> None:

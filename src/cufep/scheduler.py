@@ -708,6 +708,8 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                     if set_aside is not None:
                         log(f"{job.tag}: the lambda windows are determined again; the windows and samples this leg had "
                             f"are in {set_aside.name}/")
+                    # set aside here once for this start: its process does not set aside again (review of 8913d6d)
+                    job.set_aside = set_aside.name if set_aside is not None else ""
                 running[i] = {"phase": "serial", "max_workers": 1, "work": 1.0, "devices": [device],
                               "waiting_for_devices": False, "proc": None, "conn": None}
                 parent = child = None

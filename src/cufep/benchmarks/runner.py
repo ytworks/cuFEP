@@ -580,14 +580,20 @@ def freeze_schedules(name: str, run_dir: str | Path, dest: str | Path | None = N
                    if re.fullmatch(r"repeat_(0|[1-9][0-9]*)", sched.parent.parent.name))
     # every schedule copied is one of the run (its ligand, repeat and leg no link) and every place it is copied to is
     # one of the destination, before anything is copied (review of 97b74b9: with a ligand of frozen_schedules/ a link,
-    # the schedule where it led was replaced); a destination given is looked at from the directory above it, itself
-    # among what is looked at (review of 098f16a: a destination that was a link had the schedules written where it led)
+    # the schedule where it led was replaced); the default destination is looked at from the run directory down, and
+    # a destination given from the root of its path down, every directory on the way among it (reviews of 098f16a and
+    # 8913d6d: a destination that was a link, or below one, had the schedules written where it led)
     refuse_links_on_the_way(run_dir, [sched.parent for sched in found], inside=False)
     targets = {sched: dest / sched.parent.parent.parent.name / f"{sched.parent.name}_r"
                f"{sched.parent.parent.name.removeprefix('repeat_')}.yaml" for sched in found}
     if len(set(targets.values())) != len(targets):
         raise WorkflowError("two schedules of the run would be copied to one file: nothing was copied")
-    refuse_links_on_the_way(dest.parent, [target.parent for target in targets.values()], inside=False)
+    if dest == run_dir / "frozen_schedules":
+        refuse_links_on_the_way(run_dir, [target.parent for target in targets.values()], inside=False)
+    else:
+        origin = Path(dest.absolute().anchor)
+        refuse_links_on_the_way(origin, [target.parent.absolute() for target in targets.values()] or
+                                [dest.absolute()], inside=False)
     kinds = {sched: _kind_of(sched) for sched in found}
     not_files = [f"{sched} ({kind})" for sched, kind in kinds.items() if kind != "file"]
     if not_files:

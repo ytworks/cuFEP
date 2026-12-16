@@ -17,6 +17,10 @@ class Job:
     config: dict
     production_ns: float
     reschedule: bool = False
+    #: the archive (``previous_<n>``) into which the scheduler set aside what the leg had as it began this start, for
+    #: --reschedule; "" where it had nothing; None where the leg's own start sets it aside (review of 8913d6d: one
+    #: start set aside twice)
+    set_aside: str | None = None
     inline: bool = False
     #: size of the system, and how many workers of this job one GPU runs at the same time
     n_atoms: int = 0

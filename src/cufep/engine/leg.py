@@ -52,7 +52,9 @@ def open_leg(job, cfg) -> LegRun:
     leg_dir.mkdir(parents=True, exist_ok=True)
     log = _Log(leg_dir / "log.txt", prefix=f"[{job.tag}] ")
     if job.reschedule:
-        previous = archive_leg(leg_dir)
+        # (set aside once for a start: by the scheduler as it began the leg, where it did, else here)
+        done = getattr(job, "set_aside", None)
+        previous = archive_leg(leg_dir) if done is None else (leg_dir / done if done else None)
         if previous is not None:
             log(f"the lambda windows are determined again; the windows and samples this leg had are in "
                 f"{previous.name}/")

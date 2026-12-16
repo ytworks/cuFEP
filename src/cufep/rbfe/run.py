@@ -134,9 +134,14 @@ def check_windows_of_the_solvent_leg(rcfg: RbfeConfig, out_dir: Path, edges, onl
     windows of the solvent leg (`lambda_schedule.adaptive.legs: solvent`) where a solvent leg has none it can give: no
     leg of the run makes them, and the complex leg takes those there. They are looked at without following a link and
     read as a schedule of the solvent leg, of the REST2 scale of the run (review of 098f16a: windows the complex leg
-    could not take were found by the leg, after its own had been set aside)."""
+    could not take were found by the leg, after its own had been set aside). The way to them is looked at from the
+    output directory down, the solvent leg itself among it, whether or not its edge is left out (review of 8913d6d:
+    with the directory of the solvent leg of an edge left out a link to another place, its windows were taken), and
+    the solvent leg is read as the one reader of the state of a leg reads it: one that failed, or that says it is
+    started again in a new process, is started by no run of complex legs alone (review of 8913d6d: the complex leg
+    was set aside first, and then ended, or waited 89 looks for a start that never came)."""
     from cufep.rbfe.leg import STAGES
-    from cufep.workflow import _kind_of, _schedule_of_this_leg
+    from cufep.workflow import _kind_of, _schedule_of_this_leg, leg_state, link_on_the_way
 
     s = rcfg.lambda_schedule
     if not only_legs or "solvent" in only_legs or s.mode != "adaptive" or s.adaptive.legs != "solvent":
@@ -147,6 +152,16 @@ def check_windows_of_the_solvent_leg(rcfg: RbfeConfig, out_dir: Path, edges, onl
     for a, b in edges:
         for r in range(rcfg.sampling.repeats):
             solvent = out_dir / "edges" / edge_name(a, b) / f"repeat_{r}" / "solvent"
+            link = next((p for p in (link_on_the_way(out_dir, solvent / name)
+                                     for name in ("schedule.yaml", "start_configs.npz")) if p), None)
+            if link is not None:
+                problems.append(f"{edge_name(a, b)}/repeat_{r}: {link}")
+                continue
+            state, data = leg_state(solvent, root=False)
+            if state == "failed" and not data.get("interrupted"):
+                problems.append(f"{edge_name(a, b)}/repeat_{r}: its solvent leg failed "
+                                f"({str(data.get('error'))[:200]})")
+                continue
             kinds = [_kind_of(solvent / name) for name in ("schedule.yaml", "start_configs.npz")]
             if kinds != ["file", "file"]:
                 problems.append(f"{edge_name(a, b)}/repeat_{r} has none yet" if "absent" in kinds else
@@ -364,6 +379,35 @@ def water_moves_lost(held, read) -> bool:
         held.get(key) is not None and read.get(key) is None for key in (*WATER_VALUES, WATER_RULE))
 
 
+def water_moves_changed(held, read) -> list[str]:
+    """What a summary holds of the grand canonical moves of water of a complex leg (``held``) that what is read of the
+    leg now (``read``) gives as another known value: ``name: held, read`` of each. A leg that is not run again does
+    not change its water: one whose record of its samples was replaced under it is no correction, and the summary is
+    not made again from it (review of 8913d6d: the manifest of a leg, replaced by one of another calculation, made the
+    network of the other water). A run of the leg changes it."""
+    if not (isinstance(held, dict) and isinstance(read, dict) and read.get("enabled")):
+        return []
+    return [f"{key}: {held.get(key)} held, {read.get(key)} read" for key in (*WATER_VALUES, WATER_RULE)
+            if held.get(key) is not None and read.get(key) is not None and held.get(key) != read.get(key)]
+
+
+def water_record_changed(stored: dict, made: dict | None) -> list[str]:
+    """Of an edge of the summary a directory has (``stored``) and the same edge made again from the results of its
+    legs (``made``): its repeats, or the edge, whose values of the water the summary holds and that are read as other
+    values now (:func:`water_moves_changed`)."""
+    again = {r["repeat"]: r for r in (made or {}).get("repeats") or [] if "repeat" in r}
+    out = [f"repeat_{repeat['repeat']}/complex/hrex ({'; '.join(changed)})" for repeat in stored.get("repeats") or []
+           for changed in [water_moves_changed(repeat.get("water_moves"),
+                                               (again.get(repeat.get("repeat")) or {}).get("water_moves"))]
+           if "ddg" in repeat and changed]
+    of_repeats = any(isinstance(repeat.get("water_moves"), dict) for repeat in stored.get("repeats") or [])
+    changed = water_moves_changed((stored.get("conditions") or {}).get("water_moves"),
+                                  ((made or {}).get("conditions") or {}).get("water_moves"))
+    if not of_repeats and changed:
+        out.append(f"repeat_*/complex/hrex ({'; '.join(changed)})")
+    return out
+
+
 def leg_being_run(leg_dir: Path) -> bool:
     """Whether a run began the leg and did not finish it: its marker of a started leg is there (the run was
     stopped), or the error of a leg that failed. Such a leg has no result, which is an ordinary state of a
@@ -467,9 +511,14 @@ def check_results_combined(out_dir: Path, edges, selected, only_legs, repeats: i
                 if problem:
                     files.append(f"repeat_{repeat}/{leg}/result.json (it is not the result of a leg: {problem})")
                     continue
-                if leg == "complex" and entry is not None and water_moves_lost(
-                        entry.get("water_moves"), water_moves_of_leg(result, leg_dir)):
-                    files.append(f"repeat_{repeat}/complex/hrex {WATER_RECORD}")
+                if leg == "complex" and entry is not None:
+                    read = water_moves_of_leg(result, leg_dir)
+                    if water_moves_lost(entry.get("water_moves"), read):
+                        files.append(f"repeat_{repeat}/complex/hrex {WATER_RECORD}")
+                    changed = water_moves_changed(entry.get("water_moves"), read)
+                    if changed:
+                        files.append(f"repeat_{repeat}/complex/hrex (the values of the water the summary holds of "
+                                     f"the leg are read other now: {'; '.join(changed)})")
         if files:
             gone.append((name, files))
     if gone:
@@ -543,7 +592,12 @@ def check_before_writing(rcfg: RbfeConfig, out_dir: Path, ligands, edges, select
         # (with --reschedule the windows and samples of the legs are set aside: they start anew)
         check_legs_have_their_windows(out_dir, selected, rcfg.sampling.repeats, only_legs)
         check_legs_reuse(rcfg, out_dir, selected, prepared, only_legs, log)
-    check_results_combined(out_dir, combined, selected, only_legs, rcfg.sampling.repeats, left_out=left_out)
+    # (an edge a stopped run left with legs that this run settles is combined at its end, all its legs: they are held
+    # to the summary as those of an edge not left out; review of 8913d6d)
+    settled = {name for name, legs in (left_legs or {}).items()
+               if legs <= {(r, leg) for n, r, leg in ran if n == name}}
+    check_results_combined(out_dir, combined, selected, only_legs, rcfg.sampling.repeats,
+                           left_out={k: v for k, v in left_out.items() if k not in settled})
 
 
 def _run(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edges=None, only_legs=None,
@@ -745,6 +799,12 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
                     f"a failure of one of its legs could not be recorded: {err.get('error')}"[:300]
                     for leg_dir, err in without_records(batches).items()}
             exc.kept_not_run = {**(getattr(exc, "kept_not_run", None) or {}), **kept}
+        if part_of_set is not None:
+            # a set keeps an edge whose legs this run began and did not settle not run, with those legs (review of
+            # 8913d6d: a set stopped after the solvent leg of an edge combined it with the complex leg of a run before)
+            stopped = NotRunRecord().after(planned_legs, batches, at_root=at_root)
+            exc.kept_not_run = {**stopped.units, **(getattr(exc, "kept_not_run", None) or {})}
+            exc.kept_legs = {**(getattr(exc, "kept_legs", None) or {}), **stopped.legs}
         if part_of_set is None and not kept_out:
             # the edges of the run leave the record it wrote ahead of its first job where it settled them; those it
             # began to change keep the legs it did not settle, those it had not begun keep what they had, and those
@@ -1407,6 +1467,15 @@ def rewrite_results(out_dir: Path) -> dict:
         gone = [(edge, files) for edge, files in gone if files]
         if gone:
             raise WorkflowError(not_made_again(stored, gone))
+        # values of the water that the summary holds and that are read as other values now, the legs not run again:
+        # a record replaced under a leg, which no analysis makes the summary from (review of 8913d6d)
+        changed = [(e["edge"], water_record_changed(e, made.get(e["edge"]))) for e in had]
+        changed = [(edge, what) for edge, what in changed if what]
+        if changed:
+            shown = "; ".join(f"{edge}: {', '.join(what)}" for edge, what in changed[:3])
+            raise WorkflowError(f"{stored} holds values of the water of {len(changed)} edge(s) that their legs, not "
+                                f"run again, now give as others ({shown}). Nothing was written: run the legs again to "
+                                "change them, or put the records of their samples back")
         refuse_tables_that_lose_edges(out_dir, summary, kept)
         if kept is None:
             # no summary that can be read: the tables say what the directory had

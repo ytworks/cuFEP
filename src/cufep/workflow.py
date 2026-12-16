@@ -3903,8 +3903,16 @@ def archive_leg(leg_dir: Path) -> Path | None:
     and nothing is moved (WorkflowError).
     """
 
-    present = [leg_dir / name for name in LEG_RUN_FILES if (leg_dir / name).exists()]
-    present += sorted(path for path in leg_dir.glob(f"{FAILED_BACKEND_DIR}_*") if path.is_dir())
+    def there() -> list[Path]:
+        # each looked at as every record is (absent only in three looks): a file not seen once is no file not there
+        # (review of 8913d6d: one look that missed schedule.yaml set the windows aside in two archives, and the old
+        # windows were read in between)
+        found = [leg_dir / name for name in LEG_RUN_FILES if _kind_of(leg_dir / name) != "absent"]
+        listed = _names_listed(leg_dir) or []
+        return found + sorted(leg_dir / name for name in listed if name.startswith(f"{FAILED_BACKEND_DIR}_")
+                              and _kind_of(leg_dir / name) == "directory")
+
+    present = there()
     # an archive that an interrupted call began is completed, not begun a second time
     staging = sorted(leg_dir.glob(".previous_*.partial"))
     if not present and not staging:
@@ -3935,6 +3943,13 @@ def archive_leg(leg_dir: Path) -> Path | None:
             publish(stage / name, lambda tmp, source=leg_dir / name: shutil.copy2(source, tmp))
     for f in present:
         f.rename(stage / f.name)
+    # nothing of the run is left beside the archive: what is there again is looked at once more and moved into the same
+    # archive before it is completed, never into a second one (review of 8913d6d)
+    for f in [f for f in there() if not os.path.lexists(stage / f.name)]:
+        f.rename(stage / f.name)
+    if there():
+        raise WorkflowError(f"{leg_dir} holds files of the run again as they are set aside into {stage}: the "
+                            "set-aside is left as it is, and completed by --reschedule again")
     # a leg that is being run again has had its result set aside by begin_leg: in the archive
     # it is the result of those windows and samples again
     if (stage / "result.previous.json").exists() and not (stage / "result.json").exists():
@@ -4881,7 +4896,7 @@ def _record_of_the_directory(path: Path) -> dict | None:
 
 
 def record_units_not_run(out_dir: Path, ran, now: dict[str, str] | None, log=print, write: bool = True,
-                         record: NotRunRecord | None = None) -> dict:
+                         record: NotRunRecord | None = None, legs: dict | None = None) -> dict:
     """The units of a directory that did not run after this run: those of this run (``now``, each left out as a
     whole), and those the record holds of the runs before that this run did not run either (``ran``: the units this
     run was to run); a unit this run ran is no longer one (reviews of cba59d4 to d78e2a8: a run of other units dropped
@@ -4898,7 +4913,12 @@ def record_units_not_run(out_dir: Path, ran, now: dict[str, str] | None, log=pri
         known.legs.pop(unit, None)
     for unit, why in (now or {}).items():
         known.units[str(unit)] = str(why)
-        known.legs.pop(str(unit), None)
+        # (with the legs a stopped run did not settle where they are given: ``legs``; else as a whole)
+        these = (legs or {}).get(str(unit))
+        if these:
+            known.legs[str(unit)] = {(int(r), str(leg)) for r, leg in these}
+        else:
+            known.legs.pop(str(unit), None)
     if write and (record is not None or known != before):
         known.write(out_dir, log)
     return dict(known.units)
@@ -7403,6 +7423,25 @@ def unit_directory_problem(out_dir: Path, unit_dir: Path, repeats=None, skip=())
     return None
 
 
+def link_on_the_way(root: Path, path: Path) -> str | None:
+    """What makes ``path`` not one of ``root``: a directory below ``root`` on the way to it, or it itself, that is a
+    link or cannot be looked at (:func:`_kind_of`, without following a link), or one on the way that is no
+    directory; None where none is, or where it is not there. Read before anything is read from ``path`` (review of
+    8913d6d: the windows of a solvent leg whose directory was a link to another place were taken)."""
+    here = Path(root)
+    parts = Path(path).relative_to(root).parts
+    for k, part in enumerate(parts):
+        here = here / part
+        kind = _kind_of(here)
+        if kind == "absent":
+            return None
+        if kind in ("link", "unknown"):
+            return f"{here} is {'a link' if kind == 'link' else 'a path that cannot be looked at'}"
+        if kind != "directory" and k < len(parts) - 1:
+            return f"{here} is no directory"
+    return None
+
+
 def _repeat_numbers(repeats) -> set[int] | None:
     """The numbers of the repeats a combination reads: ``repeats`` repeats (0 to n - 1), or the numbers themselves; None
     for every one there."""
@@ -7476,7 +7515,27 @@ def _links_read_in_a_unit(unit_dir: Path, repeats=None, skip=()) -> list[str]:
                     walk.append(unit_dir / name / entry)
     for directory in walk:
         found += _links_inside(directory)
-    return found
+    # and every path a combination opens, built from the numbers of its repeats and looked at directly, whatever a
+    # listing gave: one listing that left out a repeat, or the files of the samples, is no sign of no link (review of
+    # 8913d6d: a link at the manifest of the samples was not seen where one listing of hrex/ came back empty, or one
+    # of the edge without repeat_0, and the network was made with the water of another calculation)
+    direct = [unit_dir / "prep", unit_dir / "prep" / "prep.json", unit_dir / "prep" / "ligand_a.json",
+              unit_dir / "prep" / "ligand_b.json", unit_dir / "result.json"]
+    for n in sorted(numbers or ()):
+        repeat = unit_dir / f"repeat_{n}"
+        direct.append(repeat)
+        for leg in legs:
+            if (n, leg) in skip:
+                continue
+            records = [unit_dir / f"repeat_{n}.{leg}.excluded.json", repeat / f"{leg}.excluded.json"]
+            direct += [*records, repeat / leg]
+            if any(_kind_of(record) == "file" for record in records):
+                continue                                    # (kept out: read for its records alone)
+            direct += [repeat / leg / name for name in ("result.json", "error.json", "started.json", "hrex")]
+            direct += [repeat / leg / "hrex" / name for name in ("manifest.json", "samples.h5")]
+    for path in direct:
+        look(path)
+    return list(dict.fromkeys(found))
 
 
 def repeats_a_stored_result_reads(lig_dir: Path) -> set[int] | None:
