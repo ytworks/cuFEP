@@ -1712,7 +1712,10 @@ belong together:
   velocities of an inserted water alone where the result records the values and not the rule.
   What a result records is the leg's own record; a leg run again writes a new one, and its values
   are taken. Where a value is read as another and the result cannot be read to tell where it
-  comes from, nothing is written.
+  comes from, nothing is written. Whether the moves were made is the result's own record alone
+  (its counts of the moves): the record of the samples never switches them on or off. The
+  analysis and the run hold each repeat with a ddG to what the summary holds of it, read alike
+  (of a summary that holds the water of an edge alone, the edge's).
 - How the bilayer changed and how far the ligand was from its input pose are taken from the
   files of the leg whenever its result is made, as numbers. The notes with a verdict on them
   that earlier versions wrote into those files and into their results (whether the bilayer had
