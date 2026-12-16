@@ -1716,7 +1716,12 @@ belong together:
   (its counts of the moves): the record of the samples never switches them on or off. The
   analysis and the run hold each repeat with a ddG to what the summary holds of it, read alike
   (of a summary that holds the water of an edge alone, the edge's), against what the complex leg
-  of that repeat gives now, read from the leg itself whatever the repeat has now.
+  of that repeat gives now, read from the leg itself whatever the repeat has now, and only for
+  the repeats the directory combines now (as every check of what a summary was made from).
+- The record of the samples of a leg is read once by one analysis: every value an analysis takes
+  from it (the water, the bonded terms of the dummies, the rule of the mover) is one value in the
+  summary it writes and in the checks that hold the summary to the directory, and a read that
+  fails leaves that value unknown for both, which the check of what is gone refuses.
 - How the bilayer changed and how far the ligand was from its input pose are taken from the
   files of the leg whenever its result is made, as numbers. The notes with a verdict on them
   that earlier versions wrote into those files and into their results (whether the bilayer had

@@ -106,6 +106,17 @@ Open items:
 
 ## Change Log
 
+### 2026-12-16 — [amendment] The owner's review of 1d54b9a: one read of the record of the samples of a leg
+- What: within `one_read_of_the_records` the record of the samples of a leg is read once by one analysis, so every
+  value of it (the water, the bonded terms of the dummies, the rule of the mover) is one value in the summary and
+  in its checks; the checks of the water take the repeats the directory combines now.
+- Why: a read that failed left a value unknown for one reader and not for the next: the network of one water was
+  written in place of a summary that gave none, and a record replaced under a leg was saved. A directory whose
+  `sampling.repeats` was lowered was combined by a run and refused by the analysis.
+- Verified: the reviewer's 5 cases (4 fail on 1d54b9a) and 74 tests of the water and the network pass on 39d414d;
+  whole unit suite of 39d414d running.
+- Refs: PR #36 (39d414d); `docs/protocol.md` (running again in the same output directory).
+
 ### 2026-12-16 — [amendment] An independent review of f65fcda: the moves made known from the result alone
 - What: whether a complex leg made the moves is read from its result alone (the counts of the moves); the record of
   its samples gives the values of the water and the rule only. The analysis and the run read what a summary holds
