@@ -44,7 +44,7 @@ English and Japanese) are on the GitHub Wiki.
 
 | item | status |
 |---|---|
-| Unit tests (CPU) | 1541 passed, 0 failed (2026-12-16, PR #36 at f65fcda, image `cufep:dev`, `scripts/in_docker.sh python -m pytest` in nine groups of the test modules); 22e8bc0: running |
+| Unit tests (CPU) | 1553 passed, 0 failed (2026-12-16, PR #36 at 22e8bc0, image `cufep:dev`, `scripts/in_docker.sh python -m pytest` in nine groups of the test modules); 72ef974: running |
 | GPU tests | 87 passed (7d9b4eb, one GPU, PR #30); not run on 773cb0f, nor for PR #32, which changes no file of `src/` |
 | CI | `unit` (CPU tests in the conda environment of `docker/environment.yml`); `harness` (PROGRESS.md budget, README pair, names of commercial products, ruff) |
 | TYK2 example (ejm_31, experiment -9.54 kcal/mol) | `config.yaml` sets 5 ns of production per window (PR #4; the default stays 10 ns). With `selection: auto` in the full TYK2 run: -9.84 ± 0.33 kcal/mol; one earlier calculation: -8.94 ± 0.77. With the default `interactions` and the MD for the restraint from the pose that was given, four calculations of the same YAML and seed (4 GPUs each, PR #6): -12.16 ± 0.32 (image of 720cdb1), -12.23 ± 0.64, -8.84 ± 0.91 and -8.33 ± 0.74 (image of 1b770da, the same code of the sampling); mean -10.39, standard deviation 2.09 kcal/mol. Complex leg 42.95, 42.91, 40.19, 39.34 (standard deviation 1.86); solvent leg 20.23, 20.13, 20.77, 20.44 (0.29); release of the restraint -10.55 to -10.57. The four chose the same six anchors (backbone of VAL 981, its hydrogen bond in 764 to 771 of 800 frames) with the same reference angles. Overlap criterion met in every leg (lowest 0.131); a window with fewer than 50 independent samples in five of the eight legs (fewest 6, a solvent leg). The 1 ns blocks of one complex leg range from 38.1 to 43.2 kcal/mol. The first version of the selection (MD for the restraint after 5 ns of free MD), four runs: -10.85, -11.99, -5.83, -9.77, standard deviation 2.7. In the full TYK2 run with the defaults of 2026-11-22 (e77a6c5, PR #8): -10.08 ± 0.37 (complex leg 40.43, solvent leg 19.79; 33 and 18 windows; lowest overlap 0.154 and 0.189; a window with fewer than 50 independent samples in the complex leg). In the full TYK2 run with three calculations (8465a80, the record of `benchmarks/results/`): -9.96 ± 0.33 (calculations -10.31, -9.65, -9.92) |
@@ -113,8 +113,20 @@ Open items:
 - Why: records of samples without the moves put under legs with the counts wrote the network of one water in place
   of a summary without one; f65fcda refused the analysis after legs run again for a repeat without a ddG.
 - Verified: the reviewer's cases and one guard (12; 9 fail on f65fcda) and 243 related tests pass on 22e8bc0;
-  whole unit suite 1532 passed on d332327, 1541 on f65fcda; 22e8bc0 running.
+  whole unit suite 1532 passed on d332327, 1541 on f65fcda, 1553 on 22e8bc0.
 - Refs: PR #36 (22e8bc0); `docs/protocol.md` (running again in the same output directory).
+
+### 2026-12-16 — [amendment] An independent review of 22e8bc0: the water read from the leg itself
+- What: the analysis that writes the summary again and the check before a run both read what the complex leg of a
+  repeat gives of the water from the leg itself (`water_read_now`), whatever that repeat has now; a result that
+  cannot be read refuses. An edge whose `conditions` are not a record holds no water, and the repeats named among
+  those that did not record the values are numbers.
+- Why: the analysis read the repeats of the edge made again, which hold the water only while they have a ddG: a
+  repeat whose solvent leg a stopped run had begun was not compared, and once that leg had finished again the next
+  analysis took a record of the samples replaced under its complex leg.
+- Verified: the reviewer's 3 reproductions (4 cases, all fail on 22e8bc0) and 16 of the module pass; 65 tests of
+  the water and the network pass; whole unit suite of 72ef974 running.
+- Refs: PR #36 (72ef974); `docs/protocol.md` (running again in the same output directory).
 
 ### 2026-12-16 — [amendment] The owner's review of d3f7278: where the water comes from, value by value
 - What: where each value of the water that a summary holds comes from is told as it is read: every value where the
