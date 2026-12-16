@@ -44,7 +44,7 @@ English and Japanese) are on the GitHub Wiki.
 
 | item | status |
 |---|---|
-| Unit tests (CPU) | 1557 passed, 0 failed (2026-12-16, PR #36 at 72ef974, image `cufep:dev`, `scripts/in_docker.sh python -m pytest` in nine groups of the test modules) |
+| Unit tests (CPU) | 1562 passed, 0 failed (2026-12-16, PR #36 at 39d414d, image `cufep:dev`, `scripts/in_docker.sh python -m pytest` in nine groups of the test modules) |
 | GPU tests | 87 passed (7d9b4eb, one GPU, PR #30); not run on 773cb0f, nor for PR #32, which changes no file of `src/` |
 | CI | `unit` (CPU tests in the conda environment of `docker/environment.yml`); `harness` (PROGRESS.md budget, README pair, names of commercial products, ruff) |
 | TYK2 example (ejm_31, experiment -9.54 kcal/mol) | `config.yaml` sets 5 ns of production per window (PR #4; the default stays 10 ns). With `selection: auto` in the full TYK2 run: -9.84 ± 0.33 kcal/mol; one earlier calculation: -8.94 ± 0.77. With the default `interactions` and the MD for the restraint from the pose that was given, four calculations of the same YAML and seed (4 GPUs each, PR #6): -12.16 ± 0.32 (image of 720cdb1), -12.23 ± 0.64, -8.84 ± 0.91 and -8.33 ± 0.74 (image of 1b770da, the same code of the sampling); mean -10.39, standard deviation 2.09 kcal/mol. Complex leg 42.95, 42.91, 40.19, 39.34 (standard deviation 1.86); solvent leg 20.23, 20.13, 20.77, 20.44 (0.29); release of the restraint -10.55 to -10.57. The four chose the same six anchors (backbone of VAL 981, its hydrogen bond in 764 to 771 of 800 frames) with the same reference angles. Overlap criterion met in every leg (lowest 0.131); a window with fewer than 50 independent samples in five of the eight legs (fewest 6, a solvent leg). The 1 ns blocks of one complex leg range from 38.1 to 43.2 kcal/mol. The first version of the selection (MD for the restraint after 5 ns of free MD), four runs: -10.85, -11.99, -5.83, -9.77, standard deviation 2.7. In the full TYK2 run with the defaults of 2026-11-22 (e77a6c5, PR #8): -10.08 ± 0.37 (complex leg 40.43, solvent leg 19.79; 33 and 18 windows; lowest overlap 0.154 and 0.189; a window with fewer than 50 independent samples in the complex leg). In the full TYK2 run with three calculations (8465a80, the record of `benchmarks/results/`): -9.96 ± 0.33 (calculations -10.31, -9.65, -9.92) |
@@ -114,7 +114,7 @@ Open items:
   written in place of a summary that gave none, and a record replaced under a leg was saved. A directory whose
   `sampling.repeats` was lowered was combined by a run and refused by the analysis.
 - Verified: the reviewer's 5 cases (4 fail on 1d54b9a) and 74 tests of the water and the network pass on 39d414d;
-  whole unit suite of 39d414d running.
+  whole unit suite 1562 passed, 0 failed on 39d414d.
 - Refs: PR #36 (39d414d); `docs/protocol.md` (running again in the same output directory).
 
 ### 2026-12-16 — [amendment] An independent review of f65fcda: the moves made known from the result alone
