@@ -1705,8 +1705,10 @@ belong together:
   What it sets aside is looked at as every record (three looks), and what is there again is moved
   into the same archive before it is completed; the scheduler sets aside once as it begins a leg,
   and the leg's process does not again.
-- Values of the water (grand canonical moves) that a summary holds of a leg not run again are
-  never replaced by other values read now: the analysis and the run refuse, nothing written.
+- Values of the water (grand canonical moves) that a summary holds of a leg are never replaced by
+  other values read from the record of its samples (a result of a version that does not record
+  them): the analysis and the run refuse, nothing written. A result that records them is the
+  leg's own record; a leg run again writes a new one, and its values are taken.
 - How the bilayer changed and how far the ligand was from its input pose are taken from the
   files of the leg whenever its result is made, as numbers. The notes with a verdict on them
   that earlier versions wrote into those files and into their results (whether the bilayer had
