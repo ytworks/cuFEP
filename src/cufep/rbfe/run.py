@@ -408,16 +408,22 @@ def water_of_the_samples(result: dict) -> tuple[str, ...]:
     return ()
 
 
-def water_held(edge: dict) -> dict[int, dict]:
+def water_held(edge: dict, repeats: int | None = None) -> dict[int, dict]:
     """What a summary holds of the grand canonical moves of water of the complex leg of each repeat of an edge with a
     ddG of its own, by repeat: the repeat's record of them; of a summary that holds them of the edge alone, not of its
     repeats, the edge's, which the repeats of its ddG agreed in, without the values of the water for a repeat the edge
     names among those that did not record them. One reader for the analysis that writes the summary again and for
     the run that combines the legs (an independent review of f65fcda: the two held a summary of the water of an edge
-    alone otherwise, the one refused what the other combined, and a repeat without a ddG was held to it)."""
-    repeats = [r for r in edge.get("repeats") or [] if isinstance(r, dict) and "ddg" in r and "repeat" in r]
+    alone otherwise, the one refused what the other combined, and a repeat without a ddG was held to it).
+
+    ``repeats``: the repeats the directory combines now, as its configuration records them (the others are not read
+    and are held to nothing, as :func:`files_gone` has it; the owner's review of 1d54b9a, P2: a directory whose
+    ``sampling.repeats`` was lowered was combined by a run and refused by the analysis, for the water of a repeat
+    that is left out)."""
+    entries = [r for r in edge.get("repeats") or [] if isinstance(r, dict) and "ddg" in r and "repeat" in r
+               and (repeats is None or (isinstance(r["repeat"], int) and 0 <= r["repeat"] < repeats))]
     if any(isinstance(r.get("water_moves"), dict) for r in edge.get("repeats") or [] if isinstance(r, dict)):
-        return {r["repeat"]: r.get("water_moves") for r in repeats}
+        return {r["repeat"]: r.get("water_moves") for r in entries}
     conditions = edge.get("conditions")
     of_edge = conditions.get("water_moves") if isinstance(conditions, dict) else None
     if not isinstance(of_edge, dict):
@@ -427,7 +433,7 @@ def water_held(edge: dict) -> dict[int, dict]:
     unrecorded = ({n for n in named if isinstance(n, int) and not isinstance(n, bool)}
                   if isinstance(named, list) else set())
     without = {key: value for key, value in of_edge.items() if key not in WATER_VALUES}
-    return {r["repeat"]: without if r["repeat"] in unrecorded else of_edge for r in repeats}
+    return {r["repeat"]: without if r["repeat"] in unrecorded else of_edge for r in entries}
 
 
 def water_read_now(edge_dir: Path | None, repeat: int, of_made) -> tuple[dict | None, tuple[str, ...] | None]:
@@ -453,7 +459,8 @@ def water_read_now(edge_dir: Path | None, repeat: int, of_made) -> tuple[dict | 
     return water_moves_of_leg(result, directory), water_of_the_samples(result)
 
 
-def water_record_changed(stored: dict, made: dict | None, edge_dir: Path | None = None) -> list[str]:
+def water_record_changed(stored: dict, made: dict | None, edge_dir: Path | None = None,
+                         repeats: int | None = None) -> list[str]:
     """Of an edge of the summary a directory has (``stored``) and the same edge made again from the results of its
     legs (``made``): its repeats whose values of the water the summary holds (:func:`water_held`) and that are read as
     other values now (:func:`water_moves_changed`) from the record of the samples of their complex leg
@@ -463,7 +470,7 @@ def water_record_changed(stored: dict, made: dict | None, edge_dir: Path | None 
     another water was written)."""
     again = {r["repeat"]: r for r in (made or {}).get("repeats") or [] if "repeat" in r}
     out = []
-    for n, held in water_held(stored).items():
+    for n, held in water_held(stored, repeats).items():
         read, keys = water_read_now(edge_dir, n, (again.get(n) or {}).get("water_moves"))
         changed = water_moves_changed(held, read, keys if keys is not None else (*WATER_VALUES, WATER_RULE))
         if changed and keys is None:
@@ -554,7 +561,7 @@ def check_results_combined(out_dir: Path, edges, selected, only_legs, repeats: i
         held = had.get(name) or {}
         read = set(repeats_read(held))
         entries = {entry.get("repeat"): entry for entry in held.get("repeats") or [] if entry.get("repeat") in read}
-        water = water_held(held)
+        water = water_held(held, repeats)
         for repeat in range(repeats):                             # the repeats this run combines
             entry = entries.get(repeat)                           # what the summary read of the repeat, if it did
             for leg in ("complex", "solvent"):
@@ -1432,7 +1439,8 @@ def not_made_again(stored: Path, gone: list[tuple[str, list[str]]]) -> str:
             "is: cufep benchmark report NAME DIRECTORY --protocol rbfe")
 
 
-def water_record_gone(stored: dict, made: dict | None, edge_dir: Path | None = None) -> list[str]:
+def water_record_gone(stored: dict, made: dict | None, edge_dir: Path | None = None,
+                      repeats: int | None = None) -> list[str]:
     """Of an edge of the summary a directory has (``stored``; with a ddG, or refused one for its repeats) and the
     same edge made again from the results of its legs (``made``): the repeats of whose complex leg the summary
     holds something of the grand
@@ -1445,7 +1453,7 @@ def water_record_gone(stored: dict, made: dict | None, edge_dir: Path | None = N
     water; that edge was not looked at, having no ddG, and got the mean of the two repeats.) Each repeat is held to
     what the summary holds of it (:func:`water_held`, also of a summary that holds them of the edge alone)."""
     again = {r["repeat"]: r for r in (made or {}).get("repeats") or [] if "repeat" in r}
-    return [f"repeat_{n}/complex/hrex {WATER_RECORD}" for n, held in water_held(stored).items()
+    return [f"repeat_{n}/complex/hrex {WATER_RECORD}" for n, held in water_held(stored, repeats).items()
             if water_moves_lost(held, water_read_now(edge_dir, n, (again.get(n) or {}).get("water_moves"))[0])]
 
 
@@ -1511,6 +1519,7 @@ def rewrite_results(out_dir: Path) -> dict:
     network and the number of repeats are those the directory records now (``network.json``,
     ``resolved_config.yaml``), as for the run."""
     from cufep.run import lock_output_directory
+    from cufep.sampling.storage import one_read_of_the_records
 
     out_dir = Path(out_dir)
     lock = lock_output_directory(out_dir)
@@ -1523,16 +1532,20 @@ def rewrite_results(out_dir: Path) -> dict:
         gone = [(edge, files) for edge, files in gone if files]
         if gone:
             raise WorkflowError(not_made_again(stored, gone))
-        summary = analyse_directory(out_dir, summary=kept)   # (its record of the edges not run, as read above)
-        made = {e["edge"]: e for e in summary["edges"]}
-        gone = [(e["edge"], water_record_gone(e, made.get(e["edge"]), out_dir / "edges" / e["edge"])) for e in had]
-        gone = [(edge, files) for edge, files in gone if files]
-        if gone:
-            raise WorkflowError(not_made_again(stored, gone))
-        # values of the water that the summary holds and that are read as other values now, the legs not run again:
-        # a record replaced under a leg, which no analysis makes the summary from (review of 8913d6d)
-        changed = [(e["edge"], water_record_changed(e, made.get(e["edge"]), out_dir / "edges" / e["edge"]))
-                   for e in had]
+        # the record of the samples of a leg is read once here: the summary is written from the same read its
+        # checks hold it to (the owner's review of 1d54b9a, P1)
+        with one_read_of_the_records():
+            summary = analyse_directory(out_dir, summary=kept)   # (its record of the edges not run, as read above)
+            made = {e["edge"]: e for e in summary["edges"]}
+            gone = [(e["edge"], water_record_gone(e, made.get(e["edge"]), out_dir / "edges" / e["edge"], repeats))
+                    for e in had]
+            gone = [(edge, files) for edge, files in gone if files]
+            if gone:
+                raise WorkflowError(not_made_again(stored, gone))
+            # values of the water that the summary holds and that are read as other values now, the legs not run
+            # again: a record replaced under a leg, which no analysis makes the summary from (review of 8913d6d)
+            changed = [(e["edge"], water_record_changed(e, made.get(e["edge"]), out_dir / "edges" / e["edge"],
+                                                        repeats)) for e in had]
         changed = [(edge, what) for edge, what in changed if what]
         if changed:
             shown = "; ".join(f"{edge}: {', '.join(what)}" for edge, what in changed[:3])

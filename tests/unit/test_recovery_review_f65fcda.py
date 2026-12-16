@@ -3,6 +3,7 @@ on or off by a record of its samples replaced under it (F1); a summary that hold
 its repeats, against which a repeat without a ddG was held (F2) and which the analysis that writes the summary again
 (`cufep rbfe analyze --write`) and the check before a run that combines the legs held otherwise (F3)."""
 import json
+from pathlib import Path
 
 import pytest
 import yaml
@@ -224,3 +225,60 @@ def test_a_repeat_named_true_among_those_without_the_values_is_not_repeat_one(tm
         with pytest.raises(workflow.WorkflowError, match="a~b: repeat_1/complex/hrex"):
             _attempt(tmp_path, action, repeats=2)
     assert _tables(tmp_path) == saved
+
+
+@pytest.mark.parametrize("fail_at", [1, 2, 3])
+def test_a_read_of_the_record_of_the_samples_that_fails_writes_nothing(tmp_path, monkeypatch, fail_at):
+    """The owner's review of 1d54b9a (P1): the complex leg of a~b records the counts of the moves alone and its
+    samples -5.0 kcal/mol, those of b~c -6.09, so the summary gives no network. With the record of the samples of
+    a~b read more than once by the analysis, a read that failed made the values unknown for one reader and not for
+    the next: the first read failing wrote the network of one water (a +0.667, b -0.833, c +0.167 kcal/mol) from
+    values read as unknown while the checks read them again and found nothing lost or changed; the third failing
+    saved a record replaced under the leg (-6.09). The record is read once, and a read that fails makes the values
+    unknown for the summary and its checks alike, which refuse."""
+    _run_directory(tmp_path, {"a~b": (-12.0, -10.5), "b~c": (-8.0, -9.0)})
+    leg = tmp_path / "edges" / "a~b" / "repeat_0" / "complex"
+    (leg / "result.json").write_text(json.dumps(_counts_only(-12.0)))
+    _manifest(leg, _moves(mu=-5.0))
+    for p in tmp_path.glob("edges/*/repeat_0/*/result.json"):   # (the bonded terms of the dummies recorded,
+        p.write_text(json.dumps(dict(json.loads(p.read_text()), dummy_bonded_terms="separated")))  # so that the
+    before = run.rewrite_results(tmp_path)                        # record of the samples is read for the water)
+    assert before["dg"] is None and all("ddg" in e for e in before["edges"])
+    saved = _tables(tmp_path)
+    if fail_at != 1:
+        _manifest(leg, _moves(mu=-6.09))                     # the record of the samples alone replaced
+    read, reads = Path.read_text, []
+
+    def failing(path, *args, **kw):
+        if path == leg / "hrex" / "manifest.json":
+            reads.append(1)
+            if len(reads) == fail_at:
+                raise OSError(5, "I/O error")
+        return read(path, *args, **kw)
+
+    monkeypatch.setattr(Path, "read_text", failing)
+    with pytest.raises(workflow.WorkflowError, match="a~b: repeat_0/complex/hrex"):
+        run.rewrite_results(tmp_path)
+    assert _tables(tmp_path) == saved and reads                      # (the failure was reached)
+
+
+@pytest.mark.parametrize("case", ["missing", "changed"])
+def test_a_repeat_the_directory_no_longer_combines_is_held_to_nothing(tmp_path, case):
+    """The owner's review of 1d54b9a (P2): a summary of two repeats, then `sampling.repeats` lowered to 1. The
+    record of the samples of the complex leg of repeat 1, which the directory no longer combines, moved away or
+    replaced (-6.09 to -5.0 kcal/mol): the run combined the directory and the analysis refused it. The repeats
+    that are left out are read by neither, as the check of the results that are gone has it."""
+    _run_directory(tmp_path, {"a~b": (-12.0, -10.5), "b~c": (-8.0, -9.0)})
+    config = tmp_path / "resolved_config.yaml"
+    config.write_text(yaml.safe_dump({"sampling": {"repeats": 2}}))
+    _write_legs(tmp_path, "a~b", 1, _counts_only(-12.4), _with_moves(-10.5, NO_MOVES))
+    leg = tmp_path / "edges" / "a~b" / "repeat_1" / "complex"
+    _manifest(leg, _moves(mu=-6.09))
+    assert run.rewrite_results(tmp_path)["edges"][0]["ddg"] == pytest.approx(-1.7)
+    config.write_text(yaml.safe_dump({"sampling": {"repeats": 1}}))
+    if case == "missing":
+        (leg / "hrex" / "manifest.json").rename(tmp_path / "aside")
+    else:
+        _manifest(leg, _moves(mu=-5.0))
+    _attempt(tmp_path, "reuse")
+    assert run.rewrite_results(tmp_path)["edges"][0]["ddg"] == pytest.approx(-1.5)

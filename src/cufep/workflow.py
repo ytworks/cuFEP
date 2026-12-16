@@ -8202,6 +8202,16 @@ WATER_VALUES = ("excess_chemical_potential_kcal_per_mol", "standard_volume_nm3")
 WATER_MOVES = "grand canonical moves of water in the complex leg"
 
 
+def water_of_the_samples_of(samples_dir: Path) -> dict | None:
+    """What the record of the samples of a leg says of the grand canonical moves of water
+    (:func:`water_moves_of` of :func:`cufep.sampling.storage.recorded_conditions`; None where nothing records
+    them or the record cannot be read), read once within
+    :func:`cufep.sampling.storage.one_read_of_the_records`."""
+    from cufep.sampling.storage import recorded_conditions
+
+    return water_moves_of(recorded_conditions(samples_dir))
+
+
 def water_moves_of_leg(result: dict, leg_dir: Path) -> dict:
     """The grand canonical moves of water a complex leg was sampled with (:func:`water_moves_of`): as its
     result records them; for a result that does not (a version before the record), as its samples do. A
@@ -8217,9 +8227,7 @@ def water_moves_of_leg(result: dict, leg_dir: Path) -> dict:
     values of the water and the rule, never that (an independent review of f65fcda: a record of samples without
     the moves, put in the place of that of a leg whose result has their counts, made it a leg without them, and a
     network of one water was written in place of a summary that gave none). One reader for the absolute and the
-    relative calculation."""
-    from cufep.sampling.storage import recorded_conditions
-
+    relative calculation; within :func:`one_read_of_the_water`, the record of the samples of a leg is read once."""
     recorded = result.get("water_moves")
     if isinstance(recorded, dict) and (not recorded.get("enabled") or WATER_RULE in recorded):
         return recorded
@@ -8227,7 +8235,7 @@ def water_moves_of_leg(result: dict, leg_dir: Path) -> dict:
         return {"enabled": False}
     # from the record of the samples alone: a result is combined also where the parts of its samples were set
     # aside, which a reader of the samples refuses (fourth review of PR #21)
-    of_samples = water_moves_of(recorded_conditions(Path(leg_dir) / "hrex"))
+    of_samples = water_of_the_samples_of(Path(leg_dir) / "hrex")
     of_samples = of_samples if isinstance(of_samples, dict) and of_samples.get("enabled") else {}
     if isinstance(recorded, dict):
         # a result of a version that recorded the values of the water and not yet the rule of the mover

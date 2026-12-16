@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from numbers import Integral
 from pathlib import Path
 from typing import NamedTuple
@@ -412,14 +414,47 @@ def stored_conditions(directory: str | Path) -> tuple[int, dict | None]:
     return (n, conditions) if n and isinstance(conditions, dict) else (n, None)
 
 
+#: the record of the samples of a leg, read once within :func:`one_read_of_the_records` (by directory): None
+#: where it is not read once, else what each read gave, a read that failed (None) among them
+_RECORDED: ContextVar[dict[str, dict | None] | None] = ContextVar("recorded_conditions_read", default=None)
+
+
+@contextmanager
+def one_read_of_the_records():
+    """Within it, the conditions recorded with the samples of a leg are read once, and every later reader of that
+    leg is given what that read gave, a read that failed among them.
+
+    What an analysis writes of a leg from that record and what its checks hold the summary to must come from one
+    read: the owner's review of 1d54b9a (P1) replaced a summary that gave no network, for two values of the water,
+    by the network of one water when one read of the record of the samples of a leg failed (the values reached the
+    summary as unknown, while the checks read them again and found nothing lost or changed), and saved a record
+    replaced under a leg when the last of three reads failed. Every value of the record (the water, the bonded
+    terms of the dummies, the rule of the mover) is so one value in the summary and in its checks."""
+    token = _RECORDED.set({})
+    try:
+        yield
+    finally:
+        _RECORDED.reset(token)
+
+
 def recorded_conditions(directory: str | Path) -> dict | None:
     """The conditions recorded with the samples in ``directory``, from their record alone (the manifest; the
     file of samples of an earlier version): also where parts of the samples were set aside, which every reader
     of the samples refuses (:func:`stored_layout`), and for a leg that has no samples yet. None if nothing
     records them or the record cannot be read. For what is said of a leg from its record (the rule of the mover
     of a result, the time step of a start checkpoint), never to read or continue samples. Fourth review of PR
-    #21: `cufep rbfe analyze` stopped for a whole directory when the HDF5 parts of one leg were moved away."""
+    #21: `cufep rbfe analyze` stopped for a whole directory when the HDF5 parts of one leg were moved away.
+    Within :func:`one_read_of_the_records` the record of a leg is read once."""
     d = Path(directory)
+    read = _RECORDED.get()
+    if read is not None:
+        if str(d) not in read:
+            read[str(d)] = _recorded_conditions(d)
+        return read[str(d)]
+    return _recorded_conditions(d)
+
+
+def _recorded_conditions(d: Path) -> dict | None:
     try:
         manifest = read_manifest(d)
         if manifest is not None:
