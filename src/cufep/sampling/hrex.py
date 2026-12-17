@@ -420,11 +420,15 @@ class WindowPool:
     noise again in the new process).
     """
 
+    #: where what a worker was given is kept when its window fails (:func:`keep_failure`; None: nothing is kept), and
+    #: the start of the leg: those of a pool that is not given them
+    failures_dir = None
+    start = 0
+
     def __init__(self, spec: LegSpec, devices: list, log=print, holds=None, start: int = 0,
                  failures_dir=None) -> None:
         ctx = mp.get_context("spawn")
         self.spec, self.log, self.holds = spec, log, holds
-        #: where what a worker was given is kept when its window fails (:func:`keep_failure`), and the start
         self.failures_dir, self.start = failures_dir, start
         self._make = lambda device, number: _Process(ctx, spec, device, None, number, start)
         self._next_worker_id = len(devices)
