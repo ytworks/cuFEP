@@ -105,7 +105,7 @@ Open items:
   (the CUDA runtime on GPU 0): released. Replayed alone on one GPU (`spikes/m70`), the kept configuration of the one
   replica of a fault's first reporter gave 719 again (replica 17, state 19, one random stream; theta_B 10.6 degrees from
   a line 25 steps before). Controls of ejm_54 from the same inputs on 8 GPUs: v1 9 faults (one leg failed with 807,
-  plan step 5b, now fixed), v2 none. Both benchmark sets run with image bb37263 (5b). Step 5c (counts): not done.
+  plan step 5b, now fixed), v2 none. Both benchmark sets run with image bb37263 (5b). Step 5c (counts): issue #40, not here.
 - The conda environment is not locked (`docker/environment.yml` pins OpenMM 8.4, CUDA 13.4,
   ProLIF 2.2.3 and MDAnalysis 2.11 only); a rebuild of the image can change other packages.
 
