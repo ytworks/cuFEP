@@ -244,9 +244,10 @@ class Schedule:
 
     def check_arrays(self) -> None:
         """Raise ValueError unless the file holds one stage number and one lambda for each state, each stage number one
-        of its stages and each lambda a number from 0 to 1: what is checked before anything reads them (the owner's
-        review of 2728474: a stage number -1 was taken as the last stage, and arrays one too short raised an
-        IndexError where a refusal with the file was meant)."""
+        of its stages and each lambda a number from 0 to 1, and each state a REST2 scale the file can have (1 in a
+        file of scale 1): what is checked before anything reads them (the owner's review of 2728474: a stage number
+        -1 was taken as the last stage, and arrays one too short raised an IndexError where a refusal with the file
+        was meant)."""
         n = len(self.states)
         if len(self.stage_of_state) != n or len(self.stage_lambda) != n:
             raise ValueError(f"it has {n} states, {len(self.stage_of_state)} stage numbers and "
@@ -258,6 +259,19 @@ class Schedule:
             if isinstance(lam, bool) or not isinstance(lam, (int, float, np.floating)) \
                     or not math.isfinite(float(lam)) or not 0.0 <= lam <= 1.0:
                 raise ValueError(f"the lambda of its state {k} is {lam!r}, not a number from 0 to 1")
+        # the REST2 scale of each window: a window may have one of its own (Schedule.t allows several scales at one
+        # lambda), but a file of a leg without REST2 (its scale 1) has windows of scale 1 only, since the System of
+        # such a leg is built without REST2 and refuses a scaled window when the run sets it (the owner's review of
+        # 97bd6a7: a file of scale 1 with one window at 1.25 passed every check, also before --reschedule set the
+        # windows and samples of the leg aside). The scale of the file is held to that of the run where it is read
+        off = abs(float(self.rest2_scale) - 1.0) <= 1e-9
+        for k, state in enumerate(self.states):
+            scale = float(getattr(state, "rest2_scale", 1.0))
+            if off and abs(scale - 1.0) > 1e-9:
+                raise ValueError(f"it is of a leg without REST2 (its REST2 scale is 1), but its state {k} has a "
+                                 f"REST2 scale of {scale:g}; a leg without REST2 has none")
+            if not math.isfinite(scale) or scale < 1.0:
+                raise ValueError(f"the REST2 scale of its state {k} is {scale!r}, not a finite number of at least 1")
 
     def check_leg(self, leg: str, stages: list[str], path=None) -> None:
         """Raise ValueError unless this is a schedule of the given leg, and of the given path
@@ -299,13 +313,31 @@ class Schedule:
                                  f"({described(wanted)})")
         # (the ends read the first and the last state alone; what follows reads the stage and lambda of every state)
         self.check_arrays()
-        if path is not None and not path.is_first_path:
+        ids = list(self.state_ids) if self.state_ids is not None else list(range(len(self.states)))
+        if path is None or path.is_first_path:
+            # the path of the first versions, whose System has the restraint whole and the torsions of the ligand as
+            # the force field has them: a state has one coefficient for the distance, the angles and the dihedrals of
+            # the restraint, and torsions at 1. Where its windows are is the file's (the owner's review of 97bd6a7: a
+            # window of the restrain stage with lambda_restraint_angles 0.1 and lambda_restraints 0.2 was taken, and
+            # the evaluator of the energies and the setting of the window refused it when the run came to it)
+            for k, state in enumerate(self.states):
+                own = [(name, getattr(state, name)) for name in ("lambda_restraint_angles",
+                                                                 "lambda_restraint_dihedrals")
+                       if getattr(state, name, None) is not None]
+                if own:
+                    raise ValueError(f"its state {k} (ID {ids[k]}) has " + ", ".join(f"{name} {value:g}"
+                                                                                  for name, value in own)
+                                     + f" where lambda_restraints is {state.lambda_restraints:g}; on the path of "
+                                     "the first versions the restraint is switched on whole, with one coefficient")
+                if getattr(state, "lambda_torsions", 1.0) != 1.0:
+                    raise ValueError(f"its state {k} (ID {ids[k]}) has lambda_torsions {state.lambda_torsions:g}; on "
+                                     "the path of the first versions the torsions of the ligand are not softened")
+        else:
             # every state is the state of the path at its stage and lambda (the owner's review of 1e5f569: a file of the
             # path staged whose states between the ends left out the angles of the restraint was taken, and its states
             # had the angles at the coefficient of the distance). Every coefficient but the REST2 scale, which a
             # window may have of its own (Schedule.t allows several scales at one lambda; the owner's review of
             # 2728474: a window at the lambda of another with another scale was refused)
-            ids = list(self.state_ids) if self.state_ids is not None else list(range(len(self.states)))
             for k, state in enumerate(self.states):
                 stage, lam = stages[self.stage_of_state[k]], float(self.stage_lambda[k])
                 wanted = path.state(stage, lam, self.rest2_scale)

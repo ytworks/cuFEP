@@ -108,6 +108,15 @@ Open items:
 
 ## Change Log
 
+### 2026-12-17 — [amendment] The owner's review of 97bd6a7: windows a leg's System cannot take, the barrier corrected
+- What: refused before a run writes or `--reschedule` sets a leg aside: a window with a REST2 scale in a schedule of
+  scale 1 (REST2 off), and on the path of the first versions a window with a coefficient of its own for the angles or
+  dihedrals of the restraint or softened torsions. `docs/configuration.md` corrected: the barrier on the side the angle
+  was near is 12.7 to 92.4 kT (3 of the 9 near 180 degrees), not 16 to 89; below 10 kT in some windows only. `spikes/m73`
+  compares the clients of one GPU and joins a record to its own start (still 9 of 9); `spikes/m70` replays a leg
+  without samples; the retry line keeps the GPU error.
+- Why: the owner's review of 97bd6a7. Verified: a unit test per fix (fails on 97bd6a7). Refs: PR #39; the plan.
+
 ### 2026-12-17 — [amendment] The owner's review of 2728474: the counts of the faults, the windows read safely
 - What: corrects the entry below ("8 of 9"): in all 9 fatal GPU errors of the run of ejm_54 the first worker to report
   held the replica nearest a straight line, in a state with the dihedrals on and the angles off (`spikes/m73`, joined

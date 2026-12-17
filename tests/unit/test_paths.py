@@ -1042,3 +1042,85 @@ def test_the_windows_a_leg_has_are_held_to_its_path_and_read_safely_before_the_r
         with pytest.raises(WorkflowError, match="schedule.yaml"):
             check()
         assert sched_file.read_bytes() == written, name
+    # review of 97bd6a7: a file that cannot be read at all (a coefficient above 1) is refused with the file and what
+    # to do, as the others are
+    bad = {**good, "states": [dict(s) for s in good["states"]]}
+    bad["states"][21]["lambda_restraint_angles"] = 1.2
+    sched_file.write_text(yaml.safe_dump(bad, sort_keys=False))
+    written = sched_file.read_bytes()
+    with pytest.raises(WorkflowError, match=r"schedule\.yaml.*--reschedule"):
+        check()
+    assert sched_file.read_bytes() == written
+
+
+def _restrained_window(schedule) -> int:
+    """The first window of ``schedule`` whose restraint is partly on."""
+    return next(k for k, s in enumerate(schedule.states) if 0.0 < s.lambda_restraints < 1.0)
+
+
+@pytest.mark.parametrize("given", [False, True])
+def test_a_window_with_a_rest2_scale_is_refused_for_a_leg_without_rest2(tmp_path, given):
+    """Review of 97bd6a7: with REST2 off (sampling.rest2.scale 1) a file of scale 1 with one window at 1.25 passed the
+    checks, the leg's own at a resume and a given one before --reschedule set the windows and samples of the leg aside;
+    the System of the leg is built without REST2 and refused the window when the run set it. It is refused there, and
+    with REST2 on a window of a scale of its own is still taken."""
+    from dataclasses import replace
+
+    from cufep.workflow import WorkflowError, check_given_schedule, check_leg_reuse
+
+    path = LegPath("complex", "staged", "rotatable")
+    lig = tmp_path / "lig"
+    leg_dir = lig / "repeat_0" / "complex"
+    leg_dir.mkdir(parents=True)
+    for scale, refused in ((1.0, True), (1.5, False)):
+        schedule = schedule_from_table(path, rest2_scale=scale)
+        states = list(schedule.states)
+        states[30] = replace(states[30], rest2_scale=1.25)
+        target = tmp_path / "given.yaml" if given else leg_dir / "schedule.yaml"
+        replace(schedule, states=states).save(target, leg="complex")
+        settings = {"file": str(target)} if given else {"mode": "reference_table"}
+        cfg = _config(alchemy={"restraint_schedule": "staged", "torsion_softening": "rotatable"},
+                      lambda_schedule=settings, sampling={"rest2": {"scale": scale}})
+        written = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+        def check(cfg=cfg):
+            if given:
+                check_given_schedule(cfg, lig, "complex", 0, reschedule=True)
+            else:
+                check_leg_reuse(cfg, lig, "complex", 0, {"made_from": {}}, cfg.sampling.production("complex"))
+
+        if refused:
+            with pytest.raises(WorkflowError, match=r"(given|schedule)\.yaml.*state 30 has a REST2 scale of 1\.25"):
+                check()
+        else:
+            check()
+        assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == written
+
+
+def test_a_window_with_a_part_of_the_restraint_of_its_own_is_refused_on_the_path_of_the_first_versions(tmp_path):
+    """Review of 97bd6a7: on the path `sequential` without softening the restraint is built whole, and a given file
+    whose window of the restrain stage at lambda_restraints 0.2 had lambda_restraint_angles 0.1 passed the check before
+    --reschedule, its ends being right; the energies of the window and its setting refused it when the run came to it.
+    It is refused there, as is softened torsions on this path; the angles at 0.2, or not named, pass."""
+    from dataclasses import replace
+
+    from cufep.workflow import WorkflowError, check_given_schedule
+
+    schedule = schedule_from_table(LegPath("complex"), rest2_scale=1.0)
+    k = _restrained_window(schedule)
+    given = tmp_path / "given.yaml"
+    cfg = _config(lambda_schedule={"file": str(given)}, sampling={"rest2": {"scale": 1.0}})
+    lig = tmp_path / "lig"
+    distance = schedule.states[k].lambda_restraints
+    for changed, refused in (({"lambda_restraint_angles": distance / 2}, "lambda_restraint_angles"),
+                             ({"lambda_restraint_dihedrals": distance / 2}, "lambda_restraint_dihedrals"),
+                             ({"lambda_torsions": 0.5}, "lambda_torsions"),
+                             ({"lambda_restraint_angles": distance}, None), ({}, None)):
+        states = list(schedule.states)
+        states[k] = replace(states[k], **changed)
+        replace(schedule, states=states).save(given, leg="complex")
+        if refused:
+            with pytest.raises(WorkflowError, match=rf"given\.yaml.*its state {k} \(ID {k}\) has {refused}"):
+                check_given_schedule(cfg, lig, "complex", 0, reschedule=True)
+        else:
+            check_given_schedule(cfg, lig, "complex", 0, reschedule=True)

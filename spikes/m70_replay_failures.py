@@ -55,11 +55,14 @@ import numpy as np
 
 def leg_spec_of(run: Path, ligand: str, repeat: int):
     """The LegSpec of the complex leg of ``repeat`` as the run made it, checked against the conditions its samples
-    record, its restraint, the directory of the leg and its schedule."""
+    record (a leg without samples yet: those recorded with the checkpoint of its start, the owner's review of 97bd6a7:
+    a leg stopped by failures in its first iteration was not replayed), its restraint, the directory of the leg and its
+    schedule."""
     from cufep.alchemy.lddm import restraint_from_dict
     from cufep.alchemy.schedule import Schedule
     from cufep.config.schema import Config, read_settings
-    from cufep.sampling.storage import conditions_differences, stored_backend, stored_conditions
+    from cufep.engine.leg import start_conditions
+    from cufep.sampling.storage import conditions_differences, stored_conditions
     from cufep.workflow import (
         alchemical_box,
         alchemical_leg,
@@ -80,15 +83,22 @@ def leg_spec_of(run: Path, ligand: str, repeat: int):
     system, gcmc = leg_system(cfg, prep, "complex")
     built = alchemical_leg(cfg, system, prep, alchemical_box(eq, gcmc, leg_dir), restraint, True, gcmc)
     schedule = Schedule.load(leg_dir / "schedule.yaml")
-    backend = stored_backend(leg_dir / "hrex")
+    n, stored = stored_conditions(leg_dir / "hrex")
+    if n == 0:
+        stored = start_conditions(leg_dir)
+    what = "samples" if n else "checkpoint of the start"
+    if stored is None:
+        raise SystemExit(f"{leg_dir}: its {what} record no conditions, so the System the failures were made with "
+                         "cannot be checked; nothing is replayed")
+    backend = stored.get("backend")
+    if not backend:
+        raise SystemExit(f"{leg_dir}: the conditions of its {what} name no backend; nothing is replayed")
     spec = leg_spec(cfg, built, replica_states(cfg, "complex", schedule), prep_info["complex_barostat"],
                     float(eq["timestep_fs"]), backend, 0, **replica_state_ids(cfg, "complex", schedule))
-    _n, stored = stored_conditions(leg_dir / "hrex")
-    differing = conditions_differences(stored or {}, spec.conditions())
-    if stored is None or differing:
-        raise SystemExit(f"{leg_dir}: the System built here is not the one the samples were made with (run this "
-                         "script with the source of the rule of their path, the module docstring): "
-                         + ("; ".join(differing) if differing else "the samples record no conditions"))
+    differing = conditions_differences(stored, spec.conditions())
+    if differing:
+        raise SystemExit(f"{leg_dir}: the System built here is not the one of its {what} (run this script with the "
+                         "source of the rule of their path, the module docstring): " + "; ".join(differing))
     return spec, restraint, leg_dir, schedule
 
 
@@ -228,6 +238,10 @@ def summary(trace_path: Path, exitcode) -> dict:
     else:
         last = steps[-1]["step"] if steps else None
         ended = f"not to its end (last step recorded {last}; the process ended with exit code {exitcode})"
+    if exitcode != 0 and "exit code" not in ended:
+        # the end of the process apart from what the trace reached (the owner's review of 97bd6a7: a process that
+        # ended with -6 after its last record was told as one that ran the iteration)
+        ended += f"; the process ended with exit code {exitcode}"
     finite = [r for r in steps if r["finite"]]
     return {"ended": ended, "exit_code": exitcode, "start": rows[0] if rows else None,
             "last_finite_step": finite[-1] if finite else None, "closest_to_a_line_deg": min(near, default=None),

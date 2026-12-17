@@ -1868,9 +1868,11 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
 
     has_starts = False                               # the start configurations of the windows of the leg
     if sched_file.exists():
-        schedule = Schedule.load(sched_file)
         try:
-            # what the file holds per state, before anything reads it (the owner's review of 2728474)
+            # what the file holds per state, before anything reads it (the owner's review of 2728474); its reading too,
+            # whose refusal names the file and what to do (review of 97bd6a7: a state with a coefficient above 1 was
+            # refused by Schedule.load without either)
+            schedule = Schedule.load(sched_file)
             schedule.check_arrays()
         except ValueError as exc:
             raise WorkflowError(f"the lambda schedule {sched_file} cannot be used for the {leg} leg: {exc}. Nothing "

@@ -628,8 +628,10 @@ def worker_main(conn, spec: LegSpec, device: int | None, shm_names: dict, worker
             elif msg[0] == "window":                     # one window of the adaptive precalculation
                 from cufep.alchemy.schedule import run_window
 
-                # (the owner's review of 2728474: an error here was told as one between iterations)
-                worker.doing = f"a window of the lambda precalculation ({msg[1].get('state')})"
+                # (the owner's review of 2728474: an error here was told as one between iterations). The step alone: the
+                # state of the window is in the record of the failure (WindowPool._keep_failure), and with it here the
+                # retry line of the log, which gives the first 300 characters, lost the error itself (review of 97bd6a7)
+                worker.doing = "a window of the lambda precalculation"
                 done = run_window(worker.context, worker.integrator, msg[1], *worker.window_mover())
                 worker.doing = "nothing (between windows)"
                 conn.send(("done", done))

@@ -4172,3 +4172,76 @@ def test_a_worker_that_fails_in_a_window_of_the_precalculation_says_so(tiny_leg)
     first = text.splitlines()[0]
     assert kind == "error" and "[while at a window of the lambda precalculation" in first
     assert "between" not in first
+
+
+class _ThreadWorker:
+    """A worker of the lambda precalculation that runs the real ``worker_main`` in a thread of this process (so that a
+    test can replace what a window runs), with the pipe of a process."""
+
+    def __init__(self, ctx, spec, device, names, worker_id, start=0):
+        import multiprocessing as mp
+        import threading
+
+        from cufep.sampling.worker import worker_main
+
+        self.parent, child = mp.Pipe()
+        self.device, self.worker_id, self.start = device, worker_id, start
+        self.thread = threading.Thread(target=worker_main, args=(child, spec, device, names, worker_id, start),
+                                       daemon=True)
+        self.thread.start()
+        self.proc = SimpleNamespace(is_alive=self.thread.is_alive)
+
+    def wait_ready(self, timeout):
+        from cufep.sampling.hrex import WorkerError
+
+        if not self.parent.poll(timeout):
+            raise WorkerError(f"worker {self.worker_id} did not start in {timeout:.0f} s")
+        msg = self.parent.recv()
+        if msg[0] != "ready":
+            raise WorkerError(f"worker {self.worker_id} failed to start: {msg[1]}")
+        return msg[1]
+
+    def stop(self):
+        try:
+            self.parent.send(("stop",))
+        except (BrokenPipeError, OSError):
+            pass
+        self.thread.join(60)
+
+
+def test_the_retry_line_of_a_failed_window_keeps_the_error_of_the_gpu(tiny_leg, monkeypatch):
+    """Review of 97bd6a7: the worker named the window it was at with the whole state of the window, and the log line of
+    the retry, which gives the first 300 characters, lost the fatal GPU error after it with a state of row 21 of the
+    path staged with softened torsions and REST2 1.5 (seven coefficients). The real worker names the step alone (the
+    state is in the record of the failure), and the line has the step and the error."""
+    import openmm
+
+    import cufep.alchemy.schedule as schedule_module
+    import cufep.sampling.hrex as hrex
+    import cufep.sampling.worker as worker_module
+    from cufep.alchemy.paths import LegPath
+    from cufep.alchemy.schedule import schedule_from_table
+    from cufep.sampling.hrex import WindowPool, WorkerError
+
+    def launch_failed(*args, **kwargs):
+        raise openmm.OpenMMException("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+
+    monkeypatch.setattr(schedule_module, "run_window", launch_failed)
+    monkeypatch.setattr(worker_module, "worker_environment", lambda *args: None)   # (the variables of this process)
+    monkeypatch.setattr(hrex, "_Process", _ThreadWorker)
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    monkeypatch.setattr(hrex, "WORK_ATTEMPTS", 2)
+    state = schedule_from_table(LegPath("complex", "staged", "rotatable"), 1.5).states[21].to_dict()
+    assert len(state) == 7
+    spec, _pos, _box = tiny_leg
+    lines: list[str] = []
+    pool = WindowPool(spec, [None], log=lines.append)
+    try:
+        with pytest.raises(WorkerError, match=r"CUDA_ERROR_LAUNCH_FAILED \(719\)"):
+            pool.run([{"window": 0, "state": state, "config": None}])
+    finally:
+        pool.close()
+    retried = [line for line in lines if "restarting it and running its window again" in line]
+    assert len(retried) == 1
+    assert "a window of the lambda precalculation" in retried[0]
+    assert "CUDA_ERROR_LAUNCH_FAILED (719)" in retried[0]

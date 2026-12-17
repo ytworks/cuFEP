@@ -477,9 +477,15 @@ six rows of its restrain stage before them, and the solvent leg the 48 of the ta
   stage and the lambda of a state and is not read back. A schedule from a file is read with the
   IDs it gives; a file without them (every file written before they existed) has those of the
   positions. A schedule on a path (`path` in the file) is used only if every state in it is the
-  state of that path at its stage and lambda, with the REST2 scale of the schedule: a state
+  state of that path at its stage and lambda in every coefficient but the REST2 scale: a state
   that leaves out a coefficient, as the angles of the restraint, is refused before the leg
-  writes anything.
+  writes anything. A schedule without one (the path of the first versions, `sequential` without
+  softened torsions) places its windows as it likes, but each state has one coefficient for the
+  distance, the angles and the dihedrals of the restraint and `lambda_torsions` 1, as the System
+  of that path has them. A window may have a REST2 scale of its own, finite and at least 1; in a
+  schedule of scale 1 (a leg without REST2, whose System has no REST2) every window has 1. These
+  are checked before the leg writes anything, for a given file before `--reschedule` sets the
+  windows and samples of the leg aside.
 - The boosted replicas of `sampling.boosted_end_replicas` are auxiliary windows: they are not
   in `schedule.yaml`. Each has an ID of its own, numbered on from those of the schedule, and
   names the window it was made from as its parent (`cufep.workflow.replica_state_table` gives the

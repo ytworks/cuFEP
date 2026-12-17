@@ -2,11 +2,16 @@
 2728474).
 
 For each teardown of an MPS server of a run (``mps_log/<n>/server.log``), from its line to the next teardown: the
-device, the clients of that device it tore down, and the first of those clients to return 719 (which, by NVIDIA's MPS,
-does not say which client caused the error). Each of those clients is joined to what it kept of its failure
+clients it tore down, each with its device (a teardown can reach the clients of several devices, as NVIDIA's MPS
+documents for a fatal error), and the first of those clients to return 719 (which, by NVIDIA's MPS, does not say which
+client caused the error). Only the clients on the device of that first client are compared; where its device is not one
+(its process named on several), the teardown is not decided. Each client is joined to what it kept of its failure
 (``failures/*.npz`` of a complex leg) by the start of the daemon (the record's ``mps_log``, the name of the log
-directory) and its process: a record that does not name its start (made before the field existed) is joined only where
-its process is in no other log of the run, and is left out otherwise (counted). For each joined replica: its state ID
+directory) and its process: a record that has the field is joined to that start alone (``null``, a start without MPS,
+to none); one made before the field existed is joined only where its process is in no other log of the run, and is left
+out otherwise (counted). (The owner's review of 97bd6a7: a record of a start without MPS was joined to an earlier
+teardown by a process number used again, and a replica of another device was compared.) For each joined replica: its
+state ID
 and the coefficients of that state in the schedule of its repeat (the windows of the run, not the rows of Table S1),
 the two angles of the Boresch restraint at the start of the iteration and how near each is to a straight line, and the
 barrier of each angle to 0 and to 180 degrees in kT by the reference angle and force constant of the restraint of the
@@ -38,25 +43,65 @@ TEARDOWN = "Server has begun teardown sequence"
 
 
 def teardowns(log: Path) -> list[dict]:
-    """The teardowns of an MPS server log, each from its line to the next one: the device, its clients torn down and
-    the first of them to return 719."""
-    lines = log.read_text().splitlines()
+    """The teardowns of an MPS server log, each from its line to the next one: its clients torn down as (process,
+    device) pairs, the first of them to return 719, and the device of that first client (None where its process is
+    named on more than one device)."""
+    return teardowns_of(log.read_text().splitlines())
+
+
+def teardowns_of(lines: list[str]) -> list[dict]:
+    """:func:`teardowns` of the lines of a log."""
     starts = [i for i, line in enumerate(lines) if TEARDOWN in line]
     out = []
     for n, i in enumerate(starts):
         block = lines[i:starts[n + 1] if n + 1 < len(starts) else len(lines)]
-        torn = [(int(m.group(1)), m.group(2)) for x in block
-                for m in [re.search(r"MPS Client \{PID: (\d+), Context ID: \d+\} on device (\d+) to be torn down", x)]
-                if m]
-        devices = sorted({d for _, d in torn})
-        clients = sorted({p for p, _ in torn})
-        # the 719 of a client of this device, from the line before the teardown (written in the same instant) on
+        torn = sorted({(int(m.group(1)), m.group(2)) for x in block
+                       for m in [re.search(r"MPS Client \{PID: (\d+), Context ID: \d+\} on device (\d+) to be torn "
+                                           r"down", x)] if m})
+        pids = {p for p, _ in torn}
+        # the 719 of a client torn down, from the line before the teardown (written in the same instant) on
         before = lines[max(0, i - 2):i]
         first = next((int(m.group(1)) for x in before + block
-                      for m in [re.search(r"Client +(\d+)\] Returning 719", x)] if m and int(m.group(1)) in clients),
+                      for m in [re.search(r"Client +(\d+)\] Returning 719", x)] if m and int(m.group(1)) in pids),
                      None)
-        out.append({"at": lines[i][1:24], "devices": devices, "clients": clients, "first": first})
+        first_devices = sorted({d for p, d in torn if p == first})
+        out.append({"at": lines[i][1:24], "devices": sorted({d for _, d in torn}), "clients": [list(c) for c in torn],
+                    "first": first, "first_device": first_devices[0] if len(first_devices) == 1 else None})
     return out
+
+
+def join(records: list, pids_of_log: dict, log_name: str, pid: int) -> tuple[list, int]:
+    """The records (repeat, file, record, arrays) of process ``pid`` in the start ``log_name`` of the daemon, and how
+    many records of that process were left out for a start that cannot be told. A record with the field ``mps_log``
+    is of that start alone (None: of a start without MPS, of no teardown); one without it (made before the field
+    existed) is taken where its process is in no other log of the run."""
+    found, undecided = [], 0
+    for entry in records:
+        record = entry[2]
+        if int(record["process"] or -1) != pid:
+            continue
+        if "mps_log" in record:
+            if record["mps_log"] == log_name:
+                found.append(entry)
+        elif sum(pid in pids for pids in pids_of_log.values()) == 1:
+            found.append(entry)
+        else:
+            undecided += 1
+    return found, undecided
+
+
+def decide(event: dict, workers: list) -> dict:
+    """The two conditions of a teardown (module docstring) from its ``workers`` joined on the device of its first
+    client: decided where the first client and at least one other have replicas."""
+    mine = [r for w in workers if w["first"] for r in w["replicas"]]
+    theirs = [r for w in workers if not w["first"] for r in w["replicas"]]
+    if event["first_device"] is None or not (mine and theirs):
+        return {"decided": False}
+    nearest = min(mine + theirs, key=lambda r: r["from_line"])
+    return {"decided": True, "a": any(r is nearest for r in mine),
+            "b": nearest["dihedrals"] > 0.0 and nearest["angles"] == 0.0, "nearest": nearest["replica"],
+            "first_nearest": min(r["from_line"] for r in mine), "others_nearest": min(r["from_line"] for r in theirs),
+            "nearest_replica": nearest}
 
 
 def barriers(coefficient: float, k: float, theta0: float, temperature: float) -> tuple[float, float]:
@@ -83,7 +128,7 @@ def main() -> int:
     events = []
     for name, log in logs.items():
         for event in teardowns(log):
-            pids_of_log[name] |= set(event["clients"])
+            pids_of_log[name] |= {pid for pid, _device in event["clients"]}
             events.append({"log": name, **event})
     records, legs = [], {}
     for leg_dir in sorted(args.run.glob(f"{args.ligand}/repeat_*/complex")):
@@ -97,27 +142,16 @@ def main() -> int:
             if "replicas" in record:
                 records.append((repeat, path.name, record, arrays))
     undecided_joins = 0
-
-    def joined(log_name: str, pid: int) -> list:
-        nonlocal undecided_joins
-        found = []
-        for repeat, name, record, arrays in records:
-            if int(record["process"] or -1) != pid:
-                continue
-            if record.get("mps_log") is not None:
-                if record["mps_log"] == log_name:
-                    found.append((repeat, name, record, arrays))
-            elif sum(pid in pids for pids in pids_of_log.values()) == 1:
-                found.append((repeat, name, record, arrays))
-            else:
-                undecided_joins += 1                 # (a record without its start, its process in several logs)
-        return found
-
-    counts = {"teardowns": len(events), "decided": 0, "a": 0, "b": 0, "both": 0}
+    counts = {"teardowns": len(events), "decided": 0, "a": 0, "b": 0, "both": 0, "first_device_not_one": 0}
     for event in events:
         workers = []
-        for pid in event["clients"]:
-            for repeat, name, record, arrays in joined(event["log"], pid):
+        # the clients on the device of the first client alone (None: its device is not one, nothing is compared)
+        same = [pid for pid, device in event["clients"] if device == event["first_device"]]
+        counts["first_device_not_one"] += int(event["first_device"] is None)
+        for pid in same:
+            found, undecided = join(records, pids_of_log, event["log"], pid)
+            undecided_joins += undecided             # (a record without its start, its process in several logs)
+            for repeat, name, record, arrays in found:
                 schedule, restraint = legs[repeat]
                 replicas = []
                 for k, (replica, state) in enumerate(zip(record["replicas"], record["states"], strict=True)):
@@ -136,27 +170,26 @@ def main() -> int:
                                 "iteration": record["iteration"], "error": record["error"].splitlines()[0][:200],
                                 "replicas": replicas})
         event["workers"] = workers
-        mine = [r for w in workers if w["first"] for r in w["replicas"]]
-        theirs = [r for w in workers if not w["first"] for r in w["replicas"]]
-        event["decided"] = bool(mine and theirs)
+        verdict = decide(event, workers)
+        nearest = verdict.pop("nearest_replica", None)
+        event.update(verdict)
+        n_mine = sum(len(w["replicas"]) for w in workers if w["first"])
+        n_theirs = sum(len(w["replicas"]) for w in workers if not w["first"])
         print(f"teardown ({event['log']}) on GPU {','.join(event['devices'])}: {len(event['clients'])} clients, first "
-              f"to return 719: process {event['first']}; {len(workers)} joined ({len(mine)} replicas of the first, "
-              f"{len(theirs)} of the others)")
+              f"to return 719: process {event['first']} on GPU {event['first_device']}; {len(same)} clients on that "
+              f"GPU; {len(workers)} joined ({n_mine} replicas of the first, {n_theirs} of the others)")
         if event["decided"]:
-            nearest = min(mine + theirs, key=lambda r: r["from_line"])
-            a = nearest in mine
-            b = nearest["dihedrals"] > 0.0 and nearest["angles"] == 0.0
-            event.update(a=a, b=b, nearest=nearest["replica"])
             counts["decided"] += 1
-            counts["a"] += int(a)
-            counts["b"] += int(b)
-            counts["both"] += int(a and b)
+            counts["a"] += int(event["a"])
+            counts["b"] += int(event["b"])
+            counts["both"] += int(event["a"] and event["b"])
             print(f"  nearest to a line: replica {nearest['replica']} (state {nearest['state']}, dihedrals "
                   f"{nearest['dihedrals']:.4f}, angles {nearest['angles']:.4f}), {nearest['from_line']:.1f} deg; "
-                  f"of the first: {a}; dihedrals on, angles off: {b}; the first's nearest "
-                  f"{min(r['from_line'] for r in mine):.1f}, the others' {min(r['from_line'] for r in theirs):.1f}")
+                  f"of the first: {event['a']}; dihedrals on, angles off: {event['b']}; the first's nearest "
+                  f"{event['first_nearest']:.1f}, the others' {event['others_nearest']:.1f}")
     print(f"teardowns {counts['teardowns']}, decided {counts['decided']}: (a) {counts['a']}, (b) {counts['b']}, both "
-          f"{counts['both']}; records left out for an undecided join {undecided_joins}")
+          f"{counts['both']}; first client's GPU not one {counts['first_device_not_one']}; records left out for an "
+          f"undecided join {undecided_joins}")
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / f"{args.run.resolve().name}.json").write_text(
         json.dumps({"counts": counts, "undecided_joins": undecided_joins, "events": events}, indent=1, default=str))
