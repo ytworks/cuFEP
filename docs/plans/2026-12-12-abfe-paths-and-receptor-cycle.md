@@ -1,6 +1,6 @@
 # ABFE の精度改善(issue #34): 拘束の経路、内部ねじれ、交換の追跡、LDDM、受容体の再編成 — 実装と、採否を決める精度検証
 Status: Closed (2026-12-17 オーナーの決定: 5A の選定は打ち切り、両ベンチマークセットを流した設定
-`alchemy.restraint_schedule: staged`、`alchemy.torsion_softening: rotatable`、複合体脚の開始窓 69 を
+`alchemy.restraint_schedule: staged`、`alchemy.torsion_softening: rotatable`、複合体脚の開始窓 64 を
 既定とした。記録は `benchmarks/results/` を差し替え、wiki と README を更新。段階 3A・4・5B・5C と
 5A の判定は未実施のまま終了)
 Refs: issue #34(本文の更新 2026-12-12 13:49 UTC。コードの参照は cca2f0f、固定版は 77c5da8); issue #26(`docs/plans/2026-11-30-abfe-accuracy.md`)、issue #5; `docs/protocol.md`("Thermodynamic cycle", "Lambda windows", "REST2", "Checks of the analysis"); `docs/configuration.md`

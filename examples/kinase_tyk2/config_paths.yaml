@@ -1,4 +1,5 @@
-# TYK2 with ejm_31 as in config.yaml, on another path of the legs (both settings are off by default;
+# TYK2 with ejm_31 as in config.yaml, with the two settings of the path written out (they are the defaults
+# since 2026-12-17, so this file differs from config.yaml only in the window mode and the record of the torsions;
 # docs/configuration.md, "Paths"): the Boresch restraint comes on while the ligand is decoupled, its dihedral
 # terms first and its distance and angles later, and the proper torsions about the rotatable bonds of the
 # ligand are scaled to zero along both legs. The lambda windows are the rows of the reference table of the path

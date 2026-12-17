@@ -25,19 +25,27 @@ def validation_system(cfg, system, prep: dict, box_nm, leg: str):
     """The alchemical System and the test schedule of the validation of one leg: the System a run
     samples (without its restraint), and evenly spaced discharge and vanish windows with the REST2
     scale of the run along them."""
-    from cufep.alchemy.paths import LegPath
+    import dataclasses
+
     from cufep.alchemy.schedule import fixed_schedule
     from cufep.sampling.states import STAGES_SOLVENT
     from cufep.workflow import alchemical_leg
 
     built = alchemical_leg(cfg, system, prep, np.asarray(box_nm, dtype=float), None, leg == "complex")
     scale = cfg.sampling.rest2.scale if built.rest2_on else 1.0
-    # the windows of the two stages the validation compares, with the coefficients of the leg's own path: a leg
-    # whose rotatable torsions are softened has them scaled along the leg here as well, so the backends are
-    # compared on the System the run samples (the owner's review of e0fe611). Without a restraint, so the path of
-    # the schedule is that of a leg with none; `torsion_softening: off` leaves every coefficient at 1.
-    path = LegPath("solvent", "sequential", cfg.alchemy.torsion_softening)
-    return built, fixed_schedule(list(STAGES_SOLVENT), {"discharge": 4, "vanish": 6}, scale, path=path)
+    schedule = fixed_schedule(list(STAGES_SOLVENT), {"discharge": 4, "vanish": 6}, scale)
+    # The windows are those two stages without a restraint, as this diagnostic always compared them; what a leg
+    # whose rotatable torsions are softened scales them by along its own path is taken from that path, state by
+    # state, so the backends are compared on the System the run samples (the owner's reviews of e0fe611 and
+    # cf59499: the schedule had no path at all, and then the path of a solvent leg for both legs, while the
+    # softening follows the reference table of each leg). `torsion_softening: off` leaves every coefficient at 1.
+    if built.path.softened:
+        states = [dataclasses.replace(state, lambda_torsions=built.path.state(stage, lam, scale).lambda_torsions)
+                  for state, stage, lam in zip(schedule.states, (schedule.stages[k] for k in
+                                                                 schedule.stage_of_state), schedule.stage_lambda,
+                                               strict=True)]
+        schedule = dataclasses.replace(schedule, states=states)
+    return built, schedule
 
 
 def between_state_differences(reference_rows, rows, own_states) -> dict:

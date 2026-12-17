@@ -37,12 +37,19 @@ FEP+, OpenFE and another ABFE method are in the wiki:
 - Which versions ran what: the calculations were made with the images of commits `e9fc5fe`, `b5f706b` and
   `502b183`, which differ in the recovery of a stopped run and in what a result records, not in the alchemical path,
   the windows, the sampling or the analysis; `502b183` finished the last legs and put every set together. Eight
-  complex legs of TYK2 (ejm_31, ejm_47, ejm_49, jmc_23, ejm_54 repeat 0) were run again so that every leg of the
-  record is on the cuPotential backend: seven had no result (the run was stopped, a worker failed twice from the
-  same configurations, or the CUDA device could not be loaded) and one, ejm_54 repeat 0, had a finished result on
-  stock OpenMM. The log records the backend and the eight legs before they were run again. In A2A, 4o was resumed
-  after the fault of its GPU and 4j was run once more on its own. Every leg of both records is on cuPotential, each
-  with 5 ns of production per window, and each leg's `result.previous.json` holds what it gave before.
+  complex legs of TYK2 were run again so that every leg of this record is on the cuPotential backend; what each
+  held when it was set aside is in `<ligand>/repeat_<n>/complex/previous_1/` of the run:
+
+  | complex leg | repeats | what it held when it was set aside |
+  |---|---|---|
+  | `ejm_46` | 0, 1, 2 | no result: the job process ended without one (exit code 143) |
+  | `ejm_54` | 0 | a finished result on stock OpenMM, run again on cuPotential |
+  | `ejm_54` | 2 | no result: a worker failed twice from the same configurations at iteration 1832 (a particle coordinate was NaN) |
+  | `ejm_55` | 0, 1, 2 | no result: the CUDA device could not be loaded |
+
+  The log records the backend and these legs before they were run again. In A2A, 4o was resumed after the fault of
+  its GPU and 4j was run once more on its own. Every leg of both of these absolute records is on cuPotential, each
+  with 5 ns of production per window.
 - To make the records again: `cufep benchmark run <set> --tier full --repeats 3` (the configuration of the set, not
   of one ligand: the `ligand_names` of the kept `resolved_config.yaml` are those of the last single run, `ejm_54`
   and `4j`).

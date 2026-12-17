@@ -899,3 +899,40 @@ def test_the_precalculation_of_a_run_is_given_the_path_of_the_leg():
     end = {"decoupled_end_start": {"enabled": True}}
     from_the_end = _config(alchemy={"restraint_schedule": "staged"}, lambda_schedule=end)
     assert from_the_end.lambda_schedule.decoupled_end_start.enabled
+
+
+@pytest.mark.parametrize("path", ["sequential", "staged", "synchronous"])
+@pytest.mark.parametrize("leg", ["complex", "solvent"])
+def test_the_validation_softens_the_torsions_as_the_path_of_its_leg_does(prepared_ligand, path, leg):
+    """The owner's reviews of e0fe611 and cf59499: the windows `cufep validate` compares the backends on had every
+    `lambda_torsions` at 1 although the run scales them to 0, and then those of a solvent leg for both legs, while
+    the softening follows the reference table of each leg (a complex leg on `sequential` has a restrain stage before
+    the two stages the validation compares, so its coefficients start below 1). The windows stay those two stages
+    without a restraint, each one's coefficient is that of the leg's own path, and `off` keeps them all at 1."""
+    import dataclasses
+
+    import openmm as mm
+
+    from cufep.alchemy.paths import LegPath
+    from cufep.alchemy.schedule import fixed_schedule
+    from cufep.sampling.states import STAGES_SOLVENT
+    from cufep.validate import validation_system
+    from cufep.workflow import load_prepared
+
+    prep_dir, _molecule, box = prepared_ligand
+    prep = load_prepared(prep_dir, leg)
+    system = mm.XmlSerializer.deserialize(prep["system_xml"])
+    plain = fixed_schedule(list(STAGES_SOLVENT), {"discharge": 4, "vanish": 6}, 1.0)
+    for softening in ("off", "rotatable"):
+        cfg = _config(alchemy={"restraint_schedule": path, "torsion_softening": softening},
+                      analysis={"lrc": "none"}, sampling={"rest2": {"scale": 1.0}})
+        _built, schedule = validation_system(cfg, system, prep, box, leg)
+        assert schedule.stages == list(STAGES_SOLVENT) and len(schedule.states) == len(plain.states)
+        wanted = LegPath(leg, path, softening)
+        for state, stage, lam, flat in zip(schedule.states, (schedule.stages[k] for k in schedule.stage_of_state),
+                                           schedule.stage_lambda, plain.states, strict=True):
+            assert state.lambda_torsions == pytest.approx(wanted.state(stage, lam, 1.0).lambda_torsions)
+            # every other coefficient is that of the windows this diagnostic always compared
+            assert dataclasses.replace(state, lambda_torsions=1.0) == dataclasses.replace(flat, lambda_torsions=1.0)
+        if softening == "off":
+            assert all(state.lambda_torsions == 1.0 for state in schedule.states)

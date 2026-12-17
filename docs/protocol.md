@@ -492,7 +492,8 @@ six rows of its restrain stage before them, and the solvent leg the 48 of the ta
 
 `lambda_schedule.mode: fixed` uses the windows of the configuration: per leg and stage a
 number of windows or the lambda values. The recommended values, which are the defaults, are
-those of OpenFE's ABFE protocol: 30 windows for the complex leg and 14 for the solvent leg.
+those of OpenFE's ABFE protocol: 30 windows for a complex leg with a restrain stage (25 on the
+default path, which has none) and 14 for the solvent leg.
 
 Windows that the precalculation of a run does not choose (these, the windows of
 `lambda_schedule.file`, and windows a leg keeps whose start configurations are made again) get
@@ -587,9 +588,11 @@ lambda coordinate and runs the precalculation for the ligand in solution only. I
 every stage of every leg is treated as one such coordinate, with its own candidates, overlap
 matrix and bad sections; at most one window is added per stage and iteration. The start
 (`initial_windows`) of the solvent leg is 5 evenly spaced windows for discharge and 9 for
-vanish. The complex leg starts from the recommended windows of mode fixed (their defaults,
-whatever `lambda_schedule.windows` is set to): 6 for restrain, 11 for discharge and 15 for
-vanish, the last denser from lambda 0.6 on ("The starts of the complex leg that were
+vanish. The complex leg starts from the rows of the table of its default path `staged`
+(whatever `lambda_schedule.windows` is set to): 21 for discharge and the 44 values of vanish,
+64 windows in all; a leg on `sequential` has the 6 windows of its restrain stage before them,
+69 in all. Until 2026-12-17 the start was the recommended windows of mode fixed, 6 for
+restrain, 11 for discharge and 15 for vanish ("The starts of the complex leg that were
 compared"). The number of windows of a stage never falls, so the start is also the
 smallest schedule. A stage is given a number of evenly spaced windows or the lambda values of
 its start. They must be candidates and need not be evenly spaced (cuFEP's own: the paper starts
@@ -645,7 +648,7 @@ the two) and walked through them.
 | the overlap compared with the threshold | the element of the overlap matrix of the current windows | the same in the solvent leg (`overlap_matrix: stage`); in the complex leg by default the overlap of the two windows of a pair alone (`overlap_matrix: pair`, cuFEP's own, the owner's decisions of 2026-11-21 and 2026-11-22) |
 | settings of the two legs | one precalculation, for the ligand in solution | each leg has its own: the mode, the threshold, the overlap matrix, the candidates, the start, the limit and the MD per new window can differ between the legs (configuration.md) |
 | MD per new window of the precalculation | 50 ps | solvent leg: 50 ps. Complex leg: 500 ps recorded after 500 ps of equilibration, because the pocket adapts to a partly decoupled ligand over hundreds of picoseconds ("What was measured on TYK2") |
-| initial windows | 9 evenly spaced ones, for the one lambda coordinate of a relative transformation | solvent leg: discharge 5 and vanish 9, evenly spaced. Complex leg: the recommended windows of mode fixed, restrain 6, discharge 11 and vanish 15, the last denser from lambda 0.6 on (the owner's choice of 2026-11-22). A stage is given a number of evenly spaced windows or the lambda values of its start, not necessarily evenly spaced |
+| initial windows | 9 evenly spaced ones, for the one lambda coordinate of a relative transformation | solvent leg: discharge 5 and vanish 9, evenly spaced. Complex leg: the rows of the table of the default path `staged`, discharge 21 and the 44 values of vanish, 64 windows in all (the owner's decision of 2026-12-17; a leg on `sequential` has the 6 of its restrain stage before them, and the recommended windows of mode fixed, restrain 6, discharge 11 and vanish 15, were the start until then). A stage is given a number of evenly spaced windows or the lambda values of its start, not necessarily evenly spaced |
 | where the precalculation runs | the ligand in solution; the schedule is then used for the bound and the free state | each leg has its own precalculation, stage by stage (the restrain stage exists only in the complex leg) |
 | replica exchange | none in the paper's runs | Hamiltonian replica exchange |
 | after the production | not part of the method | the analysis checks the overlap and the number of independent samples, the levels of the literature, and shows the forward and reverse series and the halves without a verdict ("Checks of the analysis"); the user runs a leg again with more windows or a longer production ("When a leg carries a message") |

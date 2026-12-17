@@ -256,10 +256,12 @@ Coul column, in steps of 0.05) and the 44 values of the vanish stage (its vdW co
 `sequential` runs the restrain stage as well and starts with 69 (the owner's decision of 2026-12-17; the
 recommended windows of mode fixed, 30 in all with the restrain stage and 25 without it, were the start until
 then). The start is a setting of its own: it does not follow a change of
-`lambda_schedule.windows`. Its vanish stage is given as values, multiples of 0.05: with a number
-of `candidates` on which they do not lie (they lie on a number one above a multiple of 20, as
-21, 101 or 201), or with a `max_windows.complex` below 30, the start of the complex leg has to
-be set as well; the refusal says that it is the default start.
+`lambda_schedule.windows`. Its vanish stage is given as values, which lie on the 101 candidates of
+the default and on 201, and not on 21 (0.04 is no candidate there) or 51 (0.13 is none): with a
+number of `candidates` on which they do not lie, or with a `max_windows.complex` below the
+windows of the start (64 on the default path, 69 on `sequential`, which runs the restrain stage
+as well), the start of the complex leg has to be set as well; the refusal says that it is the
+default start.
 
 ```yaml
 lambda_schedule:
