@@ -1,5 +1,6 @@
 """Replica mixing, MBAR, storage and an inline replica-exchange run on the CPU."""
 import json
+import os
 import pathlib
 from types import SimpleNamespace
 
@@ -3866,3 +3867,137 @@ def test_the_pre_equilibration_integrates_the_time_it_records(monkeypatch, asked
     assert result.frames.shape[0] == frames and result.frame_boxes.shape[0] == frames
     # what versions before the fix integrated: 20, 40 and 40 ps
     assert integrated_before_revision_15_ps(asked_ps, 20.0, 2.0) == {5.0: 20.0, 40.0: 40.0, 50.0: 40.0}[asked_ps]
+
+
+# ---- issue #37 (plan of 2026-12-17, step 1): what a worker that failed was given is kept -------------------------
+
+def test_the_configurations_a_failed_worker_was_given_are_kept_with_its_process_and_states(tmp_path, tiny_leg,
+                                                                                          monkeypatch):
+    """Issue #37: the configurations a fatal GPU error came with were lost with their worker, and the log did not
+    name the process the MPS server names its clients by. Each failure of a worker keeps the configurations its
+    replicas start the iteration from (those they are run again from), their states, the worker, its device and
+    process and the error; the log names them. A record that cannot be written changes nothing of the work."""
+    import cufep.sampling.hrex as hrex
+    from cufep.sampling.hrex import FAILURES_DIR, WorkerError
+
+    class Fake:
+        dies: dict = {}            # worker number -> failures still to come
+
+        def __init__(self, ctx, spec, device, names, worker_id, start=0):
+            self.device, self.worker_id = device, worker_id
+            self.proc = SimpleNamespace(pid=4000 + worker_id)
+
+        def wait_ready(self, timeout):
+            return "ready"
+
+        def submit(self, *args):
+            pass
+
+        def result(self, timeout):
+            if Fake.dies.get(self.worker_id, 0) > 0:
+                Fake.dies[self.worker_id] -= 1
+                raise WorkerError(f"worker {self.worker_id} (device {self.device}): Exception: Error invoking kernel: "
+                                  "CUDA_ERROR_LAUNCH_FAILED (719)")
+            return {"recorded": None}
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(hrex, "_Process", Fake)
+    spec, pos, box = tiny_leg
+    lines: list[str] = []
+    s = ReplicaExchangeSampler(spec, tmp_path / "hrex", devices=[0, 1], inline=False, log=lines.append)
+    s.start()
+    k = s.k
+    s.arrays.pos[s.cur] = np.arange(k, dtype=float)[:, None, None] + np.zeros_like(s.arrays.pos[s.cur])
+    s.arrays.vel[s.cur] = -s.arrays.pos[s.cur]
+    s.arrays.box[s.cur] = np.eye(3)[None] * (3.0 + np.arange(k))[:, None, None]
+    s.state_of_replica = np.roll(np.arange(k), 1)
+    s.iteration = 7
+    # worker 1 fails; its first replacement (worker 2) fails too; the second (worker 3) computes the replicas
+    Fake.dies = {1: 1, 2: 1}
+    assert s._advance(False, None) == [{"recorded": None}, {"recorded": None}]
+    kept = sorted((tmp_path / FAILURES_DIR).glob("*.npz"))
+    assert [p.name for p in kept] == [f"start0_iteration7_worker{n}.npz" for n in (1, 2)]
+    replicas = [r for r in range(k) if r % 2 == 1]
+    for path, (worker, attempt) in zip(kept, [(1, 1), (2, 2)]):
+        with np.load(path) as f:
+            record = json.loads(str(f["record"]))
+            assert np.array_equal(f["positions"][:, 0, 0], replicas)
+            assert np.array_equal(f["velocities"], -f["positions"])
+            assert np.array_equal(f["boxes"][:, 0, 0], 3.0 + np.array(replicas))
+        assert record["worker"] == worker and record["attempt"] == attempt and record["process"] == 4000 + worker
+        assert record["replicas"] == replicas and record["states"] == [int(s.state_of_replica[r]) for r in replicas]
+        assert record["iteration"] == 7 and record["device"] == 1
+        assert "CUDA_ERROR_LAUNCH_FAILED (719)" in record["error"]
+    named = [line for line in lines if "failed with replica(s)" in line]
+    assert len(named) == 2 and "worker 1 (device 1, process 4001)" in named[0] and str(kept[0]) in named[0]
+
+    # a record that cannot be written: told, and the replicas are computed as they would be without it
+    s.failures_dir = tmp_path / "a_file"
+    s.failures_dir.write_text("")
+    Fake.dies = {3: 1}
+    assert s._advance(False, None) == [{"recorded": None}, {"recorded": None}]
+    assert any("could not be kept" in line for line in lines)
+    s.close()
+
+
+def test_a_failed_window_of_a_pool_keeps_its_configuration_and_state(tmp_path, tiny_leg, monkeypatch):
+    """Issue #37, step 1 of the plan of 2026-12-17: the windows of a precalculation failed with the same fatal GPU
+    error (4o, ejm_55 of the benchmark runs). Each failure of a window keeps the configuration and the state it was
+    given, with its worker; a window without a configuration of its own keeps nothing."""
+    import cufep.sampling.hrex as hrex
+    from cufep.sampling.hrex import WindowPool
+
+    monkeypatch.setattr(hrex, "_Process", _PoolWorker)
+    spec, pos, box = tiny_leg
+    _PoolWorker.made, _PoolWorker.sent, _PoolWorker.refuse, _PoolWorker.dead = [], [], 0, 0
+    _PoolWorker.fail, _PoolWorker.moves_refused, _PoolWorker.die, _PoolWorker.hold = {1: 2}, set(), {}, {}
+    lines: list[str] = []
+    pool = WindowPool(spec, [0, 1], log=lines.append, start=3, failures_dir=tmp_path / "failures")
+    vel = np.full_like(pos, 0.5)
+    tasks = [{"window": k, "state": {"lambda": k}, "config": (pos + k, box, vel)} for k in range(3)]
+    assert [r["window"] for r in pool.run(tasks)] == [0, 1, 2]
+    kept = sorted((tmp_path / "failures").glob("*.npz"))
+    assert len(kept) == 2 and all(p.name.startswith("precalculation_start3_window1_worker") for p in kept)
+    with np.load(kept[0]) as f:
+        record = json.loads(str(f["record"]))
+        assert np.array_equal(f["positions"][0], pos + 1) and np.array_equal(f["velocities"][0], vel)
+        assert np.array_equal(f["boxes"][0], box)
+    assert record["window"] == 1 and record["state"] == {"lambda": 1} and record["attempt"] in (1, 2)
+    assert sum("failed with window 1; what it was given is kept in" in line for line in lines) == 2
+    pool.close()
+
+
+def test_the_logs_of_the_mps_daemon_are_kept_in_the_output_directory_one_directory_per_start(tmp_path, monkeypatch):
+    """Issue #37: the log of the MPS server names the clients of a device torn down after a fatal GPU error by their
+    process; it was in a temporary directory that went with the container. With the output directory of the run each
+    start of the daemon keeps its logs in a directory of its own there, and stopping the daemon leaves them."""
+    import subprocess as sp
+
+    from cufep import mps
+
+    monkeypatch.setattr(mps.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(mps.subprocess, "run", lambda args, **kw: sp.CompletedProcess(args, 0, "", ""))
+    monkeypatch.delenv("CUDA_MPS_LOG_DIRECTORY", raising=False)
+    for n in (1, 2):
+        daemon = mps.start(lambda m: None, tmp_path)
+        assert os.environ["CUDA_MPS_LOG_DIRECTORY"] == str(tmp_path / mps.LOG_DIR / str(n))
+        (tmp_path / mps.LOG_DIR / str(n) / "server.log").write_text("kept")
+        daemon.stop()
+        assert (tmp_path / mps.LOG_DIR / str(n) / "server.log").read_text() == "kept"
+    assert "CUDA_MPS_LOG_DIRECTORY" not in os.environ
+
+
+def test_a_leg_started_anew_sets_aside_what_its_failed_workers_were_given(tmp_path):
+    """The records of the failures of a run belong to its samples: a leg whose windows are determined again
+    (--reschedule, archive_leg) sets them aside with the samples."""
+    from cufep.workflow import archive_leg
+
+    leg_dir = tmp_path / "complex"
+    (leg_dir / "hrex").mkdir(parents=True)
+    (leg_dir / "failures").mkdir()
+    (leg_dir / "failures" / "start0_iteration3_worker1.npz").write_bytes(b"x")
+    assert archive_leg(leg_dir) == leg_dir / "previous_1"
+    assert (leg_dir / "previous_1" / "failures" / "start0_iteration3_worker1.npz").exists()
+    assert not (leg_dir / "failures").exists()

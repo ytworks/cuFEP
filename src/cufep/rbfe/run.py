@@ -780,7 +780,8 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
         begin_not_run_record(out_dir, base, base.ahead(planned_legs), log)
     try:
         try:
-            results, monitor, mps_used = execute_jobs(jobs, gpus, rcfg.resources.oversubscription_factor, log)
+            results, monitor, mps_used = execute_jobs(jobs, gpus, rcfg.resources.oversubscription_factor, log,
+                                                      out_dir)
         except RootRecordError as exc:
             # the record at the root stops the run: the jobs the scheduler decided before it count as a batch that
             # returned, the others are the batch being run (review of f73730c)

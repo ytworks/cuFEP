@@ -244,7 +244,7 @@ def window_workers(run: LegRun, pool_spec, ctx, n_windows: int, window_ps: float
     makes them (:func:`cufep.sampling.worker.window_mover_on`). ``moves``: the mover of ``ctx`` and its MD steps
     where this process has one already (:func:`from_both_ends`): a Context has one mover, which knows which waters
     interact in it."""
-    from cufep.sampling.hrex import WindowPool
+    from cufep.sampling.hrex import FAILURES_DIR, WindowPool
     from cufep.sampling.worker import window_mover_on
     from cufep.workflow import md_work
 
@@ -259,7 +259,7 @@ def window_workers(run: LegRun, pool_spec, ctx, n_windows: int, window_ps: float
         # the Context of the leg (ctx), on the GPU it was made on (after the MD for the restraint that need not be
         # run.device0: review of 8309f92): the pool must not wait there for a server that waits for it
         with WindowPool(pool_spec, devices[:n_windows], run.log, holds=context_device(ctx),
-                        start=start_of_the_process(job)) as pool:
+                        start=start_of_the_process(job), failures_dir=run.leg_dir / FAILURES_DIR) as pool:
             yield pool_workers(pool, pool_spec, ctx, None if moves is None else moves[0])
 
 
@@ -315,7 +315,7 @@ def starts_from(run: LegRun, start_spec, schedule, start: tuple, system, n_atoms
     either way (:func:`cufep.sampling.worker.window_mover_on`), and a configuration of a leg with grand canonical
     moves of water comes with the waters that interact in it."""
     from cufep.alchemy.schedule import run_window
-    from cufep.sampling.hrex import WindowPool
+    from cufep.sampling.hrex import FAILURES_DIR, WindowPool
     from cufep.sampling.worker import window_mover_on
     from cufep.steps import md_steps
     from cufep.workflow import md_work
@@ -328,7 +328,7 @@ def starts_from(run: LegRun, start_spec, schedule, start: tuple, system, n_atoms
                               f"the start of {len(tasks)} lambda windows")
     if not job.inline and len(devices) >= 2:
         with WindowPool(start_spec, devices[:len(tasks)], run.log,
-                        start=start_of_the_process(job)) as pool:
+                        start=start_of_the_process(job), failures_dir=run.leg_dir / FAILURES_DIR) as pool:
             done = pool.run(tasks)
     else:
         ctx, integ = leg_context(start_spec, system, start[1], start[0], start[2], run.device0, run.seed,

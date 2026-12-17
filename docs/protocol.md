@@ -1865,6 +1865,17 @@ exchanged.
   stopped and replaced with it (the error has made their Contexts useless, and one of them
   that had nothing left to compute would keep the server waiting); what they computed in
   the iteration before the error stays.
+- Every failure of a worker keeps what it was given, so that the failure can be looked at and
+  run again (issue #37): in `failures/` of the leg, one `.npz` per failure, the configurations
+  (positions, velocities, box, and which waters interact where the leg makes grand canonical
+  moves of water) that its replicas start the iteration from, or that its window of a
+  precalculation was given, with a record of the leg, the iteration or window, the states, the
+  worker, its device, its process and the error; the log names the replicas, the states and the
+  process. A record that cannot be written is told in the log and changes nothing of the work.
+  The records go with the samples when a leg is started anew (`--reschedule`). The logs of cuFEP's
+  MPS daemon (whose server names the clients of a device torn down after a fatal GPU error by
+  their process) are kept in `mps_log/<n>/` of the output directory, one directory for each start
+  of the daemon.
 - Several workers share one GPU at the same time through NVIDIA MPS; cuFEP starts its own
   MPS daemon. The oversubscription factor is the number of workers of a job per GPU; it is
   chosen from the size of the system (small systems leave most of a GPU idle); a size is a

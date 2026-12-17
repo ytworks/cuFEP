@@ -589,7 +589,7 @@ def test_the_legs_that_confine_the_receptor_are_failed_legs_of_a_run_that_did_no
     assert "dg_bind" in combine_ligand(lig_dir, "lig", 1, publish=False)
     batches = []
 
-    def execute_jobs(jobs, gpus, factor, log):
+    def execute_jobs(jobs, gpus, factor, log, out_dir=None):
         batches.append({(job.repeat, job.leg) for job in jobs})
         if len(batches) == 2:
             raise RuntimeError("the batch of the legs that confine the receptor did not start (injected)")
@@ -654,7 +654,7 @@ def test_the_failed_legs_of_an_edge_are_settled_before_its_log_and_go_with_a_lat
     rn._write_legs(out_dir, edge, 0, rn._with_moves(-12.0, rn._moves()), rn._with_moves(-10.5, rn.NO_MOVES))
     rn._prepared(out_dir, edge, "toluene", "phenol")
 
-    def jobs_of_the_run(jobs, gpus, factor, log):
+    def jobs_of_the_run(jobs, gpus, factor, log, out_dir=None):
         results = []
         for job in jobs:
             identity = {"edge": job.edge, "leg": job.leg, "repeat": job.repeat}
@@ -1061,7 +1061,7 @@ def test_a_batch_that_does_not_return_keeps_the_legs_that_finished_in_it(tmp_pat
                 "receptor_restraint_sha256": "w"}))
     batches = []
 
-    def execute_jobs(jobs, gpus, factor, log):
+    def execute_jobs(jobs, gpus, factor, log, out_dir=None):
         batches.append({(job.repeat, job.leg) for job in jobs})
         if len(batches) == 1:           # this run's complex and solvent legs end well, confined by the same restraint
             for job in jobs:
@@ -1300,7 +1300,7 @@ def test_a_failure_no_record_under_its_edge_could_hold_is_kept_at_the_root(tmp_p
     rbfe_run.write_run_files(out_dir, rcfg, ["toluene", "phenol"], [("toluene", "phenol")], "given", {})
     assert rewrite_results(out_dir)["edges"][0].get("ddg") is not None
 
-    def jobs_of_the_run(jobs, gpus, factor, log):
+    def jobs_of_the_run(jobs, gpus, factor, log, out_dir=None):
         results = []
         for job in jobs:
             identity = {"edge": job.edge, "leg": job.leg, "repeat": job.repeat}
@@ -1579,7 +1579,7 @@ def test_a_failure_no_record_could_hold_keeps_its_ligand_not_run_in_a_set(tmp_pa
     (lig_dir / "prep" / "prep.json").write_text(json.dumps({"n_atoms_complex": 100, "n_atoms_solvent": 50}))
     rc._other_legs(lig_dir, 0, None)                                    # the legs of a run before
 
-    def execute_jobs(jobs, gpus, factor, log):
+    def execute_jobs(jobs, gpus, factor, log, out_dir=None):
         return [{"ligand": job.ligand, "leg": job.leg, "repeat": job.repeat,
                  **({"error": "the start of this leg could not be recorded (injected)",
                      "not_written": "Permission denied (injected)"} if job.leg == "solvent" else {})}
@@ -1658,7 +1658,7 @@ def test_one_failed_look_past_the_last_repeat_keeps_a_ligand_that_ran_in_full_no
     (lig_dir / "prep" / "prep.json").write_text(json.dumps({"n_atoms_complex": 100, "n_atoms_solvent": 50}))
     workflow.record_units_not_run(out_dir, [], {"lig": "a failure of one of its legs could not be recorded: (before)"})
 
-    def execute_jobs(jobs, gpus, factor, log):
+    def execute_jobs(jobs, gpus, factor, log, out_dir=None):
         out = []
         for job in jobs:
             job.leg_dir.mkdir(parents=True, exist_ok=True)
@@ -2323,7 +2323,7 @@ def test_an_rbfe_run_stopped_by_the_record_at_its_root_keeps_the_edge_it_began_o
     armed, injected = [], []
     _root_record_unreadable_when(monkeypatch, out_dir / workflow.ROOT_EXCLUSIONS, armed, injected)
 
-    def jobs_of_the_run(jobs, gpus, factor, log):
+    def jobs_of_the_run(jobs, gpus, factor, log, out_dir=None):
         results = []
         for job in jobs:                                # the solvent leg first, as the run orders them
             identity = {"edge": job.edge, "leg": job.leg, "repeat": job.repeat}
@@ -2403,7 +2403,7 @@ def test_a_compound_never_left_out_keeps_what_its_run_in_a_set_does_not_run(tmp_
     (lig_dir / "prep").mkdir(parents=True, exist_ok=True)
     (lig_dir / "prep" / "prep.json").write_text(json.dumps({"n_atoms_complex": 10, "n_atoms_solvent": 5}))
 
-    def execute_jobs(jobs, gpus, factor, log):
+    def execute_jobs(jobs, gpus, factor, log, out_dir=None):
         results = []
         for job in jobs:
             workflow.begin_leg(job.leg_dir, job)
@@ -2460,7 +2460,7 @@ def test_an_edge_never_left_out_keeps_what_its_run_in_a_set_does_not_run(tmp_pat
     rbfe_run.write_run_files(out_dir, rcfg, ["toluene", "phenol"], [("toluene", "phenol")], "given", {})
     workflow.record_units_not_run(out_dir, [], {edge: STOPPED_IN_ITS_RUN})    # the set, ahead of the run of the edge
 
-    def jobs_of_the_run(jobs, gpus, factor, log):
+    def jobs_of_the_run(jobs, gpus, factor, log, out_dir=None):
         results = []
         for job in jobs:
             workflow.begin_leg(job.leg_dir, job)
@@ -2687,7 +2687,7 @@ def test_a_compound_a_stopped_set_left_in_the_record_has_its_other_repeats_kept_
     (lig_dir / "prep").mkdir(parents=True, exist_ok=True)
     (lig_dir / "prep" / "prep.json").write_text(json.dumps({"n_atoms_complex": 10, "n_atoms_solvent": 5}))
 
-    def execute_jobs(jobs, gpus, factor, log):
+    def execute_jobs(jobs, gpus, factor, log, out_dir=None):
         results = []
         for job in jobs:
             workflow.begin_leg(job.leg_dir, job)
@@ -2944,7 +2944,7 @@ def test_an_rbfe_run_writes_nothing_through_a_link_on_the_way_to_a_leg_it_runs(t
             elsewhere / "edges" / edge / "repeat_0" / "solvent", target_is_directory=True)
         rn._prepared(out_dir, edge, "toluene", "phenol")
 
-    def jobs_of_the_run(jobs, gpus, factor, log):
+    def jobs_of_the_run(jobs, gpus, factor, log, out_dir=None):
         results = []
         for job in jobs:
             workflow.begin_leg(job.leg_dir, job)

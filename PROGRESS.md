@@ -100,11 +100,23 @@ Open items:
   decision (`.claude/rules/fep-invariants.md`).
 - Recovery from failures (issue #37, 2026-12-15): on the backend of the leg, never on stock OpenMM (Change Log of
   that day). Open: why configurations of the staged path become non-finite in its states 22-26 (dihedral terms of
-  the restraint on, distance and angles off); not verified on a GPU since the change.
+  the restraint on, distance and angles off); not verified on a GPU since the change. Plan
+  `docs/plans/2026-12-17-plugin-fault.md` (issues #37, #38; draft PR #39, in progress): the records of the runs place
+  every fault in complex legs of the staged path (now the default); step 1 (what a failed worker was given, its
+  process, the MPS logs, kept in the run) is implemented; the diagnostic run (step 3) waits for the owner's word.
 - The conda environment is not locked (`docker/environment.yml` pins OpenMM 8.4, CUDA 13.4,
   ProLIF 2.2.3 and MDAnalysis 2.11 only); a rebuild of the image can change other packages.
 
 ## Change Log
+
+### 2026-12-17 — [progress] The GPU faults of issues #37 and #38: where the records place them, and what a failure keeps
+- What: plan `docs/plans/2026-12-17-plugin-fault.md`. From the records alone: every fault (719) and every non-finite
+  replica is in a complex leg of the staged path (none in solvent legs, none in the 198 legs of the sequential path);
+  the 7 non-finite replicas were in states 22-26. Step 1: each failure of a worker keeps its configurations, states,
+  process and error in `failures/` of the leg; the MPS logs are kept in `mps_log/<n>/` of the output directory.
+- Why: the owner's order of 2026-12-17: isolate the cause of the faults and plan the fixes of cuFEP.
+- Verified: 4 new unit tests fail on the code before and pass after; 30 related tests pass. GPU tests not run.
+- Refs: issues #37, #38; PR #39; `docs/protocol.md` (if a worker fails).
 
 ### 2026-12-17 — [design] The settings of the benchmark runs are the defaults
 - What: `alchemy.restraint_schedule` sequential -> staged, `alchemy.torsion_softening` off -> rotatable, and the

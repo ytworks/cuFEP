@@ -42,12 +42,33 @@ class MpsDaemon:
         shutil.rmtree(self.directory, ignore_errors=True)
 
 
-def start(log=print) -> MpsDaemon | None:
+#: the directory of a run's output that keeps the logs of the MPS daemons of its runs, one numbered directory for
+#: each start of a daemon (issue #37: the server's log names the clients of a device torn down after a fatal GPU
+#: error by their process, and it was in a temporary directory that went with the container)
+LOG_DIR = "mps_log"
+
+
+def log_directory(out_dir) -> str:
+    """A new directory for the logs of one daemon under ``out_dir/LOG_DIR``: the first number not taken."""
+    base = os.path.abspath(os.path.join(os.fspath(out_dir), LOG_DIR))
+    os.makedirs(base, exist_ok=True)
+    n = 1
+    while True:
+        path = os.path.join(base, str(n))
+        try:
+            os.mkdir(path)
+            return path
+        except FileExistsError:
+            n += 1
+
+
+def start(log=print, out_dir=None) -> MpsDaemon | None:
     """Start a daemon for this process tree and point the environment at it.
 
     Must be called before any process of the run creates a CUDA context. Returns ``None``
     (and logs why) if MPS is not available. The daemon serves the GPUs this process can see;
-    device indices stay the same.
+    device indices stay the same. With ``out_dir`` (the output directory of the run) its logs are kept there
+    (:func:`log_directory`); without, in its temporary directory, which goes when it stops.
     """
     if shutil.which(CONTROL) is None:
         log("NVIDIA MPS is not available (nvidia-cuda-mps-control not found): one worker per GPU")
@@ -56,7 +77,14 @@ def start(log=print) -> MpsDaemon | None:
     keys = ("CUDA_MPS_PIPE_DIRECTORY", "CUDA_MPS_LOG_DIRECTORY")
     previous = {k: os.environ.get(k) for k in keys}
     os.environ["CUDA_MPS_PIPE_DIRECTORY"] = os.path.join(directory, "pipe")
-    os.environ["CUDA_MPS_LOG_DIRECTORY"] = os.path.join(directory, "log")
+    try:
+        logs = os.path.join(directory, "log") if out_dir is None else log_directory(out_dir)
+    except OSError as exc:
+        # a record of the daemon, not a part of the calculation: told, and kept where it would be without it
+        log(f"the logs of the MPS daemon cannot be kept in {out_dir} ({exc}); they are in {directory}/log until it "
+            "stops")
+        logs = os.path.join(directory, "log")
+    os.environ["CUDA_MPS_LOG_DIRECTORY"] = logs
     for k in keys:
         os.makedirs(os.environ[k], exist_ok=True)
     env = os.environ.copy()
@@ -82,6 +110,8 @@ def start(log=print) -> MpsDaemon | None:
     # runs; their device numbers stay the CUDA device numbers of the run.
     if "CUDA_VISIBLE_DEVICES" in os.environ:
         previous["CUDA_VISIBLE_DEVICES"] = os.environ.pop("CUDA_VISIBLE_DEVICES")
+    if out_dir is not None and not logs.startswith(directory):
+        log(f"the logs of the MPS daemon are kept in {logs}")
     return MpsDaemon(directory, previous)
 
 

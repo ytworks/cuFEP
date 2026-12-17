@@ -3778,9 +3778,10 @@ class LegJob(Job):
         return run_leg_safe
 
 
-#: what a leg directory holds of its lambda windows and its replica-exchange run
+#: what a leg directory holds of its lambda windows and its replica-exchange run ("failures": what workers that failed
+#: were given, cufep.sampling.hrex.FAILURES_DIR)
 LEG_RUN_FILES = ("schedule.yaml", "start_configs.npz", "hrex", "hrex_failed_cupotential", "result.json", "error.json",
-                 "result.previous.json", "timing.json")
+                 "result.previous.json", "timing.json", "failures")
 
 
 #: where earlier versions kept the samples of a cuPotential run that failed, before they repeated the leg on stock

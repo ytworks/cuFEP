@@ -377,7 +377,7 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
     def run_batch(batch: list) -> tuple[list, object, bool]:
         current[:] = list(batch)
         try:
-            out = execute_jobs(batch, gpus, resolved.resources.oversubscription_factor, log)
+            out = execute_jobs(batch, gpus, resolved.resources.oversubscription_factor, log, out_dir)
         except RootRecordError as exc:
             # the record at the root stops the run: the jobs of the batch the scheduler decided before it count as a
             # batch that returned, the others are the batch being run (review of f73730c)
@@ -610,12 +610,13 @@ def _settle_the_record(out_dir: Path, record: NotRunRecord, log) -> None:
             "run stays not run")
 
 
-def execute_jobs(jobs: list, gpus: list, factor, log) -> tuple[list, object, bool]:
+def execute_jobs(jobs: list, gpus: list, factor, log, out_dir: Path) -> tuple[list, object, bool]:
     """Run the jobs on the GPUs, with cuFEP's MPS daemon where several workers share a GPU and a monitor of the
-    GPUs: (results, monitor, whether MPS was used). One function for `cufep run` and `cufep rbfe run`."""
+    GPUs: (results, monitor, whether MPS was used). One function for `cufep run` and `cufep rbfe run`. The logs of
+    the daemon are kept in the output directory of the run (:data:`cufep.mps.LOG_DIR`)."""
     real_gpus = [g for g in gpus if g is not None]
     monitor = GpuMonitor(real_gpus)              # maps the run's devices to nvidia-smi's before MPS starts
-    daemon = mps.start(log) if real_gpus and factor != 1 else None
+    daemon = mps.start(log, out_dir) if real_gpus and factor != 1 else None
     monitor.start()
     results = None
     try:
