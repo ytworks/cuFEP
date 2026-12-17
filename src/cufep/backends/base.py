@@ -108,21 +108,23 @@ def release_runtime_contexts(log=None, runtime=None) -> list[int]:
     last Context for a while (after the pre-equilibration of a leg, before its replica exchange). Only what cuFEP owns
     is reset (the owner's review of 1e5f569: a reset destroys every allocation and stream of the process in that
     context): nothing in a process cuFEP does not own (:func:`own_this_process`; a caller's process, the process of
-    a run itself), nothing on a GPU whose primary context was active before the process made its first Context
-    (:data:`_HELD_BEFORE`), nothing while a Context of this process made through a backend is alive or CuPy is loaded
+    a run itself), nothing in a process that has made no Context through a backend, nothing on a GPU whose primary
+    context was active before the process made its first Context (:data:`_HELD_BEFORE`), nothing while a Context of
+    this process made through a backend is alive or CuPy is loaded
     (its memory and modules live in a primary context and would not survive a reset), nothing where the process has
     no CUDA driver loaded. Every reset is told to ``log``. Returns the GPUs whose primary context was reset."""
     import sys
 
-    if not _OWNED:
+    if not _OWNED or _HELD_BEFORE is None:
+        # (a process that has made no Context through a backend: what it holds is not known to be cuFEP's, the owner's
+        # review of 2728474: a job that reuses its pre-equilibration, restraint and windows comes here without one)
         return []
     gc.collect()                                   # Contexts no longer referenced are destroyed first
     if runtime is None:
         runtime = CudaRuntime.of_this_process()
     if runtime is None:
         return []
-    before = _HELD_BEFORE or frozenset()
-    held = [gpu for gpu in runtime.devices() if runtime.active(gpu) and gpu not in before]
+    held = [gpu for gpu in runtime.devices() if runtime.active(gpu) and gpu not in _HELD_BEFORE]
     if not held:
         return []
     if len(_LIVE_CONTEXTS) or "cupy" in sys.modules:

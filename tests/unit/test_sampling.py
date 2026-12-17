@@ -3904,6 +3904,7 @@ def test_the_configurations_a_failed_worker_was_given_are_kept_with_its_process_
             pass
 
     monkeypatch.setattr(hrex, "_Process", Fake)
+    monkeypatch.setenv("CUDA_MPS_LOG_DIRECTORY", str(tmp_path / "mps_log" / "3"))   # the start of the MPS daemon
     spec, pos, box = tiny_leg
     lines: list[str] = []
     s = ReplicaExchangeSampler(spec, tmp_path / "hrex", devices=[0, 1], inline=False, log=lines.append)
@@ -3928,7 +3929,7 @@ def test_the_configurations_a_failed_worker_was_given_are_kept_with_its_process_
             assert np.array_equal(f["boxes"][:, 0, 0], 3.0 + np.array(replicas))
         assert record["worker"] == worker and record["attempt"] == attempt and record["process"] == 4000 + worker
         assert record["replicas"] == replicas and record["states"] == [int(s.state_of_replica[r]) for r in replicas]
-        assert record["iteration"] == 7 and record["device"] == 1
+        assert record["iteration"] == 7 and record["device"] == 1 and record["mps_log"] == "3"
         assert "CUDA_ERROR_LAUNCH_FAILED (719)" in record["error"]
     named = [line for line in lines if "failed with replica(s)" in line]
     assert len(named) == 2 and "worker 1 (device 1, process 4001)" in named[0] and str(kept[0]) in named[0]
@@ -4150,3 +4151,24 @@ def test_a_worker_that_fails_tells_the_replica_and_the_step_it_was_at(tmp_path, 
     with np.load(kept[0]) as f:
         first_line = json.loads(str(f["record"]))["error"].splitlines()[0]
     assert "[while at replica 1 (state 1), " in first_line
+
+
+def test_a_worker_that_fails_in_a_window_of_the_precalculation_says_so(tiny_leg):
+    """The owner's review of 2728474: a worker whose window of the lambda precalculation failed told the error as one
+    that reached it between iterations. A real worker process names the window on the first line of its error."""
+    import multiprocessing as mp
+
+    from cufep.sampling.hrex import _Process
+
+    spec, pos, box = tiny_leg
+    worker = _Process(mp.get_context("spawn"), spec, None, None, 0)
+    try:
+        worker.wait_ready(120)
+        worker.parent.send(("window", {"state": {"lambda_restraints": 0.0}, "config": None}))
+        assert worker.parent.poll(120)
+        kind, text = worker.parent.recv()
+    finally:
+        worker.stop()
+    first = text.splitlines()[0]
+    assert kind == "error" and "[while at a window of the lambda precalculation" in first
+    assert "between" not in first

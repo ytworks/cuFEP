@@ -230,6 +230,15 @@ def process_of(worker) -> int | None:
     return getattr(getattr(worker, "proc", None), "pid", None)
 
 
+def mps_log_of_this_run() -> str | None:
+    """The directory of the logs of the MPS daemon this process is a client of (``mps_log/<n>`` of the output directory,
+    :func:`cufep.mps.log_directory`), as its last part, or None without one: a process number is reused across starts
+    of the daemon, and a record of a failure is joined to the log of its own start by both (the owner's review of
+    2728474)."""
+    path = os.environ.get("CUDA_MPS_LOG_DIRECTORY")
+    return os.path.basename(os.path.normpath(path)) if path else None
+
+
 def refused_by_mps(exc: BaseException) -> bool:
     """Whether a worker did not start only because the MPS server takes no new clients yet."""
     return refused_by_the_mps_server(exc)
@@ -597,7 +606,7 @@ class WindowPool:
         process = process_of(worker)
         record = {"leg": self.spec.name, "window": int(i), "attempt": int(failures), "start": int(self.start),
                   "worker": int(worker.worker_id), "device": worker.device, "process": process,
-                  "state": task.get("state"), "error": str(error)}
+                  "state": task.get("state"), "error": str(error), "mps_log": mps_log_of_this_run()}
         if config is None:
             kept = "it was given no configuration of its own"
         else:
@@ -1071,7 +1080,8 @@ class ReplicaExchangeSampler:
         process = process_of(worker)
         record = {"leg": self.spec.name, "iteration": int(self.iteration), "attempt": int(attempt),
                   "start": int(self.start_number), "worker": int(worker.worker_id), "device": worker.device,
-                  "process": process, "replicas": replicas, "states": states, "error": str(error)}
+                  "process": process, "replicas": replicas, "states": states, "error": str(error),
+                  "mps_log": mps_log_of_this_run()}
         if self.spec.state_ids is not None:
             record["state_ids"] = [int(self.spec.state_ids[s]) for s in states]
         water_on = None if self.spec.gcmc is None else self.arrays.won[self.cur][replicas] > 0.5

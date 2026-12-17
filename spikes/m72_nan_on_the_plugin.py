@@ -8,8 +8,15 @@ away, and makes one step and one energy, each in a process of its own without MP
 CUDA platform; it prints what each says. A fault of a kernel of the plugin ends the CUDA context of the process
 (CUDA_ERROR_LAUNCH_FAILED, 719), which under MPS is a fatal error of the whole GPU.
 
-    scripts/in_docker.sh --gpus 7 python spikes/m72_nan_on_the_plugin.py runs/i37_diag_ejm_54 ejm_54 0 \
-        start0_iteration877_worker21.npz 1
+The System is built by the source the script runs with and held to the conditions of the samples
+(``spikes/m70_replay_failures.py``, ``leg_spec_of``). The records of ``runs/i37_diag_ejm_54`` are of version 1 of the
+path staged: run both scripts from a worktree of 1115301, the last commit with version 1 (``scripts/in_docker.sh``
+mounts the source of the worktree it is called from; an image alone does not change it), the run directory mounted:
+
+    git worktree add ../wt_1115301 1115301 && cp spikes/m70_replay_failures.py spikes/m72_nan_on_the_plugin.py \
+        ../wt_1115301/spikes/
+    cd ../wt_1115301 && scripts/in_docker.sh --gpus 7 --mount /home/y-takagi/cuFEP/runs/i37_diag_ejm_54:/data/run \
+        python spikes/m72_nan_on_the_plugin.py /data/run ejm_54 0 start0_iteration877_worker21.npz 1
 """
 from __future__ import annotations
 

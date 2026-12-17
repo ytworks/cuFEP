@@ -194,12 +194,13 @@ source of each, and says what is cuFEP's own.
   restraint comes on while the ligand is decoupled: with `staged` its three dihedral terms and its
   two angles first and its distance later (the bound leg of Table S1 of Wu, König, Boresch and
   Cossins 2025, whose column dihedral the angles take since issue #37, cuFEP's own: a dihedral is
-  not defined where an angle is 0 or 180 degrees. That the fatal GPU errors of the plugin came
-  from such configurations is the leading hypothesis, not established: in the run of ejm_54 the
-  worker that returned the error first mostly held the replica with an angle nearest to a
-  straight line, in a state with the dihedrals on and the angles off, and the plugin stops a
-  kernel on a coordinate that has run away, where stock OpenMM reports NaN; `docs/configuration.md`
-  gives the numbers), with `synchronous` all of it linearly with the progress of the leg. The first
+  not defined where an angle is 0 or 180 degrees. In ejm_54, in each of the 9 fatal GPU errors
+  of the run the first worker to report the error held the replica nearest to a straight line on
+  that GPU, in a state with the dihedrals on and the angles off. Replays showed near-collinear
+  restraint angles, and the plugin stops a kernel on a coordinate that has run away, where stock
+  OpenMM reports NaN. We introduced the angle restraints earlier to reduce this risk. The failing
+  replica and the sequence leading to error 719 remain unconfirmed; `docs/configuration.md` gives
+  the numbers), with `synchronous` all of it linearly with the progress of the leg. The first
   window is the complex without a restraint, the last the decoupled ligand with the whole
   restraint, and `dG(release)` is what it always is.
 - `alchemy.torsion_softening: rotatable`: the proper torsions about the rotatable bonds of the

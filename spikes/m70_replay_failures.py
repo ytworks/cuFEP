@@ -38,8 +38,8 @@ Records made with the source of this tree run with it directly:
         [--mode production|integration] [--tries 4] [--chunk 25] [--platform CPU|CUDA] [--threads 8]
         [--out spikes/out/m70]
 
-Reads only the run directory; writes ``<out>/<ligand>_r<repeat>.json`` and the trace of every try in
-``<out>/traces/`` (untracked). Every result names the path of the records, the state and its coefficients.
+Reads only the run directory; writes ``<out>/<run>/<ligand>/<platform>/<mode>/r<repeat>.json`` and the trace of every
+try in ``traces/`` beside it (untracked). Every result names the path of the records, the state and its coefficients.
 """
 from __future__ import annotations
 
@@ -176,9 +176,9 @@ def one_try(run: str, ligand: str, repeat: int, file: str, k: int, t: int, mode:
         set_state(ctx, worker.states[state_index])
         six = [*restraint.host_atoms[::-1], *restraint.guest_atoms]
         unit_f = u.kilojoule_per_mole / u.nanometer
-        for step in range(0, spec.steps_per_iteration + 1, chunk):
-            if step:
-                integ.step(chunk)
+        total, step = int(spec.steps_per_iteration), 0
+        _write(trace, {"what": "plan", "steps": total, "chunk": int(chunk)})
+        while True:
             st = ctx.getState(getPositions=True, getEnergy=True)
             now = st.getPositions(asNumpy=True).value_in_unit(u.nanometer)
             cell = np.asarray(st.getPeriodicBoxVectors(asNumpy=True).value_in_unit(u.nanometer))
@@ -194,8 +194,13 @@ def one_try(run: str, ligand: str, repeat: int, file: str, k: int, t: int, mode:
             if row["finite"]:
                 row.update(restraint_geometry(restraint, now, cell))
             _write(trace, row)
-            if not row["finite"]:
+            if not row["finite"] or step >= total:
                 return
+            # the last piece is what is left: every try integrates the whole iteration, whatever the chunk (the
+            # owner's review of 2728474: a chunk of 100 stopped at 600 of 625 steps, one of 1000 at the start)
+            n = min(chunk, total - step)
+            integ.step(n)
+            step += n
     except Exception as exc:  # noqa: BLE001  what the platform says is the finding
         _write(trace, {"what": "raised", "error": f"{type(exc).__name__}: {str(exc).splitlines()[0][:300]}"})
     finally:
@@ -208,8 +213,21 @@ def summary(trace_path: Path, exitcode) -> dict:
     steps = [r for r in rows if r.get("what") == "step"]
     near = [min(r["theta_A_from_line"], r["theta_B_from_line"]) for r in rows if "theta_A_from_line" in r]
     raised = [r["error"] for r in rows if r.get("what") == "raised"]
-    ended = ("raised: " + raised[0] if raised else "non-finite" if any(not r["finite"] for r in steps)
-             else "ran the iteration" if exitcode == 0 else f"the process ended with exit code {exitcode}")
+    plan = next((r for r in rows if r.get("what") == "plan"), None)
+    end = next((r for r in rows if r.get("what") == "end"), None)
+    # the iteration counts as run only where the trace shows its end: the last step of the plan (integration), or the
+    # end of the worker's iteration with the energies of every state finite (production)
+    if raised:
+        ended = "raised: " + raised[0]
+    elif any(not r["finite"] for r in steps):
+        ended = "non-finite"
+    elif end is not None:
+        ended = "ran the iteration" if end["reduced_potentials_finite"] else "ran the iteration; energies non-finite"
+    elif plan is not None and steps and steps[-1]["step"] == plan["steps"]:
+        ended = "ran the iteration"
+    else:
+        last = steps[-1]["step"] if steps else None
+        ended = f"not to its end (last step recorded {last}; the process ended with exit code {exitcode})"
     finite = [r for r in steps if r["finite"]]
     return {"ended": ended, "exit_code": exitcode, "start": rows[0] if rows else None,
             "last_finite_step": finite[-1] if finite else None, "closest_to_a_line_deg": min(near, default=None),
@@ -230,7 +248,12 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=1800.0, help="seconds a try may take")
     parser.add_argument("--out", type=Path, default=Path("spikes/out/m70"))
     args = parser.parse_args()
-    (args.out / "traces").mkdir(parents=True, exist_ok=True)
+    if args.chunk <= 0 or args.tries <= 0:
+        parser.error("--chunk and --tries take numbers above 0")
+    # one directory per run, ligand, platform and mode: replays of one record on other platforms or in the other mode
+    # keep their traces and results apart (the owner's review of 2728474)
+    out = args.out / args.run.resolve().name / args.ligand / args.platform / args.mode
+    (out / "traces").mkdir(parents=True, exist_ok=True)
     ctx = mp.get_context("spawn")
     for repeat in (int(r) for r in args.repeats.split(",")):
         leg_dir = args.run / args.ligand / f"repeat_{repeat}" / "complex"
@@ -256,7 +279,7 @@ def main() -> int:
             replays = []
             for k in range(len(record["replicas"])):
                 for t in range(args.tries):
-                    trace = args.out / "traces" / f"r{repeat}_{path.stem}_replica{k}_try{t}_{args.mode}.jsonl"
+                    trace = out / "traces" / f"r{repeat}_{path.stem}_replica{k}_try{t}.jsonl"
                     trace.unlink(missing_ok=True)
                     p = ctx.Process(target=one_try, args=(str(args.run), args.ligand, repeat, path.name, k, t,
                                                           args.mode, args.platform, args.threads, args.chunk,
@@ -273,7 +296,7 @@ def main() -> int:
                           f"line {got['closest_to_a_line_deg']}", flush=True)
             results.append({"file": path.name, "record": record, "mode": args.mode, "platform": args.platform,
                             "path_of_the_records": schedule.path, "replays": replays})
-        (args.out / f"{args.ligand}_r{repeat}.json").write_text(json.dumps(results, indent=1))
+        (out / f"r{repeat}.json").write_text(json.dumps(results, indent=1))
     return 0
 
 

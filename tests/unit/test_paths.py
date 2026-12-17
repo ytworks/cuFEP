@@ -51,8 +51,9 @@ def test_the_windows_of_a_staged_leg_are_the_rows_of_the_table():
     # the rows of the issue in the coefficients of cuFEP: (q, v, dihedrals, angles, distance)
     assert _vector(schedule.states[31])[:5] == pytest.approx([0.0, 0.7077, 1.0, 1.0, 0.0])
     assert _vector(schedule.states[32])[:5] == pytest.approx([0.0, 0.6836, 1.0, 1.0, 0.0100])
-    # issue #37: no state has the dihedrals of the restraint without its angles; the states in which the plugin
-    # faulted (13, 18, 21, 24) have the angles at the coefficient of the dihedrals
+    # issue #37: no state has the dihedrals of the restraint without its angles. Reference-table rows only: the windows
+    # of an adaptive run are not these rows, and the states of its faults are read with the state IDs and the
+    # coefficients its schedule records (spikes/m73_fault_events.py)
     assert all(s.restraint_angles == s.restraint_dihedrals for s in schedule.states)
     assert [schedule.states[k].restraint_angles for k in (13, 18, 21, 24)] == pytest.approx(
         [0.0631, 0.1359, 0.2154, 0.3415])
@@ -993,3 +994,51 @@ def test_a_schedule_of_a_path_whose_states_are_not_those_of_the_path_is_refused(
         validate_states(states)                                      # each a legal state on its own
         with pytest.raises(ValueError, match=f"its state {k} .* is not the state of its path"):
             replace(schedule, states=states).check_leg("complex", list(path.stages), path)
+
+
+def test_the_windows_a_leg_has_are_held_to_its_path_and_read_safely_before_the_run_writes_anything(tmp_path):
+    """The owner's reviews of 1e5f569 and 2728474, through the check before a run (check_leg_reuse), each refusal with
+    the file it is of and nothing written: a file of the path staged (version 2) whose state 21 leaves out the angles
+    of the restraint, named by the coefficient; a stage number -1, arrays one short, a lambda of 1.1 (taken as the last
+    stage, an IndexError, the end of the stage before). A window that differs from the path in its REST2 scale alone
+    is accepted, as Schedule.t allows several scales at one lambda."""
+    from dataclasses import replace
+
+    import yaml
+
+    from cufep.workflow import WorkflowError, check_leg_reuse
+
+    cfg = _config(alchemy={"restraint_schedule": "staged", "torsion_softening": "rotatable"},
+                  lambda_schedule={"mode": "reference_table"})
+    path = LegPath("complex", "staged", "rotatable")
+    now = schedule_from_table(path, rest2_scale=cfg.sampling.rest2.scale)
+    leg_dir = tmp_path / "lig" / "repeat_0" / "complex"
+    leg_dir.mkdir(parents=True)
+    sched_file = leg_dir / "schedule.yaml"
+    production = cfg.sampling.production("complex")
+
+    def check():
+        check_leg_reuse(cfg, tmp_path / "lig", "complex", 0, {"made_from": {}}, production)
+
+    states = list(now.states)
+    states[30] = replace(states[30], rest2_scale=1.25)
+    replace(now, states=states).save(sched_file, leg="complex")
+    check()                                                       # the REST2 scale of a window is its own
+    states = list(now.states)
+    states[21] = replace(states[21], lambda_restraint_angles=None)
+    replace(now, states=states).save(sched_file, leg="complex")
+    with pytest.raises(WorkflowError, match=r"schedule.yaml.*state 21 \(ID 21\).*lambda_restraint_angles 0 where "
+                                            r"the path has 0\.21"):
+        check()
+    now.save(sched_file, leg="complex")
+    good = yaml.safe_load(sched_file.read_text())
+    for name, change in (("stage -1", lambda d: d["stage_of_state"].__setitem__(-1, -1)),
+                         ("one short", lambda d: d["stage_lambda"].pop()),
+                         ("lambda 1.1", lambda d: d["stage_lambda"].__setitem__(-1, 1.1))):
+        bad = {**good, "stage_of_state": list(good["stage_of_state"]), "stage_lambda": list(good["stage_lambda"])}
+        change(bad)
+        sched_file.write_text(yaml.safe_dump(bad, sort_keys=False))
+        written = sched_file.read_bytes()
+        with pytest.raises(WorkflowError, match="schedule.yaml"):
+            check()
+        assert sched_file.read_bytes() == written, name

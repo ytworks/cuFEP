@@ -627,7 +627,12 @@ def worker_main(conn, spec: LegSpec, device: int | None, shm_names: dict, worker
                 conn.send(("done", result))
             elif msg[0] == "window":                     # one window of the adaptive precalculation
                 from cufep.alchemy.schedule import run_window
-                conn.send(("done", run_window(worker.context, worker.integrator, msg[1], *worker.window_mover())))
+
+                # (the owner's review of 2728474: an error here was told as one between iterations)
+                worker.doing = f"a window of the lambda precalculation ({msg[1].get('state')})"
+                done = run_window(worker.context, worker.integrator, msg[1], *worker.window_mover())
+                worker.doing = "nothing (between windows)"
+                conn.send(("done", done))
             else:
                 conn.send(("error", f"unknown command {msg[0]!r}"))
     except EOFError:

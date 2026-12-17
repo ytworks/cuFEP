@@ -65,6 +65,7 @@ The identity of a state (issue #34)
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, replace
 from numbers import Integral
 from pathlib import Path
@@ -241,6 +242,23 @@ class Schedule:
                        state_ids=[*self.state_ids[:at], new_state_id(self.state_ids), *self.state_ids[at:]],
                        provenance=dict(self.provenance), notes=list(self.notes))
 
+    def check_arrays(self) -> None:
+        """Raise ValueError unless the file holds one stage number and one lambda for each state, each stage number one
+        of its stages and each lambda a number from 0 to 1: what is checked before anything reads them (the owner's
+        review of 2728474: a stage number -1 was taken as the last stage, and arrays one too short raised an
+        IndexError where a refusal with the file was meant)."""
+        n = len(self.states)
+        if len(self.stage_of_state) != n or len(self.stage_lambda) != n:
+            raise ValueError(f"it has {n} states, {len(self.stage_of_state)} stage numbers and "
+                             f"{len(self.stage_lambda)} lambda values")
+        for k, (number, lam) in enumerate(zip(self.stage_of_state, self.stage_lambda, strict=True)):
+            if isinstance(number, bool) or not isinstance(number, Integral) or not 0 <= number < len(self.stages):
+                raise ValueError(f"the stage number of its state {k} is {number!r}, not one of 0 to "
+                                 f"{len(self.stages) - 1}")
+            if isinstance(lam, bool) or not isinstance(lam, (int, float, np.floating)) \
+                    or not math.isfinite(float(lam)) or not 0.0 <= lam <= 1.0:
+                raise ValueError(f"the lambda of its state {k} is {lam!r}, not a number from 0 to 1")
+
     def check_leg(self, leg: str, stages: list[str], path=None) -> None:
         """Raise ValueError unless this is a schedule of the given leg, and of the given path
         (:class:`cufep.alchemy.paths.LegPath`; None: the path of every run before paths existed).
@@ -279,17 +297,24 @@ class Schedule:
             if type(state) is not type(wanted) or any(abs(have[k] - want[k]) > 1e-9 for k in want):
                 raise ValueError(f"its {which} state ({described(state)}) is not the {which} end of the {leg} leg "
                                  f"({described(wanted)})")
+        # (the ends read the first and the last state alone; what follows reads the stage and lambda of every state)
+        self.check_arrays()
         if path is not None and not path.is_first_path:
-            # every state is the state of the path at its stage and lambda, with the REST2 scale of the schedule (the
-            # owner's review of 1e5f569: a file of the path staged whose states between the ends left out the angles
-            # of the restraint was taken, and its states had the angles at the coefficient of the distance)
+            # every state is the state of the path at its stage and lambda (the owner's review of 1e5f569: a file of the
+            # path staged whose states between the ends left out the angles of the restraint was taken, and its states
+            # had the angles at the coefficient of the distance). Every coefficient but the REST2 scale, which a
+            # window may have of its own (Schedule.t allows several scales at one lambda; the owner's review of
+            # 2728474: a window at the lambda of another with another scale was refused)
+            ids = list(self.state_ids) if self.state_ids is not None else list(range(len(self.states)))
             for k, state in enumerate(self.states):
                 stage, lam = stages[self.stage_of_state[k]], float(self.stage_lambda[k])
                 wanted = path.state(stage, lam, self.rest2_scale)
                 have, want = coefficients(state), coefficients(wanted)
-                if type(state) is not type(wanted) or any(abs(have[key] - want[key]) > 1e-9 for key in want):
-                    raise ValueError(f"its state {k} ({described(state)}) is not the state of its path at {stage} "
-                                     f"{lam:g} ({described(wanted)})")
+                differing = [key for key in want if key != "rest2_scale" and abs(have[key] - want[key]) > 1e-9]
+                if type(state) is not type(wanted) or differing:
+                    raise ValueError(f"its state {k} (ID {ids[k]}) is not the state of its path at {stage} {lam:g}: "
+                                     + ", ".join(f"{key} {have[key]:g} where the path has {want[key]:g}"
+                                                 for key in differing))
 
     def windows(self) -> dict[str, list[float]]:
         """Lambda values per stage, both ends included."""

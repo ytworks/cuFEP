@@ -583,8 +583,12 @@ def test_only_what_a_process_of_cufep_made_is_released(monkeypatch, tmp_path):
                                 lambda line: None)
     assert release_runtime_contexts() == [] and callers.resets == [] and callers.held == {1}
 
-    # a process of a job: GPU 1 was held before its first Context, GPU 0 after (what stock OpenMM leaves)
+    # a process of a job that has made no Context through a backend (one that reuses its pre-equilibration, restraint
+    # and windows): nothing is known to be cuFEP's, nothing is reset (the owner's review of 2728474)
     monkeypatch.setattr(base, "_OWNED", True)
+    assert base._HELD_BEFORE is None
+    assert release_runtime_contexts() == [] and callers.resets == [] and callers.held == {1}
+    # a process of a job: GPU 1 was held before its first Context, GPU 0 after (what stock OpenMM leaves)
     import openmm as mm
 
     from cufep.backends import get_backend
