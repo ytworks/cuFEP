@@ -139,16 +139,28 @@ def lambda_window_table(cfg) -> str:
             (f"mode fixed in the {fixed[0]} leg: its windows below are used (those of the {adaptive[0]} leg are "
              "for reference)." if fixed else "The windows of mode fixed, for reference:"),
         ]
-    elif len(ls.placed_legs()) < 2:
-        lines.append("mode fixed: the windows below are used.")
+    elif len(ls.placed_legs()) < 2 and any(ls.mode_of(leg) == "fixed" for leg in ("complex", "solvent")):
+        lines.append("mode fixed" + ("" if all(ls.mode_of(leg) == "fixed" for leg in ("complex", "solvent")) else
+                                     " in the " + " and the ".join(leg for leg in ("complex", "solvent")
+                                                                   if ls.mode_of(leg) == "fixed") + " leg")
+                     + ": the windows below are used.")
     placed = ls.placed_legs()
     if placed:
         lines.append(f"mode thermodynamic_length in the {' and the '.join(placed)} leg: the windows below are its "
                      "first placement; as many per stage are then placed at equal steps of the thermodynamic "
                      "length that placement measures.")
+    table = [leg for leg in ("complex", "solvent") if ls.mode_of(leg) == "reference_table"]
+    if table:
+        lines.append(f"mode reference_table in the {' and the '.join(table)} leg: the rows of the reference table of "
+                     "its path are its windows (shown below for that leg).")
     recommended = WindowsConfig()
     for leg in ("complex", "solvent"):
-        total, stages = 0, of_leg(ls.windows, leg)
+        # the windows the leg really gets: the rows of its reference table where that is its mode, else the given
+        # ones, in both cases only of the stages it runs (the owner's reviews of 063b8b5 and cf59499)
+        given = (LegPath(leg, cfg.alchemy.restraint_schedule,
+                         cfg.alchemy.torsion_softening).reference_windows() if leg in table
+                 else of_leg(ls.windows, leg))
+        total, stages = 0, given
         for stage, spec in stages.items():
             values = stage_values(spec, recommended.for_leg(leg)[stage])
             total += len(values)
