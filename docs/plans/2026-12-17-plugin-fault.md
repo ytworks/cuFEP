@@ -243,3 +243,11 @@ cuPotential の上で、GPU 1 台に致命的エラー(`CUDA_ERROR_LAUNCH_FAILED
 - 独立レビュー: `decoupled_end_start` と `representative_frame` の事前検査が、脚の schedule をそのまま読んで
   いた(読めないファイルが、ファイル名と対処なしの ValueError になる)。`Schedule.load` が全ての読み込みエラーに
   ファイル名を付け、実行前の検査は一つの読み手(`read_schedule`)で読む。RBFE の実行前の検査も同じ。
+
+## オーナーのレビュー(e294aa9、P3 1 件)への対応
+
+- m73 は、記録の状態の添字を repeat ごとの交換の状態の表(`replica_state_table`、実行の設定から)で引く。追加
+  レプリカ(`boosted_end_replicas`)は ID と親の窓を持ち、段階と λ は親の窓から取る。表の外の添字は明示的な
+  エラーで止める。合成の実行(5 窓、追加レプリカ 2、状態 5 を含む記録と後続の teardown)で、状態 5 が ID 8・親
+  ID 3(vanish、λ 1)になり、後続の teardown も JSON に残ることを確かめた(e294aa9 の m73 は IndexError)。診断の
+  計算の記録では 9 回とも (a)・(b) が真のままで変わらない。

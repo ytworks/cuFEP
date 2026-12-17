@@ -13,7 +13,9 @@ out otherwise (counted once per record). (The owner's review of 97bd6a7: a recor
 an earlier teardown by a process number used again, and a replica of another device was compared.) Only failures of the
 replica exchange are compared; a repeat whose failures are windows of the precalculation alone is named and left out
 (the owner's review of 39076f5). For each joined replica: its state ID
-and the coefficients of that state in the schedule of its repeat (the windows of the run, not the rows of Table S1),
+and the coefficients of that state among the states of the replica exchange of its repeat (the windows of the run, not
+the rows of Table S1, and the boosted replicas of ``sampling.boosted_end_replicas`` with the stage and lambda of the
+window each is made from; the owner's review of e294aa9),
 the two angles of the Boresch restraint at the start of the iteration and how near each is to a straight line, and the
 barrier of each angle to 0 and to 180 degrees in kT by the reference angle and force constant of the restraint of the
 leg at the temperature of the run, with the angles at the coefficient of the distance (version 1 of the path staged)
@@ -92,14 +94,36 @@ def join(records: list, pids_of_log: dict, log_name: str, pid: int) -> tuple[lis
     return found, left_out
 
 
-def exchange_records(run: Path, ligand: str) -> tuple[list, dict, list]:
+def state_of(schedule, table: list, state: int) -> dict:
+    """State ``state`` of the replica exchange of a leg (an index of the states its samples and its failures name), from
+    the table of those states (:func:`cufep.workflow.replica_state_table`): its ID, the window it is made from (a
+    boosted replica of ``sampling.boosted_end_replicas``: its parent; a window: itself) with the stage and lambda of
+    that window, its REST2 scale and the coefficients of the restraint. The owner's review of e294aa9: a state of a
+    boosted replica, after the windows, was read from the windows of the schedule and stopped the count (IndexError)."""
+    from cufep.sampling.states import restraint_coefficients
+
+    if not 0 <= state < len(table):
+        raise SystemExit(f"a failure names state {state}, and the replica exchange of its leg has {len(table)} states "
+                         "by the configuration of the run; nothing is counted")
+    row = table[state]
+    window = list(schedule.state_ids).index(row["state_id"] if row["parent_state_id"] is None
+                                            else row["parent_state_id"])
+    distance, angles, dihedrals = restraint_coefficients(row)
+    return {"state_id": row["state_id"], "parent_state_id": row["parent_state_id"],
+            "stage": schedule.stages[schedule.stage_of_state[window]], "lambda": schedule.stage_lambda[window],
+            "rest2_scale": row["rest2_scale"], "distance": distance, "angles": angles, "dihedrals": dihedrals}
+
+
+def exchange_records(run: Path, ligand: str, cfg) -> tuple[list, dict, list]:
     """The kept failures of the replica exchange of the complex legs of ``ligand`` (those with ``replicas``), as
-    (repeat, file, record, arrays); the schedule and the restraint of each repeat that has one; and the repeats whose
-    failures are windows of the precalculation alone, which are not compared (they have no replicas, and a leg stopped
-    in its precalculation has no schedule.yaml yet; the owner's review of 39076f5: such a repeat stopped the count of
-    the others). A repeat with failures of the exchange and without its schedule or restraint stops the script."""
+    (repeat, file, record, arrays); the schedule, the restraint and the table of the states of the exchange (by the
+    configuration ``cfg`` of the run) of each repeat that has one; and the repeats whose failures are windows of the
+    precalculation alone, which are not compared (they have no replicas, and a leg stopped in its precalculation has no
+    schedule.yaml yet; the owner's review of 39076f5: such a repeat stopped the count of the others). A repeat with
+    failures of the exchange and without its schedule or restraint stops the script."""
     from cufep.alchemy.lddm import restraint_from_dict
     from cufep.alchemy.schedule import Schedule
+    from cufep.workflow import replica_state_table
 
     records, legs, only_windows = [], {}, []
     for leg_dir in sorted(run.glob(f"{ligand}/repeat_*/complex")):
@@ -119,8 +143,10 @@ def exchange_records(run: Path, ligand: str) -> tuple[list, dict, list]:
         if missing:
             raise SystemExit(f"{leg_dir}: it keeps failures of the replica exchange but has no "
                              f"{' and no '.join(missing)}; nothing is counted")
-        legs[repeat] = (Schedule.load(leg_dir / "schedule.yaml"),
-                        restraint_from_dict(json.loads((leg_dir / "restraint.json").read_text())["restraint"]))
+        schedule = Schedule.load(leg_dir / "schedule.yaml")
+        legs[repeat] = (schedule,
+                        restraint_from_dict(json.loads((leg_dir / "restraint.json").read_text())["restraint"]),
+                        replica_state_table(cfg, "complex", schedule))
         records.extend(of_the_exchange)
     return records, legs, only_windows
 
@@ -152,10 +178,9 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=Path("spikes/out/m73"))
     args = parser.parse_args()
     from cufep.config.schema import Config, read_settings
-    from cufep.sampling.states import restraint_coefficients
 
-    temperature = float(Config.model_validate(read_settings(args.run / "resolved_config.yaml"))
-                        .thermodynamics.temperature_K)
+    cfg = Config.model_validate(read_settings(args.run / "resolved_config.yaml"))
+    temperature = float(cfg.thermodynamics.temperature_K)
     logs = {log.parent.name: log for log in sorted(args.run.glob("mps_log/*/server.log"))}
     pids_of_log = {name: set() for name in logs}
     events = []
@@ -163,7 +188,7 @@ def main() -> int:
         for event in teardowns(log):
             pids_of_log[name] |= {pid for pid, _device in event["clients"]}
             events.append({"log": name, **event})
-    records, legs, only_windows = exchange_records(args.run, args.ligand)
+    records, legs, only_windows = exchange_records(args.run, args.ligand, cfg)
     for repeat in only_windows:
         print(f"repeat {repeat}: failures of windows of the precalculation only, not compared here")
     left_out: set = set()                            # (a record without its start, its process in several logs)
@@ -177,19 +202,16 @@ def main() -> int:
             found, undecided = join(records, pids_of_log, event["log"], pid)
             left_out.update(undecided)
             for repeat, name, record, arrays in found:
-                schedule, restraint = legs[repeat]
+                schedule, restraint, table = legs[repeat]
                 replicas = []
                 for k, (replica, state) in enumerate(zip(record["replicas"], record["states"], strict=True)):
-                    distance, angles, dihedrals = restraint_coefficients(schedule.states[state])
+                    of = state_of(schedule, table, int(state))
                     geometry = restraint_geometry(restraint, arrays["positions"][k], arrays["boxes"][k])
-                    b = {which: {"v1": barriers(distance, kk, theta0, temperature),
-                                 "v2": barriers(dihedrals, kk, theta0, temperature)}
+                    b = {which: {"v1": barriers(of["distance"], kk, theta0, temperature),
+                                 "v2": barriers(of["dihedrals"], kk, theta0, temperature)}
                          for which, theta0, kk in (("A", restraint.theta_a0, restraint.k_theta_a),
                                                    ("B", restraint.theta_b0, restraint.k_theta_b))}
-                    replicas.append({"replica": replica, "state": state, "state_id": schedule.state_ids[state],
-                                     "lambda": schedule.stage_lambda[state],
-                                     "stage": schedule.stages[schedule.stage_of_state[state]], "distance": distance,
-                                     "angles": angles, "dihedrals": dihedrals, **geometry, "barriers_kT": b,
+                    replicas.append({"replica": replica, "state": state, **of, **geometry, "barriers_kT": b,
                                      "from_line": min(geometry["theta_A_from_line"], geometry["theta_B_from_line"])})
                 workers.append({"repeat": repeat, "file": name, "process": pid, "first": pid == event["first"],
                                 "iteration": record["iteration"], "error": record["error"].splitlines()[0][:200],
