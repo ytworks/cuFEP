@@ -1,7 +1,8 @@
 # Recorded benchmark results
 
 The latest run of each full set with the defaults of cuFEP, by absolute and by relative calculations, recorded as it
-came out: nothing was left out, rerun or adjusted. The figures and the comparison with experiment,
+came out: no ligand was left out and no number was adjusted. Legs that had no result, and one that had a
+result on the other backend, were run again so that every leg is on the plugin (below). The figures and the comparison with experiment,
 FEP+, OpenFE and another ABFE method are in the wiki:
 [overview](../../docs/wiki/Accuracy.md), [absolute](../../docs/wiki/Accuracy-ABFE.md),
 [relative](../../docs/wiki/Accuracy-RBFE.md) (Japanese: [概要](../../docs/wiki/Accuracy-ja.md),
@@ -33,6 +34,18 @@ FEP+, OpenFE and another ABFE method are in the wiki:
   `summary.json` (the result of every ligand and of each of its calculations, with their legs, checks and messages),
   `resolved_config.yaml`.
 - No ligand of either set is NOT RELIABLE.
+- Which versions ran what: the calculations were made with the images of commits `e9fc5fe`, `b5f706b` and
+  `502b183`, which differ in the recovery of a stopped run and in what a result records, not in the alchemical path,
+  the windows, the sampling or the analysis; `502b183` finished the last legs and put every set together. Eight
+  complex legs of TYK2 (ejm_31, ejm_47, ejm_49, jmc_23, ejm_54 repeat 0) were run again so that every leg of the
+  record is on the cuPotential backend: seven had no result (the run was stopped, a worker failed twice from the
+  same configurations, or the CUDA device could not be loaded) and one, ejm_54 repeat 0, had a finished result on
+  stock OpenMM. The log records the backend and the eight legs before they were run again. In A2A, 4o was resumed
+  after the fault of its GPU and 4j was run once more on its own. Every leg of both records is on cuPotential, each
+  with 5 ns of production per window, and each leg's `result.previous.json` holds what it gave before.
+- To make the records again: `cufep benchmark run <set> --tier full --repeats 3` (the configuration of the set, not
+  of one ligand: the `ligand_names` of the kept `resolved_config.yaml` are those of the last single run, `ejm_54`
+  and `4j`).
 - These runs are the defaults of 2026-12-17: the Boresch restraint comes on by the table of the path `staged`
   (`alchemy.restraint_schedule`), the proper torsions about the rotatable bonds are softened
   (`alchemy.torsion_softening: rotatable`), and the complex leg of adaptive lambda scheduling starts from the rows

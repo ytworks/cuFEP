@@ -4,7 +4,8 @@
 [Overview](https://github.com/ytworks/cuFEP/wiki/Accuracy) ·
 [RBFE](https://github.com/ytworks/cuFEP/wiki/Accuracy-RBFE)
 
-Absolute binding free energies (`cufep run`), commit 502b183, the default settings with 5 ns of production per lambda
+Absolute binding free energies (`cufep run`), the images of commits e9fc5fe, b5f706b and 502b183 (502b183 put the
+sets together), the default settings with 5 ns of production per lambda
 window. The value of a ligand is the mean of three independent calculations; SD is their standard deviation
 (kcal/mol). 95 % bootstrap intervals in brackets.
 

@@ -343,8 +343,8 @@ the raw errors (cuFEP only) from the like-for-like statistics. Every ligand with
 compared, NOT RELIABLE ones included; the report also compares the NOT RELIABLE ligands and the
 others apart and says where each NOT RELIABLE leg is below the level of overlap.
 
-The latest runs of the full sets with the defaults (December 2026): absolute calculations at commit
-502b183, three per ligand, TYK2 16 of 16 ligands and A2A 17 of 17 compounds, no result NOT RELIABLE;
+The latest runs of the full sets with the defaults (December 2026): absolute calculations at the commits
+e9fc5fe, b5f706b and 502b183, three per ligand, TYK2 16 of 16 ligands and A2A 17 of 17 compounds, no result NOT RELIABLE;
 relative calculations at commits 172ef9f (TYK2, 22 edges) and 773cb0f (A2A, 21 edges), no
 leg NOT RELIABLE. Each method centred on the compounds of a set (kcal/mol):
 

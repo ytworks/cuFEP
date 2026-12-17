@@ -4,7 +4,8 @@
 [概要](https://github.com/ytworks/cuFEP/wiki/Accuracy-ja) ·
 [RBFE](https://github.com/ytworks/cuFEP/wiki/Accuracy-RBFE-ja)
 
-絶対結合自由エネルギー (`cufep run`)、コミット 502b183、既定の設定で lambda window あたり 5 ns の production。リガンドの
+絶対結合自由エネルギー (`cufep run`)、コミット e9fc5fe・b5f706b・502b183 のイメージ (集計は 502b183)、既定の設定で
+lambda window あたり 5 ns の production。リガンドの
 値は独立な計算 3 回の平均で、SD はその標準偏差です (kcal/mol)。括弧内は 95 % ブートストラップ区間です。
 
 ## TYK2

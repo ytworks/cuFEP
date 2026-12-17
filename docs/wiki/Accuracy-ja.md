@@ -5,7 +5,7 @@
 [RBFE](https://github.com/ytworks/cuFEP/wiki/Accuracy-RBFE-ja)
 
 TYK2 (16 化合物) と A2A (17 化合物) のベンチマークセットでの cuFEP の最新の結果を、実験値と比べます。ABFE: リガンドごとに
-5 ns の計算 3 回の平均 (コミット 502b183)。RBFE: edge ごとに 5 ns の計算 1 回 (TYK2 はコミット 172ef9f、A2A はコミット
+5 ns の計算 3 回の平均 (コミット e9fc5fe・b5f706b・502b183 のイメージ)。RBFE: edge ごとに 5 ns の計算 1 回 (TYK2 はコミット 172ef9f、A2A はコミット
 773cb0f)。各手法をセットの化合物で中心化しています。括弧内は 95 % ブートストラップ区間です。
 
 <!-- table: overview -->

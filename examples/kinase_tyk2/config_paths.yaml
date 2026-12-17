@@ -7,8 +7,8 @@ system:
   protein: protein.pdb
   ligand: ligand.sdf
 alchemy:
-  restraint_schedule: staged       # sequential (default) | staged | synchronous
-  torsion_softening: rotatable     # "off" (default) | rotatable
+  restraint_schedule: staged       # sequential | staged (default) | synchronous
+  torsion_softening: rotatable     # "off" | rotatable (default)
 lambda_schedule:
   mode: reference_table            # or adaptive, fixed, thermodynamic_length: windows on the same path
 sampling:

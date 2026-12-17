@@ -5,7 +5,7 @@
 [RBFE](https://github.com/ytworks/cuFEP/wiki/Accuracy-RBFE)
 
 The latest results of cuFEP on the TYK2 (16 compounds) and A2A (17 compounds) benchmark sets, against experiment.
-ABFE: the mean of three calculations of 5 ns per ligand (commit 502b183). RBFE: one calculation of 5 ns per edge
+ABFE: the mean of three calculations of 5 ns per ligand (the images of commits e9fc5fe, b5f706b and 502b183). RBFE: one calculation of 5 ns per edge
 (TYK2 commit 172ef9f, A2A commit 773cb0f). Each method centred on the compounds of the set; 95 % bootstrap intervals
 in brackets.
 
