@@ -178,11 +178,14 @@ def main() -> int:
     parser.add_argument("--platform", default="CPU", choices=("CPU", "CUDA"))
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--out", type=Path, default=Path("spikes/out/m70"))
+    parser.add_argument("--only", default="", help="replay only the kept files whose names hold one of these (comma)")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     for repeat in (int(r) for r in args.repeats.split(",")):
         leg_dir = args.run / args.ligand / f"repeat_{repeat}" / "complex"
         kept = sorted((leg_dir / "failures").glob("*.npz")) if (leg_dir / "failures").is_dir() else []
+        wanted = [w for w in args.only.split(",") if w]
+        kept = [p for p in kept if not wanted or any(w in p.name for w in wanted)]
         if not kept:
             print(f"{leg_dir}: no failure kept")
             continue
