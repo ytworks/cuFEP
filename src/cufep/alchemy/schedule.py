@@ -406,12 +406,15 @@ def schedule_from_table(path, rest2_scale: float = 1.0) -> Schedule:
     return _assemble(list(path.stages), path.reference_windows(), "fixed", rest2_scale, path=path)
 
 
-def fixed_schedule(stages: list[str], n_per_stage: dict[str, int], rest2_scale: float = 1.0) -> Schedule:
-    """Evenly spaced schedule with ``n`` intervals per stage (tests and diagnostics)."""
+def fixed_schedule(stages: list[str], n_per_stage: dict[str, int], rest2_scale: float = 1.0,
+                   path=None) -> Schedule:
+    """Evenly spaced schedule with ``n`` intervals per stage (tests and diagnostics). ``path``
+    (:class:`cufep.alchemy.paths.LegPath`) gives the states of the leg's own path, so that a diagnostic of a leg
+    whose torsions are softened, or whose restraint comes on along the leg, has the coefficients of the run."""
     stages = [canonical_stage(s) for s in stages]
     counts = {canonical_stage(k): int(v) for k, v in n_per_stage.items()}
     values = {name: [float(v) for v in np.linspace(0.0, 1.0, max(1, counts.get(name, 4)) + 1)] for name in stages}
-    return _assemble(stages, values, "fixed", rest2_scale)
+    return _assemble(stages, values, "fixed", rest2_scale, path=path)
 
 
 # ============================================================================ ALS: the rule

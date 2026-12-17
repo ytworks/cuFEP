@@ -83,8 +83,17 @@ def _apply_overrides(cfg, repeats, production_ns, gpus, output, backend):
 
 def lambda_window_table(cfg) -> str:
     """The lambda windows a run with this configuration uses, per leg and stage."""
+    from cufep.alchemy.paths import LegPath
     from cufep.alchemy.schedule import stage_values
     from cufep.config.schema import WindowsConfig
+
+    def runs(leg: str) -> tuple[str, ...]:
+        """The stages the leg runs: a complex leg on a path other than `sequential` has no restrain stage, and the
+        table gives the windows it runs (the owner's review of 063b8b5)."""
+        return LegPath(leg, cfg.alchemy.restraint_schedule, cfg.alchemy.torsion_softening).stages
+
+    def of_leg(windows, leg: str) -> dict:
+        return {name: spec for name, spec in windows.for_leg(leg).items() if name in runs(leg)}
 
     ls = cfg.lambda_schedule
     lines = ["# lambda windows"]
@@ -123,7 +132,7 @@ def lambda_window_table(cfg) -> str:
                 f"{leg} leg " + ", ".join(
                     # a number of evenly spaced windows, or the lambda values that were given
                     f"{k} {v}" if isinstance(v, int) else f"{k} {len(v)} ({' '.join(f'{x:g}' for x in v)})"
-                    for k, v in a.initial_windows.for_leg(leg).items())
+                    for k, v in of_leg(a.initial_windows, leg).items())
                 for leg in adaptive
             )
             + "; at most " + " / ".join(f"{getattr(a.max_windows, leg)} ({leg})" for leg in adaptive) + " windows.",
@@ -139,13 +148,13 @@ def lambda_window_table(cfg) -> str:
                      "length that placement measures.")
     recommended = WindowsConfig()
     for leg in ("complex", "solvent"):
-        total = 0
-        for stage, spec in ls.windows.for_leg(leg).items():
+        total, stages = 0, of_leg(ls.windows, leg)
+        for stage, spec in stages.items():
             values = stage_values(spec, recommended.for_leg(leg)[stage])
             total += len(values)
             lines.append(f"  {leg:8s} {stage:10s} {len(values):2d}: " + " ".join(f"{v:g}" for v in values))
         lines.append(
-            f"  {leg:8s} {'total':10s} {total - (len(ls.windows.for_leg(leg)) - 1):2d} (stage boundaries are shared)"
+            f"  {leg:8s} {'total':10s} {total - (len(stages) - 1):2d} (stage boundaries are shared)"
         )
     r2 = cfg.sampling.rest2
     if r2.scale > 1.0:

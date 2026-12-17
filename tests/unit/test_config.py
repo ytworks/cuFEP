@@ -343,7 +343,8 @@ def test_initial_windows_are_a_number_or_lambda_values(tmp_path):
     a = cfg.lambda_schedule.adaptive
     assert a.initial_windows.for_leg("complex") == {"restrain": 6, "discharge": 21, "vanish": values}
     assert a.initial_windows.for_leg("solvent") == {"discharge": 7, "vanish": 9}
-    assert ("start: complex leg restrain 6, discharge 21, vanish 6 (0 0.5 0.75 0.82 0.88 1); "
+    # the default path `staged` has no restrain stage, so the table does not show one (review of 063b8b5)
+    assert ("start: complex leg discharge 21, vanish 6 (0 0.5 0.75 0.82 0.88 1); "
             "solvent leg discharge 7, vanish 9;") in lambda_window_table(cfg)
 
 
@@ -358,13 +359,16 @@ def test_initial_windows_are_a_number_or_lambda_values(tmp_path):
     ({"initial_windows": {"complex": {"vanish": [0.1, 1.0]}}}, "must increase from 0.0"),
     ({"initial_windows": {"complex": {"vanish": [0.0, 0.5, 0.5, 1.0]}}}, "must increase from 0.0"),
     ({"initial_windows": {"complex": {"vanish": 1}}}, "a stage needs at least two lambda windows"),
-    # the default start of the complex leg is 69 windows, its vanish stage given as values (the owner,
-    # 2026-12-17): a setting that it does not fit is refused, and the message says whose start it is
+    # the default start of the complex leg is 64 windows, its vanish stage given as values (the owner,
+    # 2026-12-17; the stages the path `staged` runs): a setting that it does not fit is refused, and the
+    # message says whose start it is
     ({"candidates": 51},
      r"initial_windows.complex.vanish: 0.13 is not one of the 51 candidate lambda values .*; this is the default "
      r"start of the complex leg: give lambda_schedule.adaptive.initial_windows.complex for these settings as well"),
-    ({"max_windows": {"complex": 68}},
-     r"gives the complex leg 69 lambda windows to start with .*max_windows.complex = 68; this is the default start "
+    # the default path `staged` has no restrain stage, so the start of its complex leg is 64 windows, not 69
+    # (the owner's review of 063b8b5: 64 to 68 were refused)
+    ({"max_windows": {"complex": 63}},
+     r"gives the complex leg 64 lambda windows to start with .*max_windows.complex = 63; this is the default start "
      r"of the complex leg"),
 ])
 def test_a_start_the_precalculation_cannot_use_is_refused_when_the_configuration_is_read(tmp_path, adaptive, why):
@@ -753,3 +757,19 @@ def test_a_fraction_of_the_frames_is_rounded_down_as_it_is_written():
             assert frames_needed(n, hundredths / 100) == n * hundredths // 100
     assert frames_needed(800, 0.3999999999) == 319 and frames_needed(5, 0.15) == 0 and frames_needed(800, 1e-05) == 0
 
+
+
+@pytest.mark.parametrize("path, refused, accepted", [("staged", 63, 64), ("synchronous", 63, 64),
+                                                     ("sequential", 68, 69)])
+def test_the_start_of_the_complex_leg_counts_only_the_stages_its_path_runs(tmp_path, path, refused, accepted):
+    """The owner's review of 063b8b5: the check of the start added the windows of all three stages, so a complex leg
+    on `staged` or `synchronous`, which has no restrain stage, was counted as 69 windows and the limits 64 to 68 were
+    refused although it starts with 64. A leg on `sequential` runs the restrain stage and starts with 69."""
+    def with_limit(limit: int):
+        return {**BASE, "alchemy": {"restraint_schedule": path},
+                "lambda_schedule": {"adaptive": {"max_windows": {"complex": limit, "solvent": 100}}}}
+
+    with pytest.raises(ValidationError, match=f"gives the complex leg {accepted} lambda windows to start with"):
+        load_config(write(tmp_path, with_limit(refused)))
+    cfg = load_config(write(tmp_path, with_limit(accepted)))
+    assert cfg.alchemy.restraint_schedule == path

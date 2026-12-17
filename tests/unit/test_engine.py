@@ -930,3 +930,39 @@ def test_a_complex_leg_ends_at_once_when_its_solvent_leg_is_not_run_and_has_no_w
         with pytest.raises(WorkflowError, match="has no windows and is not run in this run"):
             rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lambda line: None, control)
         assert waits == []
+
+
+@pytest.mark.parametrize("path", ["sequential", "staged", "synchronous"])
+def test_old_solvent_samples_are_not_refused_for_the_path_of_the_complex_leg(tmp_path, path):
+    """The owner's review of e0fe611: samples of a solvent leg that record no conditions were refused for a run whose
+    complex leg is on another path (`alchemy.restraint_schedule`), which the solvent leg does not have: it carries no
+    restraint, and neither its path nor its record holds that setting. Its own states are still compared, so a
+    schedule with other lambda values in the middle is refused on every path."""
+    import numpy as np
+
+    from cufep.alchemy.schedule import schedule_from_windows
+    from cufep.config.schema import Config
+    from cufep.sampling.storage import LegStorage
+    from cufep.workflow import unrecorded_samples_problems
+
+    recommended = {"discharge": [0.0, 0.5, 1.0], "vanish": [0.0, 0.5, 1.0]}
+    same = schedule_from_windows(["discharge", "vanish"], {"discharge": 3, "vanish": 3}, recommended)
+    other = schedule_from_windows(["discharge", "vanish"], {"discharge": [0.0, 0.4, 1.0], "vanish": 3}, recommended)
+    states = [x.to_dict() for x in same.states]
+    hrex = tmp_path / f"{path}-hrex"
+    storage = LegStorage(hrex, len(states), 2)
+    storage.check_conditions({"temperature_K": 298.15, "states": states, "iteration_ps": 2.5,
+                              "n_equilibration_iterations": 400, "n_planned_iterations": 404})
+    for _ in range(404):                      # 400 iterations of equilibration (1 ns at 2.5 ps) and 4 of production
+        storage.append(np.zeros((len(states), len(states))), np.arange(len(states)), np.ones(len(states)))
+    storage.close()
+    attrs = {"temperature_K": 298.15, "states": states, "iteration_ps": 2.5, "n_equilibration_iterations": 400,
+             "n_planned_iterations": 404}
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+                                 "alchemy": {"restraint_schedule": path, "torsion_softening": "off"},
+                                 "sampling": {"time_per_iteration_ps": 2.5}})
+    kept = unrecorded_samples_problems(attrs, 404, hrex, cfg, "solvent", 0.01, states, 4.0)
+    assert kept == [], kept
+    changed = unrecorded_samples_problems(attrs, 404, hrex, cfg, "solvent", 0.01,
+                                          [x.to_dict() for x in other.states], 4.0)
+    assert changed and any("lambda states" in item for item in changed), changed

@@ -5691,8 +5691,10 @@ def run_leg(job: LegJob) -> dict:
 
                 als = als_settings(cfg, job.leg, rest2.scale)
                 recommended = WindowsConfig().for_leg(job.leg)
+                # only the stages the leg runs (`stages` below; the owner's review of 063b8b5: a complex leg on
+                # a path other than `sequential` was given the windows of a restrain stage it does not run)
                 first = {name: stage_values(spec, recommended[name])
-                         for name, spec in ls.windows.for_leg(job.leg).items()}
+                         for name, spec in ls.windows.for_leg(job.leg).items() if name in stages}
                 schedule, cfgs = length_windows(run, pool_spec, ctx, integ, stages, als, first,
                                                 alch.system.getNumParticles())
                 made_with = {"start_configurations": "walk", "walk_ps": float(als.walk_ps),
@@ -6468,6 +6470,11 @@ def unrecorded_samples_problems(attrs: dict, n_stored: int, leg_dir: Path, cfg: 
     # their version had (review of 2861b93: complete samples of that kind were given back for a run
     # that asked for annihilated electrostatics or the squared soft-core)
     for key, value in ALCHEMY_SETTINGS_ADDED.items():
+        # how the restraint comes on is a setting of the complex leg: the solvent leg has none, and its path and
+        # its record do not carry it either (the owner's review of e0fe611: samples of a solvent leg were refused
+        # for a run whose complex leg is on another path, which cannot change the solvent leg's own states)
+        if leg == "solvent" and key == "restraint_schedule":
+            continue
         if getattr(cfg.alchemy, key) != value:
             problems.append(f"alchemy.{key}: {value} (all the version that made the samples had) -> "
                             f"{getattr(cfg.alchemy, key)}")

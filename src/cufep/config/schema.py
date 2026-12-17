@@ -1267,9 +1267,15 @@ def placement_problems(cfg: "Config") -> list[str]:
         problems.append("lambda_schedule.mode: thermodynamic_length places the windows of lambda_schedule.windows; "
                         "with lambda_schedule.file the windows of the file are used as they are. Give the windows "
                         "in lambda_schedule.windows, or use mode fixed")
+    from cufep.alchemy.paths import LegPath
+
     a, recommended = ls.adaptive, WindowsConfig()
     for leg in legs:
+        # only the stages the leg runs (the owner's review of 063b8b5)
+        runs = LegPath(leg, cfg.alchemy.restraint_schedule, cfg.alchemy.torsion_softening).stages
         for stage, spec in ls.windows.for_leg(leg).items():
+            if stage not in runs:
+                continue
             try:
                 candidate_indices(stage_values(spec, recommended.for_leg(leg)[stage]), a.candidates_of(leg))
             except ValueError as exc:
@@ -1285,13 +1291,18 @@ def initial_window_problems(cfg: "Config") -> list[str]:
     candidates), and a leg does not start with more windows than ``max_windows``. Asked of the
     rule the precalculation starts with, and only of the legs that run a precalculation."""
     from cufep.alchemy.candidates import initial_window_indices
+    from cufep.alchemy.paths import LegPath
 
     ls = cfg.lambda_schedule
     a, problems = ls.adaptive, []
     for leg in ls.precalculated_legs():
-        total, stages = 0, a.initial_windows.for_leg(leg)
+        # only the stages the leg runs: a complex leg on a path other than `sequential` has no restrain stage,
+        # and its windows are those of the two stages it does run (the owner's review of 063b8b5)
+        runs = LegPath(leg, cfg.alchemy.restraint_schedule, cfg.alchemy.torsion_softening).stages
+        total, stages = 0, {name: spec for name, spec in a.initial_windows.for_leg(leg).items() if name in runs}
         # a start that the file did not give is refused for a setting it did give: say so
-        default = ("" if stages != InitialWindows().for_leg(leg) else
+        default = ("" if stages != {name: spec for name, spec in InitialWindows().for_leg(leg).items()
+                                    if name in runs} else
                    f"; this is the default start of the {leg} leg: give "
                    f"lambda_schedule.adaptive.initial_windows.{leg} for these settings as well")
         for stage, spec in stages.items():
