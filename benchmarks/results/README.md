@@ -1,8 +1,9 @@
 # Recorded benchmark results
 
 The latest run of each full set with the defaults of cuFEP, by absolute and by relative calculations, recorded as it
-came out: no ligand was left out and no number was adjusted. Legs that had no result, and one that had a
-result on the other backend, were run again so that every leg is on the plugin (below). The figures and the comparison with experiment,
+came out: no ligand was left out and no number was adjusted. In the absolute records, legs that had no result, and
+one that had a result on the other backend, were run again so that every leg of them is on the plugin (below); in
+the relative records both legs of six edges are on stock OpenMM, which the report names (below). The figures and the comparison with experiment,
 FEP+, OpenFE and another ABFE method are in the wiki:
 [overview](../../docs/wiki/Accuracy.md), [absolute](../../docs/wiki/Accuracy-ABFE.md),
 [relative](../../docs/wiki/Accuracy-RBFE.md) (Japanese: [概要](../../docs/wiki/Accuracy-ja.md),
@@ -23,8 +24,8 @@ FEP+, OpenFE and another ABFE method are in the wiki:
 
 | set | directory | ligands with a result | calculation | report |
 |---|---|---|---|---|
-| TYK2 (`tyk2`) | [tyk2](tyk2) | 16 of 16 | 2026-12-16, commit 502b183, 3 calculations per ligand | the one the run wrote |
-| A2A (`a2a`) | [a2a](a2a) | 17 of 17 | 2026-12-17, commit 502b183, 3 calculations per ligand | the one the run wrote |
+| TYK2 (`tyk2`) | [tyk2](tyk2) | 16 of 16 | 2026-12-16, 3 calculations per ligand, the images below (502b183 put the set together) | the one the run wrote |
+| A2A (`a2a`) | [a2a](a2a) | 17 of 17 | 2026-12-17, 3 calculations per ligand, the images below (502b183 put the set together) | the one the run wrote |
 
 - Report: `cufep benchmark report <set> <directory>` of the commit that made these records (502b183), from the run's
   `summary.json`; the same command gives `benchmark_report.md` and `benchmark_report.csv` again.

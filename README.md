@@ -268,8 +268,8 @@ cufep benchmark run tyk2 --tier smoke
 
 Both examples set 5 ns of production per lambda window (the default is 10 ns); every other
 setting is the default, three independent calculations per ligand among them. The ligand of each
-example is in its benchmark set, and the full benchmark runs with these settings (commit 502b183,
-December 2026) gave -10.61 ± 0.69 kcal/mol for TYK2 ejm_31 and -16.43 ± 0.15 kcal/mol for A2A 4e
+example is in its benchmark set, and the full benchmark runs with these settings (December 2026,
+the images of commits e9fc5fe, b5f706b and 502b183, which put the sets together) gave -10.61 ± 0.69 kcal/mol for TYK2 ejm_31 and -16.43 ± 0.15 kcal/mol for A2A 4e
 (the mean of three calculations ± their standard deviation;
 [benchmarks/results](benchmarks/results/README.md)). Runs of a complex leg differ among
 themselves by more than the standard error of one run ([protocol: REST2](docs/protocol.md#rest2)):

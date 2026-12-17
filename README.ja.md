@@ -262,7 +262,8 @@ cufep benchmark run tyk2 --tier smoke
 
 2 つの example は lambda window あたり 5 ns の production を設定しています (既定は 10 ns)。それ以外の
 設定は既定値で、リガンドごとに独立な計算を 3 回します。各 example のリガンドはそのベンチマークセットに
-入っており、この設定での全セットのベンチマーク計算 (コミット 502b183、2026 年 12 月) では TYK2 ejm_31 が
+入っており、この設定での全セットのベンチマーク計算 (2026 年 12 月、コミット e9fc5fe・b5f706b・502b183 の
+イメージ。集計は 502b183) では TYK2 ejm_31 が
 -10.61 ± 0.69 kcal/mol、A2A 4e が -16.43 ± 0.15 kcal/mol でした (3 回の計算の平均 ± その標準偏差。
 [benchmarks/results](benchmarks/results/README.md))。complex leg を繰り返し計算した値どうしは、1 回の
 計算の標準誤差より大きく違います ([protocol: REST2](docs/protocol.md#rest2))。以前の既定値 (拘束を
