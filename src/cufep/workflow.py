@@ -1862,7 +1862,7 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
                 raise WorkflowError(f"{exc}. Nothing was changed; start the leg anew with --reschedule") from exc
         # (the states of the replica exchange: with boosted replicas more than the windows, review of 110b246;
         # and their IDs, which samples that record them are held to)
-        used = None if windows is None else Schedule.load(windows)
+        used = None if windows is None else read_schedule(windows, leg, own=windows == sched_file)
         check_samples_have_their_windows(leg_dir, None if used is None else replica_states(cfg, leg, used),
                                          None if used is None else replica_state_ids(cfg, leg, used))
 
@@ -1877,11 +1877,13 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
         except ValueError as exc:
             raise WorkflowError(f"the lambda schedule {sched_file} cannot be used for the {leg} leg: {exc}. Nothing "
                                 "was changed; start the leg anew with --reschedule") from exc
-        if abs(schedule.rest2_scale - rest2_scale) > 1e-9:
+        from cufep.alchemy.schedule import rest2_scale_differs, scale_named
+
+        if rest2_scale_differs(schedule.rest2_scale, rest2_scale):
             raise WorkflowError(
-                f"the lambda schedule in {sched_file} was made with a REST2 scale of {schedule.rest2_scale:g} but "
-                f"sampling.rest2.scale is {rest2_scale:g}. Nothing was changed. Use the same value, or start the "
-                "leg anew with --reschedule.")
+                f"the lambda schedule in {sched_file} was made with a REST2 scale of "
+                f"{scale_named(schedule.rest2_scale)} but sampling.rest2.scale is {scale_named(rest2_scale)}. Nothing "
+                "was changed. Use the same value, or start the leg anew with --reschedule.")
         start_file = leg_dir / "start_configs.npz"
         if start_file.exists():
             made = start_record_of(start_file)
@@ -1916,7 +1918,8 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
             float(np.load(equil_file)["timestep_fs"]) if equil_file.exists() else float(cfg.dynamics.timestep_fs)
         )
         # the windows the leg will use: its own, or those it is given (sixth review of PR #18)
-        states = None if windows is None else replica_states(cfg, leg, Schedule.load(windows))
+        states = None if windows is None else replica_states(cfg, leg, read_schedule(windows, leg,
+                                                                                     own=windows == sched_file))
         problems = unrecorded_samples_problems(stored_attributes(leg_dir / "hrex")[1], n_stored, leg_dir, cfg, leg,
                                                production_ns, states, used_timestep)
         if problems:
@@ -2328,7 +2331,6 @@ def check_solvent_start_of_the_representative_frame(cfg: Config, lig_dir: Path, 
     the complex leg of its repeat, which must be there with the whole system (the complex leg runs it first; a run
     of both legs at once that has no such MD yet is refused). A solvent leg that keeps its start configurations
     starts nothing."""
-    from cufep.alchemy.schedule import Schedule
     from cufep.sampling.restraint_md import trajectory_file
 
     if leg != "solvent" or not solvent_starts_with_the_frame(cfg):
@@ -2336,7 +2338,7 @@ def check_solvent_start_of_the_representative_frame(cfg: Config, lig_dir: Path, 
     leg_dir = Path(lig_dir) / f"repeat_{repeat}" / leg
     complex_dir = Path(lig_dir) / f"repeat_{repeat}" / "complex"
     own = leg_dir / "schedule.yaml"
-    if own.exists() and not reschedule and has_starts_of(leg_dir, Schedule.load(own)):
+    if own.exists() and not reschedule and has_starts_of(leg_dir, read_schedule(own, leg)):
         # starts the solvent leg keeps: of the frame its complex leg started from, where both say (review of
         # 1c2ce58: a complex leg run again with a new MD 0 left the solvent leg with the ligand of another frame)
         mine = windows_start_of(leg_dir) or {}
@@ -2910,19 +2912,17 @@ def check_decoupled_side(cfg: Config, lig_dir: Path, leg: str, repeat: int, resc
     configurations are started so only as a precalculation starts given windows
     (:func:`refuse_a_walk_for_the_decoupled_end`). The windows a precalculation of this run starts with are held
     to the rule by the configuration."""
-    from cufep.alchemy.schedule import Schedule
-
     if decoupled_end_of(cfg, leg) is None:
         return
     leg_dir = Path(lig_dir) / f"repeat_{repeat}" / leg
     own, given = leg_dir / "schedule.yaml", given_schedule_file(cfg, Path(lig_dir).name, leg, repeat)
     if own.exists() and not reschedule:
-        schedule = Schedule.load(own)
+        schedule = read_schedule(own, leg)
         if has_starts_of(leg_dir, schedule):
             return
         refuse_a_walk_for_the_decoupled_end(cfg, leg)
     elif given is not None and given.exists():
-        schedule = Schedule.load(given)
+        schedule = read_schedule(given, leg, own=False)
     else:
         # the windows of the configuration (mode fixed, or the rows of the reference table), on the path of the leg
         schedule = configured_schedule(cfg, leg)
@@ -5543,11 +5543,13 @@ def run_leg(job: LegJob) -> dict:
         sched_file = leg_dir / "schedule.yaml"
 
         def check_scale(schedule) -> None:
-            if abs(schedule.rest2_scale - (rest2.scale if rest2_on else 1.0)) > 1e-9:
+            from cufep.alchemy.schedule import rest2_scale_differs, scale_named
+
+            if rest2_scale_differs(schedule.rest2_scale, rest2.scale if rest2_on else 1.0):
                 raise WorkflowError(
-                    f"the lambda schedule of this leg was made with a REST2 scale of {schedule.rest2_scale:g} but "
-                    f"sampling.rest2.scale is {rest2.scale:g}; use the same value, or remove {sched_file} to make a "
-                    "new one")
+                    f"the lambda schedule of this leg was made with a REST2 scale of "
+                    f"{scale_named(schedule.rest2_scale)} but sampling.rest2.scale is {scale_named(rest2.scale)}; use "
+                    f"the same value, or remove {sched_file} to make a new one")
 
         # ---- 4. lambda schedule ----------------------------------------------------------------
         ls = cfg.lambda_schedule
@@ -5910,6 +5912,22 @@ def als_settings(cfg, leg: str, rest2_scale: float = 1.0):
                        path=None if path_of(cfg, leg).is_first_path else path_of(cfg, leg).to_dict())
 
 
+def read_schedule(path: Path, leg: str, own: bool = True):
+    """The lambda schedule in ``path`` as a check before a run reads it: a file that cannot be read is refused with what
+    to do, before the run writes anything (:meth:`Schedule.load` names the file and the reason). ``own``: the windows
+    of the leg, which --reschedule sets aside; else a file it is given (``lambda_schedule.file``). The one reader of
+    those checks (the owner's review of 97bd6a7 and the independent review of 39076f5: the checks of the decoupled
+    side and of the start of a solvent leg read the windows of a leg without either)."""
+    from cufep.alchemy.schedule import Schedule
+
+    try:
+        return Schedule.load(path)
+    except ValueError as exc:
+        remedy = "start the leg anew with --reschedule" if own else "give a schedule that can be read"
+        raise WorkflowError(f"the lambda schedule {path} cannot be read for the {leg} leg: {exc}. Nothing was "
+                            f"changed; {remedy}") from exc
+
+
 def _schedule_of_this_leg(path: Path, leg: str, stages: list[str], leg_path=None):
     """Load a lambda schedule and make sure it is one of this leg (see ``Schedule.check_leg``)."""
     from cufep.alchemy.schedule import Schedule
@@ -5937,17 +5955,17 @@ def check_given_schedule_scale(src: Path, rest2_scale: float) -> None:
     takes it over (review of 2861b93: it was refused after its windows and their start
     configurations had been written with the settings of the run, and the run with the scale
     corrected to that of the schedule was then refused for those start configurations)."""
-    from cufep.alchemy.schedule import Schedule
+    from cufep.alchemy.schedule import Schedule, rest2_scale_differs, scale_named
 
     try:
         given = float(Schedule.load(src).rest2_scale)
     except ValueError as exc:
         raise WorkflowError(f"the lambda schedule {src} cannot be read: {exc}") from exc
-    if abs(given - rest2_scale) > 1e-9:
+    if rest2_scale_differs(given, rest2_scale):
         raise WorkflowError(
-            f"the lambda schedule {src} (lambda_schedule.file) was made with a REST2 scale of {given:g} but this "
-            f"leg runs with {rest2_scale:g} (sampling.rest2.scale). Nothing of the windows of the leg was written. "
-            "Use the same value, or a schedule made with it.")
+            f"the lambda schedule {src} (lambda_schedule.file) was made with a REST2 scale of {scale_named(given)} "
+            f"but this leg runs with {scale_named(rest2_scale)} (sampling.rest2.scale). Nothing of the windows of the "
+            "leg was written. Use the same value, or a schedule made with it.")
 
 
 def check_given_schedule(cfg: Config, lig_dir: Path, leg: str, repeat: int, reschedule: bool = False) -> None:

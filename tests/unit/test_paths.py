@@ -1053,6 +1053,38 @@ def test_the_windows_a_leg_has_are_held_to_its_path_and_read_safely_before_the_r
     assert sched_file.read_bytes() == written
 
 
+@pytest.mark.parametrize("leg", ["complex", "solvent"])
+def test_a_check_before_a_run_names_a_schedule_it_cannot_read_and_what_to_do(tmp_path, leg):
+    """Independent review of 39076f5, the class of the owner's review of 97bd6a7: with
+    lambda_schedule.decoupled_end_start the check of the decoupled side of a complex leg, and with start_from
+    representative_frame the check of the start of a solvent leg, read the windows of the leg before the check that
+    names the file, and a state with lambda_sterics 1.2 was refused as a bare ValueError, without the file or what to
+    do. Every check before a run reads them by one reader; nothing is written."""
+    from cufep.workflow import WorkflowError, check_leg_reuse, check_solvent_start_of_the_representative_frame
+
+    if leg == "complex":
+        cfg = _config(lambda_schedule={"mode": {"complex": "fixed", "solvent": "adaptive"},
+                                       "start_configurations": "precalculation",
+                                       "decoupled_end_start": {"enabled": True}})
+    else:
+        cfg = _config(lambda_schedule={"start_from": "representative_frame"},
+                      sampling={"record_whole_system_frames": True})
+    lig = tmp_path / "lig"
+    leg_dir = lig / "repeat_0" / leg
+    leg_dir.mkdir(parents=True)
+    sched_file = leg_dir / "schedule.yaml"
+    schedule_from_table(LegPath(leg), rest2_scale=cfg.sampling.rest2.scale).save(sched_file, leg=leg)
+    sched_file.write_text(sched_file.read_text().replace("lambda_sterics: 1.0", "lambda_sterics: 1.2", 1))
+    written = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    with pytest.raises(WorkflowError, match=rf"schedule\.yaml cannot be read for the {leg} leg: .*lambda outside "
+                                            r"\[0, 1\].*--reschedule"):
+        if leg == "complex":
+            check_leg_reuse(cfg, lig, leg, 0, {"made_from": {}}, cfg.sampling.production(leg))
+        else:
+            check_solvent_start_of_the_representative_frame(cfg, lig, leg, 0, False, None)
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == written
+
+
 def _restrained_window(schedule) -> int:
     """The first window of ``schedule`` whose restraint is partly on."""
     return next(k for k, s in enumerate(schedule.states) if 0.0 < s.lambda_restraints < 1.0)
@@ -1063,7 +1095,9 @@ def test_a_window_with_a_rest2_scale_is_refused_for_a_leg_without_rest2(tmp_path
     """Review of 97bd6a7: with REST2 off (sampling.rest2.scale 1) a file of scale 1 with one window at 1.25 passed the
     checks, the leg's own at a resume and a given one before --reschedule set the windows and samples of the leg aside;
     the System of the leg is built without REST2 and refused the window when the run set it. It is refused there, and
-    with REST2 on a window of a scale of its own is still taken."""
+    with REST2 on a window of a scale of its own is still taken. Review of 39076f5: so are a file of scale nan (neither
+    on nor off), a window at 1.0000000005 in a file of scale 1 (within the tolerance of 1e-9, while the run sets a
+    window of exactly 1 only), and a file of scale 1.0000000005 (REST2 on) for a leg without REST2."""
     from dataclasses import replace
 
     from cufep.workflow import WorkflowError, check_given_schedule, check_leg_reuse
@@ -1072,15 +1106,21 @@ def test_a_window_with_a_rest2_scale_is_refused_for_a_leg_without_rest2(tmp_path
     lig = tmp_path / "lig"
     leg_dir = lig / "repeat_0" / "complex"
     leg_dir.mkdir(parents=True)
-    for scale, refused in ((1.0, True), (1.5, False)):
-        schedule = schedule_from_table(path, rest2_scale=scale)
+    # (the scale of the file, that of window 30, that of the run, the refusal)
+    for of_file, window, run, refused in (
+            (1.0, 1.25, 1.0, r"state 30 has a REST2 scale of 1\.25"),
+            (float("nan"), 1.25, 1.0, r"its REST2 scale is nan"),
+            (1.0, 1.0000000005, 1.0, r"state 30 has a REST2 scale of 1\.0000000005"),
+            (1.0000000005, 1.0, 1.0, r"REST2 scale of 1\.0000000005 but .* 1\b"),
+            (1.5, 1.25, 1.5, None)):
+        schedule = schedule_from_table(path, rest2_scale=1.5 if of_file == 1.5 else 1.0)
         states = list(schedule.states)
-        states[30] = replace(states[30], rest2_scale=1.25)
+        states[30] = replace(states[30], rest2_scale=window)
         target = tmp_path / "given.yaml" if given else leg_dir / "schedule.yaml"
-        replace(schedule, states=states).save(target, leg="complex")
+        replace(schedule, states=states, rest2_scale=of_file).save(target, leg="complex")
         settings = {"file": str(target)} if given else {"mode": "reference_table"}
         cfg = _config(alchemy={"restraint_schedule": "staged", "torsion_softening": "rotatable"},
-                      lambda_schedule=settings, sampling={"rest2": {"scale": scale}})
+                      lambda_schedule=settings, sampling={"rest2": {"scale": run}})
         written = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
 
         def check(cfg=cfg):
@@ -1090,7 +1130,7 @@ def test_a_window_with_a_rest2_scale_is_refused_for_a_leg_without_rest2(tmp_path
                 check_leg_reuse(cfg, lig, "complex", 0, {"made_from": {}}, cfg.sampling.production("complex"))
 
         if refused:
-            with pytest.raises(WorkflowError, match=r"(given|schedule)\.yaml.*state 30 has a REST2 scale of 1\.25"):
+            with pytest.raises(WorkflowError, match=r"(given|schedule)\.yaml.*" + refused):
                 check()
         else:
             check()

@@ -9,9 +9,10 @@ client caused the error). Only the clients on the device of that first client ar
 (``failures/*.npz`` of a complex leg) by the start of the daemon (the record's ``mps_log``, the name of the log
 directory) and its process: a record that has the field is joined to that start alone (``null``, a start without MPS,
 to none); one made before the field existed is joined only where its process is in no other log of the run, and is left
-out otherwise (counted). (The owner's review of 97bd6a7: a record of a start without MPS was joined to an earlier
-teardown by a process number used again, and a replica of another device was compared.) For each joined replica: its
-state ID
+out otherwise (counted once per record). (The owner's review of 97bd6a7: a record of a start without MPS was joined to
+an earlier teardown by a process number used again, and a replica of another device was compared.) Only failures of the
+replica exchange are compared; a repeat whose failures are windows of the precalculation alone is named and left out
+(the owner's review of 39076f5). For each joined replica: its state ID
 and the coefficients of that state in the schedule of its repeat (the windows of the run, not the rows of Table S1),
 the two angles of the Boresch restraint at the start of the iteration and how near each is to a straight line, and the
 barrier of each angle to 0 and to 180 degrees in kT by the reference angle and force constant of the restraint of the
@@ -70,12 +71,13 @@ def teardowns_of(lines: list[str]) -> list[dict]:
     return out
 
 
-def join(records: list, pids_of_log: dict, log_name: str, pid: int) -> tuple[list, int]:
-    """The records (repeat, file, record, arrays) of process ``pid`` in the start ``log_name`` of the daemon, and how
-    many records of that process were left out for a start that cannot be told. A record with the field ``mps_log``
-    is of that start alone (None: of a start without MPS, of no teardown); one without it (made before the field
-    existed) is taken where its process is in no other log of the run."""
-    found, undecided = [], 0
+def join(records: list, pids_of_log: dict, log_name: str, pid: int) -> tuple[list, list]:
+    """The records (repeat, file, record, arrays) of process ``pid`` in the start ``log_name`` of the daemon, and the
+    records of that process left out for a start that cannot be told, as (repeat, file). A record with the field
+    ``mps_log`` is of that start alone (None: of a start without MPS, of no teardown); one without it (made before
+    the field existed) is taken where its process is in no other log of the run. A record left out by several
+    teardowns is one record (the owner's review of 39076f5): the caller counts the distinct (repeat, file)."""
+    found, left_out = [], []
     for entry in records:
         record = entry[2]
         if int(record["process"] or -1) != pid:
@@ -86,8 +88,41 @@ def join(records: list, pids_of_log: dict, log_name: str, pid: int) -> tuple[lis
         elif sum(pid in pids for pids in pids_of_log.values()) == 1:
             found.append(entry)
         else:
-            undecided += 1
-    return found, undecided
+            left_out.append((entry[0], entry[1]))
+    return found, left_out
+
+
+def exchange_records(run: Path, ligand: str) -> tuple[list, dict, list]:
+    """The kept failures of the replica exchange of the complex legs of ``ligand`` (those with ``replicas``), as
+    (repeat, file, record, arrays); the schedule and the restraint of each repeat that has one; and the repeats whose
+    failures are windows of the precalculation alone, which are not compared (they have no replicas, and a leg stopped
+    in its precalculation has no schedule.yaml yet; the owner's review of 39076f5: such a repeat stopped the count of
+    the others). A repeat with failures of the exchange and without its schedule or restraint stops the script."""
+    from cufep.alchemy.lddm import restraint_from_dict
+    from cufep.alchemy.schedule import Schedule
+
+    records, legs, only_windows = [], {}, []
+    for leg_dir in sorted(run.glob(f"{ligand}/repeat_*/complex")):
+        repeat = int(leg_dir.parent.name.split("_")[1])
+        kept, of_the_exchange = sorted((leg_dir / "failures").glob("*.npz")), []
+        for path in kept:
+            with np.load(path) as f:
+                record = json.loads(str(f["record"]))
+                if "replicas" in record:
+                    of_the_exchange.append((repeat, path.name, record,
+                                            {key: np.array(f[key]) for key in ("positions", "boxes")}))
+        if not of_the_exchange:
+            if kept:
+                only_windows.append(repeat)
+            continue
+        missing = [name for name in ("schedule.yaml", "restraint.json") if not (leg_dir / name).is_file()]
+        if missing:
+            raise SystemExit(f"{leg_dir}: it keeps failures of the replica exchange but has no "
+                             f"{' and no '.join(missing)}; nothing is counted")
+        legs[repeat] = (Schedule.load(leg_dir / "schedule.yaml"),
+                        restraint_from_dict(json.loads((leg_dir / "restraint.json").read_text())["restraint"]))
+        records.extend(of_the_exchange)
+    return records, legs, only_windows
 
 
 def decide(event: dict, workers: list) -> dict:
@@ -116,8 +151,6 @@ def main() -> int:
     parser.add_argument("ligand")
     parser.add_argument("--out", type=Path, default=Path("spikes/out/m73"))
     args = parser.parse_args()
-    from cufep.alchemy.lddm import restraint_from_dict
-    from cufep.alchemy.schedule import Schedule
     from cufep.config.schema import Config, read_settings
     from cufep.sampling.states import restraint_coefficients
 
@@ -130,18 +163,10 @@ def main() -> int:
         for event in teardowns(log):
             pids_of_log[name] |= {pid for pid, _device in event["clients"]}
             events.append({"log": name, **event})
-    records, legs = [], {}
-    for leg_dir in sorted(args.run.glob(f"{args.ligand}/repeat_*/complex")):
-        repeat = int(leg_dir.parent.name.split("_")[1])
-        legs[repeat] = (Schedule.load(leg_dir / "schedule.yaml"),
-                        restraint_from_dict(json.loads((leg_dir / "restraint.json").read_text())["restraint"]))
-        for path in sorted((leg_dir / "failures").glob("*.npz")):
-            with np.load(path) as f:
-                record = json.loads(str(f["record"]))
-                arrays = {key: np.array(f[key]) for key in ("positions", "boxes")}
-            if "replicas" in record:
-                records.append((repeat, path.name, record, arrays))
-    undecided_joins = 0
+    records, legs, only_windows = exchange_records(args.run, args.ligand)
+    for repeat in only_windows:
+        print(f"repeat {repeat}: failures of windows of the precalculation only, not compared here")
+    left_out: set = set()                            # (a record without its start, its process in several logs)
     counts = {"teardowns": len(events), "decided": 0, "a": 0, "b": 0, "both": 0, "first_device_not_one": 0}
     for event in events:
         workers = []
@@ -150,7 +175,7 @@ def main() -> int:
         counts["first_device_not_one"] += int(event["first_device"] is None)
         for pid in same:
             found, undecided = join(records, pids_of_log, event["log"], pid)
-            undecided_joins += undecided             # (a record without its start, its process in several logs)
+            left_out.update(undecided)
             for repeat, name, record, arrays in found:
                 schedule, restraint = legs[repeat]
                 replicas = []
@@ -189,10 +214,11 @@ def main() -> int:
                   f"{event['first_nearest']:.1f}, the others' {event['others_nearest']:.1f}")
     print(f"teardowns {counts['teardowns']}, decided {counts['decided']}: (a) {counts['a']}, (b) {counts['b']}, both "
           f"{counts['both']}; first client's GPU not one {counts['first_device_not_one']}; records left out for an "
-          f"undecided join {undecided_joins}")
+          f"undecided join {len(left_out)}; repeats with windows of the precalculation only {only_windows}")
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / f"{args.run.resolve().name}.json").write_text(
-        json.dumps({"counts": counts, "undecided_joins": undecided_joins, "events": events}, indent=1, default=str))
+        json.dumps({"counts": counts, "undecided_joins": sorted(left_out), "precalculation_only_repeats": only_windows,
+                    "events": events}, indent=1, default=str))
     return 0
 
 

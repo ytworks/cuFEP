@@ -108,6 +108,12 @@ Open items:
 
 ## Change Log
 
+### 2026-12-17 — [amendment] The owner's review of 39076f5: one comparison of the REST2 scale, one reader of schedules
+- What: a schedule's REST2 scale is finite, at least 1 and on or off as in the run (`rest2_scale_differs`, every
+  reader); windows of a scale-1 file exactly 1. Checks before a run read schedules by one reader that names the file
+  and the remedy. `spikes/m73`, `m70` leave out repeats with precalculation failures only; m73 counts a record once.
+- Why: the owner's review of 39076f5 and an independent review. Verified: tests fail on 39076f5. Refs: PR #39.
+
 ### 2026-12-17 — [amendment] The owner's review of 97bd6a7: windows a leg's System cannot take, the barrier corrected
 - What: refused before a run writes or `--reschedule` sets a leg aside: a window with a REST2 scale in a schedule of
   scale 1 (REST2 off), and on the path of the first versions a window with a coefficient of its own for the angles or

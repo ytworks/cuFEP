@@ -483,9 +483,12 @@ six rows of its restrain stage before them, and the solvent leg the 48 of the ta
   softened torsions) places its windows as it likes, but each state has one coefficient for the
   distance, the angles and the dihedrals of the restraint and `lambda_torsions` 1, as the System
   of that path has them. A window may have a REST2 scale of its own, finite and at least 1; in a
-  schedule of scale 1 (a leg without REST2, whose System has no REST2) every window has 1. These
-  are checked before the leg writes anything, for a given file before `--reschedule` sets the
-  windows and samples of the leg aside.
+  schedule of scale 1 (a leg without REST2, whose System has no REST2) every window has exactly 1.
+  The scale of the file is finite and at least 1, and REST2 is on (above 1) in the file exactly
+  where it is on in the run, before the two scales are compared (`rest2_scale_differs`, the one
+  comparison of every reader). These are checked before the leg writes anything, for a given
+  file before `--reschedule` sets the windows and samples of the leg aside; a file the checks
+  cannot read is refused with its name and what to do.
 - The boosted replicas of `sampling.boosted_end_replicas` are auxiliary windows: they are not
   in `schedule.yaml`. Each has an ID of its own, numbered on from those of the schedule, and
   names the window it was made from as its parent (`cufep.workflow.replica_state_table` gives the

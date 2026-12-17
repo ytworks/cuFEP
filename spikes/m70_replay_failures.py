@@ -277,16 +277,27 @@ def main() -> int:
         if not kept:
             print(f"{leg_dir}: no failure kept")
             continue
-        spec, _restraint, _leg, schedule = leg_spec_of(args.run, args.ligand, repeat)
-        print(f"{leg_dir}: {len(kept)} failure(s); the System is that of the samples ({spec.n_states} states, path "
-              f"{schedule.path})", flush=True)
-        results = []
+        # the failures of the replica exchange alone: a window of the precalculation has no state index of the
+        # exchange, and a leg stopped in its precalculation has no schedule.yaml yet (the owner's review of 39076f5:
+        # such a repeat stopped the script before the repeats it could replay)
+        exchange = []
         for path in kept:
             with np.load(path) as f:
                 record = json.loads(str(f["record"]))
-            if "replicas" not in record:          # a window of the precalculation: no state index of the exchange
-                print(f" {path.name}: a window of the precalculation, not replayed here")
-                continue
+            if "replicas" in record:
+                exchange.append((path, record))
+        if not exchange:
+            print(f"{leg_dir}: {len(kept)} failure(s), windows of the precalculation only, not replayed here")
+            continue
+        if not (leg_dir / "schedule.yaml").is_file():
+            raise SystemExit(f"{leg_dir}: it keeps failures of the replica exchange but has no schedule.yaml; nothing "
+                             "is replayed")
+        spec, _restraint, _leg, schedule = leg_spec_of(args.run, args.ligand, repeat)
+        print(f"{leg_dir}: {len(exchange)} failure(s) of the exchange, {len(kept) - len(exchange)} of windows of the "
+              f"precalculation (not replayed); the System is that of the samples ({spec.n_states} states, path "
+              f"{schedule.path})", flush=True)
+        results = []
+        for path, record in exchange:
             error = record["error"].splitlines()[0][:160]
             print(f" {path.name}: worker {record['worker']} (device {record['device']}, process {record['process']}), "
                   f"iteration {record['iteration']}, states {record['states']}: {error}", flush=True)

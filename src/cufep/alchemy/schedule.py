@@ -94,6 +94,25 @@ __all__ = ["Schedule", "AlsSettings", "stage_values", "schedule_from_windows", "
 
 
 # ============================================================================ the schedule
+def rest2_scale_differs(of_file, of_run) -> bool:
+    """Whether a schedule of REST2 scale ``of_file`` is not one of a leg run with ``of_run`` (1: without REST2): a scale
+    of the file that is no finite number of at least 1, REST2 on in one and off in the other (above 1 or not; the System
+    of the leg has REST2 or not), or two scales of REST2 apart. The one comparison of every reader of a schedule with
+    the run (the owner's review of 39076f5: a file of scale nan, and one of 1.0000000005 for a leg without REST2,
+    passed a comparison within 1e-9)."""
+    file_scale, run_scale = float(of_file), float(of_run)
+    if not math.isfinite(file_scale) or file_scale < 1.0:
+        return True
+    return (file_scale > 1.0) != (run_scale > 1.0) or abs(file_scale - run_scale) > 1e-9
+
+
+def scale_named(scale) -> str:
+    """A REST2 scale as a message gives it: short, but never the same text for two scales (1.0000000005 is not
+    '1')."""
+    text = f"{float(scale):g}"
+    return text if float(text) == float(scale) else repr(float(scale))
+
+
 def new_state_id(issued) -> int:
     """The ID of a state that is made after the states with the IDs ``issued``: one above the largest of them,
     so that no ID names two states. The one rule for a window a precalculation adds (:func:`adaptive_schedule`),
@@ -263,13 +282,17 @@ class Schedule:
         # lambda), but a file of a leg without REST2 (its scale 1) has windows of scale 1 only, since the System of
         # such a leg is built without REST2 and refuses a scaled window when the run sets it (the owner's review of
         # 97bd6a7: a file of scale 1 with one window at 1.25 passed every check, also before --reschedule set the
-        # windows and samples of the leg aside). The scale of the file is held to that of the run where it is read
-        off = abs(float(self.rest2_scale) - 1.0) <= 1e-9
+        # windows and samples of the leg aside). Exactly 1, as the run sets a window (cufep.sampling.states.set_state;
+        # review of 39076f5: a window at 1.0000000005 passed a tolerance, and a file of scale nan was neither on nor
+        # off). The scale of the file is held to that of the run where it is read (rest2_scale_differs)
+        if not math.isfinite(float(self.rest2_scale)) or float(self.rest2_scale) < 1.0:
+            raise ValueError(f"its REST2 scale is {self.rest2_scale!r}, not a finite number of at least 1")
+        off = float(self.rest2_scale) == 1.0
         for k, state in enumerate(self.states):
             scale = float(getattr(state, "rest2_scale", 1.0))
-            if off and abs(scale - 1.0) > 1e-9:
+            if off and scale != 1.0:
                 raise ValueError(f"it is of a leg without REST2 (its REST2 scale is 1), but its state {k} has a "
-                                 f"REST2 scale of {scale:g}; a leg without REST2 has none")
+                                 f"REST2 scale of {scale_named(scale)}; a leg without REST2 has none")
             if not math.isfinite(scale) or scale < 1.0:
                 raise ValueError(f"the REST2 scale of its state {k} is {scale!r}, not a finite number of at least 1")
 
@@ -392,17 +415,20 @@ class Schedule:
 
     @classmethod
     def load(cls, path: str | Path) -> "Schedule":
-        d = yaml.safe_load(Path(path).read_text())
-        # the protocol the file names; a file that names none (every file of the ABFE, and those of the relative
-        # legs of version 0.1 before the engine) is of the protocol of its stages
-        name = protocol_of_stages(d["stages"])
-        if d.get("protocol") not in (None, name):
-            raise ValueError(f"{path}: the stages {', '.join(d['stages'])} are not those of the protocol "
-                             f"{d['protocol']}")
-        states = [state_from_dict(s, name) for s in d["states"]]
-        validate_states(states)
-        n = len(states)
+        """The schedule in the file ``path``. Every reason it cannot be read is a ValueError that names the file (the
+        independent review of 39076f5: a state with a coefficient above 1 was refused without it); a file that is
+        not there is a FileNotFoundError."""
+        text = Path(path).read_text()
         try:
+            d = yaml.safe_load(text)
+            # the protocol the file names; a file that names none (every file of the ABFE, and those of the relative
+            # legs of version 0.1 before the engine) is of the protocol of its stages
+            name = protocol_of_stages(d["stages"])
+            if d.get("protocol") not in (None, name):
+                raise ValueError(f"the stages {', '.join(d['stages'])} are not those of the protocol {d['protocol']}")
+            states = [state_from_dict(s, name) for s in d["states"]]
+            validate_states(states)
+            n = len(states)
             # (a file written before the states had IDs, or one of a user that gives none: those of the positions)
             return cls(stages=[canonical_stage(s) for s in d["stages"]], states=states,
                        stage_of_state=list(d.get("stage_of_state", [0] * n)),
@@ -411,7 +437,9 @@ class Schedule:
                        notes=list(d.get("notes", [])), rest2_scale=float(d.get("rest2_scale", 1.0)),
                        leg=d.get("leg"), path=None if d.get("path") is None else dict(d["path"]),
                        state_ids=list(d.get("state_ids") or []))
-        except ValueError as exc:
+        except KeyError as exc:
+            raise ValueError(f"{path}: it has no {exc}") from exc
+        except (ValueError, TypeError, AttributeError, yaml.YAMLError) as exc:
             raise ValueError(f"{path}: {exc}") from exc
 
 

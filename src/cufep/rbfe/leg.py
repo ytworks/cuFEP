@@ -389,10 +389,13 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     settings = hybrid_settings(rcfg, leg, edge_dir)
     schedule = _schedule_of_this_leg(sched_file, leg, STAGES)
     rest2_scale = rcfg.sampling.rest2.scale if rcfg.sampling.rest2.scale > 1.0 else 1.0
-    if abs(schedule.rest2_scale - rest2_scale) > 1e-9:
+    from cufep.alchemy.schedule import rest2_scale_differs, scale_named
+
+    if rest2_scale_differs(schedule.rest2_scale, rest2_scale):
         raise WorkflowError(f"the lambda schedule in {sched_file} was made with a REST2 scale of "
-                            f"{schedule.rest2_scale:g} but sampling.rest2.scale is {rcfg.sampling.rest2.scale:g}. "
-                            "Nothing was changed. Use the same value, or start the leg anew with --reschedule.")
+                            f"{scale_named(schedule.rest2_scale)} but sampling.rest2.scale is "
+                            f"{scale_named(rcfg.sampling.rest2.scale)}. Nothing was changed. Use the same value, or "
+                            "start the leg anew with --reschedule.")
     if start_file.exists():
         made = start_record_of(start_file)
         if starts_are_of(made, schedule):                  # start configurations of other windows are made again
@@ -683,9 +686,12 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         return cfgs, precalculation_start_record(als, timestep_fs)
 
     def check_scale(schedule) -> None:
-        if abs(schedule.rest2_scale - rest2_scale) > 1e-9:
+        from cufep.alchemy.schedule import rest2_scale_differs, scale_named
+
+        if rest2_scale_differs(schedule.rest2_scale, rest2_scale):
             raise WorkflowError("the lambda schedule of this leg was made with a REST2 scale of "
-                                f"{schedule.rest2_scale:g} but sampling.rest2.scale is {rest2.scale:g}")
+                                f"{scale_named(schedule.rest2_scale)} but sampling.rest2.scale is "
+                                f"{scale_named(rest2.scale)}")
 
     def run_with(backend: str):
         ls = rcfg.lambda_schedule
