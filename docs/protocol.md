@@ -781,7 +781,11 @@ of the start, and no result is below the level of overlap of 0.03 (the lowest ov
 ligand is 0.140 to 0.172 for TYK2 and 0.105 to 0.169 for A2A). With three calculations per
 ligand (commit 8465a80, December 2026; the records in `benchmarks/results/`) the complex legs
 had 32 to 36 windows for TYK2 and 30 to 34 for A2A, and one of the 51 A2A calculations is below
-that level (4m, 0.019 in the restrain stage).
+that level (4m, 0.019 in the restrain stage). With the defaults of 2026-12-17, whose start is the
+69 windows of the table of the path `staged` (commit 502b183; the records in `benchmarks/results/`)
+the complex legs had 64 to 65 windows in both sets and the solvent legs 16 to 22, no calculation
+is below the level, and the lowest overlap of a ligand is 0.095 to 0.105 for TYK2 and 0.080 to
+0.091 for A2A.
 
 *What windows do not cure.* Before that comparison, runs of TYK2 ejm_31 differed by the same
 amount with 13 to 34 windows per leg. In the solvent leg the free energy follows the orientation of the ligand's
