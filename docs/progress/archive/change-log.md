@@ -5,6 +5,38 @@ Frozen history: entries are inserted at the marker and never edited or deleted.
 
 <!-- ARCHIVE-INSERT-POINT -->
 
+### 2026-12-16 — [amendment] An independent review of 22e8bc0: the water read from the leg itself
+- What: the analysis that writes the summary again and the check before a run both read what the complex leg of a
+  repeat gives of the water from the leg itself (`water_read_now`), whatever that repeat has now; a result that
+  cannot be read refuses. An edge whose `conditions` are not a record holds no water, and the repeats named among
+  those that did not record the values are numbers.
+- Why: the analysis read the repeats of the edge made again, which hold the water only while they have a ddG: a
+  repeat whose solvent leg a stopped run had begun was not compared, and once that leg had finished again the next
+  analysis took a record of the samples replaced under its complex leg.
+- Verified: the reviewer's 3 reproductions (4 cases, all fail on 22e8bc0) and 16 of the module pass; 65 tests of
+  the water and the network pass; whole unit suite 1557 passed, 0 failed on 72ef974.
+- Refs: PR #36 (72ef974); `docs/protocol.md` (running again in the same output directory).
+
+### 2026-12-16 — [amendment] The owner's review of d3f7278: where the water comes from, value by value
+- What: where each value of the water that a summary holds comes from is told as it is read: every value where the
+  result of the leg records none, the rule for the velocities of an inserted water alone where it records the values
+  and not the rule; where a value is read as another and the result cannot be read, nothing is written.
+- Why: three failed reads of a result wrote the network of another water (a +0.67, b -0.83, c +0.17 kcal/mol) with
+  no leg run again; a rule changed in the record of the samples of such a result was taken.
+- Verified: the reviewer's 9 cases (3 fail on d332327) and 83 tests of the water and the network pass on f65fcda;
+  whole unit suite of f65fcda running.
+- Refs: PR #36 (f65fcda); `docs/protocol.md` (running again in the same output directory).
+
+### 2026-12-16 — [amendment] An independent review of bec134b: the water check refuses only values of the samples
+- What: values of the water that a summary holds and that legs not run again give as others are refused only where
+  they are read from the record of the samples (a result that does not record them); a result that records them is
+  the leg's own record, and a leg run again writes a new one.
+- Why: complex legs run again with a corrected value, the summary not yet written again, refused every analysis.
+- Verified: the reviewer's 2 cases (fail on bec134b) and the 44 of 8913d6d pass on d332327; whole unit suite 1530
+  passed on bec134b, d332327 running.
+- Refs: PR #36 (d332327); `docs/protocol.md` (running again in the same output directory).
+
+
 ### 2026-12-16 — [amendment] The owner's review of 8913d6d: sets stopped between legs, solvent windows, reads
 - What: a compound of a set stopped between its legs stays not run with the legs it did not settle; the windows of a
   solvent leg are looked at from the output directory down and its state read before a complex-only run sets
