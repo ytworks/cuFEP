@@ -4,7 +4,7 @@ leg of an edge of a relative calculation, :class:`cufep.rbfe.leg.EdgeLegJob`) sa
 (:meth:`Job.identity`, as its files and results name it), where its directory is and which function runs it."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar
 
@@ -17,12 +17,19 @@ class Job:
     config: dict
     production_ns: float
     reschedule: bool = False
+    #: the archive (``previous_<n>``) into which the scheduler set aside what the leg had as it began this start, for
+    #: --reschedule; "" where it had nothing; None where the leg's own start sets it aside (review of 8913d6d: one
+    #: start set aside twice)
+    set_aside: str | None = None
     inline: bool = False
     #: size of the system, and how many workers of this job one GPU runs at the same time
     n_atoms: int = 0
     oversubscription: int = 1
     #: set in the job's own process when a scheduler is in charge of the GPUs (cufep.workflow.JobControl)
     control: object | None = None
+    #: what made the scheduler start this job again in a new process (cufep.scheduler: an error after which its
+    #: process could not use the GPU again); the leg says so in its notes
+    recoveries: list = field(default_factory=list)
 
     #: what the leg is of, as its files and results name it ("ligand", "edge")
     unit_key: ClassVar[str] = ""

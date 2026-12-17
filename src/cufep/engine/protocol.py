@@ -2,12 +2,14 @@
 states are evaluated.
 
 A leg goes from one end state to the other through lambda windows, and the engine of a leg samples them by
-Hamiltonian replica exchange whatever its states are. Two protocols:
+Hamiltonian replica exchange whatever its states are. Three protocols:
 
 - ``abfe``: the double decoupling of a ligand (:mod:`cufep.sampling.states`): the stages restrain, discharge and
   vanish in the complex leg, discharge and vanish in the solvent leg;
 - ``hybrid``: the transformation of ligand A into ligand B through a hybrid topology (:mod:`cufep.rbfe.states`):
-  the one stage morph.
+  the one stage morph;
+- ``confine``: the restraint on the conformation of the receptor is switched on (:mod:`cufep.sampling.confine`):
+  the one stage confine.
 
 A stage belongs to one protocol, and a state knows its protocol (``state.protocol``). The protocol of a leg is
 named in its spec (``LegSpec.protocol``, with the conditions of its samples when it is not the ABFE) and in its
@@ -21,10 +23,11 @@ from typing import Protocol as _Interface
 
 ABFE = "abfe"
 HYBRID = "hybrid"
+CONFINE = "confine"
 #: the module that defines each protocol (as ``PROTOCOL``)
-_MODULES = {ABFE: "cufep.sampling.states", HYBRID: "cufep.rbfe.states"}
+_MODULES = {ABFE: "cufep.sampling.states", HYBRID: "cufep.rbfe.states", CONFINE: "cufep.sampling.confine"}
 #: the stages of each protocol, in the order of a leg; a stage belongs to one protocol
-STAGES = {ABFE: ("restrain", "discharge", "vanish"), HYBRID: ("morph",)}
+STAGES = {ABFE: ("restrain", "discharge", "vanish"), HYBRID: ("morph",), CONFINE: ("confine",)}
 #: names of stages that earlier versions used (accepted when files are read)
 STAGE_ALIASES = {"restraints": "restrain", "electrostatics": "discharge", "sterics": "vanish"}
 

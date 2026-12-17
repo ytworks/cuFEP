@@ -130,7 +130,7 @@ def _abfe_solvent_leg(tmp_path):
     out = tmp_path / "run"
     (out / "cache").mkdir(parents=True)
     (out / "cache" / f"charges_am1bcc_{lig.digest()}.json").write_text(
-        _json.dumps({"charges": [-0.13] * 6 + [0.13] * 6}))
+        _json.dumps({"charges": [-0.13] * 6 + [0.13] * 6, "method": "am1bcc", "digest": lig.digest()}))
     (tmp_path / "protein.pdb").write_text("REMARK built in the test\n")
     short = {"nvt_ns": 0.002, "npt_ns": 0.002, "md_ns": 0.004}
     data = {"system": {"protein": str(tmp_path / "protein.pdb"), "ligand": str(tmp_path / "ligand.sdf")},
@@ -166,11 +166,72 @@ def _one_start_short(leg_dir) -> None:
                                                for key, value in kept.items()})
 
 
+def _a_leg_is_held_to_the_ids_of_its_states(cfg, job, leg_dir, first: dict) -> None:
+    """Issue #34, 1.4, on a leg that has just run (``first``: its result). Its schedule and its samples name its
+    states by the same IDs, in the order of the states. With other IDs in its schedule the leg is not taken up: the
+    check before a run and the leg itself refuse it, and nothing of it is written. The same leg as a version before
+    the IDs wrote it (none in the schedule, none with the samples) is taken up and analysed as it always was, to the
+    same numbers, and its samples are left without IDs. The files are those of ``first`` again afterwards."""
+    import json
+
+    import yaml
+
+    from cufep.alchemy.schedule import Schedule
+    from cufep.sampling.storage import stored_layout
+    from cufep.workflow import WorkflowError, check_leg_reuse, run_leg_safe
+
+    lig_dir = leg_dir.parent.parent
+    prep_info = json.loads((lig_dir / "prep" / "prep.json").read_text())
+    production = cfg.sampling.production("solvent")
+    sched_file, manifest_file = leg_dir / "schedule.yaml", leg_dir / "hrex" / "manifest.json"
+    own, manifest = sched_file.read_text(), manifest_file.read_text()
+    data, schedule = yaml.safe_load(own), Schedule.load(sched_file)
+    ids, n = schedule.state_ids, len(schedule.states)
+    assert data["state_ids"] == ids and len(set(ids)) == n and data["t"] == schedule.t
+    attrs = stored_layout(leg_dir / "hrex")[1]
+    assert attrs["state_ids"] == attrs["conditions"]["state_ids"] == ids and len(attrs["states"]) == n
+    assert attrs["parent_state_ids"] == [None] * n and "parent_state_ids" not in attrs["conditions"]
+    assert attrs["stage_state_ids"] == schedule.stage_state_ids() and set(attrs["stage_state_ids"]) == {
+        "discharge", "vanish"}
+    check_leg_reuse(cfg, lig_dir, "solvent", 0, prep_info, production)
+
+    # the same windows under other IDs are not the states of the samples
+    sched_file.write_text(yaml.safe_dump({**data, "state_ids": [i + 100 for i in ids]}, sort_keys=False))
+    kept = {path: path.read_bytes() for path in (sched_file, manifest_file, leg_dir / "start_configs.npz")}
+    with pytest.raises(WorkflowError, match="the IDs of the lambda windows .* are not those of its samples"):
+        check_leg_reuse(cfg, lig_dir, "solvent", 0, prep_info, production)
+    refused = run_leg_safe(job(cfg))
+    assert "other conditions" in refused["error"] and "the IDs of the lambda states" in refused["error"], refused
+    assert all(path.read_bytes() == content for path, content in kept.items())
+
+    # the leg of a version before the IDs
+    sched_file.write_text(yaml.safe_dump({key: value for key, value in data.items() if key not in ("state_ids", "t")},
+                                         sort_keys=False))
+    before = json.loads(manifest)
+    for key in ("state_ids", "parent_state_ids", "stage_state_ids"):
+        del before["attrs"][key]
+    del before["attrs"]["conditions"]["state_ids"]
+    manifest_file.write_text(json.dumps(before))
+    check_leg_reuse(cfg, lig_dir, "solvent", 0, prep_info, production)
+    again = run_leg_safe(job(cfg))
+    assert "error" not in again, again
+    assert str(again["delta_g_decouple"]) == str(first["delta_g_decouple"])
+    assert again["analysis"]["stage_delta_g"] == first["analysis"]["stage_delta_g"]
+    assert again["analysis"]["round_trips"] == first["analysis"]["round_trips"]
+    left = stored_layout(leg_dir / "hrex")[1]
+    assert "state_ids" not in left and "stage_state_ids" not in left and "state_ids" not in left["conditions"]
+    assert "state_ids" not in yaml.safe_load(sched_file.read_text())
+
+    sched_file.write_text(own)
+    manifest_file.write_text(manifest)
+
+
 def test_an_abfe_leg_keeps_its_windows_by_the_checks_of_the_engine(tmp_path, monkeypatch):
     """The class of the reviews of PR #18 in the ABFE: a leg whose start configurations are one window short and whose
     replica exchange goes on from its samples (or the checkpoint of their start) is checked before anything is
     written (another way of exchange: refused, files unchanged), keeps the start its samples were made from (the
-    walk), and samples without a schedule are refused before new windows are written."""
+    walk), and samples without a schedule are refused before new windows are written. And the leg is held to the
+    IDs of its states (:func:`_a_leg_is_held_to_the_ids_of_its_states`)."""
     import openmm as mm
 
     from cufep.workflow import run_leg_safe
@@ -183,6 +244,7 @@ def test_an_abfe_leg_keeps_its_windows_by_the_checks_of_the_engine(tmp_path, mon
         first = run_leg_safe(job(cfg))
         assert "error" not in first, first
         assert first["start_configurations"].startswith("walk,")
+        _a_leg_is_held_to_the_ids_of_its_states(cfg, job, leg_dir, first)
 
         _one_start_short(leg_dir)
         unchanged = {name: (leg_dir / name).read_bytes() for name in ("schedule.yaml", "start_configs.npz")}
@@ -351,6 +413,9 @@ def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026
         from_a_right_angle, host, guest = min(choices)
         assert from_a_right_angle < 40.0, choices
         data = cfg.model_dump(mode="json")
+        # the windows of this test are the three stages of the first path (the default path `staged` since
+        # 2026-12-17 has no restrain stage, so its complex leg has one window fewer)
+        data["alchemy"] = {**data["alchemy"], "restraint_schedule": "sequential", "torsion_softening": "off"}
         data["restraints"] = {**data["restraints"], "selection": "manual", "host_atoms": host, "guest_atoms": guest}
         data["sampling"] = {**data["sampling"], "record_every_window": True, "pre_equilibration": {
             **data["sampling"]["pre_equilibration"],
@@ -456,6 +521,14 @@ def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026
         assert stored["states"][7]["lambda_sterics"] == 0.0
         assert (stored["states"][8]["lambda_restraints"], stored["states"][8]["lambda_sterics"]) == (1.0, 1.0)
         assert stored["conditions"]["boosted_states"] == 2
+        # issue #34, 1.4: every state has its ID, and a boosted replica names the window it was made from: the
+        # decoupled end (the last window) and the restrained coupled state (the end of the restrain stage)
+        assert stored["state_ids"] == stored["conditions"]["state_ids"] == list(range(9))
+        assert stored["parent_state_ids"] == stored["conditions"]["parent_state_ids"] == [None] * 7 + [6, 1]
+        assert stored["stage_state_ids"] == {"restrain": [0, 1], "discharge": [1, 2], "vanish": [2, 6]}
+        of_the_path = read_samples(leg_dir / "hrex")["attrs"]
+        assert (of_the_path["state_ids"], of_the_path["boosted_state_ids"], of_the_path["boosted_parents"]) == (
+            list(range(7)), [7, 8], [6, 1])
         assert read_samples(leg_dir / "hrex")["u"].shape[1:] == (7, 7)
         again = run_leg_safe(complex_job(boosted))
         assert "error" not in again and str(again["delta_g_decouple"]) == str(of_boosted["delta_g_decouple"])
@@ -500,6 +573,7 @@ def test_the_md_at_the_decoupled_end_runs_before_workers_are_taken_with_the_one_
     starts with. The Context of the leg has one mover, which knows which waters interact in it: the one made for the
     MD at the end, with a random stream no worker of a pool has, is the one the windows are run or walked with,
     inline or beside a pool."""
+    import itertools
     import types
 
     import cufep.alchemy.schedule as schedule_module
@@ -512,8 +586,12 @@ def test_the_md_at_the_decoupled_end_runs_before_workers_are_taken_with_the_one_
     order, handed = [], {}
     mover = object()
 
-    def window_mover_on(spec, ctx, worker_id=0):
+    starts: list = []                  # the start of the process of the leg the mover was given
+    pools: list = []                   # (the device the process holds, the start) each pool was given
+
+    def window_mover_on(spec, ctx, worker_id=0, start=0):
         order.append(("mover", worker_id))
+        starts.append(start)
         return mover, 7
 
     def starts_from_both_ends(ctx, integ, states, *rest):
@@ -525,7 +603,8 @@ def test_the_md_at_the_decoupled_end_runs_before_workers_are_taken_with_the_one_
         return devices
 
     class Pool:
-        def __init__(self, spec, devices, log):
+        def __init__(self, spec, devices, log, holds=None, start=0):
+            pools.append((holds, start))
             order.append("pool")
 
         def __enter__(self):
@@ -552,8 +631,12 @@ def test_the_md_at_the_decoupled_end_runs_before_workers_are_taken_with_the_one_
     schedule = schedule_from_windows(stages, {"restrain": 2, "discharge": 2, "vanish": 3},
                                      {"restrain": 2, "discharge": 2, "vanish": 3})
     end = {"sterics_at_most": 0.5, "end_md_ps": None}
-    for inline, devices in ((True, [0]), (False, [0, 1])):
-        run = types.SimpleNamespace(job=types.SimpleNamespace(inline=inline, devices=devices, control=None),
+    # the start of the process of the leg (review of 7da8871): 0 as it is started, the count of its starts in a new
+    # process after a failure; the mover of the process and the pool take it, and the pool the device the process
+    # holds (none here: the Context is a stand-in)
+    for (inline, devices), recoveries in itertools.product(((True, [0]), (False, [0, 1])), ([], ["a fault"])):
+        job = types.SimpleNamespace(inline=inline, devices=devices, control=None, recoveries=recoveries)
+        run = types.SimpleNamespace(job=job,
                                     cfg=types.SimpleNamespace(sampling=types.SimpleNamespace(time_per_iteration_ps=1.0)),
                                     log=lambda line: None)
         for call in (lambda leg: leg_module.starts_as_a_precalculation(leg, spec, None, None, schedule, als, 10,
@@ -568,6 +651,9 @@ def test_the_md_at_the_decoupled_end_runs_before_workers_are_taken_with_the_one_
             kwargs = next(iter(handed.values()))
             assert kwargs["mover"] is mover and kwargs["decoupled_end"]["windows"] == 2
             assert ("pool" in kwargs) is not inline
+            assert set(starts) == {len(recoveries)} and pools == ([] if inline else [(None, len(recoveries))])
+            starts.clear()
+            pools.clear()
 
 
 def test_samples_of_an_earlier_version_are_checked_against_the_windows_the_leg_is_given(tmp_path):
@@ -589,7 +675,10 @@ def test_samples_of_an_earlier_version_are_checked_against_the_windows_the_leg_i
     other.save(tmp_path / "given.yaml", leg="solvent")
 
     def config(given: str) -> Config:
+        # the schedules this test stores are of the first path, which the leg is therefore run on (the defaults
+        # are `staged` and `rotatable` since 2026-12-17, and a schedule of another path is refused)
         return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+                                      "alchemy": {"restraint_schedule": "sequential", "torsion_softening": "off"},
                                       "lambda_schedule": {"file": str(tmp_path / given)},
                                       "sampling": {"rest2": {"scale": 1.0}, "equilibration_ns": 0.0025}})
 
@@ -610,3 +699,270 @@ def test_samples_of_an_earlier_version_are_checked_against_the_windows_the_leg_i
     check_leg_reuse(cfg, tmp_path / "lig", "solvent", 0, {"made_from": {}}, production_ns)    # their own windows
     with pytest.raises(ConditionsError, match="the lambda states"):
         check_leg_reuse(config("given.yaml"), tmp_path / "lig", "solvent", 0, {"made_from": {}}, production_ns)
+
+
+def test_the_context_of_a_leg_started_again_draws_new_random_streams():
+    """Review of 7da8871 (P2): the workers of a precalculation drew new random streams in a leg started again after
+    a failure, the Context of the process of the leg (its integrator and barostat, the walk between the windows, its
+    water moves) the same ones. It takes the start of the process too; the first start keeps the seeds it always
+    had."""
+    import types
+
+    from cufep.engine.leg import leg_seeds, start_of_the_process
+
+    assert leg_seeds(100, 0) == (106, 105)                            # as before for a leg as it is started
+    again, third = leg_seeds(100, 1), leg_seeds(100, 2)
+    assert len({(106, 105), again, third}) == 3 and min(again + third) > 0
+    assert start_of_the_process(types.SimpleNamespace()) == 0
+    assert start_of_the_process(types.SimpleNamespace(recoveries=["a fault", "another"])) == 2
+
+
+def test_a_leg_that_waits_for_its_solvent_leg_waits_while_that_leg_is_started_again(tmp_path, monkeypatch):
+    """Review of 7da8871 (P2): the complex leg of an edge waits for the windows of its solvent leg; it took the error
+    of a solvent leg that the scheduler was about to start again in a new process for a failure, and failed. The
+    error says whether the leg goes on (``new_process``: the error calls for it, a scheduler runs the leg and it has
+    starts left), and the complex leg waits while it does."""
+    import json
+    import os
+    import types
+
+    import cufep.rbfe.leg as rbfe_leg
+    from cufep import workflow
+    from cufep.alchemy.schedule import schedule_from_windows
+    from cufep.scheduler import JOB_ATTEMPTS
+    from cufep.workflow import WorkflowError, write_leg_error
+
+    fault = RuntimeError("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+    solvent = tmp_path / "edge" / "repeat_0" / "solvent"
+
+    scheduler_control = object()
+
+    def job(recoveries, control=scheduler_control):
+        return types.SimpleNamespace(control=control, inline=False, recoveries=recoveries,
+                                     identity=lambda: {"edge": "a~b", "leg": "solvent", "repeat": 0})
+
+    assert write_leg_error(solvent, "x", job([]), exc=fault)["new_process"] is True
+    assert write_leg_error(solvent, "x", job(["a"] * (JOB_ATTEMPTS - 1)), exc=fault)["new_process"] is False
+    assert write_leg_error(solvent, "x", job([], control=None), exc=fault)["new_process"] is False
+
+    # started again: the complex leg waits, and takes the windows the solvent leg has in its new process
+    write_leg_error(solvent, "RuntimeError: ...", job([]), exc=fault)
+    stages = ["discharge", "vanish"]
+
+    def sleep(seconds):
+        if seconds != rbfe_leg.WAIT_SECONDS:
+            return
+        # the new process starts the solvent leg again (begin_leg removes its error and the records of it), and the leg
+        # writes its windows after its start
+        workflow.begin_leg(solvent)
+        schedule_from_windows(stages, {"discharge": 2, "vanish": 2}, {"discharge": 2, "vanish": 2}).save(
+            solvent / "schedule.yaml")
+        (solvent / "start_configs.npz").write_bytes(b"")
+        later = (solvent / workflow.STARTED_FILE).stat().st_mtime_ns + 1_000_000
+        for name in ("schedule.yaml", "start_configs.npz"):
+            os.utime(solvent / name, ns=(later, later))
+
+    class Scheduler:                                    # it starts the solvent leg again, and tells no end of it
+        def leg_ended(self, leg_dir):
+            return None
+
+        def serial(self):
+            pass
+
+    monkeypatch.setattr(rbfe_leg.time, "sleep", sleep)
+    lines = []
+    schedule = rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lines.append, Scheduler())
+    assert len(schedule.states) == 3 and lines[0].startswith("waiting for the lambda windows of the solvent leg")
+
+    # failed for good: the complex leg fails with it
+    for name in ("schedule.yaml", "start_configs.npz"):
+        (solvent / name).unlink()
+    write_leg_error(solvent, "RuntimeError: ...", job(["a"] * (JOB_ATTEMPTS - 1)), exc=fault)
+    assert json.loads((solvent / "error.json").read_text())["new_process"] is False
+    with pytest.raises(WorkflowError, match="the solvent leg of this edge failed before it had its windows"):
+        rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lines.append)
+
+    # on the CPU (no scheduler) nothing starts the solvent leg again in a new process: the same record ends the wait at
+    # once (review of 97b74b9: a complex leg on the CPU waited for ever)
+    write_leg_error(solvent, "RuntimeError: ...", job([]), exc=fault)
+    assert json.loads((solvent / "error.json").read_text())["new_process"] is True
+    slept = []
+    monkeypatch.setattr(rbfe_leg.time, "sleep", slept.append)
+    with pytest.raises(WorkflowError, match="the solvent leg of this edge failed before it had its windows"):
+        rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lines.append)
+    assert slept == []
+
+
+def test_a_leg_that_waits_for_its_solvent_leg_ends_when_the_scheduler_tells_its_end(tmp_path, monkeypatch):
+    """Review of 16f5af5 (P1): the solvent leg ended without a record and its error could not be written; the
+    complex leg found no file and waited for ever. It ends when the scheduler tells it that the solvent leg ended for
+    good, and waits while it is not told and the solvent leg computes its windows (no file)."""
+    import types
+
+    import cufep.rbfe.leg as rbfe_leg
+    from cufep.workflow import WorkflowError
+
+    solvent = tmp_path / "edge" / "repeat_0" / "solvent"
+    solvent.mkdir(parents=True)
+
+    class Control:
+        def __init__(self, told_after):
+            self.looks, self.told_after = 0, told_after
+
+        def leg_ended(self, leg_dir):
+            assert leg_dir == solvent
+            self.looks += 1
+            return self.told if self.looks > self.told_after else None
+
+        def serial(self):
+            pass
+
+    from cufep.backends.base import starts_the_leg_again
+    from cufep.workflow import write_leg_error
+
+    monkeypatch.setattr(rbfe_leg.time, "sleep", lambda seconds: None)
+    control = Control(told_after=200)                      # longer than every limit of the files
+    control.told = "the job process ended without a result (exit code 3)"
+    with pytest.raises(WorkflowError, match="is not started again .the scheduler: the job process ended without"):
+        rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lambda line: None, control)
+    assert control.looks == 201
+    # review of 00ed004 (P2): the error of the solvent leg it names (a fault, a refusal of the MPS server) does not
+    # start the complex leg again in a new process
+    for told in ("Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)",
+                 "WorkerError: worker 4 failed to start: CUDA_ERROR_MPS_SERVER_NOT_READY (807)"):
+        control = Control(told_after=0)
+        control.told = told
+        with pytest.raises(WorkflowError) as caught:
+            rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lambda line: None, control)
+        assert not starts_the_leg_again(caught.value)
+        job = types.SimpleNamespace(control=object(), inline=False, recoveries=[],
+                                    identity=lambda: {"edge": "a~b", "leg": "complex", "repeat": 0})
+        err = write_leg_error(tmp_path / "edge" / "repeat_0" / "complex", str(caught.value), job, exc=caught.value)
+        assert err["new_process"] is False
+
+
+def test_a_leg_that_waits_for_its_solvent_leg_fails_when_the_error_of_that_leg_cannot_be_read(tmp_path, monkeypatch):
+    """Review of 502b183 (P2): an error of the solvent leg that cannot be read (damaged) kept the complex leg waiting
+    for ever. A file that is not there (removed as the solvent leg starts again) is waited for; one that is there and
+    cannot be read in a few looks in a row ends the wait."""
+    import cufep.rbfe.leg as rbfe_leg
+    from cufep.workflow import WorkflowError
+
+    solvent = tmp_path / "edge" / "repeat_0" / "solvent"
+    solvent.mkdir(parents=True)
+    # damaged, and JSON that is no record (null: review of a0b838d)
+    for damaged in ('{"error": ', 'null'):
+        (solvent / "error.json").write_text(damaged)
+        looks = []
+        monkeypatch.setattr(rbfe_leg.time, "sleep", lambda seconds, looks=looks: looks.append(seconds))
+        with pytest.raises(WorkflowError, match="cannot be read in 3 looks"):
+            rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lambda line: None)
+        # (the waits between the looks; each look reads a record that cannot be read again a second apart, as the one
+        # reader of the state of a leg reads every record)
+        assert looks.count(rbfe_leg.WAIT_SECONDS) == rbfe_leg.UNREADABLE_LOOKS - 1
+
+
+def test_a_complex_leg_takes_at_once_the_windows_its_solvent_leg_has_also_after_a_new_start(tmp_path, monkeypatch):
+    """Review of 97b74b9 (item 30, and the independent review of b260f50): a rule of the times of the files counted
+    only windows written after the start of the solvent leg in its directory. A solvent leg that goes on from its
+    windows (a resume, or a start in a new process after a fatal GPU error) has a start newer than its windows, and
+    the complex leg waited for the end of its production. Windows that a run determines again are set aside as their
+    leg is begun, before its process starts (the scheduler), so the windows there are taken at once."""
+    import os
+    from types import SimpleNamespace
+
+    import cufep.rbfe.leg as rbfe_leg
+    from cufep import workflow
+    from cufep.alchemy.schedule import fixed_schedule
+
+    solvent = tmp_path / "edge" / "repeat_0" / "solvent"
+    workflow.begin_leg(solvent)                                              # its first start
+    fixed_schedule(rbfe_leg.STAGES, {s: 3 for s in rbfe_leg.STAGES}).save(solvent / "schedule.yaml")
+    (solvent / "start_configs.npz").write_bytes(b"x")
+    first = (solvent / workflow.STARTED_FILE).stat().st_mtime_ns
+    for name in ("schedule.yaml", "start_configs.npz"):
+        os.utime(solvent / name, ns=(first + 10**9, first + 10**9))
+    workflow.begin_leg(solvent)                                              # started again in a new process
+    os.utime(solvent / workflow.STARTED_FILE, ns=(first + 2 * 10**9, first + 2 * 10**9))
+    waits = []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        if len(waits) > 5:
+            raise AssertionError("the complex leg waits on")      # (it fails, never hangs, on a wait that does not end)
+
+    monkeypatch.setattr(rbfe_leg.time, "sleep", sleep)
+    control = SimpleNamespace(leg_ended=lambda leg_dir: None, serial=lambda: None, leg_of_this_run=lambda leg_dir: True)
+    schedule = rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lambda line: None, control)
+    assert len(schedule.states) == 4 and waits == []
+
+
+@pytest.mark.parametrize("of_this_run", [False, True])
+def test_a_complex_leg_ends_at_once_when_its_solvent_leg_is_not_run_and_has_no_windows(tmp_path, monkeypatch,
+                                                                                    of_this_run):
+    """The class of items 28-29 of the review of 97b74b9 on the GPUs: the complex leg of an edge waited for ever for
+    the windows of a solvent leg that the run did not run (``--leg complex``), which nothing makes. The scheduler says
+    whether it runs that leg: one it does not run ends the wait at once; one it runs is waited for."""
+    from types import SimpleNamespace
+
+    import cufep.rbfe.leg as rbfe_leg
+    from cufep.workflow import WorkflowError
+
+    (tmp_path / "edge" / "repeat_0" / "solvent").mkdir(parents=True)
+
+    class Limit(BaseException):
+        pass
+
+    waits = []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        if len(waits) > 5:
+            raise Limit()
+
+    monkeypatch.setattr(rbfe_leg.time, "sleep", sleep)
+    control = SimpleNamespace(leg_ended=lambda leg_dir: None, serial=lambda: None,
+                              leg_of_this_run=lambda leg_dir: of_this_run)
+    if of_this_run:
+        with pytest.raises(Limit):
+            rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lambda line: None, control)
+    else:
+        with pytest.raises(WorkflowError, match="has no windows and is not run in this run"):
+            rbfe_leg._schedule_from_solvent(None, tmp_path / "edge", 0, lambda line: None, control)
+        assert waits == []
+
+
+@pytest.mark.parametrize("path", ["sequential", "staged", "synchronous"])
+def test_old_solvent_samples_are_not_refused_for_the_path_of_the_complex_leg(tmp_path, path):
+    """The owner's review of e0fe611: samples of a solvent leg that record no conditions were refused for a run whose
+    complex leg is on another path (`alchemy.restraint_schedule`), which the solvent leg does not have: it carries no
+    restraint, and neither its path nor its record holds that setting. Its own states are still compared, so a
+    schedule with other lambda values in the middle is refused on every path."""
+    import numpy as np
+
+    from cufep.alchemy.schedule import schedule_from_windows
+    from cufep.config.schema import Config
+    from cufep.sampling.storage import LegStorage
+    from cufep.workflow import unrecorded_samples_problems
+
+    recommended = {"discharge": [0.0, 0.5, 1.0], "vanish": [0.0, 0.5, 1.0]}
+    same = schedule_from_windows(["discharge", "vanish"], {"discharge": 3, "vanish": 3}, recommended)
+    other = schedule_from_windows(["discharge", "vanish"], {"discharge": [0.0, 0.4, 1.0], "vanish": 3}, recommended)
+    states = [x.to_dict() for x in same.states]
+    hrex = tmp_path / f"{path}-hrex"
+    storage = LegStorage(hrex, len(states), 2)
+    storage.check_conditions({"temperature_K": 298.15, "states": states, "iteration_ps": 2.5,
+                              "n_equilibration_iterations": 400, "n_planned_iterations": 404})
+    for _ in range(404):                      # 400 iterations of equilibration (1 ns at 2.5 ps) and 4 of production
+        storage.append(np.zeros((len(states), len(states))), np.arange(len(states)), np.ones(len(states)))
+    storage.close()
+    attrs = {"temperature_K": 298.15, "states": states, "iteration_ps": 2.5, "n_equilibration_iterations": 400,
+             "n_planned_iterations": 404}
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+                                 "alchemy": {"restraint_schedule": path, "torsion_softening": "off"},
+                                 "sampling": {"time_per_iteration_ps": 2.5}})
+    kept = unrecorded_samples_problems(attrs, 404, hrex, cfg, "solvent", 0.01, states, 4.0)
+    assert kept == [], kept
+    changed = unrecorded_samples_problems(attrs, 404, hrex, cfg, "solvent", 0.01,
+                                          [x.to_dict() for x in other.states], 4.0)
+    assert changed and any("lambda states" in item for item in changed), changed

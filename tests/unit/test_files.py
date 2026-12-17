@@ -122,3 +122,59 @@ def test_two_writers_of_one_file_each_publish_a_whole_file(tmp_path):
     mask = os.umask(0)
     os.umask(mask)
     assert target.stat().st_mode & 0o777 == 0o666 & ~mask
+
+
+def test_a_file_written_only_where_there_is_none_never_writes_over_one(tmp_path, monkeypatch):
+    """Review of cba59d4 (P2): on a file system without hard links, a look for the error of a leg and then a rename
+    wrote over the error that was there (a fault, 719, and its traceback) where the look did not see it. A file
+    written only where there is none is created exclusively, whatever a look for it says, and leaves nothing beside
+    it."""
+    import errno
+    import os
+    from pathlib import Path
+
+    from cufep import files
+
+    target = tmp_path / "error.json"
+    assert files.publish_new(target, "first") is True and target.read_text() == "first"
+    assert files.publish_new(target, "second") is False and target.read_text() == "first"
+
+    def no_links(src, dst):
+        raise OSError(errno.EPERM, "hard links are not supported here")
+
+    monkeypatch.setattr(os, "link", no_links)
+    monkeypatch.setattr(Path, "exists", lambda self: False)            # the file is not seen
+    assert files.publish_new(target, "third") is False and target.read_text() == "first"
+    other = tmp_path / "result.json"
+    assert files.publish_new(other, "made") is True and other.read_text() == "made"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["error.json", "result.json"]
+
+
+def test_a_file_created_only_where_there_is_none_leaves_nothing_where_its_write_fails(tmp_path, monkeypatch):
+    """Review of 498d0eb (P2): on a file system without hard links, the first write into the file just created
+    failed (EIO), an empty error.json stayed, and every later attempt took it for one that is there. The file the
+    call created and could not complete goes."""
+    import errno
+    import os
+
+    from cufep import files
+
+    def no_links(src, dst):
+        raise OSError(errno.EPERM, "hard links are not supported here")
+
+    real_write = os.write
+    failures = {"left": 1}
+
+    def write(fd, data):
+        if failures["left"] > 0:
+            failures["left"] -= 1
+            raise OSError(errno.EIO, "Input/output error (injected)")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "link", no_links)
+    monkeypatch.setattr(os, "write", write)
+    target = tmp_path / "error.json"
+    with pytest.raises(OSError):
+        files.publish_new(target, "the error")
+    assert not target.exists() and list(tmp_path.iterdir()) == []
+    assert files.publish_new(target, "the error") is True and target.read_text() == "the error"

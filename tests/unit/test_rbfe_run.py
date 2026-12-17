@@ -5,11 +5,28 @@ same directory finds the same results."""
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 pytestmark = pytest.mark.needs("openff.toolkit", "rdkit", "openmmforcefields", "kartograf", "lomap", "cinnabar")
+
+
+def set_aside_as_earlier_versions_did(leg_dir: Path) -> Path:
+    """What versions before 2026-12-15 did with a leg whose cuPotential run failed, before they repeated it on stock
+    OpenMM: its samples, windows and start configurations moved into ``hrex_failed_cupotential/`` (directories of
+    such legs are still read)."""
+    from cufep.workflow import FAILED_BACKEND_DIR
+
+    dest = leg_dir / FAILED_BACKEND_DIR
+    if (leg_dir / "hrex").exists():
+        (leg_dir / "hrex").rename(dest)
+    dest.mkdir(exist_ok=True)
+    for name in ("schedule.yaml", "start_configs.npz"):
+        if (leg_dir / name).exists():
+            (leg_dir / name).rename(dest / name)
+    return dest
 
 
 def _protein():
@@ -75,7 +92,7 @@ def _ligands(tmp_path, out_dir):
         charges = [float(q) for q in mol.partial_charges.m_as("elementary_charge")]
         shift = sum(charges) / len(charges)
         (out_dir / "cache" / f"charges_am1bcc_{lig.digest()}.json").write_text(
-            json.dumps({"charges": [q - shift for q in charges]}))
+            json.dumps({"charges": [q - shift for q in charges], "method": "am1bcc", "digest": lig.digest()}))
     return ligands
 
 
@@ -370,7 +387,7 @@ def _same_graph_ligands(tmp_path, out_dir):
         q = np.array([float(x) for x in mol.partial_charges.m_as("elementary_charge")])
         charges[lig.name] = scale * (q - q.mean())
         (out_dir / "cache" / f"charges_am1bcc_{lig.digest()}.json").write_text(
-            json.dumps({"charges": charges[lig.name].tolist()}))
+            json.dumps({"charges": charges[lig.name].tolist(), "method": "am1bcc", "digest": lig.digest()}))
     return ligands, charges
 
 
@@ -1367,7 +1384,7 @@ def _benzamides(tmp_path, out_dir, smiles: str = "O=C(NCCC(C)(C)C)c1ccccc1"):
         charges = [float(q) for q in mol.partial_charges.m_as("elementary_charge")]
         shift = sum(charges) / len(charges)
         (out_dir / "cache" / f"charges_am1bcc_{lig.digest()}.json").write_text(
-            json.dumps({"charges": [q - shift for q in charges]}))
+            json.dumps({"charges": [q - shift for q in charges], "method": "am1bcc", "digest": lig.digest()}))
     return ligands
 
 
@@ -1636,7 +1653,7 @@ def test_the_records_made_from_a_pre_equilibration_tell_the_same_before_during_a
     import shutil
 
     from cufep.rbfe.leg import check_equil_terms, records_of_the_equil
-    from cufep.workflow import WorkflowError, archive_leg, set_aside_failed_backend
+    from cufep.workflow import WorkflowError, archive_leg
 
     separated, kept, unnamed = _two_treatments(tmp_path)
 
@@ -1671,13 +1688,13 @@ def test_the_records_made_from_a_pre_equilibration_tell_the_same_before_during_a
     assert archive_leg(leg_dir) == leg_dir / "previous_1" and not (leg_dir / "start_configs.npz").exists()
     held(leg_dir, "in previous_1")
 
-    # the other set-aside of a leg: what a cuPotential run that failed left is kept in a directory of its own, and
-    # the leg is repeated on stock OpenMM from its pre-equilibration (cufep.engine.leg.with_fallback). A leg
+    # the other set-aside of a leg, of versions before 2026-12-15: what a cuPotential run that failed left was kept in
+    # a directory of its own, and the leg was repeated on stock OpenMM from its pre-equilibration. A leg
     # interrupted before the repeated run has its windows is told by the windows that were set aside, there and
     # in the archive they go to with the next set-aside
     leg_dir = tmp_path / "failed_backend" / "repeat_0" / "complex"
     _unnamed_equil(leg_dir, unnamed, windows_of=separated)
-    assert set_aside_failed_backend(leg_dir) == leg_dir / "hrex_failed_cupotential"
+    assert set_aside_as_earlier_versions_did(leg_dir) == leg_dir / "hrex_failed_cupotential"
     assert not (leg_dir / "start_configs.npz").exists()
     held(leg_dir, "in hrex_failed_cupotential")
     assert archive_leg(leg_dir) == leg_dir / "previous_1" and not (leg_dir / "hrex_failed_cupotential").exists()
@@ -1903,7 +1920,7 @@ def test_a_leg_interrupted_after_it_set_its_windows_aside_goes_on_from_its_pre_e
     from cufep.rbfe.prep import prepare_edge
     from cufep.sampling import hrex
     from cufep.sampling.storage import MANIFEST
-    from cufep.workflow import set_aside_failed_backend, start_record_of
+    from cufep.workflow import start_record_of
 
     monkeypatch.setattr(leg_module, "MINIMIZE_STEPS", 100)
     monkeypatch.setattr(leg_module, "START_MD_PS", 0.2)
@@ -1991,7 +2008,7 @@ def test_a_leg_interrupted_after_it_set_its_windows_aside_goes_on_from_its_pre_e
     shutil.copytree(leg_dir / "previous_1", failed_leg)
     assert records_of_the_equil(failed_leg) == [("the lambda windows of the leg", "separated"),
                                                 ("the replica exchange of the leg", "separated")]
-    assert set_aside_failed_backend(failed_leg) == failed_leg / "hrex_failed_cupotential"
+    assert set_aside_as_earlier_versions_did(failed_leg) == failed_leg / "hrex_failed_cupotential"
     assert not (failed_leg / "hrex").exists() and not (failed_leg / "start_configs.npz").exists()
     assert records_of_the_equil(failed_leg) == [("the lambda windows in hrex_failed_cupotential", "separated"),
                                                 ("the replica exchange in hrex_failed_cupotential", "separated")]

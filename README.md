@@ -268,8 +268,8 @@ cufep benchmark run tyk2 --tier smoke
 
 Both examples set 5 ns of production per lambda window (the default is 10 ns); every other
 setting is the default, three independent calculations per ligand among them. The ligand of each
-example is in its benchmark set, and the full benchmark runs with these settings (commit 8465a80,
-December 2026) gave -9.96 ± 0.33 kcal/mol for TYK2 ejm_31 and -16.06 ± 0.57 kcal/mol for A2A 4e
+example is in its benchmark set, and the full benchmark runs with these settings (December 2026,
+the images of commits e9fc5fe, b5f706b and 502b183, which put the sets together) gave -10.61 ± 0.69 kcal/mol for TYK2 ejm_31 and -16.43 ± 0.15 kcal/mol for A2A 4e
 (the mean of three calculations ± their standard deviation;
 [benchmarks/results](benchmarks/results/README.md)). Runs of a complex leg differ among
 themselves by more than the standard error of one run ([protocol: REST2](docs/protocol.md#rest2)):
@@ -343,18 +343,18 @@ the raw errors (cuFEP only) from the like-for-like statistics. Every ligand with
 compared, NOT RELIABLE ones included; the report also compares the NOT RELIABLE ligands and the
 others apart and says where each NOT RELIABLE leg is below the level of overlap.
 
-The latest runs of the full sets with the defaults (December 2026): absolute calculations at commit
-8465a80, three per ligand, TYK2 16 of 16 ligands and A2A 17 of 17 compounds, one result NOT RELIABLE
-(A2A 4m); relative calculations at commits 172ef9f (TYK2, 22 edges) and 773cb0f (A2A, 21 edges), no
+The latest runs of the full sets with the defaults (December 2026): absolute calculations at the commits
+e9fc5fe, b5f706b and 502b183, three per ligand, TYK2 16 of 16 ligands and A2A 17 of 17 compounds, no result NOT RELIABLE;
+relative calculations at commits 172ef9f (TYK2, 22 edges) and 773cb0f (A2A, 21 edges), no
 leg NOT RELIABLE. Each method centred on the compounds of a set (kcal/mol):
 
 | set | method | RMSE after centring | Kendall tau |
 |---|---|---|---|
-| TYK2 | cuFEP, absolute (mean of 3) | 0.88 | 0.43 |
+| TYK2 | cuFEP, absolute (mean of 3) | 0.89 | 0.62 |
 | TYK2 | cuFEP, relative | 0.59 | 0.68 |
 | TYK2 | FEP+ (published) | 0.47 | 0.81 |
 | TYK2 | OpenFE (published, relative) | 0.59 | 0.68 |
-| A2A | cuFEP, absolute (mean of 3) | 1.73 | 0.37 |
+| A2A | cuFEP, absolute (mean of 3) | 1.53 | 0.35 |
 | A2A | cuFEP, relative | 1.58 | 0.62 |
 | A2A | FEP+ (published) | 1.08 | 0.59 |
 

@@ -38,7 +38,21 @@ import time
 from dataclasses import dataclass, field
 
 from cufep.engine.jobs import Job
-from cufep.workflow import JobControl, begin_leg, read_result, record_ended_job
+from cufep.workflow import (
+    JobControl,
+    RootRecordError,
+    archive_leg,
+    atom_count,
+    begin_leg,
+    ended_unseen,
+    error_for_good,
+    never_raising,
+    read_result,
+    record_ended_job,
+    settled_with,
+    tried,
+    write_leg_error,
+)
 
 
 @dataclass(frozen=True)
@@ -142,6 +156,15 @@ def check_gpus(gpus: list[int]) -> None:
                          f"{len(visible)} (numbered from 0{'' if mask is None else f'; CUDA_VISIBLE_DEVICES={mask}'})")
 
 
+def _close(end) -> None:
+    """Close one end of the pipe of a job: one that fails is passed over, the job's own (review of 14d4095: a close
+    that failed once stopped every job of the run)."""
+    try:
+        end.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def oversubscription_for(n_atoms: int, setting="auto", mps: bool = True) -> int:
     """Workers of a system of ``n_atoms`` that share one GPU at the same time.
 
@@ -153,6 +176,12 @@ def oversubscription_for(n_atoms: int, setting="auto", mps: bool = True) -> int:
         return 1
     if setting != "auto":
         return max(1, int(setting))
+    n_atoms = atom_count(n_atoms)
+    if n_atoms is None:
+        # a size that is not known (not read, not a positive whole number) is no small system: the share of the
+        # largest (reviews of 4b61933 and 14d4095: a size read as 0 gave a job of 100,000 atoms the workers of the
+        # smallest systems, and a text of a number raised)
+        return 2
     if n_atoms <= 10_000:
         return 16
     if n_atoms <= 60_000:
@@ -176,6 +205,14 @@ class Demand:
     devices: list[int] = field(default_factory=list)     # GPU of each current worker
 
 
+def pinned_share(slots: int, running: int) -> int:
+    """How many workers a job may take for a part in which it cannot give them back (the start of its lambda
+    windows, the precalculation of adaptive lambda scheduling): its share of the ``slots`` of all GPUs among the
+    ``running`` jobs, at least one. A job that asks first no longer takes every free slot, which left the jobs
+    that asked a moment later with one worker for the whole part while GPUs stood idle."""
+    return max(1, int(slots) // max(1, int(running)))
+
+
 def allocate(gpus: list[int], demands: list[Demand], strict: bool = False) -> dict[int, list[int]] | None:
     """GPU of every worker of every job, as ``{job: [gpu, gpu, ...]}``.
 
@@ -197,9 +234,15 @@ def allocate(gpus: list[int], demands: list[Demand], strict: bool = False) -> di
     def fits(g: int, cost: float) -> bool:
         return free[g] + 1e-9 >= cost
 
-    def emptiest(cost: float, over: bool = False) -> int | None:
+    # among GPUs as empty, one that holds the first worker of a sampling job is the last that a job that can go anywhere
+    # takes: the sampling job would else move its first worker there, and the GPU it is to leave would wait for it
+    # (review of 97b74b9: a job started again took the GPU of the first worker of another, not the one it had left)
+    firsts = {d.devices[0] for d in demands if d.phase == "sampling" and d.devices}
+
+    def emptiest(cost: float, over: bool = False, avoid=frozenset()) -> int | None:
         candidates = [g for g in gpus if fits(g, cost)] or (gpus if over else [])
-        return max(candidates, key=lambda g: (round(free[g], 9), -gpus.index(g))) if candidates else None
+        return max(candidates, key=lambda g: (round(free[g], 9), g not in avoid, -gpus.index(g))) \
+            if candidates else None
 
     # 1. one worker for every job: plain MD stays where it runs (it cannot move), then the jobs that
     #    can go anywhere, the larger workers first
@@ -224,7 +267,7 @@ def allocate(gpus: list[int], demands: list[Demand], strict: bool = False) -> di
                 return None
         else:
             kept = [g for g in d.devices if g in free and fits(g, cost)]
-            g = kept[0] if kept else emptiest(cost, over=not strict)
+            g = kept[0] if kept else emptiest(cost, over=not strict, avoid=firsts)
             if g is None:
                 return None
         free[g] -= cost
@@ -327,6 +370,32 @@ class GpuMonitor:
 #: the job process); None: the runner of the job (cufep.engine.jobs.Job.runner)
 JOB_FUNCTION = None
 
+#: How often a leg is started in all when its process ends with an error after which it cannot use the GPU again
+#: (:func:`starts_again`): the leg goes on in a new process from what it has stored (its pre-equilibration, the MD
+#: of its restraint, its samples), on the same backend, never on stock OpenMM (the owner's decision of 2026-12-15;
+#: review of b5f706b: such a process cannot recover in itself, and one that held a Context on the device that the
+#: MPS server was clearing kept the server waiting for it). Three is cuFEP's own number.
+JOB_ATTEMPTS = 3
+
+
+def starts_again(ended: dict) -> bool:
+    """Whether a leg that ended as ``ended`` (what its ``error.json`` holds) is started again in a new process
+    (:data:`JOB_ATTEMPTS`): as the leg decided from its exception where it was raised (``new_process``,
+    :func:`cufep.backends.base.starts_the_leg_again`: an error after which its process cannot use the GPU again, or
+    a worker the MPS server would not take; not work given up on new workers, :data:`cufep.backends.base.GIVEN_UP`).
+    A record without that decision is read from its text. So one piece of work is tried at most
+    :data:`cufep.sampling.hrex.WORK_ATTEMPTS` times in one process of the leg, and more only where processes of the
+    leg before ended for a reason of their own: at most WORK_ATTEMPTS x JOB_ATTEMPTS times in all. A leg started
+    again gets a start number never given out before, and with it new random streams of its workers
+    (``ReplicaExchangeSampler._new_start_number``, and the start of its lambda precalculation)."""
+    from cufep.backends.base import starts_the_leg_again
+
+    if "error" not in ended:
+        return False
+    if "new_process" in ended:
+        return bool(ended["new_process"])
+    return starts_the_leg_again(str(ended["error"]))
+
 
 def _entry(job: Job, conn, scheduler_pid: int | None = None, function=None) -> None:
     import signal
@@ -356,14 +425,15 @@ def _entry(job: Job, conn, scheduler_pid: int | None = None, function=None) -> N
 STOP_GRACE_SECONDS = 120.0
 
 
-def stop_jobs(running: dict[int, dict], jobs: list[Job], log=print, grace: float | None = None) -> None:
+def stop_jobs(running: dict[int, dict], jobs: list[Job], log=print, grace: float | None = None) -> dict[int, tuple]:
     """Stop every started job process and everything it started, and wait until they have ended.
 
     Each job gets SIGTERM (it stops its workers and closes its files), then SIGKILL for its whole
     process group if it has not ended within ``grace`` seconds. What a job left is recorded in its
-    leg's files (:func:`record_ended_job`). Called when the scheduler itself fails or is
-    interrupted: the output directory's lock must not be released while a job can still write
-    there (review of PR 1).
+    leg's files (:func:`record_ended_job`) and returned (job index -> (whether the stop ended it, its
+    exit code, what it left: the result of a leg that finished, also one whose end was not handled
+    yet, or the error recorded)). Called when the scheduler itself fails or is interrupted: the
+    output directory's lock must not be released while a job can still write there (review of PR 1).
     """
     import signal
 
@@ -382,18 +452,23 @@ def stop_jobs(running: dict[int, dict], jobs: list[Job], log=print, grace: float
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             previous[sig] = signal.signal(sig, wait_please)
     try:
-        _stop_started(running, jobs, log, grace)
+        return _stop_started(running, jobs, log, grace)
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
 
 
-def _stop_started(running: dict[int, dict], jobs: list[Job], log, grace: float) -> None:
+def _stop_started(running: dict[int, dict], jobs: list[Job], log, grace: float) -> dict[int, tuple]:
     import signal
 
+    left: dict[int, tuple] = {}
     started = {i: r for i, r in running.items() if r.get("proc") is not None and r["proc"].pid is not None}
-    for _i, r in started.items():
+    # (which had ended by themselves before the stop, and which it stops: their ends are read alike, and only the end of
+    # the former is the end its leg came to)
+    stopped = set()
+    for i, r in started.items():
         if r["proc"].is_alive():
+            stopped.add(i)
             try:
                 r["proc"].terminate()
             except Exception:  # noqa: BLE001
@@ -414,10 +489,28 @@ def _stop_started(running: dict[int, dict], jobs: list[Job], log, grace: float) 
         except Exception:  # noqa: BLE001
             pass
         try:
-            record_ended_job(jobs[i], proc.exitcode)
+            left[i] = (i in stopped, proc.exitcode, record_ended_job(jobs[i], proc.exitcode))
         except Exception as exc:  # noqa: BLE001
             log(f"{jobs[i].tag}: what it left could not be recorded: {exc}")
         log(f"{jobs[i].tag} stopped (exit code {proc.exitcode})")
+    return left
+
+
+def decided_end(job: Job, ended: dict, log=print) -> dict | None:
+    """What the scheduler decides of a job whose process ended by itself, from what its start left (``ended``,
+    :func:`record_ended_job`): None where the leg is started again (:func:`starts_again`, a start left by
+    :data:`JOB_ATTEMPTS`); else its end, a failure that would be started again written as one for good where no start
+    is left (:func:`cufep.workflow.error_for_good`). One decision for the end of every job, as the scheduler handles it
+    and as a stop hands it over (review of 97b74b9: a failure for good was taken for a job to start again at a stop)."""
+    if starts_again(ended) and len(job.recoveries) < JOB_ATTEMPTS - 1:
+        return None
+    if "error" in ended and ended.get("new_process"):
+        # its record says it is started again, and the scheduler does not (no start of the leg is left by its own
+        # count): the record says so for good, also to a leg that waits for it (the complex leg of an edge waits for
+        # the windows of its solvent leg; reviews of a0b838d and 2f195c1). The leg recorded the reason itself in every
+        # other case (write_leg_error)
+        return error_for_good(job, ended, "no start of the leg is left", log)
+    return ended
 
 
 def run_jobs(jobs: list[Job], gpus: list, log=print, oversubscription="auto", mps: bool = False,
@@ -429,7 +522,24 @@ def run_jobs(jobs: list[Job], gpus: list, log=print, oversubscription="auto", mp
         results = []                                   # no GPU: one job at a time, in this process
         for job in jobs:
             job.devices, job.inline = [None], True
-            results.append(job.runner()(job))
+            try:
+                results.append(job.runner()(job))
+            except RootRecordError as exc:
+                # the record at the root stops the run (review of 3a6c3ed); what was decided of the jobs before goes
+                # with it, so that the run keeps out only what it began and did not settle (review of f73730c)
+                settled_with(exc, list(zip(jobs, results)))
+                raise
+            except Exception as exc:  # noqa: BLE001
+                # the end of a job is its own: what an exception that left its runner leaves is read from the records
+                # of its start, and the jobs after it run (an independent review of 4b61933: a line of a failed leg
+                # that could not be printed stopped every leg after it)
+                results.append(ended_unseen(job, f"its runner raised {type(exc).__name__}: {exc}", log))
+            except BaseException as exc:
+                # an interrupt stops the run: the results of the jobs before go with it, and are not read again
+                # (review of 97b74b9: a Ctrl-C read again a leg that had ended well, and a read that failed set its
+                # result aside)
+                settled_with(exc, list(zip(jobs, results)))
+                raise
         return results
     gpus = list(gpus)
     max_running = max_running or max(2, len(gpus))
@@ -438,20 +548,42 @@ def run_jobs(jobs: list[Job], gpus: list, log=print, oversubscription="auto", mp
 
 def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: bool, max_running: int,
                       poll_seconds: float) -> list[dict]:
+    log = never_raising(log)            # (no decision of the scheduler depends on a line of its log)
     for job in jobs:
         job.oversubscription = oversubscription_for(job.n_atoms, oversubscription, mps)
     waiting = list(range(len(jobs)))
     running: dict[int, dict] = {}
     ctx = mp.get_context("spawn")
     t0 = time.time()
+    # what was decided of every job that ended (its result or its error), returned as it was decided: a read of its
+    # files at the end that fails does not turn a result into a failure (review of 16f5af5)
+    decided: dict[int, dict] = {}
+    # the legs not started again (leg directory -> error), answered to a leg that asks for one it waits for (the
+    # complex leg of an edge for the windows of its solvent leg), which learns of its end even where its files could
+    # not say it (JobControl.leg_ended; review of 16f5af5); sent to no job that did not ask (review of 00ed004: sent
+    # to every job, the ends filled the pipes of jobs that did not read them and the scheduler waited on a send)
+    ended_for_good: dict[str, str] = {}
+    # the GPU of a job that is to start again, kept for it until it starts: no other job takes it meanwhile, and it
+    # starts there again (review of 97b74b9: the GPU it left was given to another job for a moment, and it started on
+    # the GPU of the first worker of that job)
+    reserved: dict[int, list[int]] = {}
+    # the legs this run runs: a leg that waits for another is told whether that one is among them
+    of_this_run = {os.path.realpath(str(job.leg_dir)) for job in jobs}
 
     def demands() -> list[Demand]:
         return [Demand(job=i, phase=r["phase"], factor=jobs[i].oversubscription, max_workers=r["max_workers"],
                        work=r["work"], devices=list(r["devices"])) for i, r in running.items()]
 
+    def kept(but: int | None = None) -> list[Demand]:
+        """The GPU kept for each job that is to start again (but job ``but``), as the serial work it starts with."""
+        return [Demand(job=j, phase="serial", factor=jobs[j].oversubscription, devices=list(d))
+                for j, d in reserved.items() if j != but and d]
+
     def rebalance(reason: str) -> None:
-        plan = allocate(gpus, demands())
+        plan = allocate(gpus, demands() + kept())
         for i, devices in plan.items():
+            if i not in running:
+                continue                                # (a GPU kept for a job that is to start again)
             r = running[i]
             if r["phase"] == "sampling" and (devices != r["devices"] or r["waiting_for_devices"]):
                 try:
@@ -463,11 +595,67 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                 r["waiting_for_devices"] = False
             r["devices"] = devices
 
+    def ended(i: int, exit_code, held=()) -> None:
+        """What the job ``i``, whose process has ended, left: started again in a new process, or decided. The
+        decision is made first, and nothing after it (its log, the GPUs given out again) changes it (review of
+        499b243: a line of the log that failed ended a leg that was to start again, and failed a finished one).
+        ``held``: the GPUs it had; one that starts again keeps the first of them, and the others are not given out
+        before it starts (reserved)."""
+        # a process that was killed wrote nothing: record that in the leg's files
+        res = record_ended_job(jobs[i], exit_code, log)
+        end = decided_end(jobs[i], res, log)            # (one decision: also as a stop hands an end over)
+        if end is None:
+            note = (f"the process of the leg ended with an error after which it could not use the GPU "
+                    f"again ({str(res['error']).splitlines()[0][:300]}); the leg was started again in a "
+                    f"new process (start {len(jobs[i].recoveries) + 2} of at most {JOB_ATTEMPTS}) and went "
+                    "on from what it had stored, on the same backend")
+            jobs[i].recoveries.append(note)
+            # the windows a user asked to be determined again were determined in the first start: the
+            # new process goes on from them (review of 8309f92: --reschedule set them aside again)
+            jobs[i].reschedule = False
+            # it starts again first, on the GPU it had: no GPU is given out before (the next pass starts it)
+            reserved[i] = list(held)[:1]
+            waiting.insert(0, i)
+            log(f"{jobs[i].tag}: {note}")
+            return
+        res = end
+        decided[i] = res
+        if "error" in res:
+            ended_for_good[os.path.realpath(str(jobs[i].leg_dir))] = str(res["error"])[:1000]
+        state = f"FAILED: {res['error']}" if "error" in res else "finished"
+        log(f"{jobs[i].tag} {state} ({(time.time() - t0) / 60:.1f} min since start)")
+        after(f"{jobs[i].tag} ended")
+
+    def start_failed(i: int, error: str) -> None:
+        """A job whose start failed (its records, its process): its error is the record of the leg, newer than any
+        result an earlier run left there and could not be set aside, so that every reader takes the leg as failed
+        (leg_state; review of cba59d4); the earlier result is left where it is. It ends this job alone."""
+        job = jobs[i]
+        try:
+            # (each write tried READ_ATTEMPTS times there)
+            decided[i] = write_leg_error(job.leg_dir, error, job, drop_result=False)
+        except OSError as again:
+            log(f"{job.tag}: its error could not be written ({again})")
+            decided[i] = {**job.identity(), "error": error, "not_written": str(again)[:300]}
+        ended_for_good[os.path.realpath(str(job.leg_dir))] = error
+        log(f"{job.tag} FAILED: {error}")
+        if reserved.pop(i, None) is not None:
+            after(f"{job.tag} could not be started again")     # (the GPU kept for it is given out)
+
+    def after(reason: str) -> None:
+        """The GPUs given out again once a job has ended or is to start again: what fails here is logged, and the
+        next pass gives them out (rebalance runs as jobs start and ask)."""
+        try:
+            if running:
+                rebalance(reason)
+        except Exception as exc:  # noqa: BLE001
+            log(f"the GPUs could not be given out again ({type(exc).__name__}: {exc}); the next pass does")
+
     def first_worker_fits(i: int) -> bool:
         """Whether job ``i`` can start now: its first worker and the first worker of every
         running job fit on the GPUs (without MPS: one per GPU)."""
         candidate = Demand(job=i, phase="serial", factor=jobs[i].oversubscription)
-        return allocate(gpus, demands() + [candidate], strict=True) is not None
+        return allocate(gpus, demands() + kept(i) + [candidate], strict=True) is not None
 
     def interrupted(signum, frame):            # noqa: ARG001
         raise SystemExit(128 + signum)
@@ -484,20 +672,79 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
             while waiting and len(running) < max_running and (not running or first_worker_fits(waiting[0])):
                 i = waiting.pop(0)
                 job = jobs[i]
-                plan = allocate(gpus, demands() + [Demand(job=i, phase="serial", factor=job.oversubscription)],
-                                strict=True) or allocate(gpus, demands() + [Demand(job=i, factor=job.oversubscription)])
+                # (a job that starts again: on the GPU kept for it, where it fits; the GPUs kept for others stay theirs)
+                others = demands() + kept(i)
+                plan = (allocate(gpus, others + [Demand(job=i, phase="serial", factor=job.oversubscription,
+                                                        devices=reserved.get(i, []))], strict=True)
+                        or allocate(gpus, others + [Demand(job=i, phase="serial", factor=job.oversubscription)],
+                                    strict=True)
+                        or allocate(gpus, others + [Demand(job=i, factor=job.oversubscription)]))
                 device = plan[i][0]
-                running[i] = {"phase": "serial", "max_workers": 1, "work": 1.0, "devices": [device],
-                              "waiting_for_devices": False, "proc": None, "conn": None}
                 job.devices, job.inline = [device], False
                 # set the leg's earlier result aside here, before the process starts: if the process
-                # dies at once, the leg must not be read as finished
-                begin_leg(job.leg_dir, job)
-                parent, child = ctx.Pipe()
-                proc = ctx.Process(target=_entry, args=(job, child, os.getpid(), JOB_FUNCTION))
-                running[i].update(proc=proc, conn=parent)       # known before it starts: stopped on any failure
-                proc.start()
-                child.close()
+                # dies at once, the leg must not be read as finished. A record that cannot be written ends this leg
+                # alone (review of 00ed004: it stopped every job of the run)
+                try:
+                    # (each of its operations tried three times there: one level of attempts; review of 499b243)
+                    begin_leg(job.leg_dir, job)
+                except OSError as exc:
+                    start_failed(i, f"the start of this leg could not be recorded ({exc}); it was not started")
+                    # one start whose records were tried again per pass: the requests of the jobs that run are read
+                    # before the next (review of 498d0eb: 80 such starts in a row kept a request for GPUs unanswered
+                    # longer than its limit)
+                    break
+                if job.reschedule:
+                    # the windows and samples that this run determines again are set aside as the leg is begun, before
+                    # its process starts, so that no other leg of the run reads them (the complex leg of an edge takes
+                    # the windows of its solvent leg; review of 97b74b9: those of a run before were taken, and a rule of
+                    # the times of the files could not tell them from this run's after a start in a new process). A
+                    # set-aside that fails ends this leg alone
+                    try:
+                        set_aside = archive_leg(job.leg_dir)
+                    except Exception as exc:  # noqa: BLE001
+                        start_failed(i, f"the windows of this leg could not be set aside "
+                                        f"({type(exc).__name__}: {exc}); it was not started")
+                        break
+                    if set_aside is not None:
+                        log(f"{job.tag}: the lambda windows are determined again; the windows and samples this leg had "
+                            f"are in {set_aside.name}/")
+                    # set aside here once for this start: its process does not set aside again (review of 8913d6d)
+                    job.set_aside = set_aside.name if set_aside is not None else ""
+                running[i] = {"phase": "serial", "max_workers": 1, "work": 1.0, "devices": [device],
+                              "waiting_for_devices": False, "proc": None, "conn": None}
+                parent = child = None
+                try:
+                    # the process of the job, started as every record is written (tried three times): one that cannot
+                    # be started ends this leg alone (an independent review of 4b61933: it stopped every job of the run)
+                    parent, child = tried(ctx.Pipe, f"{job.tag}: the pipe of its process", log)
+
+                    def start(i=i, job=job, parent=parent, child=child) -> None:
+                        proc = ctx.Process(target=_entry, args=(job, child, os.getpid(), JOB_FUNCTION))
+                        running[i].update(proc=proc, conn=parent)   # known before it starts: stopped on any failure
+                        try:
+                            proc.start()
+                        except Exception as exc:  # noqa: BLE001
+                            if proc.pid is None:
+                                raise                   # not started: tried again
+                            # its process is there: what failed after it started is no failure of the start, and the
+                            # process is followed as it runs, never started a second time (review of 14d4095: two
+                            # processes ran one leg)
+                            log(f"{job.tag}: its process started, and then {type(exc).__name__}: {exc}")
+
+                    tried(start, f"{job.tag}: the start of its process", log)
+                except Exception as exc:  # noqa: BLE001
+                    running.pop(i, None)
+                    for end in (parent, child):
+                        try:
+                            if end is not None:
+                                end.close()
+                        except OSError:
+                            pass
+                    start_failed(i, f"its process could not be started ({type(exc).__name__}: {exc}); it was not "
+                                    "started")
+                    break
+                _close(child)                           # (a close that fails is that job's alone: review of 14d4095)
+                reserved.pop(i, None)                   # (started: the GPU kept for it is its own)
                 log(f"started {job.tag} on GPU {device} ({len(running)} running, {len(waiting)} waiting)")
                 rebalance(f"{job.tag} started")
             # messages from the jobs
@@ -507,13 +754,21 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                     while r["conn"].poll():
                         msg = r["conn"].recv()
                         if msg.get("event") == "sampling":
-                            r.update(phase="sampling", max_workers=int(msg["replicas"]), work=float(msg["work"]),
+                            wanted = int(msg["replicas"])
+                            if msg.get("pinned"):
+                                wanted = min(wanted, pinned_share(len(gpus) * jobs[i].oversubscription, len(running)))
+                            r.update(phase="sampling", max_workers=wanted, work=float(msg["work"]),
                                      waiting_for_devices=True)
                             rebalance(f"{jobs[i].tag} starts "
                                       + (msg.get("what") or f"sampling {msg['replicas']} lambda windows"))
                             if msg.get("pinned"):
                                 # it cannot move them: they stay its own until it asks again (review of PR 1)
                                 r["phase"] = "pinned"
+                        elif msg.get("event") == "ended?":
+                            # a leg that waits for another asks whether it ended for good: it alone is answered
+                            key = os.path.realpath(str(msg.get("leg_dir")))
+                            r["conn"].send({"ended": {"leg_dir": key, "error": ended_for_good.get(key),
+                                                      "of_this_run": key in of_this_run}})
                         elif msg.get("event") == "progress":
                             r["work"] = float(msg["work"])
                         elif msg.get("event") == "serial":
@@ -521,27 +776,51 @@ def _run_started_jobs(jobs: list[Job], gpus: list, log, oversubscription, mps: b
                             rebalance(f"{jobs[i].tag} goes on with one worker")
                 except (EOFError, OSError):
                     pass
-            # finished jobs
+            # finished jobs: one per pass (the reads of its records, and the writes, are tried again a second apart,
+            # and the requests of the jobs that run are read before the next; review of 498d0eb). Whatever fails in the
+            # handling of the end of one job is the end of that job alone (reviews of 180eaec and 4bdb3df: an I/O error,
+            # and an error of null, stopped every job of the run)
             for i in list(running):
                 proc = running[i]["proc"]
                 if not proc.is_alive():
                     proc.join()
-                    running[i]["conn"].close()
+                    _close(running[i]["conn"])          # (a close that fails is that job's alone: review of 14d4095)
+                    held = list(running[i]["devices"])
                     del running[i]
-                    # a process that was killed wrote nothing: record that in the leg's files
-                    res = record_ended_job(jobs[i], proc.exitcode)
-                    state = "FAILED: " + res["error"] if "error" in res else "finished"
-                    log(f"{jobs[i].tag} {state} ({(time.time() - t0) / 60:.1f} min since start)")
-                    if running:
-                        rebalance(f"{jobs[i].tag} ended")
+                    try:
+                        ended(i, proc.exitcode, held)
+                    except Exception as exc:  # noqa: BLE001
+                        # (a decision made before the failure stands: a start again, or its result)
+                        if i not in decided and i not in waiting:
+                            error = f"the end of the job could not be handled ({type(exc).__name__}: {exc})"
+                            log(f"{jobs[i].tag} FAILED: {error}")
+                            decided[i] = {**jobs[i].identity(), "error": error}
+                            ended_for_good[os.path.realpath(str(jobs[i].leg_dir))] = error
+                    break
             time.sleep(poll_seconds)
-    except BaseException:
-        stop_jobs(running, jobs, log)
+    except BaseException as exc:
+        stopped = stop_jobs(running, jobs, log)
+        # whatever stops the run (the record at the root, an interrupt, a failure of the scheduler): what was decided
+        # of each job before goes with it, and of the jobs whose processes had ended by themselves before the stop
+        # (their ends not yet handled) what the one decision of an end makes of them (decided_end: a result of its
+        # start, or a failure for good); not a job that is to start again, was stopped, or was not started: the run
+        # keeps out, or reads from the records of its start, only what it began and did not settle (review of f73730c:
+        # a ligand whose legs had all ended well was kept out, and a failure no record could hold was lost; an
+        # independent review of 9a2e7aa, reviews of 5c7d93b and 97b74b9: a leg that had ended before the stop, well or
+        # for good, its end not yet handled, was not among it; review of 97b74b9: a Ctrl-C read again the legs that
+        # had ended well, and a read that failed set their results aside)
+        ended = {}
+        for i, (was_stopped, _code, left) in stopped.items():
+            end = None if was_stopped else decided_end(jobs[i], left, log)
+            if end is not None:
+                ended[i] = end
+        settled_with(exc, [(jobs[i], decided[i] if i in decided else ended[i])
+                           for i in sorted(set(decided) | set(ended))])
         raise
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-    return [read_result(job) for job in jobs]
+    return [decided[i] if i in decided else read_result(job) for i, job in enumerate(jobs)]
 
 
 def _summary(devices: list[int]) -> str:

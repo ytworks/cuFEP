@@ -6,7 +6,9 @@ import os
 import random
 import signal
 import time
+import types
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -158,19 +160,25 @@ def _wait_for(condition, timeout=60.0):
 
 @pytest.mark.parametrize("name", ["polite", "stubborn"])
 def test_a_scheduler_that_fails_stops_its_jobs_before_it_returns(tmp_path, monkeypatch, name):
-    """Review of PR 1 (P1): an exception in the scheduler right after a job had started (here: the log that
-    reports the start fails) released the lock of the output directory while the job went on writing there."""
+    """Review of PR 1 (P1): an exception in the scheduler right after a job had started released the lock of the
+    output directory while the job went on writing there. The exception is one of the scheduler itself, as the GPUs
+    are given out after the start (a line of its log never raises since the review of 499b243)."""
     monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.heartbeat_job)
     monkeypatch.setattr(scheduler, "STOP_GRACE_SECONDS", 2.0)
     jobs = _jobs(tmp_path, [name])
+    real_allocate = scheduler.allocate
+    calls = []
 
-    def log(message):
-        if message.startswith("started"):
-            _wait_for(lambda: (jobs[0].leg_dir / "heartbeat").exists())
-            raise OSError("the log cannot be written")
+    def allocate(gpus, demands, strict=False):
+        if not strict and not calls:            # the GPUs given out again right after the job started
+            calls.append(1)
+            assert _wait_for(lambda: (jobs[0].leg_dir / "heartbeat").exists())
+            raise OSError("the GPUs cannot be given out")
+        return real_allocate(gpus, demands, strict=strict)
 
-    with pytest.raises(OSError, match="the log cannot be written"):
-        scheduler.run_jobs(jobs, [0], log=log, mps=False)
+    monkeypatch.setattr(scheduler, "allocate", allocate)
+    with pytest.raises(OSError, match="the GPUs cannot be given out"):
+        scheduler.run_jobs(jobs, [0], log=lambda message: None, mps=False)
     leg = jobs[0].leg_dir
     assert _gone(int((leg / "pid").read_text()))       # gone, not only asked to go
     beat = (leg / "heartbeat").read_text()
@@ -185,6 +193,228 @@ def test_jobs_wait_for_room_on_a_single_gpu_without_mps(tmp_path, monkeypatch):
     scheduler.run_jobs(jobs, [0], log=lambda m: None, mps=False)
     spans = [(float((j.leg_dir / "began").read_text()), float((j.leg_dir / "ended").read_text())) for j in jobs]
     assert spans[1][0] >= spans[0][1]                  # the second began after the first had ended
+
+
+def test_a_leg_whose_process_cannot_use_the_gpu_again_is_started_again_in_a_new_process(tmp_path, monkeypatch):
+    """Review of b5f706b (P1): a process that met the fault of a kernel of the plugin (719) cannot use CUDA again,
+    and a leg process that held a Context on the device the MPS server was clearing kept the server waiting. Such a
+    leg is started again in a new process, three times in all at most, and goes on from what it stored; its notes
+    say so. Review of 8309f92: the new process does not set the windows of the first start aside again
+    (``--reschedule`` holds for the first start), and work that failed on as many new workers as it may be given is
+    not started again (five attempts times three starts). A leg that failed otherwise is not started again."""
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.faulting_job)
+    jobs = _jobs(tmp_path, ["fault-2", "fault-9", "given-up", "other-error"])
+    jobs[0].reschedule = True
+    lines = []
+    results = scheduler.run_jobs(jobs, [0], log=lines.append, mps=False)
+    starts = {job.ligand: int((job.leg_dir / "starts").read_text()) for job in jobs}
+    assert starts == {"fault-2": 3, "fault-9": scheduler.JOB_ATTEMPTS, "given-up": 1, "other-error": 1}
+    assert (jobs[0].leg_dir / "reschedule").read_text().split() == ["True", "False", "False"]
+    by = {job.ligand: result for job, result in zip(jobs, results)}
+    assert "error" not in by["fault-2"] and len(by["fault-2"]["recoveries"]) == 2
+    assert "start 2 of at most 3" in by["fault-2"]["recoveries"][0]
+    assert "CUDA_ERROR_LAUNCH_FAILED" in by["fault-9"]["error"] and "a mistake of cuFEP" in by["other-error"]["error"]
+    assert "CUDA_ERROR_LAUNCH_FAILED" in by["given-up"]["error"]
+    # a leg not started again says so for good, also to a leg that waits for it (review of a0b838d)
+    ended = {job.ligand: json.loads((job.leg_dir / "error.json").read_text()) for job in jobs[1:]}
+    assert ended["fault-9"]["new_process"] is False
+    # the reason is decided by the leg as it writes its error (review of 2f195c1, P3: a leg at its last start was
+    # recorded as one whose error does not call for a new process)
+    assert ended["fault-9"]["not_started_again"] == "no start of the leg is left"
+    assert all(ended[name]["new_process"] is False for name in ("given-up", "other-error"))
+    assert all(ended[name]["not_started_again"] == "its error does not call for a new process"
+               for name in ("given-up", "other-error"))
+    assert sum("was started again in a new process" in line for line in lines) == 4
+
+
+def test_a_record_that_cannot_be_written_again_stops_no_other_leg(tmp_path, monkeypatch):
+    """Review of 2f195c1 (P1): the record of a leg not started again was written again by the scheduler; a write of
+    it that failed (an I/O error) reached the scheduler, which stopped every job of the run (exit code 143), and a
+    second read that failed replaced the error and its traceback with 'could not be read (None)'. The scheduler uses
+    the record it read, writes it again only where it said the leg would start again, and a write that fails is
+    logged: the other legs end as they would."""
+    from cufep import workflow
+
+    real = workflow._write_json
+
+    def write(path, data):
+        if Path(path).name == "error.json" and data.get("not_started_again") == "no start of the leg is left" \
+                and "late-" in str(path):
+            raise OSError(5, "Input/output error (injected)")
+        return real(path, data)
+
+    monkeypatch.setattr(workflow, "_write_json", write)
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.faulting_job)
+    # the job processes are spawned and have JOB_ATTEMPTS = 3: the record of the leg says it starts again, and the
+    # scheduler, here with one start, does not start it again; it writes the record for good, and that write fails
+    monkeypatch.setattr(scheduler, "JOB_ATTEMPTS", 1)
+    jobs = _jobs(tmp_path, ["late-fault-9", "fault-0"])
+    lines = []
+    results = scheduler.run_jobs(jobs, [0], log=lines.append, mps=False)
+    by = {job.ligand: result for job, result in zip(jobs, results)}
+    assert "error" not in by["fault-0"]                                     # the other leg ended as it would
+    assert "CUDA_ERROR_LAUNCH_FAILED" in by["late-fault-9"]["error"]        # and this one failed, once
+    assert int((jobs[0].leg_dir / "starts").read_text()) == 1
+    on_disk = json.loads((jobs[0].leg_dir / "error.json").read_text())
+    assert "CUDA_ERROR_LAUNCH_FAILED" in on_disk["error"]                   # the error as the leg wrote it
+    # where the write works: the record read is written with the decision, its error and traceback as they were;
+    # a record that says false already is not written
+    monkeypatch.setattr(workflow, "_write_json", real)
+    read = dict(on_disk, traceback="Traceback (most recent call last): ...")
+    workflow.error_for_good(jobs[0], read, "no start of the leg is left", lines.append)
+    again = json.loads((jobs[0].leg_dir / "error.json").read_text())
+    assert again == dict(read, new_process=False, not_started_again="no start of the leg is left")
+    workflow.error_for_good(jobs[0], dict(again, error="another text"), "no start of the leg is left")
+    assert json.loads((jobs[0].leg_dir / "error.json").read_text()) == again
+    assert any("could not be written again" in line for line in lines)
+
+
+
+
+@pytest.mark.parametrize("gpus", [[0, 1], [0]], ids=["while it waits", "started after the end"])
+def test_a_leg_that_waits_is_told_the_end_of_a_leg_whose_error_could_not_be_written(tmp_path, monkeypatch, gpus):
+    """Review of 16f5af5 (P1): the solvent leg of an edge ended without a record and the scheduler could not write
+    its error; the complex leg, which waits for the windows of that leg and reads its files, waited for ever (180
+    looks). A write is tried three times, and the scheduler tells the end of a leg it does not start again to every
+    job that runs and that starts later; a leg that waits for one that goes on is not told anything."""
+    from cufep import workflow
+
+    real, real_if_absent = workflow._write_json, workflow._write_json_if_absent
+
+    def failing(write):
+        def written(path, data):
+            # (the error and its copies outside the leg: none can be written; reviews of 180eaec and 4b61933)
+            if "/dies/" in str(path) and Path(path).name in ("error.json", "solvent.excluded.json",
+                                                             "repeat_0.solvent.excluded.json"):
+                raise OSError(5, "Input/output error (injected)")
+            return write(path, data)
+        return written
+
+    # every way the scheduler writes the error of a leg (written only where there is none since 32bf6ba)
+    monkeypatch.setattr(workflow, "_write_json", failing(real))
+    monkeypatch.setattr(workflow, "_write_json_if_absent", failing(real_if_absent))
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.ends_or_waits)
+    jobs = _jobs(tmp_path, ["dies", "waits-dies"])
+    lines = []
+    results = scheduler.run_jobs(jobs, gpus, log=lines.append, mps=False)
+    assert "error" in results[0] and results[0].get("not_written") and not (jobs[0].leg_dir / "error.json").exists()
+    assert "error" not in results[1] and "ended without a result (exit code 3)" in results[1]["told"]
+    assert any("its error could not be written" in line for line in lines)      # (each write tried three times)
+
+
+def test_the_scheduler_sends_no_job_the_ends_of_other_legs_unasked(tmp_path, monkeypatch):
+    """Review of 00ed004 (P1): the end of every leg not started again was sent to every job that ran and to every job
+    started later; a job that does not read its pipe (serial work) filled it, and the scheduler waited on a send (the
+    94th of 200 ends), so no job got GPUs or ended. Only a leg that asks for one it waits for is answered."""
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.ends_or_waits)
+    jobs = _jobs(tmp_path, ["listens-4", "dies-1", "dies-2", "dies-3", "dies-4"])
+    results = scheduler.run_jobs(jobs, [0, 1], log=lambda line: None, mps=False)
+    assert results[0]["received"] == 0 and all("error" in r for r in results[1:])
+
+
+def test_a_start_record_that_cannot_be_written_ends_that_leg_alone(tmp_path, monkeypatch):
+    """Review of 00ed004 (P1): one write of the record of the start of a leg that failed (an I/O error) stopped every
+    job of the run, a leg that ran well among them (exit code 143). The write is tried three times; a leg whose
+    record cannot be written is not started and fails, and the others go on."""
+    from cufep import workflow
+
+    real = workflow._write_json
+    failures = {"once-fault-0": 1, "never-fault-0": 99}
+
+    def write(path, data):
+        name = Path(path).parents[2].name if len(Path(path).parents) > 2 else ""
+        if Path(path).name == workflow.STARTED_FILE and failures.get(name, 0) > 0:
+            failures[name] -= 1
+            raise OSError(5, "Input/output error (injected)")
+        return real(path, data)
+
+    monkeypatch.setattr(workflow, "_write_json", write)
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.faulting_job)
+    jobs = _jobs(tmp_path, ["fault-0", "once-fault-0", "never-fault-0"])
+    results = scheduler.run_jobs(jobs, [0, 1], log=lambda line: None, mps=False)
+    assert "error" not in results[0] and "error" not in results[1]
+    assert "the start of this leg could not be recorded" in results[2]["error"]
+    assert not (jobs[2].leg_dir / "starts").exists()                          # never started
+
+
+def test_a_write_of_an_error_that_fails_once_is_tried_again(tmp_path, monkeypatch):
+    """Review of 16f5af5 (P1): one I/O error in the first write of the error of a leg whose process ended without a
+    record left no record at all."""
+    from cufep import workflow
+
+    real = workflow._write_json_if_absent           # how the scheduler writes the error of a leg that left none
+    failures = {"left": 1}
+    monkeypatch.setattr(workflow.time, "sleep", lambda seconds: None)
+
+    def write(path, data):
+        if Path(path).name == "error.json" and failures["left"] > 0:
+            failures["left"] -= 1
+            raise OSError(5, "Input/output error (injected)")
+        return real(path, data)
+
+    monkeypatch.setattr(workflow, "_write_json_if_absent", write)
+    job = LegJob(ligand="lig", leg="solvent", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
+                 production_ns=1.0)
+    job.leg_dir.mkdir(parents=True)
+    err = workflow.record_ended_job(job, -9, lambda line: None)
+    assert failures["left"] == 0                                   # the first write failed
+    assert "not_written" not in err and json.loads((job.leg_dir / "error.json").read_text())["error"] == err["error"]
+
+
+def test_a_read_that_fails_once_changes_neither_a_start_nor_a_result(tmp_path, monkeypatch):
+    """Review of 16f5af5 (P2): the first read of the error of a leg that was to start again in a new process failed
+    once, and it was not started again; and a read of the files of every leg at the end that failed turned a leg
+    that had its result into a failure. An error that cannot be read is read again, and the scheduler returns what
+    it decided of each leg."""
+    from cufep import workflow
+
+    real = workflow._look_at
+    failures = {"left": 1}
+
+    def look_at(path):
+        if path.name == "error.json" and failures["left"] > 0:
+            failures["left"] -= 1
+            return "unreadable", None                       # as a read that failed with an OSError
+        return real(path)
+
+    monkeypatch.setattr(workflow, "_look_at", look_at)
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.faulting_job)
+    monkeypatch.setattr(scheduler, "read_result", lambda job: {"error": "the files could not be read (injected)"})
+    jobs = _jobs(tmp_path, ["fault-1"])
+    results = scheduler.run_jobs(jobs, [0], log=lambda line: None, mps=False)
+    assert int((jobs[0].leg_dir / "starts").read_text()) == 2                 # started again once
+    assert "error" not in results[0] and len(results[0]["recoveries"]) == 1    # the result as it was decided
+
+
+def test_whether_a_leg_starts_again_is_decided_from_its_exception_and_recorded_with_its_error(tmp_path):
+    """Review of ed26a1b: whether a leg starts again in a new process was read from the text of its error, and an
+    error raised from the fault of a kernel that did not name it in its own text (``ValueError("MD failed") from
+    RuntimeError("... CUDA_ERROR_LAUNCH_FAILED (719)")``) did not start it again. The leg decides it from the
+    exception and what it was raised from, and records it with its error (``new_process``)."""
+    from cufep.backends.base import GIVEN_UP
+    from cufep.sampling.hrex import WorkerError
+    from cufep.workflow import write_leg_error
+
+    try:
+        try:
+            raise RuntimeError("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+        except RuntimeError as inner:
+            raise ValueError("MD failed") from inner
+    except ValueError as exc:
+        outer = exc
+    leg = tmp_path / "ejm_31" / "repeat_0" / "complex"
+    # a leg the scheduler runs (its control) with starts left: started again; the same alone (no scheduler) is not
+    job = types.SimpleNamespace(control=object(), inline=False, recoveries=[],
+                                identity=lambda: {"ligand": "ejm_31", "leg": "complex", "repeat": 0})
+    err = write_leg_error(leg, f"{type(outer).__name__}: {outer}", job, exc=outer)
+    assert err["new_process"] is True and scheduler.starts_again(err)
+    assert json.loads((leg / "error.json").read_text())["new_process"] is True
+    assert not scheduler.starts_again({"error": "ValueError: MD failed"})       # its text alone does not say so
+    given_up = WorkerError(f"worker 3 failed 5 times ({GIVEN_UP}): Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED")
+    assert write_leg_error(leg, str(given_up), job, exc=given_up)["new_process"] is False
+    refused = WorkerError("worker 4 failed to start: CUDA_ERROR_MPS_SERVER_NOT_READY (807)")
+    assert write_leg_error(leg, str(refused), job, exc=refused)["new_process"] is True
+    assert write_leg_error(leg, str(refused), exc=refused)["new_process"] is False          # no scheduler
 
 
 def _start_run(out, names):
@@ -324,17 +554,21 @@ def _pool_of(seconds, n_workers=1):
     from cufep.sampling.hrex import WindowPool, _Process
 
     ctx = mp.get_context("spawn")
-    workers = []
-    for k in range(n_workers):
+
+    def worker(device, k, ready=False):
         parent, child = ctx.Pipe()
-        proc = ctx.Process(target=job_doubles.window_worker, args=(child, seconds))
+        proc = ctx.Process(target=job_doubles.window_worker, args=(child, seconds, ready))
         proc.start()
         child.close()
         made = _Process.__new__(_Process)
-        made.parent, made.proc, made.device, made.worker_id, made.start = parent, proc, 0, k, 0
-        workers.append(made)
+        made.parent, made.proc, made.device, made.worker_id, made.start = parent, proc, device, k, 0
+        return made
+
     pool = WindowPool.__new__(WindowPool)
-    pool.workers, pool.log = workers, (lambda message: None)
+    pool.workers, pool.log = [worker(0, k) for k in range(n_workers)], (lambda message: None)
+    # a worker that failed is replaced by one of the same kind (WindowPool.run)
+    pool.spec, pool._next_worker_id, pool.holds = SimpleNamespace(name="leg"), n_workers, None
+    pool._make = lambda device, k: worker(device, k, ready=True)
     return pool
 
 
@@ -351,7 +585,8 @@ def test_the_precalculation_limit_is_one_of_a_window_not_of_the_batch():
             w.stop()
     slow = _pool_of(3.0)
     try:
-        with pytest.raises(WorkerError, match="did not finish within 1 s of its start"):
+        # the window is run again on new workers, and its fifth time over the limit is raised
+        with pytest.raises(WorkerError, match="failed 5 times .*: a window .* did not finish within 1 s of its start"):
             slow.run([{"window": 0}], window_timeout=1.0)
     finally:
         for w in slow.workers:
@@ -429,3 +664,129 @@ def test_a_cpu_context_has_the_threads_of_the_configuration(monkeypatch):
     assert context.getPlatform().getPropertyValue(context, "Threads") == "1"
     assert get_backend("openmm", platform="OpenCL", precision="double").platform_properties(0) == {
         "Precision": "double", "DeviceIndex": "0"}
+
+
+def test_jobs_that_ask_for_workers_they_cannot_give_back_each_get_their_share():
+    """Six legs start their lambda windows a moment after one another, a part in which a leg cannot give workers
+    back. Taking every free slot, the first three left the others one worker each for the whole part while GPUs
+    stood idle (issue #34: the complex legs of an arm); with its share of the slots every leg gets ten."""
+    gpus, factor, windows = list(range(8)), 8, [48, 48, 48, 69, 69, 69]
+
+    def workers(cap) -> list[int]:
+        demands = [scheduler.Demand(job=i, phase="serial", factor=factor, devices=[i]) for i in range(6)]
+        for i, n in enumerate(windows):
+            demands[i].phase, demands[i].max_workers = "sampling", min(n, cap)
+            plan = scheduler.allocate(gpus, demands)
+            demands[i].devices, demands[i].phase = plan[i], "pinned"
+        plan = scheduler.allocate(gpus, demands)
+        for g in gpus:                                            # no GPU holds more than it can take
+            assert sum(devices.count(g) for devices in plan.values()) <= factor
+        return [len(plan[i]) for i in range(6)]
+
+    share = scheduler.pinned_share(len(gpus) * factor, len(windows))
+    assert share == 10 and workers(share) == [10] * 6
+    assert workers(10 ** 6)[3:] == [1, 1, 1]                      # what taking every free slot did
+    assert scheduler.pinned_share(64, 1) == 64 and scheduler.pinned_share(4, 6) == 1
+
+
+def test_a_result_of_bytes_that_are_no_utf8_fails_its_leg_alone(tmp_path, monkeypatch):
+    """Review of 32bf6ba (P1): a result.json with two bytes that are no UTF-8 raised a UnicodeDecodeError in the
+    scheduler, which stopped every job of the run, a leg that ran well among them (exit code 143)."""
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.faulting_job)
+    jobs = _jobs(tmp_path, ["garbles", "fault-0"])
+    results = scheduler.run_jobs(jobs, [0, 1], log=lambda line: None, mps=False)
+    assert "could not be read in 3 attempts" in results[0]["error"] and "error" not in results[1]
+
+
+def test_a_leg_the_scheduler_could_not_start_is_failed_for_every_reader(tmp_path, monkeypatch):
+    """Reviews of 7703a82 to cba59d4 (P1): the result of an earlier run of a leg could not be set aside as the leg was
+    started (three I/O errors), the leg was not started, and that result came back in the commands after the run. The
+    scheduler writes the error of the leg, newer than that result, which stays where it is: the one reader of the
+    state of a leg takes the leg as failed."""
+    import time
+    from pathlib import Path as _Path
+
+    from cufep.workflow import leg_state
+
+    real = _Path.replace
+
+    def replace(self, target):
+        if self.name == "result.json" and "never-" in str(self):
+            raise OSError(5, "Input/output error (injected)")
+        return real(self, target)
+
+    monkeypatch.setattr(_Path, "replace", replace)
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.faulting_job)
+    jobs = _jobs(tmp_path, ["never-fault-0", "fault-0"])
+    jobs[0].leg_dir.mkdir(parents=True)
+    (jobs[0].leg_dir / "result.json").write_text(json.dumps({"leg": "solvent", "delta_g_decouple": 80.0}))
+    time.sleep(0.01)
+    results = scheduler.run_jobs(jobs, [0, 1], log=lambda line: None, mps=False)
+    assert "the start of this leg could not be recorded" in results[0]["error"] and "error" not in results[1]
+    assert (jobs[0].leg_dir / "result.json").exists() and not (jobs[0].leg_dir / "starts").exists()
+    state, data = leg_state(jobs[0].leg_dir)
+    assert state == "failed" and "the start of this leg could not be recorded" in data["error"]
+
+
+def test_a_request_for_gpus_is_answered_between_starts_that_fail(tmp_path, monkeypatch):
+    """Review of 498d0eb (P2): starts whose records could not be written were each tried again a second apart, all in
+    one pass of the scheduler; with 80 in a row a request for GPUs of a job that ran was not answered within its limit.
+    A pass handles one such start, and the requests of the jobs that run are read before the next."""
+    from cufep import workflow
+
+    counter = tmp_path / "failed_starts"
+    real = workflow.begin_leg
+
+    def begin_leg(leg_dir, job=None):
+        if job is not None and job.ligand.startswith("never-"):
+            # (the first fails once the job that asks has asked: whatever the time its process takes to start)
+            end = time.time() + 60.0
+            while not (tmp_path / "asked").exists() and time.time() < end:
+                time.sleep(0.05)
+            counter.write_text(str(int(counter.read_text()) + 1 if counter.exists() else 1))
+            raise OSError(5, "Input/output error (injected)")
+        return real(leg_dir, job)
+
+    monkeypatch.setattr(scheduler, "begin_leg", begin_leg)
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.asks_for_devices)
+    jobs = _jobs(tmp_path, ["asks", *(f"never-{k}" for k in range(4))])
+    results = scheduler.run_jobs(jobs, [0, 1], log=lambda line: None, mps=False)
+    assert results[0]["granted"] and all("could not be recorded" in r["error"] for r in results[1:])
+    # (three attempts of each start; four starts: 12 before the answer where they were all in one pass)
+    assert results[0]["failed_before_reply"] < 3 * 4
+
+
+def test_a_leg_started_again_keeps_its_gpu_and_no_other_job_takes_it_meanwhile(tmp_path, monkeypatch):
+    """Review of 97b74b9 (item 33): a leg whose process met the fault of a kernel of the plugin (719) is started again
+    in a new process. The GPU it left was given at once to the other job, which samples ('... is started again'), and
+    the leg started again on the GPU of that job's first worker, which had to move. The GPU is kept for the leg until
+    it starts again, there, and no other job is given it meanwhile."""
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.sampling_beside_a_restart)
+    jobs = _jobs(tmp_path, ["samples", "restarts"])
+    lines = []
+    results = scheduler.run_jobs(jobs, [0, 1], log=lines.append, oversubscription=1, mps=False)
+    assert all("error" not in result for result in results), results
+    starts = [line.split(" on GPU ")[1].split()[0] for line in lines if line.startswith("started restarts/")]
+    assert len(starts) == 2 and starts[0] == starts[1], lines
+    assert not any("is started again)" in line for line in lines), lines
+
+
+def test_the_windows_a_run_determines_again_are_set_aside_before_any_other_leg_reads_them(tmp_path, monkeypatch):
+    """Review of 97b74b9 (item 30, and the independent review of b260f50): the windows of a leg run with --reschedule
+    were set aside by the process of that leg, and another leg that read them before (the complex leg of an edge takes
+    the windows of its solvent leg) took those of a run before. They are set aside as the leg is begun, before its
+    process starts, and kept in previous_<n>/. The scheduler also tells a leg that asks whether the leg it waits for
+    is one it runs."""
+    monkeypatch.setattr(scheduler, "JOB_FUNCTION", job_doubles.reads_the_windows_of_another)
+    jobs = _jobs(tmp_path, ["first", "reader"])
+    jobs[0].reschedule = True
+    jobs[0].leg_dir.mkdir(parents=True)
+    (jobs[0].leg_dir / "schedule.yaml").write_text("old")
+    lines = []
+    results = scheduler.run_jobs(jobs, [0, 1], log=lines.append, oversubscription=1, mps=False)
+    assert all("error" not in result for result in results), results
+    assert (tmp_path / "seen").read_text() == "none"
+    assert (jobs[0].leg_dir / "previous_1" / "schedule.yaml").read_text() == "old"
+    assert (jobs[0].leg_dir / "schedule.yaml").read_text() == "new"
+    assert json.loads((tmp_path / "answers").read_text()) == {"first": True, "other": False}
+    assert any("are in previous_1/" in line for line in lines), lines

@@ -2,7 +2,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from cufep.config.schema import Config, dump_config, load_config
+from cufep.config.schema import START_VANISH_COMPLEX, Config, dump_config, load_config
 
 
 def write(tmp_path, data):
@@ -130,9 +130,9 @@ def test_every_setting_has_a_default():
     """Only the two input files are required; nothing else is left undefined."""
     dumped = Config.model_validate(BASE).model_dump(mode="json")
     # null where a setting names nothing of its own: all ligands, anchors that are chosen, no file of windows,
-    # and the water model of the bilayer, which is then forcefield.water
+    # no well of the representative frame, and the water model of the bilayer, which is then forcefield.water
     optional = {("system", "ligand_names"), ("restraints", "host_atoms"), ("restraints", "guest_atoms"),
-                ("lambda_schedule", "file"), ("membrane", "water")}
+                ("lambda_schedule", "file"), ("lambda_schedule", "start_well"), ("membrane", "water")}
 
     def walk(node, path=()):
         for key, value in node.items():
@@ -161,8 +161,11 @@ def test_lambda_windows_have_recommended_defaults_and_can_be_set(tmp_path):
     assert (a.window("solvent"), a.equilibration("solvent")) == (50.0, 0.0)
     assert (a.window("complex"), a.equilibration("complex")) == (500.0, 500.0)
     assert ls.fixed_walk_ps == 50.0
-    # the complex leg starts from the recommended windows of mode fixed (the owner, 2026-11-22)
-    assert a.initial_windows.for_leg("complex") == ls.windows.for_leg("complex")
+    # the complex leg starts from the rows of the table of the path staged (the owner, 2026-12-17,
+    # the start both benchmark sets were run with; the recommended windows of mode fixed until then)
+    start = a.initial_windows.for_leg("complex")
+    assert (start["restrain"], start["discharge"]) == (6, 21) and len(start["vanish"]) == 44
+    assert (start["vanish"][0], start["vanish"][-1]) == (0.0, 1.0)
     assert a.initial_windows.for_leg("solvent") == {"discharge": 5, "vanish": 9}
     # the owner, 2026-11-21: 100 in both legs (48 and 32 until then)
     assert (a.max_windows.complex, a.max_windows.solvent) == (100, 100)
@@ -177,8 +180,10 @@ def test_lambda_windows_have_recommended_defaults_and_can_be_set(tmp_path):
     assert list(w.for_leg("complex")) == ["restrain", "discharge", "vanish"]
     assert cfg.lambda_schedule.adaptive.overlap_threshold == 0.03
     assert cfg.lambda_schedule.adaptive.initial_windows.for_leg("solvent") == {"discharge": 5, "vanish": 5}
-    # the start of the complex leg is a setting of its own: it does not follow `windows`
-    assert cfg.lambda_schedule.adaptive.initial_windows.for_leg("complex") == ls.windows.for_leg("complex")
+    # the start of the complex leg is a setting of its own: it does not follow `windows`, and the
+    # windows of mode fixed set above do not change it
+    assert cfg.lambda_schedule.adaptive.initial_windows.for_leg("complex") == {
+        "restrain": 6, "discharge": 21, "vanish": list(START_VANISH_COMPLEX)}
 
 
 def test_given_windows_start_by_a_walk_or_as_a_precalculation_starts_them(tmp_path):
@@ -219,6 +224,32 @@ def test_the_complex_leg_can_start_from_the_md_for_its_restraint_only_where_that
         load_config(write(tmp_path, {**BASE, **more}))                      # the other setting alone is one
         with pytest.raises(Exception, match=f"start_from: restraint_md .*{why}"):
             load_config(write(tmp_path, {**BASE, **on, **more}))
+
+
+def test_a_well_is_named_only_for_the_representative_frame_and_by_a_bond_and_an_angle(tmp_path):
+    """``lambda_schedule.start_well`` (issue #34, the start from the other bound conformation): no well is named by
+    default, and a record of a configuration without the setting is read as one without a well; a well is a
+    rotatable bond of the ligand (two different atoms) and an angle of its torsion; with another start than the
+    representative frame it would be named and read by nothing, which is refused when the configuration is read."""
+    from cufep.workflow import SETTINGS_ADDED
+
+    assert load_config(write(tmp_path, BASE)).lambda_schedule.start_well is None
+    assert SETTINGS_ADDED["lambda_schedule"]["start_well"] is None
+    frame = {"start_from": "representative_frame", "start_well": {"axis": [3, 12], "angle_deg": 175.0}}
+    well = load_config(write(tmp_path, {**BASE, "lambda_schedule": frame,
+                                        "sampling": {"record_whole_system_frames": True}})).lambda_schedule.start_well
+    assert (well.axis, well.angle_deg) == ((3, 12), 175.0)
+    for start in ("pre_equilibration", "restraint_md"):
+        with pytest.raises(Exception, match="start_well names the well whose representative frame"):
+            load_config(write(tmp_path, {**BASE, "lambda_schedule": {**frame, "start_from": start}}))
+    # the frames of the whole system are a record of the run, as for the representative frame of MD 0
+    with pytest.raises(Exception, match="only sampling.record_whole_system_frames: true stores the whole"):
+        load_config(write(tmp_path, {**BASE, "lambda_schedule": frame}))
+    for wrong in ({"axis": [3, 3], "angle_deg": 0.0}, {"axis": [-1, 3], "angle_deg": 0.0}, {"axis": [3, 12]},
+                  {"axis": [3, 12, 4], "angle_deg": 0.0}, {"axis": [3, 12], "angle_deg": float("nan")}):
+        with pytest.raises(ValidationError):
+            Config.model_validate({**BASE, "lambda_schedule": {**frame, "start_well": wrong},
+                                   "sampling": {"record_whole_system_frames": True}})
 
 
 def test_the_start_from_the_decoupled_end_is_made_beside_the_walk_of_a_precalculation(tmp_path):
@@ -310,9 +341,10 @@ def test_initial_windows_are_a_number_or_lambda_values(tmp_path):
     cfg = load_config(write(tmp_path, {**BASE, "lambda_schedule": {"adaptive": {
         "initial_windows": {"complex": {"vanish": values}, "solvent": {"discharge": 7}}}}}))
     a = cfg.lambda_schedule.adaptive
-    assert a.initial_windows.for_leg("complex") == {"restrain": 6, "discharge": 11, "vanish": values}
+    assert a.initial_windows.for_leg("complex") == {"restrain": 6, "discharge": 21, "vanish": values}
     assert a.initial_windows.for_leg("solvent") == {"discharge": 7, "vanish": 9}
-    assert ("start: complex leg restrain 6, discharge 11, vanish 6 (0 0.5 0.75 0.82 0.88 1); "
+    # the default path `staged` has no restrain stage, so the table does not show one (review of 063b8b5)
+    assert ("start: complex leg discharge 21, vanish 6 (0 0.5 0.75 0.82 0.88 1); "
             "solvent leg discharge 7, vanish 9;") in lambda_window_table(cfg)
 
 
@@ -327,13 +359,16 @@ def test_initial_windows_are_a_number_or_lambda_values(tmp_path):
     ({"initial_windows": {"complex": {"vanish": [0.1, 1.0]}}}, "must increase from 0.0"),
     ({"initial_windows": {"complex": {"vanish": [0.0, 0.5, 0.5, 1.0]}}}, "must increase from 0.0"),
     ({"initial_windows": {"complex": {"vanish": 1}}}, "a stage needs at least two lambda windows"),
-    # the default start of the complex leg is 30 windows given as values (review of the defaults of
-    # 2026-11-22): a setting that it does not fit is refused, and the message says whose start it is
+    # the default start of the complex leg is 64 windows, its vanish stage given as values (the owner,
+    # 2026-12-17; the stages the path `staged` runs): a setting that it does not fit is refused, and the
+    # message says whose start it is
     ({"candidates": 51},
-     r"initial_windows.complex.vanish: 0.65 is not one of the 51 candidate lambda values .*; this is the default "
+     r"initial_windows.complex.vanish: 0.13 is not one of the 51 candidate lambda values .*; this is the default "
      r"start of the complex leg: give lambda_schedule.adaptive.initial_windows.complex for these settings as well"),
-    ({"max_windows": {"complex": 29}},
-     r"gives the complex leg 30 lambda windows to start with .*max_windows.complex = 29; this is the default start "
+    # the default path `staged` has no restrain stage, so the start of its complex leg is 64 windows, not 69
+    # (the owner's review of 063b8b5: 64 to 68 were refused)
+    ({"max_windows": {"complex": 63}},
+     r"gives the complex leg 64 lambda windows to start with .*max_windows.complex = 63; this is the default start "
      r"of the complex leg"),
 ])
 def test_a_start_the_precalculation_cannot_use_is_refused_when_the_configuration_is_read(tmp_path, adaptive, why):
@@ -359,11 +394,12 @@ def test_window_settings_are_one_value_or_one_per_leg_and_reach_the_precalculati
 
     default = load_config(write(tmp_path, BASE))
     c, s = als_settings(default, "complex"), als_settings(default, "solvent")
-    # the defaults (the owner, 2026-11-22): the complex leg reads the overlap of a pair alone and
-    # starts from the recommended windows of mode fixed; the solvent leg is as the paper starts
+    # the defaults: the complex leg reads the overlap of a pair alone (the owner, 2026-11-22) and
+    # starts from the rows of the table of the path staged (the owner, 2026-12-17); the solvent leg
+    # is as the paper starts
     assert (c.overlap_threshold, c.overlap_matrix, c.candidates, c.max_windows) == (0.3, "pair", 101, 100)
     assert (s.overlap_threshold, s.overlap_matrix, s.candidates, s.max_windows) == (0.18, "stage", 101, 100)
-    assert c.initial_windows == default.lambda_schedule.windows.for_leg("complex")
+    assert c.initial_windows == {"restrain": 6, "discharge": 21, "vanish": list(START_VANISH_COMPLEX)}
     assert s.initial_windows == {"discharge": 5, "vanish": 9}
     assert default.lambda_schedule.precalculated_legs() == ["complex", "solvent"]
     # how the first windows get their start configurations: a walk, or as the YAML says
@@ -377,8 +413,11 @@ def test_window_settings_are_one_value_or_one_per_leg_and_reach_the_precalculati
             "equilibration; solvent leg 50 ps;") in lambda_window_table(default)
 
     # one value is for both legs (21 candidates: the default start of the complex leg lies on them)
+    # (a start of the complex leg that fits 21 candidates: the default start is given as values that
+    # need the 101 of the default, and is refused with fewer, as the case of 51 candidates above)
     one = load_config(write(tmp_path, {**BASE, "lambda_schedule": {"adaptive": {
-        "overlap_threshold": 0.3, "overlap_matrix": "pair", "candidates": 21}}}))
+        "overlap_threshold": 0.3, "overlap_matrix": "pair", "candidates": 21,
+        "initial_windows": {"complex": {"vanish": 5}}}}}))
     for leg in ("complex", "solvent"):
         s = als_settings(one, leg, 1.5)
         assert (s.overlap_threshold, s.overlap_matrix, s.candidates, s.rest2_scale) == (0.3, "pair", 21, 1.5)
@@ -396,7 +435,7 @@ def test_window_settings_are_one_value_or_one_per_leg_and_reach_the_precalculati
     c, s = als_settings(per_leg, "complex"), als_settings(per_leg, "solvent")
     assert (c.overlap_threshold, c.overlap_matrix, c.candidates, c.max_windows) == (0.3, "pair", 101, 60)
     assert (s.overlap_threshold, s.overlap_matrix, s.candidates, s.max_windows) == (0.18, "stage", 51, 20)
-    assert c.initial_windows == {"restrain": 6, "discharge": 11, "vanish": [0.0, 0.5, 0.75, 1.0]}
+    assert c.initial_windows == {"restrain": 6, "discharge": 21, "vanish": [0.0, 0.5, 0.75, 1.0]}
     assert (c.window_ps, c.equilibration_ps, s.window_ps, s.equilibration_ps) == (500.0, 500.0, 50.0, 0.0)
     table = lambda_window_table(per_leg)
     assert "mode adaptive in the complex leg:" in table and "mode fixed in the solvent leg:" in table
@@ -718,3 +757,19 @@ def test_a_fraction_of_the_frames_is_rounded_down_as_it_is_written():
             assert frames_needed(n, hundredths / 100) == n * hundredths // 100
     assert frames_needed(800, 0.3999999999) == 319 and frames_needed(5, 0.15) == 0 and frames_needed(800, 1e-05) == 0
 
+
+
+@pytest.mark.parametrize("path, refused, accepted", [("staged", 63, 64), ("synchronous", 63, 64),
+                                                     ("sequential", 68, 69)])
+def test_the_start_of_the_complex_leg_counts_only_the_stages_its_path_runs(tmp_path, path, refused, accepted):
+    """The owner's review of 063b8b5: the check of the start added the windows of all three stages, so a complex leg
+    on `staged` or `synchronous`, which has no restrain stage, was counted as 69 windows and the limits 64 to 68 were
+    refused although it starts with 64. A leg on `sequential` runs the restrain stage and starts with 69."""
+    def with_limit(limit: int):
+        return {**BASE, "alchemy": {"restraint_schedule": path},
+                "lambda_schedule": {"adaptive": {"max_windows": {"complex": limit, "solvent": 100}}}}
+
+    with pytest.raises(ValidationError, match=f"gives the complex leg {accepted} lambda windows to start with"):
+        load_config(write(tmp_path, with_limit(refused)))
+    cfg = load_config(write(tmp_path, with_limit(accepted)))
+    assert cfg.alchemy.restraint_schedule == path

@@ -4,20 +4,22 @@ Follows OpenFE's ABFE protocol: minimise, NVT, NPT, then an NPT production run w
 frames are used for the restraint search. Minimisation, NVT and NPT run on stock OpenMM
 (the cuPotential plugin is reported to fail on unminimised coordinates). The production
 run, which is the long part and cannot be spread over GPUs, runs on the backend of the leg
-(``md_backend``); if that backend cannot run the system or fails, it is repeated on stock
-OpenMM and the fact is recorded, unless ``backend.fallback`` is ``none``: then nothing else runs
-it and the leg stops with the reason, as the alchemical run of the leg does.
+(``md_backend``); if that backend cannot run the system (found before it starts, as constraints the
+integrator of the plugin cannot solve), stock OpenMM runs it and the fact is recorded, unless
+``backend.fallback`` is ``none``: then nothing else runs it and the leg stops with the reason. A run
+that fails on its backend is not repeated on stock OpenMM (the owner's decision of 2026-12-15).
 
 Time step: 4 fs with hydrogen mass repartitioning by default. If the run blows up it is
-repeated once from the minimised structure at 2 fs and the fact is recorded.
+repeated once from the minimised structure at 2 fs on the same backend and the fact is recorded.
 
 Every unrestrained MD of the fully interacting system goes through :func:`unrestrained_md` (the
-backend of the leg and the repeat on stock OpenMM) and :func:`with_time_step_recovery` (the
+backend of the leg) and :func:`with_time_step_recovery` (the
 repeat at 2 fs), so that the pre-equilibration and the MD from which a restraint is chosen
 (:mod:`cufep.sampling.restraint_md`) choose their backend and recover by one rule.
 """
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -25,7 +27,13 @@ import openmm as mm
 import openmm.unit as u
 
 from cufep.backends import get_backend
-from cufep.backends.base import BackendError, backend_precision
+from cufep.backends.base import (
+    BackendError,
+    backend_precision,
+    needs_a_new_process,
+    raised_by_a_backend,
+    refused_by_the_mps_server,
+)
 
 
 class EquilibrationError(RuntimeError):
@@ -204,12 +212,11 @@ def unrestrained_md(system, start, frame_atoms, settings: EquilibrationSettings,
     """An unrestrained NPT run of the fully interacting system from ``start`` (positions,
     velocities, box) on the backend of the leg, ``settings.md_backend``.
 
-    If that backend cannot run the System, stock OpenMM runs it; if the run fails on that backend,
-    it is repeated from ``start`` on stock OpenMM, and the log and the notes of the result say so.
-    With ``settings.fallback`` "none" (``backend.fallback``) stock OpenMM runs neither: a backend
-    that cannot run the System is a :class:`~cufep.backends.base.BackendError`, and the error of a
-    run that fails is passed on (review of the plan of 2026-11-21: this recovery took no notice of
-    the setting, which the alchemical run of the same leg obeys). ``what`` names the MD in those
+    If that backend cannot run the System (it says so before the run), stock OpenMM runs it, and the
+    log and the notes of the result say so; with ``settings.fallback`` "none" (``backend.fallback``)
+    that is a :class:`~cufep.backends.base.BackendError`. The error of a run that fails on its backend
+    is passed on, never repeated on stock OpenMM (the owner's decision of 2026-12-15: a NaN is no
+    failure of the plugin); :func:`with_time_step_recovery` repeats it at 2 fs. ``what`` names the MD in those
     lines. The backend runs in the precision the alchemical run would give it
     (:func:`~cufep.backends.base.backend_precision`). The result records the backend that ran it.
     """
@@ -236,20 +243,11 @@ def unrestrained_md(system, start, frame_atoms, settings: EquilibrationSettings,
             log(f"{what} on stock OpenMM ({settings.md_backend} cannot run it: {str(exc)[:150]})")
             notes.append(f"the {what} ran on stock OpenMM: {settings.md_backend} cannot run it ({str(exc)[:150]})")
             md_backend = stock
-    try:
-        return _production(system, md_backend, start, frame_atoms, settings, dt_fs, device, log, notes, seed,
-                           barostat_seed, held_at)
-    except (mm.OpenMMException, EquilibrationError) as exc:
-        if md_backend is stock:
-            raise
-        if settings.fallback == "none":
-            log(f"{what} failed on {settings.md_backend} ({str(exc)[:150]}); backend.fallback is none, so it is not "
-                "repeated on stock OpenMM")
-            raise
-        log(f"{what} failed on {settings.md_backend} ({str(exc)[:150]}); repeating it on stock OpenMM")
-        notes.append(f"the {what} failed on {settings.md_backend} and was repeated on stock OpenMM")
-        return _production(system, stock, start, frame_atoms, settings, dt_fs, device, log, notes, seed,
-                           barostat_seed, held_at)
+    # a run that fails is not repeated on stock OpenMM (the owner's decision of 2026-12-15: a failure during the
+    # calculation, a NaN above all, is not one of the plugin); with_time_step_recovery repeats it at 2 fs on the
+    # same backend
+    return _production(system, md_backend, start, frame_atoms, settings, dt_fs, device, log, notes, seed,
+                       barostat_seed, held_at)
 
 
 #: how the note of earlier versions about a bilayer that had not settled began (a verdict with levels of
@@ -360,33 +358,85 @@ def _production(system, backend, start, frame_atoms, settings: EquilibrationSett
 
 def pre_equilibrate(system: mm.System, positions, box, frame_atoms: list[int],
                     settings: EquilibrationSettings | None = None, device: int | None = None,
-                    log=print) -> EquilibrationResult:
-    """Minimise and equilibrate the fully interacting system (see the module docstring)."""
+                    log=print, on_lowered=None) -> EquilibrationResult:
+    """Minimise and equilibrate the fully interacting system (see the module docstring); ``on_lowered`` as
+    :func:`with_time_step_recovery` takes it."""
     settings = settings or EquilibrationSettings()
     return with_time_step_recovery(
         lambda dt: _run_once(system, positions, box, frame_atoms, settings, dt, device, log),
-        float(settings.timestep_fs or 4.0), log)
+        float(settings.timestep_fs or 4.0), log, on_lowered=on_lowered)
 
 
 #: the time step an unstable plain MD is made again at (fs)
 LOWERED_TIMESTEP_FS = 2.0
 
 
-def with_time_step_recovery(run, first_fs: float, log, what: str = "pre-equilibration") -> EquilibrationResult:
+class NewProcessNeeded(EquilibrationError):
+    """A plain MD failed with an error after which its process cannot use the GPU again
+    (:func:`cufep.backends.base.needs_a_new_process`): it is made again in a new process, at
+    ``timestep_fs``, the time step it is lowered to (review of b5f706b)."""
+
+    def __init__(self, message: str, timestep_fs: float) -> None:
+        super().__init__(message)
+        self.timestep_fs = float(timestep_fs)
+
+
+def with_time_step_recovery(run, first_fs: float, log, what: str = "pre-equilibration",
+                            on_lowered=None) -> EquilibrationResult:
     """``run(time step in fs)`` at ``first_fs`` and, if that fails and is above 2 fs, once more at
     2 fs from its start; the notes of the result say that the time step was lowered. ``what``
-    names the MD in the log and in the error of a run that fails at every time step."""
+    names the MD in the log and in the error of a run that fails at every time step. A failure
+    after which this process cannot use the GPU again (a fault of a kernel of the plugin, which is
+    how a blow-up shows there) is not repeated in this process: :class:`NewProcessNeeded` carries
+    the time step the new process begins with (2 fs where it was above). A Context that the NVIDIA
+    MPS server did not take (it takes no new client while it clears a device after a fatal error
+    there) is no unstable run: no step was made. It is made again at the same time step after
+    ``START_WAIT_S`` seconds, ``START_ATTEMPTS`` times at most (those of
+    :mod:`cufep.sampling.hrex`); the last refusal is raised as :class:`NewProcessNeeded` with the
+    time step it was asked at, so that a time step lowered after an unstable run stays lowered in the
+    new process (review of a0b838d), and the leg goes on in a new process (review of 502b183: one refusal
+    lowered the pre-equilibration and the MD for the restraint to 2 fs). ``on_lowered(time step, why)`` is
+    called as the time step is lowered, before the MD is made at it: what calls this keeps the lowered
+    step for a new process at once, whatever ends this one later (review of 2f195c1)."""
+    from cufep.sampling import hrex
+
     first = float(first_fs)
     attempts = [first] + ([LOWERED_TIMESTEP_FS] if first > LOWERED_TIMESTEP_FS else [])
-    last: Exception | None = None
+    last: str | None = None
     for i, dt in enumerate(attempts):
-        try:
-            result = run(float(dt))
-            if i > 0:
-                result.notes.append(f"time step lowered automatically to {dt:g} fs after an unstable run at "
-                                    f"{attempts[0]:g} fs")
-            return result
-        except (mm.OpenMMException, EquilibrationError, FloatingPointError, ValueError) as exc:
-            last = exc
-            log(f"{what} at {dt:g} fs failed: {str(exc)[:200]}")
+        refusals = 0
+        if i > 0 and on_lowered is not None:
+            on_lowered(float(dt), last)
+        while True:
+            try:
+                result = run(float(dt))
+                if i > 0:
+                    result.notes.append(f"time step lowered automatically to {dt:g} fs after an unstable run at "
+                                        f"{attempts[0]:g} fs")
+                return result
+            except Exception as exc:  # noqa: BLE001  classified here, as above
+                if isinstance(exc, NewProcessNeeded):
+                    raise
+                if not (isinstance(exc, (EquilibrationError, FloatingPointError, ValueError))
+                        or raised_by_a_backend(exc)):
+                    raise
+                if refused_by_the_mps_server(exc) and not needs_a_new_process(exc):
+                    refusals += 1
+                    if refusals >= hrex.START_ATTEMPTS:
+                        raise NewProcessNeeded(f"{what} at {dt:g} fs: the MPS server took no Context of it in "
+                                               f"{refusals} attempts ({str(exc)[:300]}); it is made again in a new "
+                                               f"process at {dt:g} fs", float(dt)) from exc
+                    log(f"{what} at {dt:g} fs: the MPS server did not take its Context (it takes no new client "
+                        f"while it clears a device); it is made again at {dt:g} fs in {hrex.START_WAIT_S:.0f} s "
+                        f"(attempt {refusals + 1} of at most {hrex.START_ATTEMPTS})")
+                    time.sleep(hrex.START_WAIT_S)
+                    continue
+                log(f"{what} at {dt:g} fs failed: {str(exc)[:200]}")
+                if needs_a_new_process(exc):
+                    lowered = min(float(dt), LOWERED_TIMESTEP_FS)
+                    raise NewProcessNeeded(f"{what} at {dt:g} fs failed with an error after which this process "
+                                           f"cannot use the GPU again ({str(exc)[:300]}); it is made again in a new "
+                                           f"process at {lowered:g} fs", lowered) from exc
+                last = f"{type(exc).__name__}: {str(exc)[:500]}"   # the text: the exception holds the Context
+                break
     raise EquilibrationError(f"{what} failed at every time step tried ({attempts}): {last}")

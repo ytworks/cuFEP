@@ -5,6 +5,432 @@ Frozen history: entries are inserted at the marker and never edited or deleted.
 
 <!-- ARCHIVE-INSERT-POINT -->
 
+### 2026-12-16 — [amendment] The owner's review of 8913d6d: sets stopped between legs, solvent windows, reads
+- What: a compound of a set stopped between its legs stays not run with the legs it did not settle; the windows of a
+  solvent leg are looked at from the output directory down and its state read before a complex-only run sets
+  anything aside; a unit whose recorded legs a run settles is checked and combined as not left out; archive_leg
+  looks three times and keeps one archive; known read paths are looked at directly; changed water values refused;
+  ABFE values from both tables; freeze checks a given destination from the root.
+- Why: a set combined an old complex with a new solvent (-13); windows came through a link; partner legs unchecked.
+- Verified: the reviewer's 44 cases (17 fail on 8913d6d) pass on bec134b; whole unit suite on bec134b: running.
+- Refs: PR #36 (bec134b); `docs/protocol.md` (running again in the same output directory).
+
+### 2026-12-16 — [amendment] An independent review of 830e8ff: one read set for links, a stop after keep-out
+- What: a leg kept out (its failure recorded beside it) is read for its records alone by the checks and the
+  combination alike; the ABFE summary is read as every record, every ligand counting as one with a value where it
+  cannot be read, and the ABFE tables, like the RBFE ones, are not written without a ligand a link takes out;
+  nothing is written in the legs of a ligand none of whose legs began; a stop settles the record with the units
+  already kept out or kept in, and the record counts as settled only once written.
+- Why: a run was refused after its job; one failed read lost a free energy; a stop kept a released edge out.
+- Verified: the reviewer's 4 cases (2 fail on 830e8ff) and the earlier review modules pass on 6cda217; whole unit
+  suite on 830e8ff: 1 failure (an empty schedule taken as windows, now refused); on 6cda217: running.
+- Refs: PR #36 (6cda217); `docs/protocol.md` (running again in the same output directory).
+
+### 2026-12-16 — [amendment] The owner's review of 098f16a: the record of a stopped run, links read, windows
+- What: not_run.json keeps, of a unit a stopped run began, the legs it did not settle (a run of them brings it back);
+  untouched units keep what they had, legs never begun are not changed; the record is kept in memory by the
+  locked process and written whole, written back if the write ahead fails; SIGTERM/SIGHUP end a run as Ctrl-C.
+  Links are looked for in what a combination reads; a run is refused before writing where a stored value would be
+  lost. --reschedule windows are set aside before the leg's process starts (no file-time rule). freeze, charge cache.
+- Why: a stop kept units it never touched out; re-run legs did not recover a unit; a link gave another water.
+- Verified: the reviewer's 39 cases (24 fail on 098f16a; `miss` of test_windows_generations expects the windows
+  there, see its module) pass on 830e8ff, with mine (release, killed run, signals, set-aside); whole suite: running.
+- Refs: PR #36 (02327b6, b260f50, 381593e, 830e8ff); `docs/protocol.md` (running again in the same directory).
+
+### 2026-12-16 — [amendment] The owner's review of 97b74b9 (36 items): links, stops, waits, archives, GPUs
+- What: one rule refuses links in what a run writes or reads of a unit (repeats, legs, lock, logs, charge cache);
+  a run of its own records the units it changes as not run ahead of its first job; one decision for a job's end;
+  a complex leg reads its solvent leg before it takes windows of its current start, and ends on the CPU; a stop
+  hands over what the scheduler decided; an interrupted archive is refused by both protocols and never mixed; no
+  worker after the last iteration; a leg started again keeps its GPU.
+- Why: legs of two runs were combined after a stop, Ctrl-C lost a finished leg, a complex leg waited for ever.
+- Verified: the reviewer's cases (45 of items 1-27, 27 fail on 398e282; 14 of 28-36, 7 fail on ba20574) and 5 of
+  mine pass on b260f50; whole unit suite 1413 passed on ba20574, b260f50 running; GPU tests not run.
+- Refs: PR #36 (ba20574, 02327b6, b260f50); `docs/protocol.md` (running again in the same output directory).
+
+### 2026-12-16 — [amendment] The owner's review of 5c7d93b: no write or read through a link; a stop's record
+- What: a run refuses a link in all it writes or analyses again (legs analysed again, hrex/ among it), timing/ is not
+  touched through one, and no unit whose directory is a link is combined or written; a stop writes its record from
+  the copy read at the start; a stopped job counts only with exit 0 and a result; the RBFE checks read legs as the
+  combination does; a set checks only compounds it can read. Also the independent review of 9a2e7aa (b02321d).
+- Verified: the reviewer's 21 cases are a module of the suite (13 fail on 5c7d93b, all pass on 97b74b9); the modules
+  of recovery, sets and the scheduler, 431 passed; the whole unit suite on 97b74b9: running.
+- Refs: PR #36 (b02321d, 97b74b9); `docs/protocol.md` (failures during a run).
+
+### 2026-12-16 — [amendment] The owner's review of f73730c: what the scheduler decided goes with a stop; no links
+- What: the scheduler hands what it decided of each job over with a RootRecordError, so a stop keeps out only what
+  began and is unsettled (a failure no record holds among it); a run refuses a link, no directory or an unknown kind
+  on the way to anything it writes, before anything is prepared or set aside; a set keeps unreadable files right
+  after its checks and writes its record with one retry on every path; an RBFE run holds no left-out edge it does not
+  run to its checks; an earlier version's result is combined over the repeat numbers it names.
+- Verified: 16 reproductions, all fail on f73730c and pass on 9a2e7aa; the modules of recovery, sets and the
+  scheduler, 410 passed; the whole unit suite on 9a2e7aa: running.
+- Refs: PR #36 (9a2e7aa); `docs/protocol.md` (failures during a run).
+
+### 2026-12-15 — [amendment] The owner's review of a75d8a3: a stopped run keeps what it began out; the set's record
+- What: a run stopped by the record at the root before its batches are recorded keeps each unit it began and did not
+  settle not run, and a set stops there; only units left out before the run (a set: as it found its record) are kept
+  out leg by leg; a set writes a compound ahead of its preparation and keeps unreadable files and a failed start of
+  the next first; a start reads the root record once; a ligand is combined over the numbers of its repeats; a link
+  above the legs keeps the unit out whole; the SIGTERM test no longer signals pytest.
+- Verified: 18 reproductions, 17 fail on a75d8a3 (the 18th is the test fix); one for a withheld repeat (found by me
+  and by the independent review of 3327a46) fails on 3327a46; the whole unit suite: 3327a46 1328, 4ad16a5 1329
+  passed; two pins of the review's rules (2b6adfd): the modules of sets and recovery, 164 passed.
+- Refs: PR #36 (3327a46, a49f2fc, 2b6adfd); `docs/protocol.md` (failures during a run).
+
+### 2026-12-15 — [amendment] An independent review of 7963da0: a set writes a compound not run ahead of its run
+- What: a set writes each compound in `not_run.json` ahead of its run and takes it out as its run ends for the set
+  (one rule for an error and an interruption: returned, an error after it, or jobs ended with the legs not run kept
+  out); a set stopped anywhere, also by SIGTERM, leaves it not run.
+- Verified: the whole unit suite on 7963da0, 1308 passed; the 3 reproductions fail on 7963da0 and pass on 5bf8154;
+  the whole unit suite on 5bf8154: running.
+- Refs: PR #36 (5bf8154); `docs/protocol.md` (failures during a run).
+
+### 2026-12-15 — [amendment] An independent review of d9d4dc2: a set knows that a compound's run returned
+- What: an interruption after a compound's run had ended no longer records it as not run (the set takes it out by
+  its own knowledge that the run returned, or the run marks an error raised after it ended).
+- Verified: the whole unit suite on d9d4dc2, 1305 passed; the reproduction (two places) fails on d9d4dc2 and passes
+  on 7963da0; the whole unit suite on 7963da0: running.
+- Refs: PR #36 (7963da0); `docs/protocol.md` (failures during a run).
+
+### 2026-12-15 — [amendment] The recovery after the owner's review of 3a6c3ed: a set keeps its record as it learns it
+- What: a set keeps a compound not run before it prepares the next and before an interruption, and releases one as
+  soon as its run ended; repeats come from several listings and the stored plan; a start reads the root record
+  before touching its leg (RootRecordError stops the run); legs of a left-out ligand the run did not run are neither
+  drawn nor held to the run; the legs that confine the receptor are held to the restraint of their complex leg.
+- Why: the owner's review of 3a6c3ed (four P1, one P2).
+- Verified: the whole unit suite on c793447, 1297 passed; 8 new tests fail on 3a6c3ed and pass on d9d4dc2; the whole
+  unit suite on d9d4dc2: running.
+- Refs: PR #36 (d9d4dc2); `docs/protocol.md` (failures during a run).
+
+### 2026-12-15 — [amendment] The recovery after the owner's review of d32b816: repeats across gaps, the root read
+- What: the release looks at every repeat run, planned or listed, across missing numbers; a record at the root that
+  cannot be read stops every reader (also `cufep rbfe analyze`) and is never a failure of a leg, and the end of a job
+  reads its own start alone; a set keeps a compound not run at once and before an interruption; one check of a free
+  energy for every kind of leg, the legs that confine the receptor too; unrun legs of a left-out ligand are not
+  analysed again.
+- Why: the owner's review of d32b816 (five P1, one P2).
+- Verified: 8 new tests fail on d32b816 and pass on c793447; the whole unit suite on c793447: running.
+- Refs: PR #36 (c793447); `docs/protocol.md` (failures during a run).
+
+### 2026-12-15 — [amendment] An independent review of 9dca64f: a look at a leg tells absence as every record
+- What: the looks of the release take a path as not there only where three looks find nothing, and as one that
+  cannot be told only where three fail otherwise (one I/O error left a ligand that ran in full out).
+- Verified: the whole unit suite on 9dca64f, 1287 passed; the reproduction fails on 9dca64f and passes on 59c47da;
+  the whole unit suite on 59c47da: running.
+- Refs: PR #36 (59c47da); `docs/protocol.md` (failures during a run).
+
+### 2026-12-15 — [amendment] The recovery after the owner's review of 7d6831a: one root, a checked record, legs alone
+- What: the record at the root is read and written in the one output directory of a leg (an edge under
+  `edges/<a>~<b>`); it is checked as the lock of every command is taken (a damaged one stops the command, nothing
+  changed); the release looks at the legs of a unit alone, each at its path, nothing there only where every look found
+  nothing, else the unit stays out; an excluded ligand ends the run by the legs it ran, a leg without a free energy
+  among them; a set releases a compound only where its run ended; `not_run.json` and `excluded_legs.json` are
+  reserved names; the figure of a repeat draws finished legs only.
+- Why: the owner's review of 7d6831a (five P1, two P2).
+- Verified: 14 new tests fail on 7d6831a and pass on 9dca64f; the whole unit suite on 9dca64f: running.
+- Refs: PR #36 (9dca64f); `docs/protocol.md` (failures during a run).
+
+### 2026-12-15 — [amendment] An independent review of 537b7a5: the record at the root, the release, both layouts
+- What: a new start removes a leg's entry at the root (it could never end well again); the release lists and looks at
+  the legs of a unit as every record, else the unit stays not run as a whole; the root record is looked for in both
+  layouts (an ABFE directory named "edges" was read as a relative run).
+- Verified: its 3 reproductions fail on 537b7a5 and pass on 802ff96; the whole unit suite on 802ff96: running.
+- Refs: PR #36 (802ff96); `docs/protocol.md` (failures during a run).
+
+### 2026-12-15 — [amendment] The recovery after the owner's review of 14d4095: exclusions leg by leg and at the root
+- What: a unit a run takes out of `not_run.json` keeps every leg of its directory the run does not run excluded, beside
+  it (the rule "a run of all its legs" of 40648db is gone; the exit code is that of the legs the run ran); a failure
+  no record under its ligand or edge can hold goes to `excluded_legs.json` at the root, read by the one reader; an
+  unbound name in `write_leg_error` (UnboundLocalError) fixed; the apo size is the prepared one, an unknown size gets
+  the largest systems' share; a pipe close that fails and a start that raises after its process began stay that job's.
+- Why: the owner's review of 14d4095 (three P1, two P2).
+- Verified: 9 new tests fail on 14d4095 and pass on 537b7a5; the whole unit suite on 537b7a5: running.
+- Refs: PR #36; `docs/protocol.md` (failures during a run, GPU pool).
+
+### 2026-12-15 — [amendment] The recovery after the owner's review of 4b61933: batches settled from the records
+- What: a batch that does not return, and a job whose runner raised on the CPU, are settled from the records of the
+  start of each leg (finished in it counts, never begun is recorded not run); the error of a leg has a third copy, in
+  the directory of its ligand or edge; every operation of a start and the start of a job's process are tried three
+  times, one that fails ending that leg alone; a look that cannot tell ends the count of the repeats of a stored
+  result; an unreadable size gets the GPU share of the largest systems; a unit a set did not run leaves that record
+  only with a run of all its legs; no log line of the recovery raises; the timing is a diagnostic whatever it raises.
+- Why: the owner's review of 4b61933 (four P1, two P2, two tests broken by 4b61933) and an independent review of it.
+- Verified: the new tests pass on 40648db; whether they fail on 4b61933, and the whole unit suite: running.
+- Refs: PR #36; `docs/protocol.md` (failures during a run, GPU pool); `docs/configuration.md` (oversubscription).
+
+### 2026-12-15 — [amendment] The recovery after the owner's review of 499b243: no log or timing decides
+- What: the legs a run was to run that did not end well (failed, or not run where a later batch, as the legs that
+  confine the receptor, was not made or did not start) are settled as each batch returns, recorded failed beside
+  them and handed to the set with a later error; a line of a log never raises; the scheduler decides a start again
+  or a result before its log; the timing of a leg, a compound and a set is a diagnostic at every stage; the stored
+  result of a ligand, the restraint of a complex leg and the directory of a leg are looked at as every record;
+  the setting aside of a result is tried three times in all (it was nine).
+- Why: the owner's review of 499b243 (two P1 of the run, two of the logs and timing, one P2) and an independent one.
+- Verified: 14 tests fail on 499b243 and pass on the fix; the whole unit suite on this commit: not run yet.
+- Refs: PR #36; `docs/protocol.md` (failures during a run).
+
+### 2026-12-15 — [amendment] The recovery after the owner's reviews of 16f5af5 to 4bdb3df
+- What: one reader of the state of a leg (leg_state: direct reads, absence only in three looks) and one runner of
+  every kind of leg (run_safely); every error is written with a copy beside the leg (`<leg>.excluded.json`), read
+  first and removed only by a new start or a new result; one start id from the scheduler, kept by the job process
+  and named by the result; the end of a job reads its own start only;
+  the scheduler handles one failing start and one ended job per pass; units of a set that did not run are kept in
+  `not_run.json` until a run runs them (ABFE and RBFE); the MD for a restraint keeps its attempts beside it.
+- Why: nine reviews of the owner on PR #36 and two independent reviews (2026-12-15); the owner: fix the cause.
+- Verified: each finding is a unit test that fails on the reviewed commit and passes on the fix; the whole unit
+  suite: see Current Status. GPU tests not run.
+- Refs: PR #36 (00ed004 to the fixes of the review of d78e2a8); `docs/protocol.md` (failures during a run).
+
+### 2026-12-15 — [amendment] The recovery on cuPotential after the owner's reviews of ed26a1b to 2f195c1
+- What: a Context the MPS server refuses (807) is made again at the same time step, every 10 s, 61 times, then the leg
+  goes on in a new process; a time step lowered after an unstable run is kept beside its MD as it is lowered (the
+  pre-equilibration, each trajectory of the MD for the restraint); `error.json` says `new_process` and, where false,
+  `not_started_again`; a record the scheduler cannot write stops no other leg; an unreadable `result.json` is read
+  again and kept as `result.unreadable.json`; a worker that died with its window counts as a failure of it.
+- Why: five reviews of the owner on PR #36 (2026-12-15), each finding reproduced in the code.
+- Verified: each finding is a unit test that fails on the reviewed commit and passes on 16f5af5 (the seventh review:
+  6 tests). GPU tests not run.
+- Refs: PR #36 (ed26a1b, 7da8871, 502b183, a0b838d, 2f195c1, 16f5af5); `docs/protocol.md` (failures during a run).
+
+### 2026-12-15 — [amendment] A failure during a calculation is recovered on cuPotential, never on stock OpenMM
+- What: stock OpenMM runs only a System the plugin cannot run, found before the run (now also constraints that need
+  CCMA). A failed worker's work is redone on new workers of its device (5 attempts, also in the ALS precalculation);
+  a process that cannot use the GPU again (CUDA's sticky errors) is replaced: plain MD at 2 fs in a new process, the
+  leg started again by the scheduler (3 starts, new random streams); refused workers are started for up to 600 s.
+- Why: the owner, 2026-12-15 (issue #37): the plugin faults came with replicas that became non-finite (states 22-26
+  of the staged path), stock OpenMM gave NaN on the same legs, and the default path (bench3, 198 legs) had neither.
+- Verified: unit tests of the changed modules; two reviews of the owner on PR #36 (12 findings, each with a test).
+  GPU tests not run. The cause of the non-finite configurations is open.
+- Refs: issue #37; PR #36 (48f8fbc, b5f706b, 8309f92, 33ead77); `docs/protocol.md`.
+
+### 2026-12-14 — [amendment] Issue #34: the benchmark on the fixed table windows was an error and is stopped
+- What: corrects the entry "arm D goes to both full sets" below. Arm D changes more than the two settings the owner
+  named: windows fixed to the table (no adaptive lambda scheduling), shorter production and equilibration per window,
+  another start of the windows, two records, the start of the recorded run. Stopped after five TYK2 ligands (mean
+  absolute error 0.74 against 1.03 of the default, mean spread 0.99 against 0.73). The verification is made again
+  with only the two settings changed, on ejm_49 and 4k first; then design A (the initial windows of adaptive lambda
+  scheduling on the rows of the table, rounded to 0.01), which the owner chose. No result of either yet.
+- Why: the owner's orders of 2026-12-14: only what he names changes from the default; 5 ns and 1 ns per window stay;
+  the settings of a run are declared before it; nothing runs without his word.
+- Refs: the plan's record "2026-12-14(午後)"; PR #36.
+
+### 2026-12-14 — [amendment] The workers of a leg on a device are replaced together when the MPS server refuses one
+- What: adds to the entry below. When the replacement of a worker is refused, the other workers of the leg on that
+  device are stopped and replaced with it, each with a new number; what they computed in the iteration stays.
+- Why: review of f1e013f by a reader who did not write it: a worker of the leg on the device that had ended its
+  part of the iteration stays alive and is given nothing while its leg waits, so the server went on refusing and
+  the leg was repeated on stock OpenMM as before. Reproduced as a test that fails on f1e013f.
+- Not covered (issue #37): the same refusal when a leg is given more workers or makes a Context of its own.
+- Refs: issue #37; PR #36; `src/cufep/sampling/hrex.py` (`_restart_worker`); `docs/protocol.md`.
+
+### 2026-12-14 — [progress] A worker the MPS server refuses is started again (issue #37, the first of its points)
+- What: after a fatal GPU error on a device the NVIDIA MPS server takes no new client until every client of that
+  device has left; a worker started in that time was refused (`CUDA_ERROR_MPS_SERVER_NOT_READY`), the start was not
+  tried again, and the leg was repeated on stock OpenMM (two legs of ejm_43 of the full benchmark, most of their
+  production done). Every start of a worker (start of a leg, more workers, replacement) now goes through
+  `started_worker`: a refused worker is started again after 10 s, six starts at most, each written to the log.
+- Why: the owner's order of 2026-12-14. The cause of the GPU error itself is open (issue #37).
+- Verified: the new test fails on the code before the fix (the refusal ends the iteration) and passes after it; not
+  yet met in a run.
+- Refs: issue #37; PR #36; `src/cufep/sampling/hrex.py`; `docs/protocol.md` ("If a worker dies").
+
+### 2026-12-14 — [amendment] Issue #34: arm D goes to both full sets by the owner's order
+- What: the staged restraint with softened torsions (arm D) is run on TYK2 (16 ligands) and A2A (17), three repeats
+  per ligand, each from the pre-equilibration and the restraint of the recorded three-repeat default run of that
+  ligand, with the MD of its legs; the recorded runs are the control and are not run again. Image
+  `cufep:i34-4ea6734`. Scored with the scorer of the issue's kit.
+- Why: the owner's order of 2026-12-14, after the table of 5A (the entry below), where the issue's own rule keeps no
+  path and stops.
+- Refs: the plan's record "2026-12-14: D でのフルベンチマーク"; PR #36.
+
+### 2026-12-14 — [progress] Issue #34: the water arms on D have their results; no path passes the rule of 5A
+- What: difference from experiment, ejm_49 and 4k (kcal/mol, three repeats): default -2.71, -4.50; D -2.56, -3.51;
+  D with relocation moves -3.86, -5.64; with grand canonical moves -5.07, -5.98; with OPC +0.28, -6.34; with OPC and
+  relocation moves -1.37, -6.54. Nothing added to D is nearer to experiment on both compounds. Reverse minus normal
+  start: default +2.36, +1.53; A +2.19, +3.23; D +2.41, +0.65, with a larger spread of D on ejm_49 (1.00 against
+  0.31): no path passes the issue's rule on both. The issue stops there; the owner decides whether to go on.
+- Verified: read from the summaries; no fault of the plugin and no coordinates that were not finite in these arms; a
+  grand canonical arm from the control's files is refused by the run (its pre-equilibration holds other waters).
+- Refs: the plan's record "2026-12-14"; PR #36; `runs/issue34/ledger/water-*-5a.md`.
+
+### 2026-12-13 — [amendment] Issue #34: the receptor cycle is dropped (the owner's decision)
+- What: no further calculation with `receptor_reorganization.mode: confine_release` (stage 4): W90 of ejm_49 was
+  stopped without a result; W80 of 4k, the combination with a path and the 2x2 on the development sets are not run.
+  The setting stays, off by default. Left to run: the water arms on D; 5A compares the default, A, D and them.
+- Why: the owner, 2026-12-13, on the result of 4k: -16.05 (sd 1.04) against -16.04 (0.85) of the default (confined
+  -16.68, correction +0.63).
+- Refs: the plan's record "2026-12-13(夜): 受容体サイクルの打ち切り"; PR #36.
+
+### 2026-12-13 — [amendment] Issue #34: LDDM is dropped (the owner's decision)
+- What: no further calculation with `restraints.type: lddm`, neither between group centres (stage 3B) nor in the
+  coordinates of the paper (stage 3A): Lsyn from the decoupled end of ejm_49 was stopped without a result; the arms in
+  the coordinates of the paper, Lseq and Lfixed are not run. Both settings and their tests stay in the branch, off by
+  default. 5A compares the default, A and D.
+- Why: the owner, 2026-12-13. What the pilot gave for Lsyn: ejm_49 -9.81 (sd 1.84) against -10.46 (0.31) of the
+  default, 4k -16.12 (0.98) against -16.04 (0.85), reverse minus normal +2.91 on 4k against +1.53; on ejm_49 it met
+  coordinates that were not finite on stock OpenMM too (cause not found).
+- Refs: the plan's record "2026-12-13(夜)"; PR #36.
+
+### 2026-12-13 — [progress] Issue #34, pilot: 23 of 25 calculations have a result; water arms on D ordered by the owner
+- What: 4k (experiment -11.54, kcal/mol, three repeats): D -15.05 (sd 1.07) against the recorded default -16.04
+  (0.85); D from the decoupled end is +0.65 (se 0.74) above its normal start (default +1.53, A +3.23, Lsyn +2.91); A
+  -17.40, B -16.16, C -17.20, Lsyn -16.12, W90 -16.05. ejm_49 (-7.75): D -10.31 (1.00) against -10.46 (0.31), reverse
+  minus normal +2.41 (0.71) against +2.36 (1.44) of the default; Lsyn -9.81 (1.84), on stock OpenMM after faults of
+  the plugin. Left of the pilot: Lsyn from the decoupled end and W90 of ejm_49. Nothing is chosen yet (5A follows).
+- Why (water arms): the owner's order of 2026-12-13: do relocation moves, OPC or both add to D, and relocation against
+  grand canonical moves. The issue's own water comparison is not triggered (Current Status).
+- Verified: read from the summaries (`spikes/m69_start_dependence.py`); unit suite on 69dcb2b: 1137 passed.
+- Refs: the plan's record "2026-12-13(続き)"; PR #36; `runs/issue34/ledger/pilot-*-5a.md`, `pilot-*-exchange.txt`.
+
+### 2026-12-13 — [amendment] ABFE: repeats whose complex legs made other grand canonical moves of water are not combined
+- What: the result of a leg records the moves of water it was run with (`water_moves`: on or off, the excess chemical
+  potential, the standard volume; read from the conditions of its samples by the function the relative calculation
+  uses). `combine_ligand` compares the complex legs of the repeats; legs that differ give no binding free energy, and
+  a run is refused before it samples a repeat under other moves than a finished one. Earlier results: no counts of
+  moves means no moves; counts without a record are read from the samples, or named as not compared.
+- Why: issue #20 (repeats at two chemical potentials were averaged into one binding free energy); the owner's order of
+  2026-12-13 to fix it with the water arms of issue #34. `sampling.gcmc` stays off by default for ABFE.
+- Verified: the two new tests fail on the code before the fix; the whole unit suite 1139 passed (08e6970).
+- Refs: issue #20; PR #36 (eb16d48, 08e6970); `src/cufep/workflow.py` (`water_moves_differences`); `docs/protocol.md`.
+
+### 2026-12-13 — [progress] The scheduler gives a leg its share of the workers for a part it cannot give them back in
+- What: a leg that starts its lambda windows, or the precalculation of adaptive lambda scheduling, keeps its workers
+  until that part ends. It is now held to the slots of all GPUs divided by the running legs; before, the legs that
+  asked first took every free slot and the complex legs that asked a moment later had one worker each for the whole
+  part while GPUs stood idle. What a leg computes does not change.
+- Why: found while the pilot of issue #34 ran (the plan's record of 2026-12-12 named it as an open point).
+- Verified: unit test of six legs asking one after another (ten workers each, one each before); three complex legs of
+  4k were given ten workers each in a run. The whole unit suite on 69dcb2b: running.
+- Refs: PR #36 (69dcb2b); `src/cufep/scheduler.py` (`pinned_share`).
+
+### 2026-12-12 — [amendment] LDDM in the coordinates of its paper is a force of stock OpenMM (`restraints.coordinates`)
+- What: corrects the entry "A restraint between groups fitted to the complex" below, which said OpenMM has no force
+  for the Euler angles of an optimal rotation. Ten `OrientationRestraintForce` per group against turned reference
+  positions give the products of the quaternion components; with three `CustomCentroidBondForce` in one
+  `CustomCVForce` they are the six coordinates of the paper and of its reference program (distance, polar angle,
+  azimuth, three Euler angles). `restraints.coordinates: group_centres | spherical_euler`, default `group_centres`.
+- Why: issue #34, stage 3A. What differs from the reference program is said in `docs/configuration.md`.
+- Verified: unit tests on Reference and CPU (finite differences, invariances, the measure of the release, NVE);
+  GPU tests on 14e50be 124 passed, 2 skipped (the force on both backends). Not verified: a calculation with it.
+- Refs: PR #36 (dcc0f27, f8414ba, 14e50be); `src/cufep/alchemy/lddm.py`; `tests/unit/test_lddm_original.py`.
+
+### 2026-12-12 — [design] Issue #34, what stages 1 to 4 still asked for: state IDs, the decoupled end, records, a start from a well
+- What: every state has a persistent ID and its progress `t` (`schedule.yaml`, the samples; the parent of a boosted
+  replica by ID); `path.json` holds every softened term, the end coefficients and the atom maps, and the legs of a
+  ligand are combined only if they agree and every leg result is in kJ/mol; torsions are joined across periodic
+  images by one function; a leg that records what replicas sample also stores the cell, the worker and the state
+  after the exchange; a leg with `restraints.type: lddm` records its six coordinates in every window
+  (`restraint_drift`); `lambda_schedule.start_well` (default null) starts the complex leg from one well of a torsion.
+- Why: issue #34 (items 1.4, 1.5, 2.2, 2.3, 3B.4, 4.3 and the control from the other bound conformation).
+- Verified: ae12006: unit 1108 passed, GPU 122 passed and 2 skipped, a short pass of the kit of the issue (seven
+  arms) to the end. `start_well` has not run in a calculation.
+- Refs: PR #36 (e68e1e7..ae12006); `docs/protocol.md`, `docs/configuration.md`.
+
+### 2026-12-12 — [amendment] The plan of issue #34 is the rewritten issue itself
+- What: the verification of the entry "Plan for issue #34" below (three stages of the plan's own, a gate by reverse
+  starts on two compounds) is replaced by the issue as the owner rewrote it: stages 1 to 5 with its arms, repeats,
+  budgets, criteria and kit; stage 3 is split into 3A (LDDM in the coordinates of the paper) and 3B (the centres of
+  groups, in the branch); a machine-readable ledger and six completion conditions.
+- Why: the owner's order of 2026-12-12 (the issue is the specification; nothing is added to it). The arms of ejm_49
+  run before do not match the kit (budget rule, start of the windows, image) and are kept as history.
+- Refs: issue #34 (body of 2026-12-12 13:49 UTC); `docs/plans/2026-12-12-abfe-paths-and-receptor-cycle.md` (the
+  section of the revision and the record); PR #36.
+
+### 2026-12-12 — [design] A restraint between groups fitted to the complex (`restraints.type: lddm`) and the receptor cycle (`receptor_reorganization`)
+- What: `restraints.type: lddm`: Boresch's six coordinates between the centres of three groups of receptor atoms and
+  three of ligand atoms, each spring fitted to the unrestrained MD of the complex (`force_constants: fitted`).
+  `receptor_reorganization.mode: confine_release`: a flat-bottomed restraint on the residues at the ligand in every
+  window of the complex leg, two legs per repeat that switch it on with and without the ligand (protocol `confine`),
+  and `dg_bind = dg_bind_confined + c_apo - c_holo`. Defaults unchanged; a run without them records nothing of them.
+- Why: issue #34, works 3 and 4. cuFEP's own (the group coordinates, the order of the groups, the region of the
+  receptor and its numbers, the period of symmetric side-chain angles) is said in `docs/configuration.md`.
+- Verified: unit tests; GPU tests on both backends (state energies, the force of collective variables on the plugin).
+  Smoke runs of both (one repeat, short) ran to a binding free energy on the plugin; no accuracy result.
+- Refs: PR #36 (e26ab7d, d08b790, 8266aef, 30789a2, 7862be2); `src/cufep/alchemy/lddm.py`, `receptor_restraint.py`, `src/cufep/receptor_cycle.py`.
+
+### 2026-12-12 — [design] Paths of a leg: the restraint in two parts, softened torsions, windows from the reference table
+- What: `alchemy.restraint_schedule` (`staged`: the 64 rows of the bound leg of Table S1 of Wu et al. 2025;
+  `synchronous`: the restraint with the progress of the leg), `alchemy.torsion_softening: rotatable` (the proper
+  torsions about the rotatable bonds of the ligand times 1 - t in both legs; 67 bonds in the TYK2 ligands, 37 in the
+  A2A ligands), `lambda_schedule.mode: reference_table`. A state is still a lambda of a stage; the path maps it to
+  the coefficients. The legs of a ligand must agree in `torsion_softening` (a condition of the cycle). Defaults unchanged.
+- Why: issue #34, work 1; cuFEP's own where the table is silent is said in `docs/configuration.md`.
+- Verified: unit tests (Reference): equal coefficients give the energy and forces of the one restraint force; the
+  evaluator equals setting each state; the default path writes the force, states and schedules of before. No GPU run yet.
+- Refs: PR #36; `docs/configuration.md` ("Paths", basis rows); `src/cufep/alchemy/paths.py`, `torsions.py`.
+
+### 2026-12-12 — [design] Plan for issue #34: restraint paths, softened torsions, LDDM, receptor reorganization, and how each is judged
+- What: the plan is approved: four settings (defaults unchanged) and an analysis of exchanged replicas. Verification in
+  three stages, a later one only for what passes the one before: A, ejm_49 and 4k, each arm against a control of the
+  same image (difference from a start at the decoupled end, spread between repeats, the published checks; the error to
+  experiment is shown and not used there); B, both sets, paired with a control; C, unseen targets in a manifest the
+  owner approves. What is adopted is the owner's decision.
+- Why: the owner's request of 2026-12-12: a verification that lets each mechanism be adopted or not, with no more
+  calculation than that needs. Two compounds cannot tell a shift from a gain (item 2 of issue #26 looked better on two
+  compounds and was worse on the TYK2 set).
+- Refs: `docs/plans/2026-12-12-abfe-paths-and-receptor-cycle.md`, issue #34, PR #36.
+
+### 2026-12-10 — [progress] The latest full runs recorded; the accuracy of ABFE and RBFE on the GitHub Wiki
+- What: `benchmarks/results/` holds the latest full runs with the present defaults (ABFE 8465a80, three calculations
+  per ligand; RBFE TYK2 172ef9f, A2A 773cb0f); wiki pages `Accuracy` (overview), `Accuracy-ABFE`, `Accuracy-RBFE`,
+  English and Japanese, tables put in by `spikes/wiki_tables.py`, published on the GitHub Wiki; README pair and
+  documents brought up to date (`docs/rbfe.md` shows `sampling.repeats: 1`). RMSE after centring, Kendall tau: TYK2
+  ABFE 0.88, 0.43, RBFE 0.59, 0.68 (FEP+ 0.47, 0.81; OpenFE 0.59, 0.68); A2A ABFE 1.73, 0.37, RBFE 1.58, 0.62 (FEP+ 1.08, 0.59).
+- Why: the owner's order of 2026-12-10: the latest accuracy of both protocols on both sets, with figures, in the wiki.
+- Verified: each record's configuration is the one 773cb0f writes for its set; 773cb0f remakes the ABFE reports and the
+  RBFE tables of the runs; an independent review of every number of the pages (five findings, fixed); unit 990 passed.
+- Refs: PR #32, `benchmarks/results/README.md`, `docs/wiki/`.
+
+### 2026-12-09 — [design] Benchmark files: absolute inputs, the same command continues, the report names the settings
+- What: every input path in the files of a set is absolute (a relative `CUFEP_DATA`, a relative path of a settings
+  file read against that file; one rule, `cufep.config.schema.absolute_input_paths`, also in both loaders); the same
+  `cufep benchmark run` again continues a set, other settings are refused with what differs; the RBFE report gives
+  the settings put on top of the example and the ligand force field (the recorded reports differ in that line only).
+- Why: the review of cd337cf (four P2, one P3 in `spikes/m59`: logs across midnight).
+- Verified: each new test fails on cd337cf; the affected test files 241 passed.
+- Refs: PR #31; README (benchmarks), `docs/rbfe.md`.
+
+### 2026-12-09 — [amendment] PR #31 without GAFF: the benchmark run method and the GPU fix only
+- What: the GAFF code is removed from the pull request (`forcefield.ligand: gaff-...`, the refusal of an unknown ligand
+  force field, the AmberTools 26.0 environment, their tests and `spikes/m58`); the entries "The ligand can have GAFF"
+  (2026-12-07), "GAFF2 2.30 for the ligand" and its amendment (2026-12-08) describe code that is not in main.
+- Why: the owner's word of 2026-12-09 after RBFE TYK2: GAFF2 2.30 gave centred dG RMSE 0.76 against 0.59 of the control
+  (edge RMSE 0.71 / 0.69, Kendall tau 0.60 / 0.68; 22 edges, image 172ef9f), and is not run further.
+- Refs: plan `docs/plans/2026-12-07-gaff-ligand-benchmarks.md` (record of 2026-12-09), PR #31.
+
+### 2026-12-08 — [amendment] GAFF2 2.30 with the programs of AmberTools 26.0 (corrects the entry below)
+- What: `gaff-2.2.30` now runs antechamber and parmchk2 of AmberTools 26.0, installed as a conda environment of its own
+  (`/opt/conda/envs/ambertools26`, also in CI), with its gaff2.dat; `scripts/install_gaff2_dat.py` is removed. Charges,
+  OpenMM 8.4 and the cuPotential plugin are unchanged.
+- Why: the independent review of e7fc6e3: given the same 2.30 file, the parmchk2 of AmberTools 24.8 matches some
+  impropers to the general term X-X-cc-X (10.5 kcal/mol where 26.0 gives 1.1, e.g. c-ca-ca-ca); frcmod differed for all
+  17 A2A ligands (TYK2 none). The entry "GAFF2 2.30 for the ligand" below described the 24.8 route.
+- Verified: the System equals the one AmberTools 26.0 itself makes (its antechamber, parmchk2, tleap), and c-ca-ca-ca has
+  1.1 kcal/mol (`tests/unit/test_forcefield.py`); the GPU tests and the runs are not run yet.
+- Refs: plan `docs/plans/2026-12-07-gaff-ligand-benchmarks.md` (record of 2026-12-08), PR #31.
+
+### 2026-12-08 — [design] GAFF2 2.30 for the ligand (`forcefield.ligand: gaff-2.2.30`)
+- What: `gaff-2.2.30` builds the ligand with GAFF2 2.30 (October 2025): openmmforcefields' GAFF generator, with the
+  gaff2.dat of AmberTools 26.0 given to parmchk2 (`cufep.prep.forcefield.gaff_generator`); the image and CI take the file
+  from the conda-forge package, its sha256 pinned (`scripts/install_gaff2_dat.py`). Default unchanged.
+- Why: the owner's question of 2026-12-08, whether the newest ligand force fields (GAFF2 2.30, OpenFF 2.3.0) are more
+  accurate than the present default. AmberTools 26.0 cannot join the environment: its openmmforcefields needs OpenMM
+  >= 8.5.1, the cuPotential package 0.3.5 is built for 8.4; antechamber's data of 24.8 and 26.0 are the same files.
+- Verified: the System of a ligand equals, term by term, the one tleap makes from the same file (`tests/unit/test_forcefield.py`);
+  the GPU tests and the runs are not run yet.
+- Refs: plan `docs/plans/2026-12-07-gaff-ligand-benchmarks.md` (record of 2026-12-08), PR #31, `docs/configuration.md` (`forcefield.ligand`).
+
+### 2026-12-08 — [design] A benchmark set prepares the next compound while one runs (review of 4b40bcb)
+- What: `cufep benchmark run` holds the lock of the set's directory from the checks to the report, checks every
+  compound (RBFE: the whole network) before anything is written, writes the set's records itself, and runs the
+  compounds in order on the GPUs, each as its run alone (`_run(..., part_of_set=...)`); one CPU worker prepares the
+  next meanwhile (in water completely; in a bilayer its charges, the bilayer at its turn: the relaxation in
+  `addMembrane` stays on the GPU, the owner's choice). Files absolute, published whole, of one set (repeats,
+  directory, compound, tier). The set's `timing.json` covers the whole set.
+- Why: the owner's order (2026-12-08) to follow the review of 4b40bcb.
+- Refs: `src/cufep/benchmarks/configs.py`; tests in `tests/unit/test_benchmarks.py` (the order by events).
+
 ### 2026-12-08 — [design] A benchmark is a configuration file per compound, run one after another
 - What: `cufep benchmark configs` writes a configuration file for every compound of a set (a ligand; RBFE: an edge,
   its two ligands) into `<dir>/configs`, the set's example settings with `--settings FILE` on top; `cufep benchmark

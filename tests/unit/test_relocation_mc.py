@@ -424,7 +424,9 @@ def test_the_moves_are_recorded_with_the_samples_of_the_leg_that_makes_them():
     from cufep.config.schema import Config
     from cufep.workflow import SETTINGS_ADDED, samples_settings, settings_differences
 
-    base = {"system": {"protein": "p.pdb", "ligand": "l.sdf"}}
+    # on the first path of cuFEP, which the samples of this test are of (the defaults changed on 2026-12-17)
+    base = {"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+            "alchemy": {"restraint_schedule": "sequential", "torsion_softening": "off"}}
     default = Config.model_validate(base)
     moving = Config.model_validate(dict(base, sampling={"relocation_mc": {"enabled": True, "trial_poses": 4096,
                                                                            "inner_fraction": 0.5}}))

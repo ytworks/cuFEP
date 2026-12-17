@@ -37,6 +37,14 @@ from cufep.workflow import DUMMY_TERMS_BEFORE_THE_SETTING, KCAL, WorkflowError
 STAGES = ["morph"]
 #: how long the complex leg waits between two looks for the windows of the solvent leg
 WAIT_SECONDS = 20.0
+#: how many looks in a row the error of the solvent leg may be there and not readable before the complex leg fails:
+#: a file that is published whole (a new process of the leg removes it) is not read half; one that stays unreadable
+#: is damaged (review of 502b183: the complex leg waited for ever)
+UNREADABLE_LOOKS = 3
+#: how many looks the error of the solvent leg may say that the leg is started again in a new process (new_process)
+#: before the complex leg fails: the scheduler starts it at once, or says it does not (cufep.workflow.error_for_good);
+#: a record that could not be written so is not waited for longer (review of 2f195c1). cuFEP's own number: 30 min
+RESTART_LOOKS = 90
 #: how the windows that a leg does not choose itself get the configurations of their replicas: from the end of the
 #: pre-equilibration, minimised in their own state (OpenFE's 5000 steps of minimisation) and a short MD in it
 PRE_EQUILIBRATION_START = "the end of the pre-equilibration, minimised in each window"
@@ -73,18 +81,10 @@ class EdgeLegJob(Job):
 
 
 def run_hybrid_leg_safe(job: EdgeLegJob) -> dict:
-    """:func:`run_hybrid_leg` that records a failure instead of raising (for the job processes)."""
-    import traceback
+    """:func:`run_hybrid_leg` that records a failure instead of raising (:func:`cufep.workflow.run_safely`)."""
+    from cufep.workflow import run_safely
 
-    from cufep.workflow import begin_leg, write_leg_error
-
-    begin_leg(job.leg_dir, job)
-    try:
-        return run_hybrid_leg(job)
-    except Exception as exc:  # noqa: BLE001
-        err = write_leg_error(job.leg_dir, f"{type(exc).__name__}: {exc}", job, traceback.format_exc(limit=12))
-        print(f"[{job.tag}] FAILED: {err['error']}", flush=True)
-        return err
+    return run_safely(job, run_hybrid_leg)
 
 
 def hybrid_topology(top_a, top_b, unique_b: list[int]):
@@ -369,6 +369,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     from cufep.workflow import (
         _choose_backend,
         _schedule_of_this_leg,
+        check_no_unfinished_archive,
         check_windows_settings,
         has_starts_of,
         kept_time_step,
@@ -379,6 +380,8 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     )
 
     leg_dir = Path(edge_dir) / f"repeat_{repeat}" / leg
+    # (before the windows are looked for: an archive begun and not completed holds them; review of 97b74b9)
+    check_no_unfinished_archive(leg_dir, leg, repeat, False, "--edge and --leg restrict a run to it")
     sched_file, start_file, hrex = leg_dir / "schedule.yaml", leg_dir / "start_configs.npz", leg_dir / "hrex"
     if not sched_file.exists():
         return                 # no windows yet (samples without their windows: check_samples_have_their_windows)
@@ -453,26 +456,104 @@ def leg_reuse_problem(config: dict, edge_dir: str, leg: str, repeat: int) -> str
     return None
 
 
+class SolventLegEnded(WorkflowError):
+    """The solvent leg of an edge, whose windows the complex leg waits for, ended for good without them. It stops the
+    complex leg and does not start it again in a new process, whatever the error of the solvent leg it names (review
+    of 00ed004: the text of a fault of the solvent leg, 719 or 807, started the complex leg again three times)."""
+
+    stops_the_leg = True
+
+
+def _windows_there(solvent: Path) -> bool:
+    """Whether the solvent leg has windows to give: both their files there. Windows that a run determines again are set
+    aside as their leg is begun, before its process starts (:mod:`cufep.scheduler`), so that what is there is of this
+    run, or of a solvent leg that goes on from it (review of 97b74b9: a rule of the times of the files took the windows
+    of this run, written before the solvent leg was started again in a new process, for windows of a run before)."""
+    try:
+        return all(path.stat() is not None for path in (solvent / "schedule.yaml", solvent / "start_configs.npz"))
+    except OSError:
+        return False
+
+
 def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None):
-    """The windows of the solvent leg of the edge, when it has them; waits for them."""
+    """The windows of the solvent leg of the edge, when it has them; waits for them. The solvent leg is read by the one
+    reader of the state of a leg (:func:`cufep.workflow.leg_state`, its own records: its error and the copies of it
+    outside its directory), before any window is taken: one that failed for good ends this leg, whatever windows its
+    directory holds (review of 97b74b9: the windows of a run before were taken; a failure whose error.json could not be
+    written, recorded in its copies, kept this leg waiting). No windows come from a solvent leg that the scheduler does
+    not run in this run (:meth:`cufep.workflow.JobControl.leg_of_this_run`), and this leg ends at once. On the CPU the
+    legs run one after the other, the solvent leg of the repeat before this one: windows that are not there after
+    UNREADABLE_LOOKS looks will not come, and this leg ends (review of 97b74b9: it waited for ever)."""
     from cufep.alchemy.schedule import Schedule
+    from cufep.workflow import leg_state, link_on_the_way
 
     solvent = Path(edge_dir) / f"repeat_{repeat}" / "solvent"
-    told = False
+    root = Path(edge_dir).parents[1] if Path(edge_dir).parent.name == "edges" else Path(edge_dir)
+    told, unreadable, restarting, idle = False, 0, 0, 0
     while True:
-        if (solvent / "schedule.yaml").exists() and (solvent / "start_configs.npz").exists():
-            schedule = Schedule.load(solvent / "schedule.yaml")
-            schedule.notes.append("the windows of the solvent leg (lambda_schedule.adaptive.legs: solvent)")
-            return schedule
-        if (solvent / "error.json").exists():
-            raise WorkflowError("the solvent leg of this edge failed before it had its windows "
-                                f"({solvent / 'error.json'})")
+        # the scheduler tells the end of a leg it does not start again, also where its files could not say it
+        # (review of 16f5af5: an error that could not be written left this leg waiting for ever)
+        ended_for_good = control.leg_ended(solvent) if control is not None else None
+        if ended_for_good is not None:
+            raise SolventLegEnded("the solvent leg of this edge failed before it had its windows, and is not started "
+                                f"again (the scheduler: {ended_for_good[:300]})")
+        # the way to its windows, from the output directory down, before anything of them is read (review of
+        # 8913d6d: the windows of a solvent leg whose directory was a link to another place were taken)
+        link = next((p for p in (link_on_the_way(root, solvent / name)
+                                 for name in ("schedule.yaml", "start_configs.npz")) if p), None)
+        if link is not None:
+            raise SolventLegEnded(f"the windows of the solvent leg of this edge are not of this output directory: "
+                                  f"{link}")
+        state, data = leg_state(solvent, root=False)
+        # a solvent leg the scheduler does not run in this run gives what it has now, and nothing later: no start of it
+        # is waited for (review of 8913d6d: a complex leg waited 89 looks for a start that never came)
+        of_this_run = getattr(control, "leg_of_this_run", None)
+        alone = of_this_run is not None and of_this_run(solvent) is False
+        if alone and state == "failed" and not data.get("interrupted"):
+            raise SolventLegEnded(f"the solvent leg of this edge failed and is not run in this run ({solvent}: "
+                                f"{str(data.get('error'))[:300]}): run it too")
+        if state == "failed" and not data.get("interrupted"):
+            if data.get("unreadable"):
+                unreadable += 1
+                if unreadable >= UNREADABLE_LOOKS:
+                    raise SolventLegEnded(f"the records of the solvent leg of this edge ({solvent}) cannot be read in "
+                                        f"{unreadable} looks {WAIT_SECONDS:g} s apart: whether that leg goes on in a "
+                                        "new process is not known")
+            elif data.get("new_process") and control is not None:
+                # a solvent leg that the scheduler starts again in a new process goes on: its error says so
+                # (new_process, cufep.workflow.write_leg_error); only one that failed for good ends this leg (review of
+                # 7da8871: a solvent leg started again after a fatal GPU error ended the complex leg that waited)
+                restarting += 1
+                if restarting >= RESTART_LOOKS:
+                    raise SolventLegEnded(f"the solvent leg of this edge says it is started again in a new process "
+                                        f"({solvent}), and no new process began in {restarting} looks "
+                                        f"{WAIT_SECONDS:g} s apart")
+            else:
+                raise SolventLegEnded(f"the solvent leg of this edge failed before it had its windows ({solvent}: "
+                                    f"{str(data.get('error'))[:300]})")
+        else:
+            unreadable = restarting = 0
+            if _windows_there(solvent):
+                schedule = Schedule.load(solvent / "schedule.yaml")
+                schedule.notes.append("the windows of the solvent leg (lambda_schedule.adaptive.legs: solvent)")
+                return schedule
+            if alone:
+                raise SolventLegEnded(f"the solvent leg of this edge ({solvent}) has no windows and is not run in this "
+                                    "run: run it too (lambda_schedule.adaptive.legs: solvent)")
+            if control is None or state == "finished":
+                # nothing makes them now: on the CPU the solvent leg ran before this one, and one that finished
+                # without its windows gives none
+                idle += 1
+                if idle >= UNREADABLE_LOOKS:
+                    raise SolventLegEnded(f"the solvent leg of this edge ({solvent}) ended without its windows")
         if not told:
             log("waiting for the lambda windows of the solvent leg (lambda_schedule.adaptive.legs: solvent)")
             told = True
             if control is not None:
                 control.serial()
         time.sleep(WAIT_SECONDS)
+
+
 
 
 def run_hybrid_leg(job: EdgeLegJob) -> dict:
@@ -491,9 +572,9 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         precalculation_start_record,
         record_of_kept_windows,
         refuse_samples_without_windows,
+        start_of_the_process,
         starts_as_a_precalculation,
         starts_from,
-        with_fallback,
     )
     from cufep.engine.protocol import stage_state
     from cufep.mps import thread_percentage
@@ -595,7 +676,8 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
             return from_pre_equilibration(schedule), dict(starting)
         als = als_of_leg()
         pool_spec = spec_of(ends, backend, seed=seed + 23)
-        ctx, integ = leg_context(pool_spec, hybrid.system, start[1], start[0], start[2], run.device0, seed)
+        ctx, integ = leg_context(pool_spec, hybrid.system, start[1], start[0], start[2], run.device0, seed,
+                                 start=start_of_the_process(run.job))
         cfgs = starts_as_a_precalculation(run, pool_spec, ctx, integ, schedule, als, n_atoms)
         del ctx, integ
         return cfgs, precalculation_start_record(als, timestep_fs)
@@ -649,7 +731,8 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                 als = als_of_leg()
                 pool_spec = spec_of(ends, backend, seed=seed + 23)
                 # the Context of this process, which walks through the windows of the first iteration
-                ctx, integ = leg_context(pool_spec, hybrid.system, start[1], start[0], start[2], run.device0, seed)
+                ctx, integ = leg_context(pool_spec, hybrid.system, start[1], start[0], start[2], run.device0, seed,
+                                         start=start_of_the_process(run.job))
                 schedule, cfgs = adaptive_windows(run, pool_spec, ctx, integ, STAGES, als, n_atoms)
                 del ctx, integ
                 how = {"start_configurations": als.start_configurations,
@@ -672,7 +755,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         return sample_leg(spec, leg_dir / "hrex", job, configs, n_equil, n_equil + n_prod, rcfg, log, run.timing,
                           run.timed, ckpt_stride), schedule
 
-    (samples, schedule), backend_name = with_fallback(run, backend_name, run_with)
+    samples, schedule = run_with(backend_name)      # a failure is not repeated on stock OpenMM (owner, 2026-12-15)
 
     # ---- 5. analysis ---------------------------------------------------------------------------------
     t_analysis = time.perf_counter()
@@ -751,8 +834,8 @@ def records_of_the_equil(leg_dir: Path) -> list[tuple[str, str]]:
     made from the file are wherever cuFEP has put them:
 
     * in the leg directory: its windows and its replica exchange, and those of a cuPotential run that failed,
-      which the leg keeps in ``hrex_failed_cupotential*/`` when it is repeated on stock OpenMM
-      (:func:`cufep.workflow.set_aside_failed_backend`);
+      which versions before 2026-12-15 kept in ``hrex_failed_cupotential*/`` when they repeated the leg on stock
+      OpenMM (:data:`cufep.workflow.FAILED_BACKEND_DIR`);
     * the same in every archive of the leg (``previous_<n>/``, and ``.previous_<n>.partial/`` of a set-aside that
       was interrupted) that holds a copy of the pre-equilibration identical to the file, byte for byte:
       ``--reschedule`` copies the file into the archive before it moves the records there

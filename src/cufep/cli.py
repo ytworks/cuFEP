@@ -83,8 +83,17 @@ def _apply_overrides(cfg, repeats, production_ns, gpus, output, backend):
 
 def lambda_window_table(cfg) -> str:
     """The lambda windows a run with this configuration uses, per leg and stage."""
+    from cufep.alchemy.paths import LegPath
     from cufep.alchemy.schedule import stage_values
     from cufep.config.schema import WindowsConfig
+
+    def runs(leg: str) -> tuple[str, ...]:
+        """The stages the leg runs: a complex leg on a path other than `sequential` has no restrain stage, and the
+        table gives the windows it runs (the owner's review of 063b8b5)."""
+        return LegPath(leg, cfg.alchemy.restraint_schedule, cfg.alchemy.torsion_softening).stages
+
+    def of_leg(windows, leg: str) -> dict:
+        return {name: spec for name, spec in windows.for_leg(leg).items() if name in runs(leg)}
 
     ls = cfg.lambda_schedule
     lines = ["# lambda windows"]
@@ -123,29 +132,41 @@ def lambda_window_table(cfg) -> str:
                 f"{leg} leg " + ", ".join(
                     # a number of evenly spaced windows, or the lambda values that were given
                     f"{k} {v}" if isinstance(v, int) else f"{k} {len(v)} ({' '.join(f'{x:g}' for x in v)})"
-                    for k, v in a.initial_windows.for_leg(leg).items())
+                    for k, v in of_leg(a.initial_windows, leg).items())
                 for leg in adaptive
             )
             + "; at most " + " / ".join(f"{getattr(a.max_windows, leg)} ({leg})" for leg in adaptive) + " windows.",
             (f"mode fixed in the {fixed[0]} leg: its windows below are used (those of the {adaptive[0]} leg are "
              "for reference)." if fixed else "The windows of mode fixed, for reference:"),
         ]
-    elif len(ls.placed_legs()) < 2:
-        lines.append("mode fixed: the windows below are used.")
+    elif len(ls.placed_legs()) < 2 and any(ls.mode_of(leg) == "fixed" for leg in ("complex", "solvent")):
+        lines.append("mode fixed" + ("" if all(ls.mode_of(leg) == "fixed" for leg in ("complex", "solvent")) else
+                                     " in the " + " and the ".join(leg for leg in ("complex", "solvent")
+                                                                   if ls.mode_of(leg) == "fixed") + " leg")
+                     + ": the windows below are used.")
     placed = ls.placed_legs()
     if placed:
         lines.append(f"mode thermodynamic_length in the {' and the '.join(placed)} leg: the windows below are its "
                      "first placement; as many per stage are then placed at equal steps of the thermodynamic "
                      "length that placement measures.")
+    table = [leg for leg in ("complex", "solvent") if ls.mode_of(leg) == "reference_table"]
+    if table:
+        lines.append(f"mode reference_table in the {' and the '.join(table)} leg: the rows of the reference table of "
+                     "its path are its windows (shown below for that leg).")
     recommended = WindowsConfig()
     for leg in ("complex", "solvent"):
-        total = 0
-        for stage, spec in ls.windows.for_leg(leg).items():
+        # the windows the leg really gets: the rows of its reference table where that is its mode, else the given
+        # ones, in both cases only of the stages it runs (the owner's reviews of 063b8b5 and cf59499)
+        given = (LegPath(leg, cfg.alchemy.restraint_schedule,
+                         cfg.alchemy.torsion_softening).reference_windows() if leg in table
+                 else of_leg(ls.windows, leg))
+        total, stages = 0, given
+        for stage, spec in stages.items():
             values = stage_values(spec, recommended.for_leg(leg)[stage])
             total += len(values)
             lines.append(f"  {leg:8s} {stage:10s} {len(values):2d}: " + " ".join(f"{v:g}" for v in values))
         lines.append(
-            f"  {leg:8s} {'total':10s} {total - (len(ls.windows.for_leg(leg)) - 1):2d} (stage boundaries are shared)"
+            f"  {leg:8s} {'total':10s} {total - (len(stages) - 1):2d} (stage boundaries are shared)"
         )
     r2 = cfg.sampling.rest2
     if r2.scale > 1.0:
@@ -300,7 +321,10 @@ def analyze(directory: str, config, equilibration_ns, equilibration_iterations) 
     # the radii of the tail correction that were really used: the outer one the samples recorded
     # their tail energies to, the inner one their interactions were cut off at
     out.update(lrc_long_cutoff_nm=result.get("lrc_long_cutoff_nm"), lrc_cutoff_nm=attrs.get("lrc_cutoff_nm"))
-    out.update(delta_g_decouple=result["delta_g_decouple"], lrc=result["lrc"], lrc_method=result["lrc_method"],
+    # (the free energy along the path of the leg: of decoupling in a leg of the ABFE, of switching the restraint on
+    # the receptor on in a leg that confines it)
+    free_energy = "delta_g_decouple" if "delta_g_decouple" in result else "delta_g"
+    out.update({free_energy: result[free_energy]}, lrc=result["lrc"], lrc_method=result["lrc_method"],
                quality=result["quality"], notes=result["notes"], analysis_record=result["analysis_record"],
                analysis_settings_from=source)
     if result.get("restraint_choice") is not None:

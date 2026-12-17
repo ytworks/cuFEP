@@ -6,8 +6,8 @@ the pre-equilibration of the System at the first end (:func:`pre_equilibrated`),
 (:func:`chosen_backend`), the lambda windows with the start configurations of their replicas (stored, chosen by a
 precalculation of adaptive lambda scheduling, :func:`adaptive_windows`, or given and started from a configuration,
 :func:`starts_from`, or as a precalculation starts its windows, :func:`starts_as_a_precalculation`), the replica
-exchange (:func:`cufep.workflow.sample_leg`), the repetition of the whole leg on stock OpenMM when the cuPotential
-plugin fails (:func:`with_fallback`), and the analysis of its samples
+exchange (:func:`cufep.workflow.sample_leg`; a failure during it is recovered on the backend of the leg and never
+repeated on stock OpenMM, the owner's decision of 2026-12-15), and the analysis of its samples
 (:func:`path_result`): the free energy along the path of the leg (``delta_g``), its standard error, the checks of
 the analysis and the windows. What a protocol adds (the restraint of the ABFE, the hybrid topology of a relative
 leg) and how it names its result are its own.
@@ -52,12 +52,17 @@ def open_leg(job, cfg) -> LegRun:
     leg_dir.mkdir(parents=True, exist_ok=True)
     log = _Log(leg_dir / "log.txt", prefix=f"[{job.tag}] ")
     if job.reschedule:
-        previous = archive_leg(leg_dir)
+        # (set aside once for a start: by the scheduler as it began the leg, where it did, else here)
+        done = getattr(job, "set_aside", None)
+        previous = archive_leg(leg_dir) if done is None else (leg_dir / done if done else None)
         if previous is not None:
             log(f"the lambda windows are determined again; the windows and samples this leg had are in "
                 f"{previous.name}/")
+    recoveries = list(getattr(job, "recoveries", None) or [])
+    for note in recoveries:
+        log(note)
     return LegRun(job=job, cfg=cfg, leg_dir=leg_dir, log=log, seed=leg_seed(cfg, job.repeat, job.leg),
-                  device0=job.devices[0] if job.devices else None)
+                  device0=job.devices[0] if job.devices else None, notes=recoveries)
 
 
 def pre_equilibrated(run: LegRun, prep: dict, system, barostat: str, membrane_info: dict):
@@ -95,26 +100,49 @@ def chosen_backend(run: LegRun, system) -> str:
     return backend_name
 
 
-def leg_context(spec, system, box, positions, velocities, device, seed: int):
+def start_of_the_process(job) -> int:
+    """The number of the start of the process of a leg: 0 as the leg is started, one more for every time the
+    scheduler started it again in a new process after a failure (``job.recoveries``, :mod:`cufep.scheduler`). The
+    random streams of what this process runs itself (the integrator and barostat of its Context, its water moves)
+    and of the workers of its precalculations take it, so that a leg started again does not draw the noise that
+    went before the failure; 0 leaves them as they always were (review of ed26a1b and of 7da8871)."""
+    return len(getattr(job, "recoveries", None) or [])
+
+
+def leg_seeds(seed: int, start: int = 0) -> tuple[int, int]:
+    """(integrator, barostat) seeds of the Context of the process of a leg: ``seed`` + 6 and + 5 as they always
+    were for the first start (``start`` 0), streams of their own of :data:`cufep.sampling.worker.LEG_PROCESS_WORKER`
+    for every later start (:func:`start_of_the_process`)."""
+    if not start:
+        return seed + 6, seed + 5
+    from cufep.sampling.worker import BAROSTAT_STREAM, INTEGRATOR_STREAM, LEG_PROCESS_WORKER, stream_seed
+
+    return (stream_seed(seed, start, LEG_PROCESS_WORKER, INTEGRATOR_STREAM),
+            stream_seed(seed, start, LEG_PROCESS_WORKER, BAROSTAT_STREAM))
+
+
+def leg_context(spec, system, box, positions, velocities, device, seed: int, start: int = 0):
     """A Context of this process for the windows of a leg: the System prepared by the backend of ``spec``, its
     barostat (none for ``spec.barostat`` none), the integrator, and the configuration (``positions`` may be a
-    function of the Context, for positions that depend on its molecules). ``seed`` is the seed of the leg."""
+    function of the Context, for positions that depend on its molecules). ``seed`` is the seed of the leg, ``start``
+    the start of its process (:func:`leg_seeds`)."""
     import openmm as mm
     import openmm.unit as u
 
     from cufep.sampling.worker import backend_of
 
     backend = backend_of(spec)
+    integrator_seed, barostat_seed = leg_seeds(seed, start)
     prepared = backend.prepare_system(system)
     T = spec.temperature_K * u.kelvin
     if spec.barostat == "membrane":
         prepared.addForce(backend.make_membrane_barostat(spec.pressure_bar * u.bar, T, spec.barostat_frequency,
-                                                         seed=seed + 5))
+                                                         seed=barostat_seed))
     elif spec.barostat != "none":
         prepared.addForce(backend.make_isotropic_barostat(spec.pressure_bar * u.bar, T, spec.barostat_frequency,
-                                                          seed=seed + 5))
+                                                          seed=barostat_seed))
     integ = backend.make_integrator(T, spec.friction_per_ps / u.picosecond, spec.timestep_fs * u.femtoseconds,
-                                    seed=seed + 6)
+                                    seed=integrator_seed)
     ctx = backend.make_context(prepared, integ, device)
     ctx.setPeriodicBoxVectors(*[mm.Vec3(*row) for row in box])
     ctx.setPositions(positions(ctx) if callable(positions) else positions)
@@ -149,7 +177,7 @@ def adaptive_windows(run: LegRun, pool_spec, ctx, integ, stages, als, n_atoms: i
     n_first = sum(len(initial_window_indices(als.initial_windows[st], als.candidates)) for st in stages) \
         - (len(stages) - 1)
     first = None if decoupled_end is None else \
-        first_iteration_states(stages, als.initial_windows, als.candidates, als.rest2_scale)
+        first_iteration_states(stages, als.initial_windows, als.candidates, als.rest2_scale, als.path)
     made, moves = from_both_ends(run, pool_spec, ctx, integ, first, als, decoupled_end)
     with window_workers(run, pool_spec, ctx, n_first, als.window_ps + als.equilibration_ps, n_atoms,
                         f"the precalculation of the lambda schedule ({n_first} lambda windows)", moves) as workers:
@@ -186,12 +214,24 @@ def from_both_ends(run: LegRun, pool_spec, ctx, integ, states, als, decoupled_en
     from cufep.sampling.worker import LEG_PROCESS_WORKER, window_mover_on
 
     # (a random stream of its own: workers of a pool may run the windows of this start afterwards)
-    moves = window_mover_on(pool_spec, ctx, worker_id=LEG_PROCESS_WORKER)
+    moves = window_mover_on(pool_spec, ctx, worker_id=LEG_PROCESS_WORKER, start=start_of_the_process(run.job))
     run.log(f"lambda windows: the walk, the MD at the decoupled end and the walk back in this process, before workers "
             f"are taken for the {len(states)} windows")
     made = starts_from_both_ends(ctx, integ, list(states), pool_spec.temperature_K, pool_spec.timestep_fs, als,
                                  decoupled_end, *moves)
     return made, moves
+
+
+def context_device(ctx) -> int | None:
+    """The GPU a Context runs on, as its platform names it (CUDA's ``DeviceIndex``, the first where it names
+    several); None for a Context without one (the CPU platform, no Context)."""
+    try:
+        platform = ctx.getPlatform()
+        if platform.getName() != "CUDA":
+            return None
+        return int(str(platform.getPropertyValue(ctx, "DeviceIndex")).split(",")[0])
+    except Exception:  # noqa: BLE001  a Context that cannot say holds none the pool must know of
+        return None
 
 
 @contextmanager
@@ -212,10 +252,14 @@ def window_workers(run: LegRun, pool_spec, ctx, n_windows: int, window_ps: float
     devices = granted_devices(job, n_windows, md_work(window_ps, n_atoms, run.cfg.sampling.time_per_iteration_ps),
                               what)
     if job.inline or len(devices) < 2:
-        mover, interval_steps = moves if moves is not None else window_mover_on(pool_spec, ctx)
+        mover, interval_steps = (moves if moves is not None
+                                 else window_mover_on(pool_spec, ctx, start=start_of_the_process(job)))
         yield {"mover": mover, "interval_steps": interval_steps}
     else:
-        with WindowPool(pool_spec, devices[:n_windows], run.log) as pool:
+        # the Context of the leg (ctx), on the GPU it was made on (after the MD for the restraint that need not be
+        # run.device0: review of 8309f92): the pool must not wait there for a server that waits for it
+        with WindowPool(pool_spec, devices[:n_windows], run.log, holds=context_device(ctx),
+                        start=start_of_the_process(job)) as pool:
             yield pool_workers(pool, pool_spec, ctx, None if moves is None else moves[0])
 
 
@@ -283,44 +327,16 @@ def starts_from(run: LegRun, start_spec, schedule, start: tuple, system, n_atoms
     devices = granted_devices(job, len(tasks), md_work(md_ps, n_atoms, run.cfg.sampling.time_per_iteration_ps),
                               f"the start of {len(tasks)} lambda windows")
     if not job.inline and len(devices) >= 2:
-        with WindowPool(start_spec, devices[:len(tasks)], run.log) as pool:
+        with WindowPool(start_spec, devices[:len(tasks)], run.log,
+                        start=start_of_the_process(job)) as pool:
             done = pool.run(tasks)
     else:
-        ctx, integ = leg_context(start_spec, system, start[1], start[0], start[2], run.device0, run.seed)
-        mover, interval_steps = window_mover_on(start_spec, ctx)
+        ctx, integ = leg_context(start_spec, system, start[1], start[0], start[2], run.device0, run.seed,
+                                 start=start_of_the_process(job))
+        mover, interval_steps = window_mover_on(start_spec, ctx, start=start_of_the_process(job))
         done = [run_window(ctx, integ, task, mover, interval_steps) for task in tasks]
         del ctx, integ, mover
     return [d["config"] for d in done]
-
-
-def with_fallback(run: LegRun, backend_name: str, run_with):
-    """``run_with(backend_name)``; if the cuPotential plugin fails in a leg that may be repeated, what the failed run
-    left is set aside and the whole leg is run again on stock OpenMM (samples of two backends are never mixed).
-    Returns ``(what run_with returned, the backend that made it)``."""
-    from cufep.sampling.storage import stored_conditions
-    from cufep.workflow import (
-        WorkflowError,
-        backend_fallback_refusal,
-        leg_with_samples_stays_on_its_backend,
-        set_aside_failed_backend,
-    )
-
-    # a leg that has samples from an earlier run is continued, never repeated from its start
-    had_samples = stored_conditions(run.leg_dir / "hrex")[0] > 0
-    try:
-        return run_with(backend_name), backend_name
-    except Exception as exc:  # noqa: BLE001  classified here; everything that is not repeated is raised
-        refusal = backend_fallback_refusal(exc, backend_name, run.cfg.backend.fallback, had_samples)
-        if refusal is not None:
-            if refusal == "the leg had samples from an earlier run":
-                raise WorkflowError(leg_with_samples_stays_on_its_backend(exc)) from exc
-            raise
-        kept = set_aside_failed_backend(run.leg_dir)
-        run.log(f"cuPotential run failed ({str(exc)[:300]}); repeating this leg on stock OpenMM; what the failed run "
-                f"left is kept in {kept.name}/")
-        run.notes.append("the cuPotential run failed; the whole leg was repeated on stock OpenMM "
-                         f"(samples from the two backends are never mixed; the failed run is kept in {kept.name}/)")
-        return run_with("openmm"), "openmm"
 
 
 def goes_on_from_its_samples(leg_dir: Path) -> bool:
@@ -409,12 +425,14 @@ def record_the_start_used(leg_dir: Path) -> None:
     publish_npz(start_file, made_with=_json.dumps(record), **arrays)
 
 
-def check_samples_have_their_windows(leg_dir: Path, states) -> None:
+def check_samples_have_their_windows(leg_dir: Path, states, identity: dict | None = None) -> None:
     """Before a run moves or writes anything of a leg (before ``begin_leg``): if its replica exchange goes on from
     samples (or the checkpoint of their start), the leg must have the windows of those samples: ``states`` are the
-    states of the schedule it will use (its own, or the one it is given), None if it has none. Samples that do not
-    record their conditions are not compared. Raises WorkflowError (fifth review of PR #18: a missing schedule was
-    refused after the result of the leg had been set aside, and the leg counted as failed)."""
+    states of the schedule it will use (its own, or the one it is given), None if it has none; ``identity`` their
+    IDs and the windows its boosted replicas are made from (``state_ids`` and ``parent_state_ids``, in the order of
+    the states: :func:`cufep.workflow.replica_state_ids`), which samples that record them are held to as well.
+    Samples that do not record their conditions are not compared. Raises WorkflowError (fifth review of PR #18: a
+    missing schedule was refused after the result of the leg had been set aside, and the leg counted as failed)."""
     from cufep.sampling.storage import _same, stored_layout
     from cufep.workflow import WorkflowError
 
@@ -428,6 +446,14 @@ def check_samples_have_their_windows(leg_dir: Path, states) -> None:
         raise WorkflowError(f"the lambda windows {Path(leg_dir)} is to use are not those of its samples in "
                             f"{Path(leg_dir) / 'hrex'}; nothing was changed (--reschedule starts the leg anew and "
                             "keeps what it had)")
+    # the same windows by their IDs (samples written before the states had IDs record none: not compared)
+    for key, what in (("state_ids", "the IDs of the lambda windows"),
+                      ("parent_state_ids", "the windows the boosted replicas are made from")):
+        if isinstance(stored, dict) and identity is not None and key in stored \
+                and not _same(stored[key], identity.get(key)):
+            raise WorkflowError(f"{what} {Path(leg_dir)} is to use ({identity.get(key)}) are not those of its "
+                                f"samples in {Path(leg_dir) / 'hrex'} ({stored[key]}); nothing was changed "
+                                "(--reschedule starts the leg anew and keeps what it had)")
 
 
 def check_kept_windows(leg_dir: Path, schedule, conditions: dict, refuse_unrecorded: bool = True) -> None:
@@ -494,11 +520,13 @@ def refuse_samples_without_windows(leg_dir: Path) -> None:
 def finish_leg(run: LegRun, result: dict, backend_name: str, n_atoms: int, identity: dict) -> None:
     """Write the timing of the leg (a diagnostic, which decides nothing) and its result."""
     from cufep.files import publish_text
-    from cufep.workflow import write_leg_result
+    from cufep.workflow import as_diagnostic, write_leg_result
 
     run.timing.update(finished=time.time(), backend=backend_name, atoms=n_atoms, **identity, leg=run.job.leg,
                       repeat=run.job.repeat)
-    publish_text(run.leg_dir / "timing.json", json.dumps(run.timing, indent=1))
+    # (a timing that cannot be written never keeps the result of the leg from being written: review of 499b243)
+    as_diagnostic(lambda: publish_text(run.leg_dir / "timing.json", json.dumps(run.timing, indent=1)),
+                  "the timing of the leg", run.log)
     write_leg_result(run.leg_dir, result)
 
 

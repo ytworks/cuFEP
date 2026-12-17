@@ -134,6 +134,10 @@ solvent leg:                discharge  ->  vanish
 dG_bind = dG(solvent leg) - dG(complex leg) - dG(release)
 ```
 
+The restrain stage is that of the path `sequential`. On the default path (`staged`, below) the
+complex leg has no such stage: the restraint comes on while the ligand is decoupled, and the two
+other stages are those of the table it is read from.
+
 In the restrain stage the Boresch restraint is switched on, in the discharge stage the
 ligand's charges are switched off, and in the vanish stage its Lennard-Jones interactions
 are switched off with a soft-core potential (Beutler form, alpha 0.5). `dG(release)` is the
@@ -176,6 +180,99 @@ decoupled ligand keeps its internal hydrogen bonds at every lambda window, in bo
 them annihilated it does not. A complex leg and a solvent leg are combined only if both were
 run the same way.
 
+### Other paths, another restraint, the receptor
+
+Four settings change the cycle above. Two of them are the defaults since 2026-12-17, the settings
+both full benchmark sets were run with (`benchmarks/results/`): `alchemy.restraint_schedule:
+staged` and `alchemy.torsion_softening: rotatable`, so the complex leg of a default calculation
+has no restrain stage and the proper torsions about the ligand's rotatable bonds are scaled to
+zero along both legs. The other two are off by default and have not been run on a benchmark set.
+`docs/configuration.md` ("Paths" and "Basis of the recommended values") gives the rule and the
+source of each, and says what is cuFEP's own.
+
+- `alchemy.restraint_schedule: staged | synchronous`: the complex leg has no restrain stage. The
+  restraint comes on while the ligand is decoupled: with `staged` its three dihedral terms first
+  and its distance and two angles later (the bound leg of Table S1 of Wu, König, Boresch and
+  Cossins 2025), with `synchronous` all of it linearly with the progress of the leg. The first
+  window is the complex without a restraint, the last the decoupled ligand with the whole
+  restraint, and `dG(release)` is what it always is.
+- `alchemy.torsion_softening: rotatable`: the proper torsions about the rotatable bonds of the
+  ligand are scaled to zero along both legs (the free leg of the same table). The decoupled
+  ligand is then another molecule than without it, the same in both legs; legs that differ in the
+  setting are not combined. Each leg records in `path.json` the torsion terms it scaled in its own
+  System, in the atom numbers of the prepared ligand, and the coefficients of its last window;
+  before the legs of a ligand are combined these records are compared, and legs whose records
+  differ give no binding free energy, with the term that differs named (configuration.md,
+  "Paths").
+- `restraints.type: lddm`: the six coordinates of the Boresch restraint are taken between the
+  centres of three groups of receptor atoms and three groups of ligand atoms, and every spring is
+  fitted to the unrestrained MD of the complex (after LDDM, Bian et al. 2025; the coordinates are
+  cuFEP's own, the paper's Euler angles of an optimal rotation having no force in OpenMM).
+  Every replica of such a complex leg records, in every iteration and by the lambda window it
+  is simulated in, the six coordinates of the restraint, from the same six groups and in the
+  same cell as the force measures them (the row `restraint` of the samples: iterations x lambda
+  windows x 6, r in nm and the angles in rad; the samples name the order and the units). The
+  result of the leg holds, as `restraint_drift`, per lambda window the mean and the spread
+  (standard deviation) over the production of the difference of each coordinate from the centre
+  q0 of its spring: of the distance and the two angles the plain difference, of a dihedral angle
+  atan2(sin d, cos d). Numbers without a verdict. Samples written before the record hold the
+  frames of the coupled window alone: its drift is made from them, and every other window says
+  why it has none. `spikes/m63_restraint_drift.py` prints the drift of several runs window by
+  window, and the difference between a run started from the decoupled end and a normal one.
+  With `restraints.coordinates: spherical_euler` the six coordinates are those of the paper and
+  of its reference program: the distance, polar angle and azimuth of the vector between the
+  centres of mass of receptor and ligand in the frame of the receptor (its heavy atoms superposed
+  on the prepared complex by least squares), and the three Euler angles of the least-squares
+  rotation of the ligand in that frame. Their force is made of forces of stock OpenMM (twenty
+  `OrientationRestraintForce` and three `CustomCentroidBondForce` in one `CustomCVForce`), and
+  `dG(release)` is the integral over the measure r^2 sin(polar angle) cos(Euler theta)
+  (`docs/configuration.md`, `restraints.coordinates`).
+- `receptor_reorganization.mode: confine_release` (Mobley, Chodera and Dill 2007): the complex leg
+  is run with the receptor confined to the region of its conformations about the binding site
+  that the unrestrained complex visits, by a flat-bottomed restraint W that is the same in every
+  lambda window. Two more legs of every repeat switch W on, in lambda windows of its coefficient,
+  in the complex with the ligand fully interacting (`receptor_holo`) and in the receptor prepared
+  without the ligand (`receptor_apo`):
+
+  ```
+  dG_bind = dG_bind(confined) + C_apo - C_holo,      C = F(W) - F(0)
+  ```
+
+  The result of a ligand gives the three terms per repeat. A complex leg that was confined gives
+  no binding free energy without the two terms of the same restraint.
+
+The states of a path are compared with a Context set to each state in one record of
+differences (`cufep.alchemy.path_check`): the energies of all states that the replica exchange
+and MBAR read against the energy of the Context of each window; the physical end of the path
+against the System of the default path, in energy and forces; the restraint with two equal
+coefficients against the restraint with one coefficient, in energy and forces; and energies and
+forces after the ligand is moved by a cell vector against before. The cells of the comparison
+are REST2 off and on, the two coefficients of the restraint equal and different in the windows
+between the ends, and a ligand with no rotatable bond, with several Fourier terms of one
+torsion, and with an improper torsion about a softened bond. The unit tests make the record on
+OpenMM's Reference platform, the GPU tests on both backends; `spikes/m63_path_state_record.py`
+writes it as JSON for a platform: every number with its unit and the tolerance it was held to,
+the platform, its precision and the states.
+
+`sampling.record_torsions: true` records the torsions about the rotatable bonds of the ligand
+for every replica in both legs; `cufep.analysis.exchange_tracking` follows the replicas through
+the exchange with it (the wells of a torsion, the crossings between them and where along the
+leg they happen, and what reaches the physical end). Numbers, without a verdict. A torsion
+angle is that of its three bonds joined by the minimum image of the triclinic cell of the
+configuration (`cufep.sampling.site.torsions_in_cell`), by one function for the record of a
+leg, the frames of its preliminary trajectory and a re-analysis of frames: four atoms of which
+some are written in another periodic image than the others, and a molecule written a lattice
+vector away, have the angle and the well of the molecule. The key that follows a structure
+through the exchange is the replica (the column of `states` in the samples): an exchange swaps
+the states of two replicas, never their coordinates. A leg that records its lambda windows
+(`sampling.record_torsions`, `sampling.record_every_window`, or the six coordinates of a
+restraint of `restraints.type: lddm`) holds in every row of its samples,
+by replica, the state before the exchange (`states`) and after it (`states_after`), the cell of
+the configuration (`box`) and the worker that ran it (`workers`: the start of the leg and the
+number of the worker in it), so that replicas given to other workers (a change of the workers, a
+restarted worker, a resumed leg) are told from the record; the rows of a resumed leg follow those
+it had, in their order. Rows written before this was recorded are read as not recorded.
+
 ## Steps of one leg
 
 The steps that do not depend on what a leg transforms (pre-equilibration, backend, lambda windows and the start
@@ -194,10 +291,9 @@ and the correction for releasing it are the ABFE's.
    `membrane.equilibration_ns` to close around the protein, with the solute held (the
    owner's decision of 2026-11-21: after 10 ns of free MD two runs of the A2A example had
    the ligand in two states and chose two restraints). The alchemical run starts where the
-   pre-equilibration ends, in every case. If that backend cannot run the system, or the run fails on it, stock
-   OpenMM runs it from the same start and the log and the result say so; with
-   `backend.fallback: none` it does not, and the leg stops with the reason, as its alchemical
-   run does. This MD and the MD from which a restraint is chosen run in the precision of
+   pre-equilibration ends, in every case. If that backend cannot run the system (found before the run, as constraints
+   the integrator of the plugin cannot solve), stock OpenMM runs it and the log and the result say so; with
+   `backend.fallback: none` it does not, and the leg stops with the reason. A run that fails on its backend is repeated at 2 fs on the same backend, never on stock OpenMM (the owner's decision of 2026-12-15). This MD and the MD from which a restraint is chosen run in the precision of
    the alchemical run (`backend.precision`), single too; where double is asked, the plugin,
    which does not have it, runs in mixed precision. Versions before 2026-11-21 ran them in
    mixed precision where single was asked, and a pre-equilibration they made with
@@ -311,6 +407,20 @@ and the correction for releasing it are the ABFE's.
      minimised. The open points of the rule are cuFEP's own (`docs/configuration.md`). The
      solvent leg reads the MD of the complex leg of its repeat: it is refused before a run
      until that MD is there.
+   - With `lambda_schedule.start_well` (`{axis: [j, k], angle_deg: a}`; null by default) that
+     start is the representative frame of one well of the torsion about a rotatable bond of
+     the ligand: for a ligand whose MD of the bound state shows two wells of one torsion, the
+     calculation started from the other bound conformation. The wells are those of the
+     frames of all trajectories of the MD for the restraint; the frame is the one of the
+     frames between the borders of the named well whose ligand torsions are nearest their
+     means there. A trajectory that holds the frames of the solute alone is run again with
+     the whole system stored (the same start, seeds and settings), to a file of its own
+     beside the trajectory, which is left as it is with the restraint chosen from it; the
+     frame is then one of the trajectories run again. A frame stored without velocities gets
+     them drawn at the temperature of the run with the seed of the leg. The record of the
+     start configurations and the result of the leg name the file, the trajectory and the
+     frame, the bond and the well. A torsion with one well in that MD is refused, before a
+     run where the MD is there. The solvent leg starts from its pre-equilibration.
 3. Lambda windows: adaptive lambda scheduling, or the windows given in the configuration.
 4. Hamiltonian replica exchange, one replica per lambda window, 2.5 ps per iteration: 1 ns
    equilibration and 10 ns production per window. The samples hold the solute of the coupled
@@ -335,11 +445,55 @@ analysis").
 
 ## Lambda windows
 
+### State IDs and the progress of a window
+
+Every state of a lambda schedule has a persistent ID, a whole number, and in a leg of the
+absolute calculation its progress `t` on the path of the leg: 0 at the physical end, 1 at the
+decoupled end, i / (N - 1) at row i of the N rows of the reference table of the path, and linear
+between two rows (`cufep.alchemy.paths.LegPath`; the default complex leg has the 64 rows of the
+bound leg of Table S1 of Wu, König, Boresch and Cossins 2025, a leg of the path `sequential` the
+six rows of its restrain stage before them, and the solvent leg the 48 of the table's free leg).
+
+- An ID names one state with its coefficients for as long as the leg has the schedule. A
+  schedule that is made at once (fixed windows, the rows of the reference table, windows placed
+  by thermodynamic length) has 0, 1, ... in its order. A window that is made later gets the
+  next number, one above every ID there is, and the others keep theirs: the windows with which
+  adaptive lambda scheduling starts are 0, 1, ..., and each window it adds has the next number,
+  wherever it lies, so an ID is not a position. The states of the windows that were there do
+  not change when one is added (a state is a function of its stage and its lambda alone).
+- `schedule.yaml` holds, per state and in one order: `states` (the coefficients:
+  `lambda_electrostatics`, `lambda_sterics`, `lambda_restraints`, `rest2_scale`, and
+  `lambda_restraint_dihedrals` and `lambda_torsions` where they are not `lambda_restraints` and
+  1), `stage_of_state` and `stage_lambda`, `state_ids` and `t`. One function gives a row per
+  state with all of it written out (`Schedule.state_table()`: ID, parent, t and the six
+  coefficients). `t` is written for the reader; it follows from the stage and the lambda of a
+  state and is not read back. A schedule from a file is read with the IDs it gives; a file
+  without them (every file written before they existed) has those of the positions.
+- The boosted replicas of `sampling.boosted_end_replicas` are auxiliary windows: they are not
+  in `schedule.yaml`. Each has an ID of its own, numbered on from those of the schedule, and
+  names the window it was made from as its parent (`cufep.workflow.replica_state_table` gives the
+  rows of all states of the replica exchange of a leg).
+- The samples of a leg record the IDs with the states: `state_ids` and `parent_state_ids` in the
+  order of the states, and `stage_state_ids`, the stages of the path by the IDs of their first
+  and last window (`hrex/manifest.json`). The analysis reads them: the window a boosted replica
+  is counted at is its parent, and the stages whose free energies a result lists are those the
+  samples name, not what the coefficients of the windows suggest (a path can have two windows
+  with the same lambda values, which differ in the REST2 scale alone). A leg is continued only
+  if the IDs of its schedule, and the parents of its boosted replicas, are those of its samples
+  ("Running again in the same output directory").
+- Samples written before the IDs existed record none, and are read as they always were by every
+  command: their windows by position, their stages by the coefficients, and a boosted replica at
+  the one window that has its lambda values. Where two windows have them, the window it was made
+  from cannot be restored from the samples: they are not read, and the message says why (until
+  then the first of the two was taken). Such samples stay without IDs when their leg is
+  continued.
+
 ### Fixed windows
 
 `lambda_schedule.mode: fixed` uses the windows of the configuration: per leg and stage a
 number of windows or the lambda values. The recommended values, which are the defaults, are
-those of OpenFE's ABFE protocol: 30 windows for the complex leg and 14 for the solvent leg.
+those of OpenFE's ABFE protocol: 30 windows for a complex leg with a restrain stage (25 on the
+default path, which has none) and 14 for the solvent leg.
 
 Windows that the precalculation of a run does not choose (these, the windows of
 `lambda_schedule.file`, and windows a leg keeps whose start configurations are made again) get
@@ -434,9 +588,11 @@ lambda coordinate and runs the precalculation for the ligand in solution only. I
 every stage of every leg is treated as one such coordinate, with its own candidates, overlap
 matrix and bad sections; at most one window is added per stage and iteration. The start
 (`initial_windows`) of the solvent leg is 5 evenly spaced windows for discharge and 9 for
-vanish. The complex leg starts from the recommended windows of mode fixed (their defaults,
-whatever `lambda_schedule.windows` is set to): 6 for restrain, 11 for discharge and 15 for
-vanish, the last denser from lambda 0.6 on ("The starts of the complex leg that were
+vanish. The complex leg starts from the rows of the table of its default path `staged`
+(whatever `lambda_schedule.windows` is set to): 21 for discharge and the 44 values of vanish,
+64 windows in all; a leg on `sequential` has the 6 windows of its restrain stage before them,
+69 in all. Until 2026-12-17 the start was the recommended windows of mode fixed, 6 for
+restrain, 11 for discharge and 15 for vanish ("The starts of the complex leg that were
 compared"). The number of windows of a stage never falls, so the start is also the
 smallest schedule. A stage is given a number of evenly spaced windows or the lambda values of
 its start. They must be candidates and need not be evenly spaced (cuFEP's own: the paper starts
@@ -492,7 +648,7 @@ the two) and walked through them.
 | the overlap compared with the threshold | the element of the overlap matrix of the current windows | the same in the solvent leg (`overlap_matrix: stage`); in the complex leg by default the overlap of the two windows of a pair alone (`overlap_matrix: pair`, cuFEP's own, the owner's decisions of 2026-11-21 and 2026-11-22) |
 | settings of the two legs | one precalculation, for the ligand in solution | each leg has its own: the mode, the threshold, the overlap matrix, the candidates, the start, the limit and the MD per new window can differ between the legs (configuration.md) |
 | MD per new window of the precalculation | 50 ps | solvent leg: 50 ps. Complex leg: 500 ps recorded after 500 ps of equilibration, because the pocket adapts to a partly decoupled ligand over hundreds of picoseconds ("What was measured on TYK2") |
-| initial windows | 9 evenly spaced ones, for the one lambda coordinate of a relative transformation | solvent leg: discharge 5 and vanish 9, evenly spaced. Complex leg: the recommended windows of mode fixed, restrain 6, discharge 11 and vanish 15, the last denser from lambda 0.6 on (the owner's choice of 2026-11-22). A stage is given a number of evenly spaced windows or the lambda values of its start, not necessarily evenly spaced |
+| initial windows | 9 evenly spaced ones, for the one lambda coordinate of a relative transformation | solvent leg: discharge 5 and vanish 9, evenly spaced. Complex leg: the rows of the table of the default path `staged`, discharge 21 and the 44 values of vanish, 64 windows in all (the owner's decision of 2026-12-17; a leg on `sequential` has the 6 of its restrain stage before them, and the recommended windows of mode fixed, restrain 6, discharge 11 and vanish 15, were the start until then). A stage is given a number of evenly spaced windows or the lambda values of its start, not necessarily evenly spaced |
 | where the precalculation runs | the ligand in solution; the schedule is then used for the bound and the free state | each leg has its own precalculation, stage by stage (the restrain stage exists only in the complex leg) |
 | replica exchange | none in the paper's runs | Hamiltonian replica exchange |
 | after the production | not part of the method | the analysis checks the overlap and the number of independent samples, the levels of the literature, and shows the forward and reverse series and the halves without a verdict ("Checks of the analysis"); the user runs a leg again with more windows or a longer production ("When a leg carries a message") |
@@ -628,7 +784,12 @@ of the start, and no result is below the level of overlap of 0.03 (the lowest ov
 ligand is 0.140 to 0.172 for TYK2 and 0.105 to 0.169 for A2A). With three calculations per
 ligand (commit 8465a80, December 2026; the records in `benchmarks/results/`) the complex legs
 had 32 to 36 windows for TYK2 and 30 to 34 for A2A, and one of the 51 A2A calculations is below
-that level (4m, 0.019 in the restrain stage).
+that level (4m, 0.019 in the restrain stage). With the defaults of 2026-12-17, whose start is the
+64 windows of the two stages the path `staged` runs (the images of commits e9fc5fe, b5f706b and 502b183, which
+put the sets together; the records in `benchmarks/results/`)
+the complex legs had 64 to 65 windows in both sets and the solvent legs 16 to 22, no calculation
+is below the level, and the lowest overlap of a ligand is 0.095 to 0.105 for TYK2 and 0.080 to
+0.091 for A2A.
 
 *What windows do not cure.* Before that comparison, runs of TYK2 ejm_31 differed by the same
 amount with 13 to 34 windows per leg. In the solvent leg the free energy follows the orientation of the ligand's
@@ -709,7 +870,8 @@ the lambda of its decoupled end and as many at that of its restrained coupled st
 the restrain stage), whose hot region is scaled more the farther they are from their window, up
 to `scale` (the reduced FEP/(λ,H)-REMD of Jiang, Thirman, Jo and Roux, J. Phys. Chem. B 2018,
 122, 9435, whose replica exchange ends at the restrained bound state). They exchange with the windows; the free energy is that of the
-windows alone, as in the paper (configuration.md).
+windows alone, as in the paper (configuration.md). Each names the window it was made from by its
+ID ("State IDs and the progress of a window"), and the round trips count it there.
 
 With the pocket in the hot region (the residues within 0.4 nm of the ligand), an ALS threshold
 of 0.18 and 5 ns of production per window, one calculation of each example gave -8.94 ± 0.77
@@ -880,7 +1042,13 @@ insertion and of a deletion, how many were made, and the number of waters in the
 move (`gcmc`); the checkpoint holds the waters of every replica; the result of the leg gives the
 sums over the production by window and the mean, lowest and highest number of waters in the
 sphere (`gcmc`), as numbers without a verdict. The settings of the moves, with the two numbers of
-the water as they were used, are among the conditions of the samples of the complex leg.
+the water as they were used, are among the conditions of the samples of the complex leg. From
+them the result of a leg records what its samples were made with (`water_moves`): `enabled`,
+and for a leg with the moves `excess_chemical_potential_kcal_per_mol`, `standard_volume_nm3` and
+the rule of the mover for the velocities of an inserted water
+(`velocities_of_an_inserted_water`). The complex legs of the repeats of a ligand must agree in
+whether they made the moves and in the two numbers of the water before they are combined
+("Running again in the same output directory", the legs of a ligand).
 
 Not in this version: nonequilibrium insertions (GCNCMC), moves in the whole cell, moves in the
 solvent leg, the moves together with the water relocation moves.
@@ -1264,7 +1432,9 @@ belong together:
   from iteration 0 with an empty storage. Where the production begins is recorded before the
   first iteration, so that an interrupted leg is not analysed with its equilibration (`cufep
   analyze` says "no production yet" for a leg that has not reached it).
-- Samples are continued only under the conditions they were made under: the lambda states,
+- Samples are continued only under the conditions they were made under: the lambda states and
+  their IDs (with boosted replicas also the window each was made from; samples written before
+  the IDs existed are held to the lambda states alone),
   temperature, pressure and barostat, friction, time step, length of an iteration, backend,
   precision, the System with its restraint and REST2 region (a checksum of its XML), the tail
   correction (its two radii, the numbers of atoms and a checksum of their parameters), and
@@ -1327,11 +1497,201 @@ belong together:
 - Workers are started by one function for the replica exchange, the lambda precalculation and a
   change of GPUs: if one does not start, every worker that was started is stopped before the
   error is raised, and the workers and the GPUs the sampler names agree.
-- A leg is repeated on stock OpenMM (`backend.fallback`) only after a failure of the backend:
-  a worker that died, hung, did not start, or failed twice from the same configurations, or an
-  error of OpenMM. Not after a failure to store the samples, and not if the leg had samples
-  from an earlier run (a leg that is continued): its samples stay in `hrex/` and the leg fails
-  with what to do. What a failed cuPotential run left is kept in
+- A failure during the run of a leg (a replica that became non-finite, a fault of a kernel, a
+  worker that died, hung or did not start) is recovered on the backend of the leg and is never
+  repeated on stock OpenMM (the owner's decision of 2026-12-15, issue #37: the faults of the plugin
+  came with replicas that became non-finite, and stock OpenMM gave "Particle coordinate is NaN"
+  on the same legs). The work of a failed worker is done again from the same configurations on a
+  new worker of its device with a new random stream, five times in all at most (cuFEP's own
+  number); then the leg fails with the reason. A process that met an error after which it cannot use
+  the GPU again (CUDA's sticky errors, as 719, which a fault of a kernel of the plugin is) is not
+  used again: a worker is replaced; a trajectory of the MD for the restraint is made again in a new
+  process at 2 fs; a pre-equilibration records beside its file the time step for the next process
+  (2 fs; for the same settings, seed and first time step only, and gone once it is made); and the
+  leg itself is started again in a new process by the scheduler, three times in all at most, going on
+  from what it stored, without setting its windows aside again (`--reschedule` holds for its first
+  start), with a start number never given out before and so new random streams of its workers, on the
+  GPU it had, which is kept for it until it starts again (no other job is given it meanwhile). A
+  process of a leg that holds a Context on a device whose MPS server refuses a new worker ends at
+  once (the server waits for it), after it has read what the other workers there answered. Work that
+  failed on five new workers does not start the leg again: one piece of work is tried at most five
+  times in one process of the leg, and fifteen in all only where processes before ended for a reason
+  of their own; a trajectory given up after its new process failed too does not start the leg
+  again either. Whether a leg starts again is decided from its exception and what it was raised
+  from, and recorded with its error (`new_process` in `error.json`); where it does not, the error
+  says why (`not_started_again`: its error does not call for a new process, no scheduler runs the
+  leg, or no start of the leg is left). A time step lowered after an unstable run is kept beside
+  its MD as it is lowered (the pre-equilibration, each trajectory of the MD for the restraint), so
+  that a new process of the leg begins at it however the process before ended; the record goes
+  once that MD is made; a trajectory run once more, or made again after such an error, starts from
+  that record with the history of the process of the leg, and the process of a trajectory records
+  the error as it fails. A record the scheduler writes (the start of a leg, its error) is tried
+  three times a second apart; one it cannot write ends that leg alone (it is logged), and a leg
+  that failed in a run is failed for every reader: the state of a leg has one reader, which the
+  end of its job, the combinations of ABFE and RBFE, the stored result of a ligand, the analysis
+  again from the samples and the figures all use, and one runner of every kind of leg, which
+  begins it and records its failure. Every error of a leg is written with two copies outside its
+  directory, beside it (`repeat_<n>/<leg>.excluded.json`) and in the directory of its ligand or
+  edge (`repeat_<n>.<leg>.excluded.json`), with the id of its start and `new_process`; each
+  write is tried three times, and those that still cannot be written are said in the result while
+  one stands for them; a failure that no record under its ligand or edge can hold is recorded by
+  the process of the run at the root of the output directory of the leg (`excluded_legs.json`;
+  that of an edge is the directory above ``edges/<a>~<b>``, that of a ligand the directory above
+  it, never another), which the reader reads as well, until a new start of the leg (in the process
+  of the run) or a run that ends it well removes it; it is checked as the lock of every command is
+  taken and as `cufep rbfe analyze` begins, and one that cannot be read or is no record of failures
+  stops the command (and any reader of a leg later) before anything is set aside, combined or
+  written, never taken as a failure of a leg (a start reads it once, before it touches anything of
+  its leg, and takes the leg out of the record as it read it); a run it stops before what its
+  batches left is all recorded keeps every ligand or edge whose legs it began to change and did not
+  settle, or whose failure no record holds, not run as a whole (`not_run.json`, written from the
+  record as the run read it at its start, not read again) before it raises (what the scheduler had
+  decided of each job, on the CPU or in a job process, goes with the stop and is settled, and so does
+  a job whose process ended by itself with a result of its start before the stop; one to start
+  again, stopped, or whose result is not confirmed does not), and a unit none of whose legs began
+  keeps what it has; a set stops there. Before anything is prepared or set aside, every directory
+  from the output directory down to what a run writes or analyses again (the directory of each
+  ligand or edge it runs, `edges/`, its prepared systems, each repeat and leg it runs, the legs that
+  confine the receptor among them, and the legs of those ligands it analyses again), and all they
+  hold (the samples among it), is looked at without following a link: one that is a link, no
+  directory, or that cannot be told refuses the run (cuFEP makes no link), as does a link in what
+  the combination of a unit reads: its prepared systems, its stored result, the repeats it reads,
+  every leg in them with all it holds (the manifest of the samples among it) and the records
+  beside them, not a note or a repeat outside its plan; a leg kept out (the record of its failure
+  beside it) is read for its records alone, by the checks and the combination alike. The paths a
+  combination opens are also looked at as built from the numbers of its repeats, whatever one
+  listing of a directory gives. This holds
+  for each unit the run runs (not the legs of one left out as a whole that it does not run, which
+  are kept out and never read) and for each it does not run that the tables of the directory give
+  a free energy (every one, where its summary cannot be read in three attempts): the run is
+  refused before it writes anything rather than the tables losing it, and the writers of the
+  tables (ABFE and RBFE) refuse it as well; a unit without a free energy is shown without one.
+  `timing/` is
+  neither emptied, read nor written through a link (a diagnostic); the lock of the directory and the
+  logs are written only to files of their own, never through a link; a cache of the partial charges
+  of a ligand that is a link is refused, and one is used only where it records its method and
+  digest and they, its shape and its net charge are the ligand's. A unit whose directory, or `edges/`, is a
+  link, no directory or cannot be looked at is neither combined (by a run, a set or `cufep rbfe
+  analyze`) nor written to. The end of a job reads the records of its own start alone. The reader takes the copies first: the leg failed, whatever
+  its directory holds (an earlier result its run could not set aside, an error not written, of the
+  same time or not seen for a moment), until a new start of the leg (after its earlier result is
+  set aside) or a new result removes them; a result made again from the samples does not. Every
+  record (the stored result of a ligand, the restraint of a complex leg and the directory of a leg
+  among them) is read or looked at directly, a read that fails is tried again a second apart, and a
+  file is not there only where three looks find none; a look that cannot tell in three attempts
+  ends what counts by it (the repeats of a stored result, which are not counted where the result
+  names them) and is said. A start has one id, given by the scheduler as it begins
+  the leg and kept by its job process; the result of a leg names it, a result of another start
+  does not count while a start is in the directory, and the end of a job reads the records of its
+  own start only. Every operation of a start (its directory, the setting aside of an earlier
+  result, the removal of the records of an earlier failure, its marker) is tried three times in
+  all, and so is the start of the process of its job, one that cannot be started ending that leg
+  alone (a process that started before its start raised is followed as it runs, never started a
+  second time, and a close of the pipe of a job that fails is that job's own); an earlier result
+  it cannot set aside keeps the leg from starting and stays, and a run that fails removes a result
+  of its own start only. A combination reads each leg once, for what it combines and for the
+  digests it records, and the stored result of a ligand is compared with every leg it was combined
+  from and every leg there now. Whatever fails in the handling of the end of one job (its
+  records, an error without text) is the end of that job alone, and what the scheduler decided of it
+  first (a start again, its result) stands whatever its log or the giving out of the GPUs does after
+  it. A line of a log and the record of where the time went (`timing.json` of a leg, of a unit of a
+  set and of the set) decide nothing: one that cannot be written or read is a line of the log and
+  fails no run. The scheduler writes
+  the error of a leg it could not start, and leaves an earlier result where it is; it handles one
+  start whose records it tried again, and one ended job, per pass, and reads the requests of the
+  jobs that run in between. Every leg that failed in a run is a failed leg of it (its exit code),
+  also a leg the run added by itself and whose repeat cannot be combined. The legs a run was to run
+  that did not end well (failed, or not run where a later batch, as that of the legs that confine
+  the receptor, was not made or did not start) are settled as each batch returns, before anything
+  that may fail: those not run are recorded failed beside their directories, and an error raised
+  later hands them all to the set, which leaves them out whatever their directories hold. A batch
+  that does not return (its scheduler raised, or the run was interrupted), and a job whose runner
+  raised on the CPU, are settled from the records of the start of each leg: one that finished in it
+  counts, one that failed or ended without a result is failed, one never begun did not run and
+  nothing of it is changed. What the scheduler had decided before it stopped (on the CPU and in job
+  processes, whatever stopped it: an interrupt, a failure of the scheduler or of the end of the
+  monitor of the GPUs, the record at the root) goes with the stop and is not read again: only the
+  other legs are settled from their records. A run of its own writes the ligands or edges it
+  changes in `not_run.json` ahead of its first job, with the legs it is to change, and takes each
+  out as it settles it; a run stopped anywhere in between (by SIGTERM or SIGHUP, which end a run of
+  its own as Ctrl-C does, as well) leaves each unit it began to change with the legs it did not
+  settle, which a later run that settles them takes out while its other legs keep what they have,
+  and a unit none of whose legs began as it was; a run killed outright leaves every unit of it
+  with its legs. A record that cannot be written ahead is written back as it was read, and the run
+  changes no leg. The process that holds the lock of the directory (a run, a set) keeps the
+  record as it read it and what it did, and writes it whole: it is never decided from a read of
+  the file again. A unit whose recorded legs a run settles is held to that run's checks, analysed
+  again and combined as one not left out; a compound of a set stopped after some of its legs began
+  is kept not run by the set with the legs it did not settle. A unit of a set
+  (ligand or edge) that did not run (its file could not be read, its preparation failed, or its
+  run raised) gives no result and says why, also in later runs of other units and in `cufep rbfe
+  analyze`, until a run runs it (`not_run.json` in the directory, read as the records of a leg;
+  one that cannot be read stops the tables); of a unit in that record before the run (as the run
+  found it; a set gives each of its compounds the record as the set found it, before it wrote in
+  it), each leg of its directory that that run does not run (another leg, another repeat) then
+  keeps the exclusion, recorded beside it; the directories above its legs (the unit, and `edges/`
+  above an edge) are looked at first, then the legs are listed and looked at as every record, in
+  every repeat the run ran, its stored plan gives or one of several listings of its directory gives
+  (whatever numbers are missing between them), each at its own path (complex, solvent, and for a
+  ligand the legs that confine the receptor; no other directory is written in, no link followed; a
+  leg of it the run did not run is neither analysed again, nor drawn, nor held to the conditions of
+  the run), and where one is a link or cannot be told (nothing there only where three looks found
+  nothing) the unit stays in the record as a whole; a ligand without its combined result is
+  combined over the repeats its listings give, by their own numbers, and one with a result of an
+  earlier version over the repeat numbers that result names. An edge in that record that a run does
+  not run is not held to the checks of the results the run combines, and those checks read each leg
+  as the combination does (a leg that failed or is kept out is not read). The exit code of the
+  run is that of the legs it ran, a leg of any kind that gave no free energy among them (whether or
+  not its repeat can be combined), and a leg that confines the receptor by another restraint than
+  its complex leg (only where that leg confined it), also for a unit that stays left out. A set
+  checks before it writes only the compounds whose files can be read, and keeps a compound not run
+  as soon as it knows it (those chosen whose files cannot be read as soon as its checks have passed,
+  before it looks whether any compound is prepared; one whose preparation
+  failed before it prepares the next; the next one whose preparation could not start, before it
+  stops), writes every compound in that record ahead of its own preparation and run (a set stopped
+  in between, also by SIGTERM or SIGKILL, leaves it not run; one only being prepared ahead is not
+  written) and takes it out as soon as its run has ended for the set: its run returned,
+  an error came after its run ended, or its jobs ended with the legs of a compound left out before
+  that the run did not run kept out leg by leg (one rule for a run that returned, an error and an
+  interruption; an interruption as the record is written writes it all the same); a run whose failures no record could hold, not even at the root, keeps
+  its units in it. Where the estimate of the network cannot be made,
+  the edges are given with the reason. The reader reads `result.json` and `error.json` directly
+  (bytes that are no UTF-8 are a record that cannot be read), three times in all a second apart
+  while one is there and cannot be read; a result that could not be read in every attempt is kept
+  as `result.unreadable.json`, one that was never read is neither set aside nor deleted, and an
+  error that is there is never written over (a file written only where there is none is created
+  exclusively, and one this write created and could not complete is removed).
+  The scheduler returns what it decided of each leg. The complex leg of an edge, which waits for
+  the windows of its solvent leg, asks the scheduler whether that leg ended for good (it is
+  answered alone; nothing is sent to a job that did not ask) and then stops for good, whatever
+  error the solvent leg had. It reads the solvent leg with the one reader of the state of a leg
+  before it takes any window: a failure for good (also one recorded only in the copies of its
+  error) ends it whatever windows the directory holds. The windows a run determines again
+  (`--reschedule`) are set aside as the scheduler begins their leg, before its process starts: the
+  windows there are of the run, or those the solvent leg goes on from, and are taken at once (no
+  time of a file decides it). A solvent leg the scheduler does not run in this run gives what it
+  has, and is not waited for; a run of complex legs alone reads, before anything is set aside, the
+  windows each would take (no link from the output directory down, its solvent leg's directory
+  among it, a schedule of the solvent leg, of the REST2 scale of the run) and the state of the
+  solvent leg: one that failed, or waits to start again, refuses the run. The leg looks at the way
+  to the windows again before it reads them. On the CPU no leg is started again:
+  a record that says so ends the wait at once, and a solvent leg that ran before and left no
+  windows ends it after three looks. At the end of the MD for the restraint the answers of the other
+  trajectories are read (a process that ended without a word as well), and one that failed for
+  good (its attempts used up, whatever its error) is what ends it; every cause is logged.
+  Before a pool of windows ends
+  with an error, the answers of its workers on every GPU are read, and a refusal of the water moves
+  among them is what stops the leg; a worker stopped with a failed one of its device that had died
+  with its window counts as a failure of that window, one still alive with it unfinished does not.
+  The workers of a precalculation take the count of the starts of
+  the leg in a new process as the number of their start (0 as it is started); those of the replica
+  exchange a number never given out before in the directory of its samples (`hrex/starts.json`; a
+  record that cannot be read is refused). A leg given more workers on a device where it keeps one,
+  whose new one the MPS server refuses, stops and starts again the one it keeps. The leg says each of these in its log and its
+  notes. `backend.fallback` decides only what runs a System
+  the plugin cannot run, found before the run (constraints its integrator cannot solve: those that need
+  CCMA, as the plugin and OpenMM sort them; it solves only SETTLE and SHAKE clusters). Earlier
+  versions repeated a failed leg on stock OpenMM and kept what the failed run left in
   `hrex_failed_cupotential/`, `hrex_failed_cupotential_2/`, ...
 - The number of MD steps of an iteration and the numbers of iterations of the equilibration
   and the production follow one rule for the run and for every check of stored samples
@@ -1349,9 +1709,34 @@ belong together:
 - A lambda schedule from a file (`lambda_schedule.file`) must be one of the same leg and of the
   REST2 scale of the run: its stages, its two end states and its scale are checked before the
   leg takes it over, and before the run writes anything. Give a directory as written by `cufep
-  benchmark freeze`, or the file of one leg together with `--leg`.
-- A leg whose archive (`--reschedule`) was begun and not completed is not run as it is: the
-  run is refused until `--reschedule` is given again, which completes the archive.
+  benchmark freeze`, or the file of one leg together with `--leg`. `freeze` copies the schedules of
+  the repeats as a run names them (`repeat_<n>`, no other directory), refuses two that would be
+  copied to one file, and writes nothing where its destination, or what leads to it, is a link (a
+  destination given is looked at from the root of its path down).
+- A leg whose archive (`--reschedule`) was begun and not completed is not run as it is (ABFE and
+  RBFE alike, before any other check of the leg): the run is refused until `--reschedule` is given
+  again, which completes the archive. An archive never takes a file of a later run for its own:
+  where the leg holds again a name the begun archive holds, nothing is moved and the run says so.
+  What it sets aside is looked at as every record (three looks), and what is there again is moved
+  into the same archive before it is completed; the scheduler sets aside once as it begins a leg,
+  and the leg's process does not again.
+- Values of the water (grand canonical moves) that a summary holds of a leg are never replaced by
+  other values read from the record of its samples: the analysis and the run refuse, nothing
+  written. Where each value comes from is told value by value, as it is read: every value where
+  the result of the leg records none (a version before results recorded them), the rule for the
+  velocities of an inserted water alone where the result records the values and not the rule.
+  What a result records is the leg's own record; a leg run again writes a new one, and its values
+  are taken. Where a value is read as another and the result cannot be read to tell where it
+  comes from, nothing is written. Whether the moves were made is the result's own record alone
+  (its counts of the moves): the record of the samples never switches them on or off. The
+  analysis and the run hold each repeat with a ddG to what the summary holds of it, read alike
+  (of a summary that holds the water of an edge alone, the edge's), against what the complex leg
+  of that repeat gives now, read from the leg itself whatever the repeat has now, and only for
+  the repeats the directory combines now (as every check of what a summary was made from).
+- The record of the samples of a leg is read once by one analysis: every value an analysis takes
+  from it (the water, the bonded terms of the dummies, the rule of the mover) is one value in the
+  summary it writes and in the checks that hold the summary to the directory, and a read that
+  fails leaves that value unknown for both, which the check of what is gone refuses.
 - How the bilayer changed and how far the ligand was from its input pose are taken from the
   files of the leg whenever its result is made, as numbers. The notes with a verdict on them
   that earlier versions wrote into those files and into their results (whether the bilayer had
@@ -1376,6 +1761,34 @@ belong together:
   correction for samples made without its data, or a correction by reweighting for a leg with
   no tail energies in its production. What an analysis needs from samples is checked in one
   place for the run, for the legs it does not sample and for `cufep analyze`.
+- The result of a leg gives its free energies in kJ/mol and says so (`units`); the result of a
+  ligand is in kcal/mol. Before legs are combined, the unit of every result that enters is
+  read: those of the complex and the solvent leg of every complete repeat and, with
+  `receptor_reorganization.mode: confine_release`, those of the two legs that confine the
+  receptor. If a result names no unit, or another one than kJ/mol, the ligand gets no binding
+  free energy, the result names every leg with the unit its result gives, and the command ends
+  with an error.
+- Legs that soften torsions (`alchemy.torsion_softening: rotatable`) are combined only if they
+  decouple the ligand to the same end: the softened torsion terms and the coefficients of the
+  decoupled end that each leg recorded of its own System (`path.json`; configuration.md,
+  "Paths") are compared, and the result names the term or the coefficient that differs. The
+  result of the ligand says how the ends were compared (`decoupled_end_compared`); for legs
+  whose `path.json` is of the first version of that file, by the rotatable bonds and the
+  number of terms about each alone.
+- The complex legs of the repeats of a ligand are combined only if they were sampled with the
+  same grand canonical moves of water (`sampling.gcmc`): all with the moves or all without,
+  and with the same excess chemical potential and standard volume of water, as the result of
+  each leg records them from its samples (`water_moves`). Complex legs of two chemical
+  potentials were not in equilibrium with one water and are not repeats of one calculation.
+  If they differ, the ligand gets no binding free energy, the result names every complex leg
+  with its moves, and the command ends with an error; a run that would sample a complex leg
+  with other moves than a finished complex leg it does not sample is refused before it samples
+  anything. The solvent leg makes no such moves and is not asked. A result of a version before
+  the record: without the counts of the moves (`gcmc`) it was made without them; with the
+  counts it was made with them, with the values that its samples record. Where those samples
+  are not there, the leg is compared by the moves alone (it is not combined with a leg without
+  them), and the result of the ligand names it under `not_compared`. The reading of the record
+  is the one of the relative calculation (rbfe.md).
 - A leg that a run does not sample (`--leg`, `--ligand`) keeps the result of an earlier run.
   If that result is of another analysis (another version of the method, other settings of
   the `analysis` section, or other levels for the notes on bilayer and pose), it is made again
@@ -1408,6 +1821,7 @@ version wrote without a record of what they were made from are treated as follow
 |---|---|
 | samples (`hrex/samples.h5`) without recorded conditions | read and analysed, never added to, and not written to. That version stored neither the soft-core nor pressure and friction, and it rewrote temperature, backend and states whenever it opened the file, so nothing on the disk shows what the samples were made with. They are held to what their file does hold and to what their version could do: a run with another temperature, other lambda states or another length of an iteration is refused, so is one that asks for more production than they have, and so is one that asks for a treatment that version did not have (`alchemy.annihilate_electrostatics: true`, `alchemy.softcore_b: 2`). A leg that has all its iterations is analysed as it is: the release of the restraint is computed at the temperature of the samples, and the pressure, which they do not record, is named as not compared when the legs are combined. To sample further, the leg is started anew with `--reschedule` |
 | samples in one file (`hrex/samples.h5`, without `manifest.json`) | read as that version stored them: up to its stored counts (`committed_counts`), or, for the versions before them, up to the iterations that all their row datasets hold. A run that continues them never writes to that file: it adds parts and a manifest that names the file, with those counts, as its first part |
+| a schedule and samples without the IDs of their states | read, continued and analysed as that version left them: the windows by position, the stages by the coefficients of the windows, a boosted replica at the one window with its lambda values. Samples in which two windows have the lambda values of a boosted replica are not read, and the message says that the window it was made from is not recorded ("State IDs and the progress of a window") |
 | a checkpoint without the number of its stored rows | not continued from (see "A leg and its own files" above); the run is refused before anything is written |
 | samples that record their conditions with a checksum of the System and without the settings behind it (one version) | before a run, the System is built again from the files of the leg and all recorded conditions are compared, so that a run with another soft-core, restraint or REST2 region is refused before anything is written. If a file needed for that is missing, the run is refused |
 | prepared systems, pre-equilibration, restraint without a record | refused where what the file does hold contradicts the run (bilayer or not, barostat, box shape, ligand; length of the MD, a larger time step than configured; restraint selection and force constants). Otherwise used, and the leg and the ligand result name them (`origin_not_recorded`) |
@@ -1439,11 +1853,23 @@ exchanged.
   windows and writes the result back.
 - When all workers have finished, the job exchanges lambda windows between replicas and
   commits the iteration. Only energies and window indices pass between processes. If a
-  worker dies, its input is still intact; it is restarted once and the iteration repeated.
+  worker fails, its input is still intact; it is restarted and the iteration repeated, five times in all at
+  most, on cuPotential (never on stock OpenMM). The same holds for a window of the lambda precalculation.
+  A worker that the MPS server does not take when it starts (after a fatal GPU error on a
+  device the server takes no new client until every client of that device has left) is
+  started again after 10 s, 61 starts at most (up to 600 s of waiting, about ten times the
+  longest clearing of a device seen on the runs of issue #37: 63.8 s; six starts, about one
+  minute, were too few on one of them), each written to the log; a start that fails
+  for another reason, or is refused every time, is the failure of the backend it was. When
+  the replacement of a worker is refused, the other workers of the leg on that device are
+  stopped and replaced with it (the error has made their Contexts useless, and one of them
+  that had nothing left to compute would keep the server waiting); what they computed in
+  the iteration before the error stays.
 - Several workers share one GPU at the same time through NVIDIA MPS; cuFEP starts its own
   MPS daemon. The oversubscription factor is the number of workers of a job per GPU; it is
-  chosen from the size of the system (small systems leave most of a GPU idle). Without MPS
-  it is 1.
+  chosen from the size of the system (small systems leave most of a GPU idle); a size is a
+  positive whole number of atoms (the receptor without the ligand: the one the run prepared), and
+  a system whose size is not known gets the factor of the largest systems. Without MPS it is 1.
 - All GPUs form one pool. A job that is in pre-equilibration or in the restraint search
   holds one worker. The rest is divided among the jobs that run the trajectories from which a
   restraint is chosen (`restraints.selection: interactions`, one worker per trajectory), that
@@ -1456,7 +1882,9 @@ exchanged.
 - A job starts only when its first worker and the first worker of every running job fit on
   the GPUs: a worker of a job with oversubscription factor f takes 1/f of a GPU, and no GPU
   is ever given more. Without MPS (factor 1) every GPU runs one worker, so one GPU runs one job
-  at a time.
+  at a time. Among GPUs as empty, a job that can go anywhere takes last one where a sampling job
+  has its first worker, which would else have to move; workers are moved between iterations, and
+  none after the last one.
 - The GPUs are CUDA device numbers as `CUDA_VISIBLE_DEVICES` leaves them (`resources.gpus`,
   `--gpus`); cuFEP sets `CUDA_DEVICE_ORDER=PCI_BUS_ID` so that a device number names the same
   GPU as nvidia-smi does, whose load decides which GPUs are free and is reported.

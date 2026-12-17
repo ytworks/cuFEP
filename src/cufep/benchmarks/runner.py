@@ -566,16 +566,42 @@ def freeze_schedules(name: str, run_dir: str | Path, dest: str | Path | None = N
     and are read only (review of PR 1: the default under ``benchmarks/<name>/`` there could not be
     written by the user of the image).
     """
+    import re
     import shutil
 
     from cufep.files import publish
+    from cufep.workflow import WorkflowError, _kind_of, refuse_links_on_the_way
 
     run_dir = Path(run_dir)
     dest = Path(dest) if dest else run_dir / "frozen_schedules"
+    # the schedules of the legs of the repeats of the run: repeat_<n> as a run names them, and no other directory
+    # (review of 098f16a: the schedule of repeat_0_backup was copied over that of repeat_0)
+    found = sorted(sched for sched in run_dir.glob("*/repeat_*/*/schedule.yaml")
+                   if re.fullmatch(r"repeat_(0|[1-9][0-9]*)", sched.parent.parent.name))
+    # every schedule copied is one of the run (its ligand, repeat and leg no link) and every place it is copied to is
+    # one of the destination, before anything is copied (review of 97b74b9: with a ligand of frozen_schedules/ a link,
+    # the schedule where it led was replaced); the default destination is looked at from the run directory down, and
+    # a destination given from the root of its path down, every directory on the way among it (reviews of 098f16a and
+    # 8913d6d: a destination that was a link, or below one, had the schedules written where it led)
+    refuse_links_on_the_way(run_dir, [sched.parent for sched in found], inside=False)
+    targets = {sched: dest / sched.parent.parent.parent.name / f"{sched.parent.name}_r"
+               f"{sched.parent.parent.name.removeprefix('repeat_')}.yaml" for sched in found}
+    if len(set(targets.values())) != len(targets):
+        raise WorkflowError("two schedules of the run would be copied to one file: nothing was copied")
+    if dest == run_dir / "frozen_schedules":
+        refuse_links_on_the_way(run_dir, [target.parent for target in targets.values()], inside=False)
+    else:
+        origin = Path(dest.absolute().anchor)
+        refuse_links_on_the_way(origin, [target.parent.absolute() for target in targets.values()] or
+                                [dest.absolute()], inside=False)
+    kinds = {sched: _kind_of(sched) for sched in found}
+    not_files = [f"{sched} ({kind})" for sched, kind in kinds.items() if kind != "file"]
+    if not_files:
+        raise WorkflowError("a schedule of the run is a link, or cannot be looked at: " + "; ".join(not_files[:5])
+                            + ". Nothing was copied")
     n = 0
-    for sched in sorted(run_dir.glob("*/repeat_*/*/schedule.yaml")):
-        leg, repeat, ligand = sched.parent.name, sched.parent.parent.name.split("_")[1], sched.parent.parent.parent.name
-        target = dest / ligand / f"{leg}_r{repeat}.yaml"
+    for sched in found:
+        target = targets[sched]
         target.parent.mkdir(parents=True, exist_ok=True)
         publish(target, lambda tmp, sched=sched: shutil.copy(sched, tmp))
         n += 1

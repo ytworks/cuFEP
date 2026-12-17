@@ -501,8 +501,7 @@ def test_the_water_moves_of_a_leg_are_those_of_its_result_or_else_of_its_samples
     its samples; a result of a version before a relative leg could make them (no ``gcmc`` at all) was made
     without. A result with counts and without samples was made with the moves, with values of the water that are
     not recorded."""
-    from cufep.rbfe.run import water_moves_differ, water_moves_of_leg, water_values_recorded
-    from cufep.workflow import water_moves_of
+    from cufep.workflow import water_moves_differ, water_moves_of, water_moves_of_leg, water_values_recorded
 
     record = {"enabled": True, "interval_ps": 4.0, "excess_chemical_potential_kcal_per_mol": -6.09,
               "standard_volume_nm3": 0.030345, "cell_pressure_bar": 1.0}
@@ -882,7 +881,7 @@ def test_results_are_not_made_again_without_the_record_of_samples_that_their_sum
     of_the_edge = json.loads(before["summary.json"])
     del of_the_edge["edges"][0]["repeats"][0]["water_moves"]
     (run / "summary.json").write_text(json.dumps(of_the_edge))
-    with pytest.raises(WorkflowError, match="a~b: repeat_\\*/complex/hrex \\(the record of its samples"):
+    with pytest.raises(WorkflowError, match="a~b: repeat_0/complex/hrex \\(the record of its samples"):
         rewrite_results(run)
     (run / "summary.json").write_bytes(before["summary.json"])
     shutil.move(tmp_path / "aside", leg / "hrex")
@@ -1132,3 +1131,93 @@ def test_damaged_records_stop_the_results_from_being_made_again_by_name(tmp_path
     (tmp_path / "aside.json").rename(refused_result)
     (run / "edges.csv").write_bytes(b"\xff\xfe edge,ddg_kcal_mol\n")
     assert table_values(run, "edges.csv", "edge", "ddg_kcal_mol") == {}
+
+
+def test_a_leg_that_failed_in_this_run_gives_no_ddg_whatever_its_directory_holds(tmp_path):
+    """Review of 7703a82 (P1): the start of the solvent leg of an edge could not be recorded, so its process did not
+    set the result of an earlier run aside; the run said the leg failed and edges.csv gave the ddG of the old result
+    (3.000 kcal/mol). A leg that failed in this run gives nothing; the other repeat still counts."""
+    from cufep.rbfe.run import combine_network, failed_jobs
+
+    _write_legs(tmp_path, "a~b", 0, _leg_result(1.0), _leg_result(-2.0))       # repeat 0: an earlier run's legs
+    _write_legs(tmp_path, "a~b", 1, _leg_result(5.0), _leg_result(0.0))
+    failures = failed_jobs([{"edge": "a~b", "repeat": 0, "leg": "solvent",
+                             "error": "the start of this leg could not be recorded (injected); it was not started"}])
+    edge = combine_network(tmp_path, ["a", "b"], [("a", "b")], 2, {}, failures=failures)["edges"][0]
+    assert edge["ddg"] == pytest.approx(5.0)
+    assert edge["repeats"][0]["missing"] == ["solvent"]
+    assert combine_network(tmp_path, ["a", "b"], [("a", "b")], 2, {})["edges"][0]["ddg"] == pytest.approx(4.0)
+
+
+def test_an_edge_leg_whose_run_failed_gives_nothing_and_an_edge_that_did_not_run_stays_out_of_the_analysis(tmp_path):
+    """Reviews of 32bf6ba and cba59d4 (P1): the earlier result of a leg of an edge whose run failed came back in
+    `cufep rbfe analyze --write` (3.000 kcal/mol): an edge reads its legs by the one reader of the state of a leg,
+    where an error newer than the result is a failed leg. An edge of a set that did not run in the run (its file
+    could not be read, or its run raised before its jobs) gives no ddG and says why, and the run records it with its
+    results, so that an analysis of the directory again gives it as the run did."""
+    import json
+    import time
+
+    import yaml
+
+    from cufep.rbfe.run import analyse_directory, combine_network, result_lines
+    from cufep.workflow import write_leg_error
+
+    _write_legs(tmp_path, "a~b", 0, _leg_result(1.0), _leg_result(-2.0))
+    _write_legs(tmp_path, "a~b", 1, _leg_result(5.0), _leg_result(0.0))
+    _write_legs(tmp_path, "b~c", 0, _leg_result(5.0), _leg_result(0.0))
+    _write_legs(tmp_path, "b~c", 1, _leg_result(6.0), _leg_result(0.0))
+    time.sleep(0.01)
+    write_leg_error(tmp_path / "edges" / "a~b" / "repeat_0" / "solvent", "its start could not be recorded",
+                    drop_result=False)
+    summary = combine_network(tmp_path, ["a", "b", "c"], [("a", "b"), ("b", "c")], 2, {})
+    edges = {e["edge"]: e for e in summary["edges"]}
+    assert edges["a~b"]["ddg"] == pytest.approx(5.0) and edges["a~b"]["repeats"][0]["missing"] == ["solvent"]
+    not_run = {"b~c": "its configuration file could not be read"}
+    summary = combine_network(tmp_path, ["a", "b", "c"], [("a", "b"), ("b", "c")], 2, {}, not_run=not_run)
+    edges = {e["edge"]: e for e in summary["edges"]}
+    assert "ddg" not in edges["b~c"] and edges["a~b"]["ddg"] == pytest.approx(5.0)
+    assert any("b~c: no ddG; not run in this run: its configuration file could not be read" in line
+               for line in result_lines(summary))
+    # the analysis again of the directory, as `cufep rbfe analyze` makes it
+    (tmp_path / "summary.json").write_text(json.dumps(summary))
+    (tmp_path / "network.json").write_text(json.dumps({"ligands": ["a", "b", "c"], "edges": [["a", "b"], ["b", "c"]]}))
+    (tmp_path / "resolved_config.yaml").write_text(yaml.safe_dump({"sampling": {"repeats": 2}}))
+    again = {e["edge"]: e for e in analyse_directory(tmp_path)["edges"]}
+    assert "ddg" not in again["b~c"] and "not run in this run" in again["b~c"]["not_run"]
+
+
+def test_an_edge_without_a_standard_error_leaves_the_edges_of_the_run(tmp_path):
+    """Review of cba59d4 (P2): two repeats of an edge with the same ddG give it no standard error between repeats;
+    the estimate of the network raised, and no edge of the run was given. The edges are given, with a note why
+    there is no dG of the ligands."""
+    from cufep.rbfe.run import combine_network
+
+    _write_legs(tmp_path, "a~b", 0, _leg_result(5.0), _leg_result(0.0))
+    _write_legs(tmp_path, "a~b", 1, _leg_result(5.0), _leg_result(0.0))
+    summary = combine_network(tmp_path, ["a", "b"], [("a", "b")], 2, {})
+    assert summary["edges"][0]["ddg"] == pytest.approx(5.0) and summary["dg"] is None
+    assert any("the estimate of the network could not be made" in note for note in summary["notes"])
+
+
+def test_the_edges_that_did_not_run_stay_on_every_way_out_and_through_runs_of_other_edges(tmp_path):
+    """Review of 498d0eb (P1): with two measured edges of other temperatures the network returned early without the
+    edges that did not run, and an analysis again gave the ddG of an earlier run of a~c (3.000); a later run of b~c
+    alone dropped the record of a~b, whose earlier ddG came back. The record is in what every way out returns, and a
+    run carries the edges it did not run; an edge it runs is no longer one."""
+    from cufep.rbfe.run import combine_network
+    from cufep.workflow import record_units_not_run
+
+    _write_legs(tmp_path, "a~b", 0, _leg_result(1.0), _leg_result(0.0))
+    _write_legs(tmp_path, "b~c", 0, _leg_result(2.0, temperature=310.0), _leg_result(0.0, temperature=310.0))
+    _write_legs(tmp_path, "a~c", 0, _leg_result(3.0), _leg_result(0.0))
+    edges = [("a", "b"), ("b", "c"), ("a", "c")]
+    summary = combine_network(tmp_path, ["a", "b", "c"], edges, 1, {}, not_run={"a~c": "its file could not be read"})
+    assert summary["not_run"] == {"a~c": "its file could not be read"} and summary.get("inconsistent_edges")
+    # the record of the directory (not_run.json): a later run of b~c alone carries a~c; a run of a~c ends it
+    assert record_units_not_run(tmp_path, ["a~c"], {"a~c": "its file could not be read"}) == {
+        "a~c": "its file could not be read"}
+    assert record_units_not_run(tmp_path, ["b~c"], {}) == {"a~c": "its file could not be read"}
+    assert record_units_not_run(tmp_path, ["b~c"], {"a~b": "its run ended with WorkflowError"}) == {
+        "a~c": "its file could not be read", "a~b": "its run ended with WorkflowError"}
+    assert record_units_not_run(tmp_path, ["a~c", "a~b"], {}) == {}

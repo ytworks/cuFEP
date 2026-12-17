@@ -79,6 +79,49 @@ def publish_text(path: Path | str, text: str) -> Path:
     return publish(path, lambda tmp: tmp.write_text(text))
 
 
+def publish_new(path: Path | str, text: str) -> bool:
+    """Write a text file in one step where there is none: the whole file is written and made durable under a name
+    of this call alone, then linked to ``path``, which fails where ``path`` is there. On a file system without hard
+    links ``path`` is created exclusively (O_EXCL) and written. Either way a file that is there is never written
+    over: False, and nothing changed (review of cba59d4: a look for the file, then a rename, wrote over an error
+    that was there and not seen). The temporary file is removed in every case."""
+    import uuid
+
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}{WRITING}")
+    try:
+        tmp.write_text(text)
+        fsync_path(tmp)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            return False
+        except OSError:                                 # no hard links here: an exclusive create
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            except FileExistsError:
+                return False
+            try:
+                left = memoryview(text.encode())
+                while left:
+                    left = left[os.write(fd, left):]
+                os.fsync(fd)
+            except BaseException:
+                # the file this call created and could not complete goes: no half record is left to be taken as
+                # one that is there (review of 498d0eb: an empty error.json stopped every later attempt)
+                os.close(fd)
+                fd = None
+                path.unlink(missing_ok=True)
+                raise
+            finally:
+                if fd is not None:
+                    os.close(fd)
+    finally:
+        tmp.unlink(missing_ok=True)
+    fsync_path(path.parent)
+    return True
+
+
 def publish_npz(path: Path | str, **arrays) -> Path:
     """:func:`publish` a NumPy ``.npz`` archive (written to an open file, so that NumPy does not
     append ``.npz`` to the temporary name)."""

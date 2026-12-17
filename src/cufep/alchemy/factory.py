@@ -58,6 +58,13 @@ REST2 (``rest2=True``)
     ``annihilate_electrostatics`` the Coulomb energy of a pair inside the ligand carries s like
     every pair of two hot atoms: lambda^2 * s is the square of that parameter, and lambda * s
     its product with sqrt(s).
+
+Softened torsions (``softened_axes``)
+    The proper torsions about the given bonds of the ligand (``alchemy/torsions.py`` chooses
+    them) go into a ``CustomTorsionForce`` scaled by ``lambda_torsions``: 1 is the force field,
+    0 leaves no torsion term about these bonds. With REST2 the same terms also carry s, as every
+    proper torsion of the hot region, and they are not in the REST2 force. The Lennard-Jones and
+    1-4 interactions inside the ligand are not changed.
 """
 from __future__ import annotations
 
@@ -72,6 +79,10 @@ from cufep.backends.base import clone_system, find_forces
 LAMBDA_ELECTROSTATICS = "lambda_electrostatics"
 LAMBDA_STERICS = "lambda_sterics"
 LAMBDA_RESTRAINTS = "lambda_restraints"
+#: the three dihedral terms of the Boresch restraint, where the restraint is built in two parts
+#: (`BoreschRestraint.create_force(parts=True)`); `lambda_restraints` is then the coefficient of the
+#: distance and the two angles
+LAMBDA_RESTRAINT_DIHEDRALS = "lambda_restraint_dihedrals"
 SOFTCORE_FORCE_NAME = "cufep_softcore_lj"
 
 #: Force groups. Keeping the three lambda-dependent terms in separate groups lets the
@@ -83,10 +94,17 @@ SOFTCORE_FORCE_NAME = "cufep_softcore_lj"
 #:            kernel that is cheap to re-evaluate)
 #:   group 2  restraints (linear in lambda_restraints)
 #:   group 3  REST2: the proper torsions inside the hot region (linear in s)
+#:   group 7  the softened proper torsions inside the ligand (linear in lambda_torsions, and in s
+#:            with REST2); 4 to 6 are groups of the hybrid System of a relative calculation
 MAIN_GROUP = 0
 SOFTCORE_GROUP = 1
 RESTRAINT_GROUP = 2
 REST2_GROUP = 3
+SOFTENED_GROUP = 7
+
+#: what is left of the softened proper torsions inside the ligand (1: the force field's, 0: none)
+LAMBDA_TORSIONS = "lambda_torsions"
+SOFTENED_TORSION_FORCE_NAME = "cufep_softened_torsions"
 
 REST2_DQ = "rest2_dq"            # sqrt(s) - 1
 REST2_DS = "rest2_ds"            # s - 1
@@ -127,6 +145,10 @@ def softcore_energy(softcore_b: int = 1, rest2: bool = False) -> str:
         raise AlchemyError("the soft-core expression has changed; softcore_energy must follow it")
     return energy.replace(radius, f"{radius}^{int(softcore_b)}")
 REST2_TORSION_ENERGY = "(1+rest2_ds)*k*(1+cos(periodicity*theta-phase))"
+#: a softened torsion: the term of the force field times lambda_torsions, and times s with REST2
+#: (the ligand is in the hot region)
+SOFTENED_TORSION_ENERGY = f"{LAMBDA_TORSIONS}*k*(1+cos(periodicity*theta-phase))"
+SOFTENED_TORSION_ENERGY_REST2 = f"{LAMBDA_TORSIONS}*{REST2_TORSION_ENERGY}"
 
 
 class AlchemyError(ValueError):
@@ -149,6 +171,10 @@ class AlchemicalSystem:
     annihilate_electrostatics: bool = False
     #: the power of (1 - lambda) in the soft-core radius (SOFTCORE_POWERS)
     softcore_b: int = 1
+    #: the bonds of the ligand whose proper torsions are scaled by lambda_torsions (None: the System
+    #: has no such force), and the number of torsion terms that are
+    softened_axes: tuple[tuple[int, int], ...] | None = None
+    softened_torsions: int = 0
 
     @property
     def lambda_parameters(self) -> tuple[str, ...]:
@@ -171,7 +197,7 @@ def bonded_pairs(system: mm.System) -> set[tuple[int, int]]:
 
 def make_alchemical_system(system: mm.System, ligand_atoms, softcore_alpha: float = 0.5, rest2: bool = False,
                            rest2_atoms=(), bonds=None, annihilate_electrostatics: bool = False,
-                           softcore_b: int = 1) -> AlchemicalSystem:
+                           softcore_b: int = 1, softened_axes=None) -> AlchemicalSystem:
     """Return an alchemical copy of ``system`` in which ``ligand_atoms`` can be decoupled.
 
     With ``rest2`` the System also carries the REST2 scaling of the hot region: the ligand and
@@ -180,6 +206,12 @@ def make_alchemical_system(system: mm.System, ligand_atoms, softcore_alpha: floa
     ``annihilate_electrostatics`` the electrostatics inside the ligand go with
     ``lambda_electrostatics`` too (module docstring); without it the System is the one this
     function always made. ``softcore_b`` is the power of (1 - lambda) in the soft-core radius.
+
+    ``softened_axes`` (pairs of bonded ligand atoms; None: nothing is softened and the System is
+    the one this function always made): every term of the proper torsions about these bonds goes,
+    once, into a force scaled by ``lambda_torsions`` (and by s with REST2, in place of the REST2
+    force). Impropers, torsions about other bonds and everything outside the ligand stay. Without
+    an axis the force is there with no term, so that the states of a softened path can be set.
     """
     ligand = tuple(sorted(int(i) for i in ligand_atoms))
     if not ligand:
@@ -258,6 +290,19 @@ def make_alchemical_system(system: mm.System, ligand_atoms, softcore_alpha: floa
     if any(i in ligand_set for i in hot_env) or (hot_env and (hot_env[0] < 0 or hot_env[-1] >= n)):
         raise AlchemyError("rest2_atoms must be environment atoms of the System")
     region = ligand_set | set(hot_env)
+    bond_set = bonded_pairs(out) if bonds is None else {(min(i, j), max(i, j)) for i, j in bonds}
+
+    # -- the softened torsions of the ligand: before REST2 takes the proper torsions of the region --
+    axes, n_softened = None, 0
+    if softened_axes is not None:
+        axes = tuple(sorted({(min(int(i), int(j)), max(int(i), int(j))) for i, j in softened_axes}))
+        for i, j in axes:
+            if i not in ligand_set or j not in ligand_set:
+                raise AlchemyError(f"the softened axis {i}-{j} is not a bond between two ligand atoms")
+            if (i, j) not in bond_set:
+                raise AlchemyError(f"the softened axis {i}-{j} is not a bond of the System")
+        n_softened = _move_softened_torsions(out, set(axes), bond_set, rest2)
+
     n_rest2_torsions = 0
     if rest2:
         nb.addGlobalParameter(REST2_DQ, 0.0)
@@ -274,8 +319,7 @@ def make_alchemical_system(system: mm.System, ligand_atoms, softcore_alpha: floa
             qq, eps = qq.value_in_unit(_E * _E), eps.value_in_unit(_KJ)
             if n_hot and (qq != 0.0 or eps != 0.0):
                 nb.addExceptionParameterOffset(REST2_DS if n_hot == 2 else REST2_DQ, k, qq, 0.0, eps)
-        n_rest2_torsions = _move_hot_torsions(out, region, bonded_pairs(out) if bonds is None else
-                                              {(min(i, j), max(i, j)) for i, j in bonds})
+        n_rest2_torsions = _move_hot_torsions(out, region, bond_set)
 
     # -- soft-core LJ: ligand x environment --------------------------------------
     sc = mm.CustomNonbondedForce(softcore_energy(softcore_b, rest2))
@@ -328,7 +372,58 @@ def make_alchemical_system(system: mm.System, ligand_atoms, softcore_alpha: floa
     return AlchemicalSystem(system=out, ligand_atoms=ligand, softcore_alpha=float(softcore_alpha),
                             ligand_parameters=tuple(params[i] for i in ligand), rest2=bool(rest2),
                             rest2_atoms=hot_env, rest2_torsions=n_rest2_torsions,
-                            annihilate_electrostatics=bool(annihilate_electrostatics), softcore_b=int(softcore_b))
+                            annihilate_electrostatics=bool(annihilate_electrostatics), softcore_b=int(softcore_b),
+                            softened_axes=axes, softened_torsions=n_softened)
+
+
+def _move_softened_torsions(system: mm.System, axes: set[tuple[int, int]], bonds: set[tuple[int, int]],
+                            rest2: bool) -> int:
+    """Move every term of the proper torsions about the bonds ``axes`` into the force that
+    ``lambda_torsions`` scales (times s with REST2). A torsion is proper if its four atoms form a
+    chain of three bonds; a torsion about an axis is one whose two middle atoms are the axis. Each
+    term keeps its periodicity and its phase and is moved once. Returns the number of terms moved."""
+    def bonded(i: int, j: int) -> bool:
+        return (min(i, j), max(i, j)) in bonds
+
+    soft = mm.CustomTorsionForce(SOFTENED_TORSION_ENERGY_REST2 if rest2 else SOFTENED_TORSION_ENERGY)
+    soft.setName(SOFTENED_TORSION_FORCE_NAME)
+    soft.addGlobalParameter(LAMBDA_TORSIONS, 1.0)
+    if rest2:
+        soft.addGlobalParameter(REST2_DS, 0.0)
+    for name in ("k", "periodicity", "phase"):
+        soft.addPerTorsionParameter(name)
+    soft.setForceGroup(SOFTENED_GROUP)
+    for force in system.getForces():
+        if type(force) is not mm.PeriodicTorsionForce:
+            continue
+        soft.setUsesPeriodicBoundaryConditions(force.usesPeriodicBoundaryConditions())
+        for t in range(force.getNumTorsions()):
+            i, j, k, l, periodicity, phase, kval = force.getTorsionParameters(t)
+            kval = kval.value_in_unit(_KJ)
+            if kval == 0.0 or (min(j, k), max(j, k)) not in axes:
+                continue
+            if not (bonded(i, j) and bonded(j, k) and bonded(k, l)):
+                continue
+            soft.addTorsion(i, j, k, l, [kval, float(periodicity), phase.value_in_unit(unit.radian)])
+            force.setTorsionParameters(t, i, j, k, l, periodicity, phase, 0.0)
+    system.addForce(soft)
+    return soft.getNumTorsions()
+
+
+def softened_terms(system: mm.System) -> list[tuple[tuple[int, int, int, int], int, float, float]]:
+    """The softened torsion terms of an alchemical System as it holds them (:func:`_move_softened_torsions`), in
+    the order of its force: ``(the four atoms, periodicity, phase in radians, force constant in kJ/mol)``. Empty
+    for a System without softened torsions."""
+    terms = []
+    for force in system.getForces():
+        if force.getName() == SOFTENED_TORSION_FORCE_NAME:
+            names = [force.getPerTorsionParameterName(i) for i in range(force.getNumPerTorsionParameters())]
+            for t in range(force.getNumTorsions()):
+                *atoms, values = force.getTorsionParameters(t)
+                value = dict(zip(names, values, strict=True))
+                terms.append((tuple(int(a) for a in atoms), int(round(value["periodicity"])), float(value["phase"]),
+                              float(value["k"])))
+    return terms
 
 
 def _move_hot_torsions(system: mm.System, region: set[int], bonds: set[tuple[int, int]]) -> int:

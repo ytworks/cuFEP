@@ -1,0 +1,15 @@
+# TYK2 with ejm_31 as in config.yaml, with the reorganization of the receptor by confine and release
+# (docs/configuration.md, receptor_reorganization.mode). The complex leg is run with the receptor confined to
+# the region about the binding site that the unrestrained complex visits; two more legs of every repeat switch
+# that restraint on with the ligand (receptor_holo) and in the receptor prepared without it (receptor_apo):
+#   dG_bind = dG_bind(confined) + C_apo - C_holo
+# The result gives the three terms per repeat. Off by default. Not yet run on a benchmark set.
+system:
+  protein: protein.pdb
+  ligand: ligand.sdf
+receptor_reorganization:
+  mode: confine_release            # "off" (default) | confine_release
+sampling:
+  production_ns: 5.0
+output:
+  dir: runs/tyk2_ejm_31_receptor

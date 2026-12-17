@@ -159,7 +159,7 @@ def test_combination_follows_the_thermodynamic_cycle(tmp_path):
         d.mkdir(parents=True)
         (d / "result.json").write_text(json.dumps({
             "leg": name, "delta_g_decouple": dg, "delta_g_mbar_error": 0.4, "restraint_release": release,
-            "lrc": -1.0, "backend": "openmm",
+            "lrc": -1.0, "backend": "openmm", "units": "kJ/mol",
             "analysis": {"stage_delta_g": {"vanish": dg}, "min_overlap": 0.02 if (r, name) == (1, "complex") else 0.2},
             "n_states": 14, "production_ns": 5.0, "notes": ["a note"] if r == 0 and name == "complex" else []}))
     for r, (c, s) in enumerate([(160.0, 80.0), (164.184, 80.0)]):
@@ -217,7 +217,7 @@ def test_checks_of_the_analysis_reach_the_leg_notes_and_the_ligand_result(tmp_pa
     from cufep.config.schema import Config
     from cufep.workflow import leg_quality, overlap_below_level, quality_warnings
 
-    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}})
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH})
     kcal = 4.184
     # kT is 0.59 kcal/mol: the halves of the steady leg differ by 0.5 kT, those of the other by 2.9 kT
     steady = {
@@ -289,7 +289,7 @@ def test_checks_of_the_analysis_reach_the_leg_notes_and_the_ligand_result(tmp_pa
     assert "error_ratio" not in verdict and "independent" not in verdict
     assert quality_warnings({"analysis": travelling}, cfg) == []
     # the levels are settings
-    lenient = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+    lenient = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH,
                                      "analysis": {"min_overlap": 0.01, "min_effective_samples": 10}})
     assert quality_warnings({"analysis": poor}, lenient) == []
     assert overlap_below_level({"analysis": poor}, lenient) == []
@@ -307,6 +307,7 @@ def test_checks_of_the_analysis_reach_the_leg_notes_and_the_ligand_result(tmp_pa
         (d / "result.json").write_text(json.dumps({
             "leg": name, "delta_g_decouple": analysis["delta_g"], "delta_g_mbar_error": 0.4, "restraint_release": 0.0,
             "lrc": 0.0, "backend": "openmm", "analysis": analysis, "n_states": 15, "production_ns": 5.0,
+            "units": "kJ/mol",
             # notes of an earlier version, with its own verdicts: made again, and those of removed checks are gone
             "notes": ["a note about the pose", "the two halves of the production differ by 1.70 kcal/mol (2.9 kT)",
                       "BAR between neighbouring lambda windows gives 101.50 kcal/mol and MBAR 100.00"],
@@ -353,10 +354,21 @@ def test_a_leg_that_starts_anew_keeps_what_it_had(tmp_path):
     assert window_stage(windows, 7) == ("vanish", 0.5, 1.0) and window_stage(windows, 8) is None
 
 
-def _leg_result(dg, production_ns=5.0, leg="complex"):
-    return {"leg": leg, "delta_g_decouple": dg, "delta_g_mbar_error": 0.4, "restraint_release": 0.0, "lrc": 0.0,
-            "backend": "openmm", "analysis": {"stage_delta_g": {"vanish": dg}, "min_overlap": 0.2}, "n_states": 15,
-            "production_ns": production_ns, "notes": []}
+#: the path of the first versions (`alchemy.restraint_schedule: sequential`, no softening of the ligand's rotatable
+#: torsions): the legs and samples this module writes are of it, and its configurations say so, since the defaults
+#: are `staged` and `rotatable` since 2026-12-17 (a default run then needs the prepared ligand and is not combined
+#: with legs that kept those torsions)
+FIRST_PATH = {"restraint_schedule": "sequential", "torsion_softening": "off"}
+
+
+def _leg_result(dg, production_ns=5.0, leg="complex", torsion_softening=None):
+    """A leg result as a run writes it. ``torsion_softening``: the path of the ligand's rotatable torsions this leg
+    was sampled on, a condition of the cycle; None (the default here, as the legs these tests write are of the
+    first path) leaves the key out, which is read as ``off``."""
+    out = {"leg": leg, "delta_g_decouple": dg, "delta_g_mbar_error": 0.4, "restraint_release": 0.0, "lrc": 0.0,
+           "backend": "openmm", "analysis": {"stage_delta_g": {"vanish": dg}, "min_overlap": 0.2}, "n_states": 15,
+           "production_ns": production_ns, "notes": [], "units": "kJ/mol"}
+    return out if torsion_softening is None else dict(out, torsion_softening=torsion_softening)
 
 
 def test_legs_made_under_different_conditions_are_not_combined(tmp_path):
@@ -456,7 +468,7 @@ def test_legs_made_under_different_conditions_are_not_combined(tmp_path):
     from cufep.workflow import WorkflowError, check_partner_legs
 
     def config(temperature):
-        return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+        return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH,
                                       "thermodynamics": {"temperature_K": temperature}})
 
     write(tmp_path / "f", 0, "solvent", pressure_bar=1.0, **usual)
@@ -488,13 +500,272 @@ def test_legs_made_under_different_conditions_are_not_combined(tmp_path):
     ):
         check_partner_legs(tmp_path / "f", "lig", {(0, "complex")}, 1, config(298.15))
     shorter = Config.model_validate(
-        {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "analysis": {"lrc_cutoff_nm": 1.0}}
+        {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH, "analysis": {"lrc_cutoff_nm": 1.0}}
     )
     check_partner_legs(tmp_path / "f", "lig", {(0, "complex")}, 1, shorter)  # the same radius
     isotropic = Config.model_validate(
-        {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "analysis": {"lrc": "isotropic"}}
+        {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH, "analysis": {"lrc": "isotropic"}}
     )
     check_partner_legs(tmp_path / "f", "lig", {(0, "complex")}, 1, isotropic)                       # does not use it
+
+
+def test_legs_whose_results_are_not_in_kj_per_mol_are_not_combined(tmp_path):
+    """Issue #34, 4.3: the combination converts the free energies of the legs from kJ/mol and did not ask a
+    result for its unit. A complex leg written in kcal/mol was combined as kJ/mol: 160 for 669.4, and a binding
+    free energy of -19.1 kcal/mol where the legs give -140.9."""
+    from cufep.run import failed_legs
+
+    def write(lig, repeat, leg, **fields):
+        d = lig / f"repeat_{repeat}" / leg
+        d.mkdir(parents=True, exist_ok=True)
+        result = dict(_leg_result(160.0 if leg == "complex" else 80.0, leg=leg), temperature_K=298.15,
+                      lrc_method="none", **fields)
+        (d / "result.json").write_text(json.dumps({key: value for key, value in result.items() if value is not None}))
+        return lig
+
+    def combined(name, repeats=1, **units_of_leg):
+        for repeat in range(repeats):
+            for leg in ("complex", "solvent"):
+                write(tmp_path / name, repeat, leg, **units_of_leg.get(f"{leg}_{repeat}", {}))
+        return combine_ligand(tmp_path / name, "lig", repeats)
+
+    out = combined("kj")
+    assert out["dg_bind"] == pytest.approx((80.0 - 160.0) / 4.184) and out["inconsistent_legs"] == []
+    assert out["units"] == "kcal/mol" and "units" in out["cycle_conditions"]
+    said = "unit of the free energies of a leg (kJ/mol in every result cuFEP writes, from which the combination " \
+           "converts): "
+    # results in two units
+    out = combined("mixed", complex_0={"units": "kcal/mol"})
+    assert "dg_bind" not in out and out["n_repeats"] == 0 and "repeats" not in out
+    assert out["inconsistent_legs"] == [said + "complex leg kcal/mol, solvent leg kJ/mol"]
+    assert out["warnings"][0].startswith("NO BINDING FREE ENERGY: the results of the legs do not all give their free "
+                                         "energies in kJ/mol (" + said + "complex leg kcal/mol")
+    assert failed_legs([dict(out, selected_legs=[[0, "solvent"]])]) == [
+        f"lig: legs made under different conditions ({said}complex leg kcal/mol, solvent leg kJ/mol)"]
+    # a result that names no unit, and one that names what is none
+    assert combined("none", solvent_0={"units": None})["inconsistent_legs"] == [
+        said + "complex leg kJ/mol, solvent leg not recorded"]
+    out = combined("unknown", complex_0={"units": "kT"})
+    assert "dg_bind" not in out and out["inconsistent_legs"] == [said + "complex leg kT, solvent leg kJ/mol"]
+    # every leg in the same other unit: not the unit the combination converts from
+    out = combined("kcal", complex_0={"units": "kcal/mol"}, solvent_0={"units": "kcal/mol"})
+    assert "dg_bind" not in out and out["inconsistent_legs"] == [said + "complex leg kcal/mol, solvent leg kcal/mol"]
+    # one leg of a further repeat: the ligand has no binding free energy, not the mean of the other repeat
+    out = combined("repeats", repeats=2, solvent_1={"units": "kcal/mol"})
+    assert "dg_bind" not in out and out["inconsistent_legs"] == [
+        said + "complex leg of repeat 0 kJ/mol, solvent leg of repeat 0 kJ/mol, complex leg of repeat 1 kJ/mol, "
+               "solvent leg of repeat 1 kcal/mol"]
+
+    # a ligand that is not part of a run and that a version before this check had combined from such legs: its
+    # stored number is not shown, the ligand is combined again as this version combines
+    from cufep import workflow
+    from cufep.config.schema import Config
+
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH})
+    lig = tmp_path / "mixed"
+    earlier = combine_ligand(tmp_path / "kj", "lig", 1, cfg, publish=False)
+    assert "dg_bind" in earlier
+    compared_then = [key for key in earlier["cycle_conditions"] if key not in workflow.COMBINATION_CHECKS]
+    (lig / "result.json").write_text(json.dumps(dict(
+        earlier, cycle_conditions=compared_then,
+        leg_digests={f"0/{leg}": workflow.leg_digest(lig / "repeat_0" / leg) for leg in ("complex", "solvent")})))
+    shown = workflow.stored_ligand_result(lig, "lig")
+    assert "dg_bind" not in shown and shown["not_part_of_this_run"]
+    assert shown["inconsistent_legs"] == [said + "complex leg kcal/mol, solvent leg kJ/mol"]
+
+
+def _water_moves(mu: float = -6.0, volume: float = 0.03, rule: str | None = "turned with it") -> dict:
+    """What the result of a complex leg with grand canonical moves of water records of them (``water_moves``)."""
+    return {"enabled": True, "excess_chemical_potential_kcal_per_mol": mu, "standard_volume_nm3": volume,
+            "velocities_of_an_inserted_water": rule}
+
+
+def test_repeats_whose_complex_legs_made_other_grand_canonical_moves_of_water_are_not_combined(tmp_path):
+    """Issue #20: the repeats of a ligand were combined without a look at the grand canonical moves of water of
+    their complex legs (``sampling.gcmc``). Repeat 0 at an excess chemical potential of water of -6 kcal/mol and
+    repeat 1 at -4 kcal/mol, two complex legs that were not in equilibrium with one water, gave the mean of the
+    two as the binding free energy; so did a repeat with the moves and one without. The result of a leg had the
+    counts of the moves (``gcmc``) and not what they were made with; it records that now (``water_moves``), and
+    the complex legs of the repeats are compared in it. A result of a version before the record: without the
+    counts of the moves it was made without them and is combined as before; with the counts it was made with
+    them, with the values its samples record, or, where the samples are not there, with values that are named
+    as not compared."""
+    from cufep import workflow
+    from cufep.run import failed_legs
+    from cufep.sampling.storage import MANIFEST
+
+    counts = {"insertions_accepted": [3]}
+    made = {"gcmc": counts, "water_moves": _water_moves()}                        # a result of this version
+    none = {"gcmc": None, "water_moves": {"enabled": False}}
+    name = "grand canonical moves of water in the complex leg: "
+    usual = "excess chemical potential -6 kcal/mol, standard volume 0.03 nm3"
+
+    def combined(lig: str, *complex_legs: dict, cfg=None) -> dict:
+        """The ligand whose repeat r has a solvent leg and a complex leg with the fields ``complex_legs[r]``."""
+        for repeat, fields in enumerate(complex_legs):
+            for leg in ("complex", "solvent"):
+                d = tmp_path / lig / f"repeat_{repeat}" / leg
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "result.json").write_text(json.dumps(dict(
+                    _leg_result(160.0 if leg == "complex" else 80.0, leg=leg), temperature_K=298.15, pressure_bar=1.0,
+                    prepared_systems_sha256="abc", lrc_method="none", **(fields if leg == "complex" else {}))))
+        return combine_ligand(tmp_path / lig, "lig", len(complex_legs), cfg)
+
+    # another excess chemical potential of water (the case of the issue), another standard volume, with and without
+    for lig, other, said in (
+            ("mu", {"gcmc": counts, "water_moves": _water_moves(mu=-4.0)},
+             "excess chemical potential -4 kcal/mol, standard volume 0.03 nm3"),
+            ("volume", {"gcmc": counts, "water_moves": _water_moves(volume=0.0299)},
+             "excess chemical potential -6 kcal/mol, standard volume 0.0299 nm3"),
+            ("with and without", none, "none")):
+        out = combined(lig, made, other)
+        differing = f"{name}complex leg of repeat 0 {usual}, complex leg of repeat 1 {said}"
+        assert "dg_bind" not in out and out["n_repeats"] == 0 and "repeats" not in out
+        assert out["inconsistent_legs"] == [differing]
+        assert out["warnings"][0].startswith("NO BINDING FREE ENERGY: the legs were not made under the same "
+                                             f"conditions ({differing})")
+        # the command ends with an error because of it
+        assert failed_legs([dict(out, selected_legs=[[1, "complex"]])]) == [
+            f"lig: legs made under different conditions ({differing})"]
+    # the same moves in every repeat, and no moves in any: one calculation
+    for lig, legs in (("same", (made, made)), ("without", (none, none)), ("one repeat", (made,))):
+        out = combined(lig, *legs)
+        assert out["dg_bind"] == pytest.approx((80.0 - 160.0) / 4.184) and out["n_repeats"] == len(legs)
+        assert out["inconsistent_legs"] == [] and out["not_compared"] == []
+        assert "water_moves" in out["cycle_conditions"]
+    # (the rule of the mover for the velocities of an inserted water is recorded and is not a condition)
+    out = combined("rule", made, {"gcmc": counts, "water_moves": _water_moves(rule=None)})
+    assert "dg_bind" in out and out["inconsistent_legs"] == []
+
+    # results of versions before the record. Without the counts of the moves (no such key before the moves
+    # existed, None since): made without them, and combined as before, also with a result of this version
+    for lig, legs in (("earlier", ({}, {"gcmc": None})), ("earlier and this", ({}, none))):
+        out = combined(lig, *legs)
+        assert out["dg_bind"] == pytest.approx((80.0 - 160.0) / 4.184) and out["n_repeats"] == 2
+        assert out["inconsistent_legs"] == [] and out["not_compared"] == []
+    out = combined("earlier without, this with", {}, made)
+    assert "dg_bind" not in out and out["inconsistent_legs"] == [
+        f"{name}complex leg of repeat 0 none, complex leg of repeat 1 {usual}"]
+    # with the counts and without its samples: made with the moves, with which values is not recorded. It is
+    # not a repeat of a leg without the moves; with a leg with them it is combined, and named
+    out = combined("counts", {"gcmc": counts}, none)
+    assert "dg_bind" not in out and out["inconsistent_legs"] == [
+        f"{name}complex leg of repeat 0 made, the values of the water not recorded, complex leg of repeat 1 none"]
+    out = combined("counts and this", {"gcmc": counts}, made)
+    assert out["dg_bind"] == pytest.approx((80.0 - 160.0) / 4.184) and out["inconsistent_legs"] == []
+    unknown = ("grand canonical moves of water in the complex leg (excess chemical potential and standard volume "
+               "of the water): not recorded for the complex leg of repeat 0")
+    assert out["not_compared"] == [unknown]
+    assert f"could not be compared between the legs: {unknown}" in out["warnings"]
+    # with the counts and the record of its samples: the values of that record are compared
+    for lig, mu, combines in (("samples of the same", -6.0, True), ("samples of another", -4.0, False)):
+        hrex = tmp_path / lig / "repeat_0" / "complex" / "hrex"
+        hrex.mkdir(parents=True)
+        (hrex / MANIFEST).write_text(json.dumps({
+            "parts": [{"file": "segment_000001.h5", "rows": 10, "tail": 0, "frames": 0}],
+            "attrs": {"conditions": {"settings": {"gcmc": {
+                "enabled": True, "excess_chemical_potential_kcal_per_mol": mu, "standard_volume_nm3": 0.03}}}}}))
+        out = combined(lig, {"gcmc": counts}, made)
+        assert ("dg_bind" in out) is combines and out["not_compared"] == []
+        assert out["inconsistent_legs"] == ([] if combines else [
+            f"{name}complex leg of repeat 0 excess chemical potential -4 kcal/mol, standard volume 0.03 nm3, "
+            f"complex leg of repeat 1 {usual}"])
+
+    # a ligand that is not part of a run and that a version before this comparison had combined from such
+    # repeats: its stored number is not shown, the ligand is combined again as this version combines
+    from cufep.config.schema import Config
+
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH})
+    earlier = combined("same", made, made, cfg=cfg)
+    compared_then = [key for key in earlier["cycle_conditions"] if key != "water_moves"]
+    lig = tmp_path / "mu"
+    (lig / "result.json").write_text(json.dumps(dict(
+        earlier, cycle_conditions=compared_then,
+        leg_digests={f"{r}/{leg}": workflow.leg_digest(lig / f"repeat_{r}" / leg)
+                     for r in (0, 1) for leg in ("complex", "solvent")})))
+    shown = workflow.stored_ligand_result(lig, "lig")
+    assert "dg_bind" not in shown and shown["not_part_of_this_run"]
+    assert shown["inconsistent_legs"] == [
+        f"{name}complex leg of repeat 0 {usual}, complex leg of repeat 1 excess chemical potential -4 kcal/mol, "
+        "standard volume 0.03 nm3"]
+
+
+def test_the_moves_of_water_of_a_leg_are_those_of_its_samples_and_are_held_to_a_run_before_it_samples(tmp_path):
+    """Issue #20: the result of a leg says what grand canonical moves of water its samples were made with, from
+    the conditions the samples record and not from a configuration: none, or the excess chemical potential and
+    the standard volume of water as they were used. And the check before a run holds the complex legs the run
+    would sample to the finished complex legs of the other repeats, as the combination will: a repeat is not
+    sampled at another chemical potential, or without the moves, than the repeat the ligand has."""
+    from cufep.config.schema import AnalysisConfig, Config
+    from cufep.sampling.storage import LegStorage
+    from cufep.workflow import (
+        WorkflowError,
+        analysis_record,
+        check_partner_legs,
+        leg_result_from_samples,
+        write_leg_result,
+    )
+
+    def config(**gcmc) -> Config:
+        return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+        "alchemy": FIRST_PATH, "analysis": {"lrc": "none"},
+                                      "sampling": {"gcmc": gcmc} if gcmc else {}})
+
+    def moving(mu: float) -> Config:
+        return config(enabled=True, excess_chemical_potential_kcal_per_mol=mu, standard_volume_nm3=0.03)
+
+    def sampled(leg_dir, settings: dict) -> None:
+        rng = np.random.default_rng(4)
+        storage = LegStorage(leg_dir / "hrex", 3, 3)
+        storage.check_conditions({"temperature_K": 298.15, "pressure_bar": None if "gcmc" in settings else 1.0,
+                                  "barostat": "none" if "gcmc" in settings else "isotropic", "lrc": None,
+                                  "settings": settings})
+        storage.set_meta(temperature_K=298.15, iteration_ps=2.5, backend="openmm", leg=leg_dir.name)
+        storage.set_plan(20, 120)
+        for _ in range(120):
+            x = rng.normal(size=3)
+            storage.append(np.repeat((0.5 * x ** 2)[:, None], 3, axis=1), np.arange(3), np.ones(3))
+        storage.close()
+
+    # (what the samples of a complex leg with the moves record of them: cufep.workflow.gcmc_record)
+    record = {"enabled": True, "interval_ps": 4.0, "excess_chemical_potential_kcal_per_mol": -6.0,
+              "standard_volume_nm3": 0.03, "cell_pressure_bar": 1.0,
+              "velocities_of_an_inserted_water": "turned with it"}
+    analysis = AnalysisConfig(lrc="none")
+    with_moves, without = tmp_path / "with" / "repeat_0" / "complex", tmp_path / "without" / "repeat_0" / "complex"
+    sampled(with_moves, {"alchemy": {"softcore_alpha": 0.5}, "gcmc": record})
+    sampled(without, {"alchemy": {"softcore_alpha": 0.5}})
+    result = leg_result_from_samples(with_moves, analysis, {"leg": "complex"})
+    assert result["water_moves"] == _water_moves() and result["pressure_bar"] == 1.0
+    assert leg_result_from_samples(without, analysis, {"leg": "complex"})["water_moves"] == {"enabled": False}
+
+    # before a run: repeat 0 has its complex leg, made with the moves at -6 kcal/mol; repeat 1 is to be sampled
+    write_leg_result(with_moves, dict(result, analysis_record=analysis_record(moving(-6.0))))
+    lig, repeat_1 = tmp_path / "with", {(1, "complex"), (1, "solvent")}
+    check_partner_legs(lig, "lig", repeat_1, 2, moving(-6.0))                    # as the leg the ligand has
+    finished = "the complex leg of repeat 0 .finished, not part of this run. excess chemical potential -6 kcal/mol"
+    with pytest.raises(WorkflowError, match="grand canonical moves of water in the complex leg: the complex legs "
+                                            "this run samples excess chemical potential -4 kcal/mol, standard volume "
+                                            f"0.03 nm3, {finished}.*Nothing was run"):
+        check_partner_legs(lig, "lig", repeat_1, 2, moving(-4.0))
+    with pytest.raises(WorkflowError, match=f"the complex legs this run samples none, {finished}"):
+        check_partner_legs(lig, "lig", repeat_1, 2, config())
+    check_partner_legs(lig, "lig", {(1, "solvent")}, 2, moving(-4.0))            # a solvent leg makes no moves
+    # a result of another analysis, which the run will make again from the samples: the moves of the samples
+    (with_moves / "result.json").write_text(json.dumps({
+        "leg": "complex", "temperature_K": 298.15, "pressure_bar": 1.0, "delta_g_decouple": 1.0,
+        "delta_g_mbar_error": 0.1, "analysis_record": dict(analysis_record(moving(-6.0)), version=1)}))
+    check_partner_legs(lig, "lig", repeat_1, 2, moving(-6.0))
+    with pytest.raises(WorkflowError, match=f"the complex legs this run samples none, {finished}"):
+        check_partner_legs(lig, "lig", repeat_1, 2, config())
+    # and a finished complex leg without the moves is not joined by one with them
+    write_leg_result(without, dict(leg_result_from_samples(without, analysis, {"leg": "complex"}),
+                                   analysis_record=analysis_record(config())))
+    check_partner_legs(tmp_path / "without", "lig", repeat_1, 2, config())
+    with pytest.raises(WorkflowError, match="the complex legs this run samples excess chemical potential -6 kcal/mol, "
+                                            "standard volume 0.03 nm3, the complex leg of repeat 0 .finished, not "
+                                            "part of this run. none"):
+        check_partner_legs(tmp_path / "without", "lig", repeat_1, 2, moving(-6.0))
 
 
 def test_a_leg_whose_analysis_gave_no_free_energy_is_a_failed_leg(tmp_path):
@@ -548,7 +819,8 @@ def test_a_leg_that_fails_while_it_is_continued_does_not_count_with_its_old_resu
     # the leg runs again and finishes: the error is gone and the new result counts
     begin_leg(leg_dir)
     assert leg_state(leg_dir)[0] == "failed" and leg_state(leg_dir)[1]["interrupted"]  # started, nothing written yet
-    (leg_dir / "result.json").write_text(json.dumps(_leg_result(164.184, production_ns=10.0)))
+    # (as a leg writes its result: with the id of its start, write_leg_result)
+    workflow.write_leg_result(leg_dir, _leg_result(164.184, production_ns=10.0))
     out = combine_ligand(lig, "lig", 1)
     assert out["failed_legs"] == [] and out["repeats"][0]["production_ns"] == {"complex": 10.0, "solvent": 5.0}
 
@@ -609,11 +881,84 @@ def test_a_leg_whose_process_was_killed_is_a_failed_leg(tmp_path):
     # a result file that is cut off is a failed leg, not an exception while the legs are combined
     (job.leg_dir / "result.json").write_text('{"leg": "complex", "delta_g_dec')
     state, data = leg_state(job.leg_dir)
-    assert state == "failed" and "cannot be read" in data["error"]
+    assert state == "failed" and data["unreadable"] == "result.json"
     assert combine_ligand(lig, "lig", 2)["failed_legs"] == ["complex leg of repeat 1"]
 
     # a leg that never started is still only missing
     assert leg_state(lig / "repeat_2" / "complex") == ("missing", None)
+
+
+def _looks_that_fail(monkeypatch, workflow, plan):
+    """Reads of the records of a leg as ``plan`` says: ``plan[name]`` is a list of what the next reads of that file
+    give, "absent" (not seen), "unreadable" or "real" (the file as it is), before the reads of the file itself."""
+    real = workflow._look_at
+
+    def look_at(path):
+        if plan.get(path.name):
+            state = plan[path.name].pop(0)
+            return real(path) if state == "real" else (state, None)
+        return real(path)
+
+    monkeypatch.setattr(workflow, "_look_at", look_at)
+    monkeypatch.setattr(workflow.time, "sleep", lambda seconds: None)
+
+
+def test_a_result_that_could_not_be_read_for_a_moment_is_not_deleted(tmp_path, monkeypatch):
+    """Review of 2f195c1: the first read of the result.json of a leg that had ended well failed for a moment (an
+    I/O error); the leg was taken for one without a result and its valid result was deleted. A result that is there
+    is read again, and one that stays unreadable is kept as result.unreadable.json beside the error."""
+    from cufep import workflow
+    from cufep.workflow import record_ended_job, write_leg_result
+
+    plan: dict = {}
+    _looks_that_fail(monkeypatch, workflow, plan)
+    job = LegJob(ligand="lig", leg="complex", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
+                 production_ns=5.0)
+    job.leg_dir.mkdir(parents=True)
+    write_leg_result(job.leg_dir, _leg_result(161.0))
+    plan["result.json"] = ["unreadable"]
+    assert record_ended_job(job, 0)["delta_g_decouple"] == 161.0          # read again: the result
+    assert (job.leg_dir / "result.json").exists() and not (job.leg_dir / "error.json").exists()
+    # unreadable at every read (each look three times, three looks at the end of a job: review of 4bdb3df)
+    plan["result.json"] = ["unreadable"] * workflow.READ_ATTEMPTS ** 2
+    err = record_ended_job(job, 0)
+    assert "could not be read in 3 attempts" in err["error"] and err["result_kept_as"] == "result.unreadable.json"
+    assert json.loads((job.leg_dir / "result.unreadable.json").read_text())["delta_g_decouple"] == 161.0
+    assert not (job.leg_dir / "result.json").exists()
+
+
+@pytest.mark.parametrize("unseen", [1, 2, 3, 4])
+def test_a_record_that_is_not_seen_at_once_is_read_and_one_never_read_is_not_removed(tmp_path, monkeypatch, unseen):
+    """Reviews of 00ed004 and 7703a82 (P1): a valid result.json that was not seen at the first looks was set aside as
+    unreadable after no read at all (three looks: 'could not be read in 0 attempts'), or deleted (four), and the leg
+    failed; an error.json of a fault (719) that was not seen at the first look lost its new_process. Both records are
+    read directly, a record not seen is looked for again three times in all, and a result that was never read is
+    neither set aside nor deleted."""
+    from cufep import workflow
+    from cufep.workflow import begin_leg, record_ended_job, write_leg_error, write_leg_result
+
+    plan: dict = {}
+    _looks_that_fail(monkeypatch, workflow, plan)
+    job = LegJob(ligand="lig", leg="complex", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
+                 production_ns=5.0)
+    begin_leg(job.leg_dir, job)
+    write_leg_result(job.leg_dir, _leg_result(161.0))
+    plan["result.json"] = ["absent"] * unseen
+    ended = record_ended_job(job, 0)
+    # a result that is there is found: an absence is three looks, and a job that has just ended is looked at again
+    # (review of 180eaec)
+    assert ended["delta_g_decouple"] == 161.0 and not (job.leg_dir / "error.json").exists()
+    assert json.loads((job.leg_dir / "result.json").read_text())["delta_g_decouple"] == 161.0
+    assert not (job.leg_dir / "result.unreadable.json").exists()
+    # the error of a fault, not seen at the first look
+    other = LegJob(ligand="lig", leg="solvent", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
+                   production_ns=5.0)
+    begin_leg(other.leg_dir, other)
+    other.control, other.inline = object(), False
+    fault = RuntimeError("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+    write_leg_error(other.leg_dir, f"RuntimeError: {fault}", other, exc=fault)
+    plan["error.json"] = ["absent"] * min(unseen, workflow.READ_ATTEMPTS - 1)
+    assert record_ended_job(other, 1)["new_process"] is True
 
 
 def test_commands_end_with_an_error_when_a_leg_failed(tmp_path, monkeypatch):
@@ -625,7 +970,8 @@ def test_commands_end_with_an_error_when_a_leg_failed(tmp_path, monkeypatch):
 
     cfg = tmp_path / "config.yaml"
     cfg.write_text(
-        yaml.safe_dump({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "output": {"dir": str(tmp_path / "out")}})
+        yaml.safe_dump({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+        "alchemy": FIRST_PATH, "output": {"dir": str(tmp_path / "out")}})
     )
     good = {"ligand": "a", "dg_bind": -9.0, "selected_legs": [[0, "complex"], [0, "solvent"]], "failed_leg_ids": []}
     bad = {"ligand": "b", "dg_bind": -8.0, "selected_legs": [[0, "complex"]], "failed_leg_ids": [[0, "complex"]]}
@@ -663,7 +1009,7 @@ def test_files_of_an_earlier_run_are_reused_only_for_the_same_input_and_settings
     shutil.copy(repo / "benchmarks/tyk2/inputs/tyk2_protein.pdb", protein)
 
     def config(**sections):
-        return Config.model_validate({"system": {"protein": str(protein), "ligand": "l.sdf"},
+        return Config.model_validate({"system": {"protein": str(protein), "ligand": "l.sdf"}, "alchemy": FIRST_PATH,
                                       "output": {"dir": str(tmp_path / "out")}, **sections})
 
     cfg, lig = config(), ligands[0]
@@ -988,6 +1334,7 @@ def test_a_run_that_is_refused_leaves_the_record_of_the_directory_as_it_was(tmp_
 
     def config(**sections):
         return Config.model_validate({"system": {"protein": str(tmp_path / "p.pdb"), "ligand": "l.sdf"},
+        "alchemy": FIRST_PATH,
                                       "output": {"dir": str(out)}, "resources": {"gpus": []},
                                       "solvation": {"box_shape": "dodecahedron"}, **sections})
 
@@ -1026,7 +1373,7 @@ def test_a_run_that_is_refused_leaves_the_record_of_the_directory_as_it_was(tmp_
     assert (out / "protein_prepared.pdb").exists() and not list(out.glob("resolved_config.previous_*"))
 
     # another soft-core: refused before anything is written
-    other = config(alchemy={"softcore_alpha": 0.8})
+    other = config(alchemy={**FIRST_PATH, "softcore_alpha": 0.8})
     with pytest.raises(ConditionsError, match="alchemy.softcore_alpha: 0.5 -> 0.8.*They are left as they are"):
         driver._run(other, out, False, log.append)
     assert (out / "resolved_config.yaml").read_bytes() == record
@@ -1073,7 +1420,7 @@ def test_a_run_that_is_refused_leaves_the_record_of_the_directory_as_it_was(tmp_
     assert read_settings(out / "resolved_config.yaml")["analysis"]["detect_equilibration"] is False
     without(["alchemy"], "softcore_b", "annihilate_electrostatics")
     hrex.rename(hrex.parent / "kept")                # (its samples would refuse another soft-core)
-    driver._run(config(sampling=longer, alchemy={"softcore_b": 2}), out, False, log.append)
+    driver._run(config(sampling=longer, alchemy={**FIRST_PATH, "softcore_b": 2}), out, False, log.append)
     (hrex.parent / "kept").rename(hrex)
     assert previous() == ["resolved_config.previous_1.yaml", "resolved_config.previous_2.yaml"]
     assert "softcore_b" not in read_settings(out / "resolved_config.previous_2.yaml")["alchemy"]
@@ -1147,6 +1494,7 @@ def test_the_checkpoint_of_a_start_is_held_to_the_run_before_it_writes_where_the
 
     def config(**sections):
         return Config.model_validate({"system": {"protein": str(tmp_path / "p.pdb"), "ligand": "l.sdf"},
+        "alchemy": FIRST_PATH,
                                       "output": {"dir": str(out)}, "resources": {"gpus": []},
                                       "solvation": {"box_shape": "dodecahedron"}, **sections})
 
@@ -1170,7 +1518,7 @@ def test_the_checkpoint_of_a_start_is_held_to_the_run_before_it_writes_where_the
     storage.close()
     np.savez(hrex / "checkpoint.npz", iteration=0, extra=json.dumps({"rows": 0}))
     _schedule_of_the_samples(hrex.parent, first.sampling.rest2.scale)      # its windows, without their starts
-    other = config(alchemy={"softcore_alpha": 0.8})
+    other = config(alchemy={**FIRST_PATH, "softcore_alpha": 0.8})
     with pytest.raises(ConditionsError, match="wrote the checkpoint of its start \\(it has no samples yet\\) under "
                                               "other conditions than this run asks for \\(alchemy.softcore_alpha: "
                                               "0.5 -> 0.8\\). It is left as it is"):
@@ -1235,6 +1583,7 @@ def test_samples_without_a_record_of_their_settings_are_checked_before_anything_
         leg_spec,
         load_prepared,
         prep_made_from,
+        replica_state_ids,
     )
 
     lig = ligands[0]
@@ -1242,10 +1591,11 @@ def test_samples_without_a_record_of_their_settings_are_checked_before_anything_
 
     def config(**sections):
         return Config.model_validate({"system": {"protein": str(tmp_path / "p.pdb"), "ligand": "l.sdf"},
+        "alchemy": FIRST_PATH,
                                       "output": {"dir": str(out)}, "resources": {"gpus": []},
                                       "solvation": {"box_shape": "dodecahedron"}, **sections})
 
-    first, other = config(), config(alchemy={"softcore_alpha": 0.8})
+    first, other = config(), config(alchemy={**FIRST_PATH, "softcore_alpha": 0.8})
     assert first.alchemy.softcore_alpha == 0.5
     # the prepared solvent system of the ligand: a small water box in which one molecule is the ligand
     ff = app.ForceField("amber14/tip3p.xml")
@@ -1287,21 +1637,25 @@ def test_samples_without_a_record_of_their_settings_are_checked_before_anything_
     # (review of dd075d6: no test passed them from a Config to what runs; without that the record
     # of the samples would name a treatment the System did not have)
     assert not built.alch.annihilate_electrostatics and built.alch.softcore_b == 1
-    for sections in ({"annihilate_electrostatics": True}, {"softcore_b": 2}):
+    for sections in ({**FIRST_PATH, "annihilate_electrostatics": True}, {**FIRST_PATH, "softcore_b": 2}):
         changed = alchemical_leg(config(alchemy=sections), mm.XmlSerializer.deserialize(prep["system_xml"]), prep,
                                  box, None, False)
         assert changed.alch.annihilate_electrostatics is sections.get("annihilate_electrostatics", False)
         assert changed.alch.softcore_b == sections.get("softcore_b", 1)
         assert hashlib.sha256(changed.xml.encode()).hexdigest() != checksum
-    spec = leg_spec(first, built, states, "isotropic", 2.0, "openmm", 7, name="a leg", frame_atoms=[1, 2])
+    spec = leg_spec(first, built, states, "isotropic", 2.0, "openmm", 7, name="a leg", frame_atoms=[1, 2],
+                    **replica_state_ids(first, "solvent", schedule))
     assert spec.name == "a leg" and spec.seed == 7 and spec.frame_atoms == [1, 2] and spec.steps_per_iteration == 1250
     assert spec.settings["alchemy"]["softcore_alpha"] == 0.5 and spec.conditions()["system_sha256"] == checksum
     current = conditions_of_this_run(first, lig_dir, "solvent", 0, prep_info, "openmm", 6)
     assert current == spec.conditions()
+    # the IDs of the states are among the conditions (issue #34); a leg without boosted replicas names no parents
+    assert current["state_ids"] == [0, 1, 2, 3] and "parent_state_ids" not in current
 
-    # the samples of that version: all conditions, the tail with all its parameters, no settings
+    # the samples of that version: all conditions, the tail with all its parameters, no settings, and no IDs of
+    # the states, which came later still
     conditions = dict(current, lrc=built.tail)
-    del conditions["settings"]
+    del conditions["settings"], conditions["state_ids"]
     storage = LegStorage(leg_dir / "hrex", len(states), len(states))
     assert storage.check_conditions(conditions) == "new"
     for _ in range(6):
@@ -1392,7 +1746,8 @@ def test_what_an_analysis_needs_from_the_samples_is_checked_in_one_place_before_
     )
 
     def config(**analysis):
-        return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "analysis": analysis})
+        return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+        "alchemy": FIRST_PATH, "analysis": analysis})
 
     leg = tmp_path / "lig" / "repeat_0" / "solvent"
     tail_leg(leg, radius=2.0)
@@ -1407,7 +1762,7 @@ def test_what_an_analysis_needs_from_the_samples_is_checked_in_one_place_before_
     assert shown["lrc_long_cutoff_nm"] == 2.0 and shown["lrc_cutoff_nm"] == 0.9 and shown["lrc_method"] == "reweight"
     for radius, refused in ((2.0, False), (3.0, True)):
         path = tmp_path / f"r{radius}.yaml"
-        path.write_text(yaml.safe_dump({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+        path.write_text(yaml.safe_dump({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH,
                                         "analysis": {"lrc_cutoff_nm": radius}}))
         out = CliRunner().invoke(main, ["analyze", str(leg), "--config", str(path)])
         assert (out.exit_code == 1) is refused
@@ -1458,7 +1813,7 @@ def test_the_run_and_the_check_of_stored_samples_count_iterations_by_one_rule():
     assert plan.steps_per_iteration == 833 and plan.iteration_ps == pytest.approx(2.499)
     assert (plan.n_equilibration, plan.n_production) == (400, 4000)
     assert iterations_for(0.0, 2.5, 1) == 1 and iterations_for(0.001, 2.5, 4) == 4
-    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH,
                                  "dynamics": {"timestep_fs": 3.0}, "sampling": {"equilibration_ns": 1.0}})
     attrs = {"temperature_K": 298.15, "iteration_ps": 833 * 3.0e-3, "n_equilibration_iterations": 400,
              "n_planned_iterations": 4400}
@@ -1468,7 +1823,7 @@ def test_the_run_and_the_check_of_stored_samples_count_iterations_by_one_rule():
     assert short == ["production per lambda window: the samples hold 3999 iterations (9.9935 ns) and 10 ns are 4000 "
                      "iterations (samples of unrecorded conditions are not added to)"]
     # an equilibration of 10 ns at 3 fs: 4000 iterations by the run's rule (4002 by the length an iteration had)
-    long = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+    long = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH,
                                   "dynamics": {"timestep_fs": 3.0}, "sampling": {"equilibration_ns": 10.0}})
     attrs = dict(attrs, n_equilibration_iterations=4000, n_planned_iterations=8000)
     assert unrecorded_samples_problems(attrs, 8000, Path("leg"), long, "solvent", 10.0, None, 3.0) == []
@@ -1499,7 +1854,7 @@ def test_one_state_of_a_leg_gives_one_answer_through_every_way_in(tmp_path, stat
     leg = lig / "repeat_0" / "complex"
     tail_leg(leg, lrc="none" if state == "no tail data" else "reweight",
              tail_in_production=state != "tail only in equilibration")
-    data = {"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+    data = {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH,
             "analysis": {"lrc_cutoff_nm": 3.0 if state == "other radius" else 2.0}}
     cfg = Config.model_validate(data)
     config_file = tmp_path / "config.yaml"
@@ -1566,7 +1921,7 @@ def test_the_check_before_a_run_takes_a_finished_leg_as_it_will_be_combined(tmp_
     from cufep.config.schema import Config
     from cufep.workflow import WorkflowError, analysis_record, check_partner_legs
 
-    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}})
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH})
 
     def finished(lig, temperature_in_samples, temperature_in_result, record=None):
         leg = lig / "repeat_0" / "complex"
@@ -1621,7 +1976,7 @@ def test_the_check_before_a_run_takes_a_finished_leg_as_it_will_be_combined(tmp_
     edit_attributes(partial / "hrex", remove=("lrc_s12",))
     (partial / "result.json").write_text((beyond / "result.json").read_text())
     isotropic = Config.model_validate(
-        {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "analysis": {"lrc": "isotropic"}}
+        {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH, "analysis": {"lrc": "isotropic"}}
     )
     with pytest.raises(WorkflowError, match="no Lennard-Jones sums of the ligand"):
         check_partner_legs(tmp_path / "f", "lig", {(0, "solvent")}, 1, isotropic)
@@ -1695,6 +2050,7 @@ def test_a_leg_is_not_continued_from_a_checkpoint_that_does_not_record_its_rows(
     from cufep.workflow import check_leg_reuse, old_checkpoint_refusal, prep_made_from, samples_settings
 
     cfg = Config.model_validate({"system": {"protein": str(tmp_path / "p.pdb"), "ligand": "l.sdf"},
+    "alchemy": FIRST_PATH,
                                  "sampling": {"equilibration_ns": 0.005, "production_ns": 0.01}})
     lig = ligands[0]
     lig_dir = tmp_path / "out" / lig.name
@@ -1781,7 +2137,8 @@ def test_a_complete_leg_is_analysed_with_the_boundary_of_this_run(tmp_path):
 
     leg = tmp_path / "lig" / "repeat_0" / "solvent"
     synthetic_leg(leg, n=120, n_equilibration=20)
-    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "analysis": {"lrc": "none"}})
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+    "alchemy": FIRST_PATH, "analysis": {"lrc": "none"}})
     run = {"ligand": "lig", "leg": "solvent", "repeat": 0, "backend": "openmm", "notes": []}
     old = leg_result_from_samples(leg, cfg, run)
     assert old["analysis"]["n_iterations_used"] == 100 and old["n_equilibration_iterations"] == 20
@@ -2012,6 +2369,7 @@ def test_a_run_of_one_ligand_shows_the_others_as_their_legs_give_them(tmp_path, 
     a, b = ligands[0], ligands[1]
     out = tmp_path / "out"
     cfg = Config.model_validate({"system": {"protein": str(tmp_path / "p.pdb"), "ligand": "l.sdf"},
+    "alchemy": FIRST_PATH,
                                  "output": {"dir": str(out)}, "resources": {"gpus": []},
                                  "solvation": {"box_shape": "dodecahedron"}})
 
@@ -2023,7 +2381,16 @@ def test_a_run_of_one_ligand_shows_the_others_as_their_legs_give_them(tmp_path, 
         driver, "plan", lambda cfg, log, ligands=None: (cfg.model_copy(deep=True), AutoReport(), Protein(), [a, b])
     )
     monkeypatch.setattr(driver, "prepare_ligand", lambda *args, **kwargs: None)
-    monkeypatch.setattr(driver, "run_jobs", lambda jobs, *args, **kwargs: [])
+
+    def jobs_of_a(jobs, *args, **kwargs):
+        # what a scheduler returns, one result for every job it is given: A's legs end well (review of 4b61933: a
+        # stand-in that returned no result for its jobs made them legs the run did not run)
+        for job in jobs:
+            job.leg_dir.mkdir(parents=True, exist_ok=True)
+            workflow.write_leg_result(job.leg_dir, _leg_result(-4.184 if job.leg == "complex" else 0.0, leg=job.leg))
+        return [job.identity() for job in jobs]
+
+    monkeypatch.setattr(driver, "run_jobs", jobs_of_a)
     monkeypatch.setattr(driver, "write_timing", lambda *args, **kwargs: None)
     refreshed = []
     monkeypatch.setattr(
@@ -2084,6 +2451,241 @@ def test_a_run_of_one_ligand_shows_the_others_as_their_legs_give_them(tmp_path, 
     assert all(b.name not in str(d) for d in refreshed + plotted)
 
 
+def _a_run_of_some_legs(tmp_path, monkeypatch, ligands, repeats: int, solvent: str = "ends well"):
+    """`cufep run` of the first ligand (A) with ``repeats``, its jobs as a scheduler returns them: each leg ends well,
+    or the solvent leg raises (``solvent: raises``) or gives no free energy (``no free energy``)."""
+    from pathlib import Path
+
+    import cufep.run as driver
+    from cufep import workflow
+    from cufep.config.auto import AutoReport
+    from cufep.config.schema import Config
+
+    a = ligands[0]
+    out = tmp_path / "out"
+    cfg = Config.model_validate({"system": {"protein": str(tmp_path / "p.pdb"), "ligand": "l.sdf"},
+    "alchemy": FIRST_PATH,
+                                 "output": {"dir": str(out)}, "resources": {"gpus": []},
+                                 "sampling": {"repeats": repeats}, "solvation": {"box_shape": "dodecahedron"}})
+
+    class Protein:
+        def write_pdb(self, path):
+            Path(path).write_text("ATOM")
+
+    def jobs_of_a(jobs, *args, **kwargs):
+        results = []
+        for job in jobs:
+            workflow.begin_leg(job.leg_dir, job)                        # as the scheduler begins a leg
+            if job.leg == "solvent" and solvent == "raises":
+                results.append(workflow.write_leg_error(job.leg_dir, "the MD of this leg failed (injected)", job))
+                continue
+            value = None if job.leg == "solvent" and solvent == "no free energy" else (
+                4.184 if job.leg == "complex" else 0.0)
+            workflow.write_leg_result(job.leg_dir, _leg_result(value, leg=job.leg))
+            results.append(job.identity())
+        return results
+
+    monkeypatch.setattr(driver, "plan", lambda cfg, log, ligands=None: (cfg.model_copy(deep=True), AutoReport(),
+                                                                         Protein(), [a]))
+    monkeypatch.setattr(driver, "prepare_ligand", lambda *args, **kwargs: None)
+    monkeypatch.setattr(driver, "run_jobs", jobs_of_a)
+    monkeypatch.setattr(driver, "write_timing", lambda *args, **kwargs: None)
+    monkeypatch.setattr(driver, "refresh_leg_result", lambda *args, **kwargs: "current")
+    monkeypatch.setattr(driver, "plot_repeat", lambda *args, **kwargs: None)
+    (out / a.name / "prep").mkdir(parents=True, exist_ok=True)
+    (out / a.name / "prep" / "prep.json").write_text(json.dumps({"n_atoms_complex": 10, "n_atoms_solvent": 5}))
+    return driver, cfg, out, a
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+@pytest.mark.parametrize("solvent", ["ends well", "raises", "no free energy"])
+def test_a_run_of_some_legs_of_a_ligand_that_did_not_run_keeps_its_other_legs_out(tmp_path, monkeypatch, ligands,
+                                                                                  solvent):
+    """Reviews of 4b61933 and 14d4095 (P1): a ligand that a set did not run (A) is run again with ``--leg solvent``.
+    Its complex leg of a run before is never combined with the new solvent leg; A leaves the record of the units not
+    run with that leg kept out, beside it; and the command ends with an error where the leg it ran failed or gave no
+    free energy (14d4095 ended with 0, the binding free energy withheld)."""
+    from cufep import workflow
+
+    driver, cfg, out, a = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1, solvent)
+    _write_ligand_legs(out / a.name, [-2.0])                             # A's legs of a run before
+    workflow.record_units_not_run(out, [], {a.name: "its file could not be read"})
+    summary = driver._run(cfg, out, False, lambda m: None, only_ligands=[a.name], only_legs=["solvent"])
+    entry = next(s for s in summary if s["ligand"] == a.name)
+    assert entry.get("dg_bind") is None and [0, "complex"] in entry["failed_leg_ids"]
+    assert workflow.units_not_run(out) == {}
+    assert workflow.leg_state(out / a.name / "repeat_0" / "complex")[1]["error"].startswith(
+        "not run since a run did not run its ligand: its file could not be read")
+    failed = driver.failed_legs(summary)
+    assert (failed == []) if solvent == "ends well" else (failed and "solvent leg" in failed[0])
+    # its complex leg run again: A is combined again
+    summary = driver._run(cfg, out, False, lambda m: None, only_ligands=[a.name], only_legs=["complex"])
+    entry = next(s for s in summary if s["ligand"] == a.name)
+    if solvent == "ends well":
+        assert entry["dg_bind"] == pytest.approx(-1.0) and entry["failed_leg_ids"] == []
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_a_run_of_fewer_repeats_of_a_ligand_that_did_not_run_keeps_its_other_repeats_out(tmp_path, monkeypatch,
+                                                                                         ligands):
+    """Review of 14d4095 (P1): A, with three repeats of a run before, was left out by a set; a run of A with one
+    repeat took it out of the record, and the set of three repeats then combined A from the new repeat and the two of
+    the run before (-1.000 with -12 and -13: -8.667 kcal/mol). The repeats it did not run stay out, leg by leg."""
+    from cufep import workflow
+
+    driver, cfg, out, a = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1)
+    _write_ligand_legs(out / a.name, [-5.0, -12.0, -13.0])              # A's three repeats of a run before
+    workflow.record_units_not_run(out, [], {a.name: "its file could not be read"})
+    driver._run(cfg, out, False, lambda m: None, only_ligands=[a.name])
+    assert workflow.units_not_run(out) == {}
+    again = workflow.combine_ligand(out / a.name, a.name, 3, cfg)       # as a set of three repeats combines A
+    assert again["dg_bind"] == pytest.approx(-1.0) and again["n_repeats"] == 1
+    assert sorted(map(tuple, again["failed_leg_ids"])) == [(r, leg) for r in (1, 2) for leg in ("complex", "solvent")]
+
+
+def _looks_at_a_repeat_that_fail(repeat_dir, errors):
+    """The listing of ``repeat_dir`` and each look at it that does not follow a link fail with ``errors`` in turn
+    (OSError numbers), each of the two on its own, then they look as they are: the listing a version before made, and
+    the looks this version makes. Returns the failures injected and the functions to put back."""
+    import errno as _errno
+    import os
+
+    injected = []
+    real = {name: getattr(os, name) for name in ("listdir", "lstat")}
+    made = dict.fromkeys(real, 0)
+
+    def failing(name):
+        def look(path, *args, **kwargs):
+            if str(path) == str(repeat_dir) and made[name] < len(errors):
+                number = errors[made[name]]
+                made[name] += 1
+                injected.append((name, number))
+                raise (FileNotFoundError if number == _errno.ENOENT else OSError)(number, os.strerror(number),
+                                                                                  str(path))
+            return real[name](path, *args, **kwargs)
+        return look
+
+    for name in real:
+        setattr(os, name, failing(name))
+    return injected, real
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+@pytest.mark.parametrize("errors", ["EIO EIO ENOENT", "EIO EIO EIO EIO EIO EIO EIO EIO EIO"])
+def test_a_leg_of_a_ligand_left_out_that_cannot_be_looked_at_keeps_it_out(tmp_path, monkeypatch, ligands, errors):
+    """Review of 7d6831a (P1): as A, left out by a set, is run again with ``--leg solvent``, the legs of its other
+    repeats and legs are kept out one by one; a look at its repeat that failed twice and then found nothing was taken
+    for no repeat, and the complex leg of the run before was combined (-2.0 kcal/mol). Nothing there is said only
+    where every look found nothing; where they cannot tell, A stays left out as a whole, and the solvent leg that gave
+    no free energy still ends the run with an error, without the note of a partner leg."""
+    import errno as _errno
+    import os
+
+    from cufep import workflow
+
+    driver, cfg, out, a = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1, "no free energy")
+    _write_ligand_legs(out / a.name, [-2.0])                             # A's legs of a run before
+    workflow.record_units_not_run(out, [], {a.name: "its file could not be read"})
+    monkeypatch.setattr(workflow.time, "sleep", lambda s: None)
+    numbers = [getattr(_errno, e) for e in errors.split()]
+    repeat = out / a.name / "repeat_0"
+    real_release = workflow.keep_out_the_legs_not_run
+
+    def release(*args, **kwargs):                  # the looks of the release alone fail
+        injected, real = _looks_at_a_repeat_that_fail(repeat, numbers)
+        try:
+            return real_release(*args, **kwargs)
+        finally:
+            for name, function in real.items():
+                setattr(os, name, function)
+            release.injected = injected
+
+    monkeypatch.setattr(driver, "keep_out_the_legs_not_run", release)
+    summary = driver._run(cfg, out, False, lambda m: None, only_ligands=[a.name], only_legs=["solvent"])
+    assert release.injected, "the fault was not injected"
+    entry = next(s for s in summary if s["ligand"] == a.name)
+    assert entry.get("dg_bind") is None
+    if "ENOENT" in errors:                     # (looked at again: there, and kept out leg by leg)
+        assert workflow.units_not_run(out) == {} and [0, "complex"] in entry["failed_leg_ids"]
+    else:                                       # (it cannot be told: A stays out as a whole)
+        assert workflow.units_not_run(out) == {a.name: "its file could not be read"}
+    assert driver.failed_legs(summary) and driver.waiting_for_partner(summary) == []
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_the_legs_of_a_ligand_are_kept_out_and_nothing_else_in_its_repeats(tmp_path, monkeypatch, ligands):
+    """Review of 7d6831a (P1): every directory in a repeat was taken for a leg, and a directory ``backup`` there had its
+    error.json written over and its started.json removed. Only the legs of the ligand are written in."""
+    from cufep import workflow
+
+    driver, cfg, out, a = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1)
+    _write_ligand_legs(out / a.name, [-2.0])
+    backup = out / a.name / "repeat_0" / "backup"
+    backup.mkdir()
+    (backup / "error.json").write_text('{"error": "kept by hand"}')
+    (backup / "started.json").write_text('{"start_id": "kept by hand"}')
+    before = {p.name: p.read_bytes() for p in backup.iterdir()}
+    workflow.record_units_not_run(out, [], {a.name: "its file could not be read"})
+    driver._run(cfg, out, False, lambda m: None, only_ligands=[a.name], only_legs=["solvent"])
+    assert {p.name: p.read_bytes() for p in backup.iterdir()} == before
+    assert workflow.leg_state(out / a.name / "repeat_0" / "complex")[0] == "failed"
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_the_legs_of_a_ligand_beyond_a_missing_repeat_are_kept_out(tmp_path, monkeypatch, ligands):
+    """Review of d32b816 (P1, ABFE): A, left out by a set, had repeat_0 and repeat_2 of a run before (repeat_1 set
+    aside); a run of one repeat took it out of the record and kept out the legs up to the first missing number only,
+    and a set of three repeats then combined the new repeat with repeat_2 (-7 for -1 kcal/mol)."""
+    import shutil
+
+    from cufep import workflow
+
+    driver, cfg, out, a = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1)
+    _write_ligand_legs(out / a.name, [-5.0, -12.0, -13.0])              # A's three repeats of a run before
+    shutil.rmtree(out / a.name / "repeat_1")                            # repeat_1 set aside
+    workflow.record_units_not_run(out, [], {a.name: "its file could not be read"})
+    driver._run(cfg, out, False, lambda m: None, only_ligands=[a.name])
+    again = workflow.combine_ligand(out / a.name, a.name, 3, cfg)       # as a set of three repeats combines A
+    assert again["dg_bind"] == pytest.approx(-1.0) and again["n_repeats"] == 1
+    assert sorted(map(tuple, again["failed_leg_ids"])) == [(2, "complex"), (2, "solvent")]
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_a_leg_of_a_ligand_left_out_that_the_run_did_not_run_is_not_analysed_again(tmp_path, monkeypatch, ligands):
+    """Review of d32b816 (P2): A, left out by a set, run again with ``--leg solvent``: its complex leg, a link to a
+    result kept elsewhere, was analysed again before anything else and its result replaced there. A leg of a ligand
+    left out that this run did not run is not analysed again; the legs it ran are."""
+    import cufep.run as driver_module
+    from cufep import workflow
+
+    driver, cfg, out, a = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1)
+    _write_ligand_legs(out / a.name, [-2.0])
+    workflow.record_units_not_run(out, [], {a.name: "its file could not be read"})
+    analysed = []
+    monkeypatch.setattr(driver_module, "refresh_leg_result",
+                        lambda leg_dir, *args, **kwargs: analysed.append(leg_dir.name) or "current")
+    driver._run(cfg, out, False, lambda m: None, only_ligands=[a.name], only_legs=["solvent"])
+    assert analysed == ["solvent"]
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+def test_a_leg_of_a_ligand_left_out_that_the_run_did_not_run_keeps_its_figures_and_holds_no_run_back(
+        tmp_path, monkeypatch, ligands):
+    """Review of 3a6c3ed (P1): A, left out by a set, run again with ``--leg solvent``: the figure of its complex leg
+    (left out, not run) was removed, also through a link; and the run was refused because that complex leg, never to
+    be combined, had been run at 315 K. A leg left out that the run does not run is neither drawn nor held to it."""
+    from cufep import workflow
+
+    driver, cfg, out, a = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1)
+    _write_ligand_legs(out / a.name, [-2.0])
+    complex_dir = out / a.name / "repeat_0" / "complex"
+    workflow.write_leg_result(complex_dir, dict(_leg_result(4.184), temperature_K=315.0))
+    (complex_dir / "interactions.png").write_bytes(b"\x89PNG of the run before")
+    workflow.record_units_not_run(out, [], {a.name: "its file could not be read"})
+    driver._run(cfg, out, False, lambda m: None, only_ligands=[a.name], only_legs=["solvent"])
+    assert (complex_dir / "interactions.png").read_bytes() == b"\x89PNG of the run before"
+
+
 def test_a_ligand_not_part_of_a_run_keeps_its_own_repeats_and_analysis_settings(tmp_path):
     """The read-only combination of a ligand that a run does not include uses the repeats and the analysis record
     of the run that combined it, not those of the run in progress; one without a result of its own is combined over
@@ -2093,7 +2695,8 @@ def test_a_ligand_not_part_of_a_run_keeps_its_own_repeats_and_analysis_settings(
 
     lig = tmp_path / "b"
     _write_ligand_legs(lig, [-1.0, -2.0, -3.0, -4.0])
-    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "analysis": {"min_overlap": 0.05}})
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+    "alchemy": FIRST_PATH, "analysis": {"min_overlap": 0.05}})
     stored = workflow.combine_ligand(lig, "b", 3, cfg)                 # repeat 3 is not part of B's result
     assert stored["dg_bind"] == pytest.approx(-2.0)
     assert workflow.stored_ligand_result(lig, "b")["dg_bind"] == pytest.approx(-2.0)
@@ -2127,7 +2730,7 @@ def test_a_ligand_not_part_of_a_run_shows_the_verdicts_of_this_version(tmp_path,
 
     lig = tmp_path / "b"
     _write_ligand_legs(lig, [-1.0, -2.0, -3.0])
-    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}})
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH})
     stored = workflow.combine_ligand(lig, "b", 3, cfg)
     old_verdicts = ["repeat 0 complex: NOT CONVERGED: the two halves of the production differ by 2.5 kT",
                     "repeat 1 solvent: BAR between neighbouring lambda windows and MBAR differ by 1.2 kcal/mol"]
@@ -2200,7 +2803,8 @@ def test_validate_takes_the_lock_of_the_output_directory(tmp_path, monkeypatch):
         name = "lig"
 
     cfg = Config.model_validate(
-        {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "output": {"dir": str(tmp_path / "out")}}
+        {"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+        "alchemy": FIRST_PATH, "output": {"dir": str(tmp_path / "out")}}
     )
     monkeypatch.setattr(CuPotentialBackend, "available", staticmethod(lambda: (True, "")))
     monkeypatch.setattr(workflow, "ligands_of_run", lambda cfg, names=(): [Ligand()])
@@ -2304,7 +2908,7 @@ def test_the_windows_started_from_the_decoupled_end_are_those_of_the_decoupled_s
     assert len(complex_leg.states) == 30
     assert [decoupled_side(complex_leg.states, level) for level in (0.25, 0.2, 0.0, 0.95)] == [6, 5, 1, 14]
 
-    base = {"system": {"protein": "p.pdb", "ligand": "l.sdf"}}
+    base = {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH}
     given = {"mode": {"complex": "fixed", "solvent": "adaptive"}, "start_configurations": "precalculation"}
 
     def config(**end) -> Config:
@@ -2404,9 +3008,9 @@ def test_legs_with_and_without_annihilated_electrostatics_are_not_combined(tmp_p
     from cufep.sampling.storage import LegStorage
     from cufep.workflow import WorkflowError, check_partner_legs, combined_record, leg_result_from_samples
 
-    base = {"system": {"protein": "p.pdb", "ligand": "l.sdf"}}
+    base = {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH}
     default = Config.model_validate(base)
-    annihilating = Config.model_validate(dict(base, alchemy={"annihilate_electrostatics": True}))
+    annihilating = Config.model_validate(dict(base, alchemy={**FIRST_PATH, "annihilate_electrostatics": True}))
 
     def finished(lig, **fields):
         d = lig / "repeat_0" / "complex"
@@ -2486,7 +3090,7 @@ def test_legs_with_and_without_annihilated_electrostatics_are_not_combined(tmp_p
     # a ligand that such a version combined from these two legs is not shown again as it was by a
     # run of another ligand: its result does not say that this condition was compared
     stale = dict(combine_ligand(tmp_path / "kept", "lig", 1, default.analysis), dg_bind=-99.0)
-    assert stale["cycle_conditions"][-1] == "annihilate_electrostatics"
+    assert "annihilate_electrostatics" in stale["cycle_conditions"]
     (tmp_path / "kept" / "result.json").write_text(json.dumps(stale))
     assert stored_ligand_result(tmp_path / "kept", "lig")["dg_bind"] == -99.0          # combined by this version
     del stale["cycle_conditions"]
@@ -2523,7 +3127,8 @@ def test_lambda_windows_are_taken_over_only_with_the_system_and_the_windows_they
     )
 
     def config(**sections):
-        return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, **sections})
+        return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+        "alchemy": FIRST_PATH, **sections})
 
     default, stages, log = config(), ["discharge", "vanish"], []
     lig = tmp_path / "lig"
@@ -2564,7 +3169,7 @@ def test_lambda_windows_are_taken_over_only_with_the_system_and_the_windows_they
     with np.load(leg / "start_configs.npz") as data:
         arrays = {key: data[key] for key in ("positions", "boxes", "velocities")}
     np.savez(leg / "start_configs.npz", **arrays)
-    squared = config(alchemy={"softcore_b": 2})
+    squared = config(alchemy={**FIRST_PATH, "softcore_b": 2})
     check_leg_reuse(squared, lig, "solvent", 0, {"made_from": {}}, 5.0)
     got, configs, made = stored_windows(leg, "solvent", stages, windows_settings(squared), log.append)
     assert made == {} and "did not record the settings they were made with" in log[-1]
@@ -2598,7 +3203,7 @@ def test_lambda_windows_are_taken_over_only_with_the_system_and_the_windows_they
     # start configurations are not taken for them. A run with another System, which the check
     # before the run lets pass (it sees no windows yet), is then not refused in the leg either
     # (review of b9e7be2: it was, after the schedule had been written)
-    other = config(alchemy={"softcore_b": 2})
+    other = config(alchemy={**FIRST_PATH, "softcore_b": 2})
     schedule.save(tmp_path / "given.yaml", leg="solvent")
     check_leg_reuse(other, tmp_path / "again", "solvent", 0, {"made_from": {}}, 5.0)
     # (a given schedule of another REST2 scale than the run is refused before the leg takes it, by
@@ -2726,11 +3331,11 @@ def test_alchemy_settings_added_later_leave_the_record_of_earlier_samples_as_it_
     from cufep.config.schema import Config
     from cufep.workflow import electrostatics_annihilated, samples_settings, settings_differences
 
-    base = {"system": {"protein": "p.pdb", "ligand": "l.sdf"}}
+    base = {"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "alchemy": FIRST_PATH}
     default = samples_settings(Config.model_validate(base))
     assert default["alchemy"] == {"softcore_alpha": 0.5}                    # what stored samples hold
-    changed = samples_settings(Config.model_validate(dict(base, alchemy={"annihilate_electrostatics": True,
-                                                                         "softcore_b": 2, "softcore_alpha": 1.0})))
+    changed = samples_settings(Config.model_validate(dict(base, alchemy={
+        **FIRST_PATH, "annihilate_electrostatics": True, "softcore_b": 2, "softcore_alpha": 1.0})))
     assert changed["alchemy"] == {"softcore_alpha": 1.0, "softcore_b": 2, "annihilate_electrostatics": True}
     assert settings_differences(default, default) == []
     assert settings_differences(default, changed) == [
@@ -2739,3 +3344,328 @@ def test_alchemy_settings_added_later_leave_the_record_of_earlier_samples_as_it_
     assert settings_differences(changed, default)[0] == "alchemy.annihilate_electrostatics: True -> not given"
     assert not electrostatics_annihilated({"settings": default}) and electrostatics_annihilated({"settings": changed})
     assert not electrostatics_annihilated({}) and not electrostatics_annihilated(None)
+
+
+def test_a_leg_that_failed_in_this_run_is_not_combined_from_what_its_directory_holds(tmp_path):
+    """Review of 7703a82 (P1): the start of the complex leg of a ligand (extended from 5 to 10 ns) could not be
+    recorded three times, so the result of the earlier run was not set aside; the ligand was combined from it
+    (-19.120 kcal/mol in summary.csv), and `cufep run` ended with 0. A leg that failed in this run counts as failed
+    whatever its directory holds: the binding free energy comes from the other repeat, the leg is a failed leg of
+    the run (its exit code), and a set of compounds leaves it out too (FailedLeg)."""
+    import cufep.run as driver
+    from cufep.workflow import FailedLeg, combine_ligand, failed_in_this_run
+
+    lig = tmp_path / "lig"
+    for repeat, dg in ((0, 160.0), (1, 170.0)):
+        for leg in ("complex", "solvent"):
+            d = lig / f"repeat_{repeat}" / leg
+            d.mkdir(parents=True)
+            (d / "result.json").write_text(json.dumps(_leg_result(dg if leg == "complex" else 80.0, leg=leg)))
+    both = combine_ligand(lig, "lig", 2, publish=False)
+    assert both["n_repeats"] == 2
+    failed_now = {(0, "complex"): "the start of this leg could not be recorded (injected); it was not started"}
+    out = combine_ligand(lig, "lig", 2, publish=False, failed_now=failed_now)
+    assert out["n_repeats"] == 1 and [0, "complex"] in out["failed_leg_ids"]
+    assert out["dg_bind"] != both["dg_bind"]
+    assert any("failed in this run" in w for w in out["warnings"])
+    out["selected_legs"], out["n_repeats_planned"] = [[0, "complex"]], 2
+    lines = driver.failed_legs([out])
+    assert lines == ["lig: complex leg of repeat 0 failed or has no free energy"] and isinstance(lines[0], FailedLeg)
+    assert list(failed_in_this_run(lines, "lig")) == [(0, "complex")] and failed_in_this_run(lines, "other") == {}
+
+
+def test_what_was_read_of_a_record_is_kept_and_an_error_there_is_never_written_over(tmp_path, monkeypatch):
+    """Review of 32bf6ba (P2): at the end of a job the result was read at the first look while the error could not
+    be read, and at the next looks the result could not be read and the error was not seen: the result read was
+    lost ('ended without a result'); the other way round, an error of a fault (719) read at the first look lost its
+    new_process. And an error.json that is there, read as not there three times, was written over by the error the
+    scheduler supplies. What was read of each record is kept, and an error that is there is never written over."""
+    from cufep import workflow
+    from cufep.workflow import begin_leg, record_ended_job, write_leg_error, write_leg_result
+
+    plan: dict = {}
+    _looks_that_fail(monkeypatch, workflow, plan)
+    job = LegJob(ligand="lig", leg="complex", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
+                 production_ns=5.0)
+    begin_leg(job.leg_dir, job)
+    write_leg_result(job.leg_dir, _leg_result(161.0))
+    plan["result.json"] = ["real", "unreadable", "unreadable"]
+    plan["error.json"] = ["unreadable", "absent", "absent"]
+    assert record_ended_job(job, 0)["delta_g_decouple"] == 161.0
+    # the error of a fault, read at the first look only
+    other = LegJob(ligand="lig", leg="solvent", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
+                   production_ns=5.0)
+    begin_leg(other.leg_dir, other)
+    other.control, other.inline = object(), False
+    fault = RuntimeError("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+    written = write_leg_error(other.leg_dir, f"RuntimeError: {fault}", other, exc=fault, trace="Traceback (719)")
+    plan["error.json"] = ["real", "unreadable", "unreadable"]
+    plan["result.json"] = ["unreadable", "absent", "absent"]
+    assert record_ended_job(other, 1)["new_process"] is True
+    # an error that is there and is read as not there in every look: kept as it is, and returned as it is
+    plan["error.json"] = ["absent"] * workflow.READ_ATTEMPTS
+    plan["result.json"] = []
+    ended = record_ended_job(other, -9)
+    assert ended["new_process"] is True and ended["traceback"] == "Traceback (719)"
+    assert json.loads((other.leg_dir / "error.json").read_text()) == written
+
+
+def test_a_record_of_bytes_that_are_no_utf8_is_unreadable_and_stops_nothing_else(tmp_path, monkeypatch):
+    """Review of 32bf6ba (P1): two bytes that are no UTF-8 in one result.json raised a UnicodeDecodeError in the
+    scheduler, which stopped every job of the run (exit code 143); the combination reads such a file too. It is a
+    record that cannot be read: read again, kept as result.unreadable.json, and that leg alone fails."""
+    from cufep import workflow
+    from cufep.workflow import leg_state, record_ended_job
+
+    monkeypatch.setattr(workflow.time, "sleep", lambda seconds: None)
+    job = LegJob(ligand="lig", leg="complex", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
+                 production_ns=5.0)
+    job.leg_dir.mkdir(parents=True)
+    (job.leg_dir / "result.json").write_bytes(b"\xff\xfe{")
+    assert leg_state(job.leg_dir)[0] == "failed"                        # the combination: a leg that failed
+    err = record_ended_job(job, 0)
+    assert "could not be read in 3 attempts" in err["error"]
+    assert (job.leg_dir / "result.unreadable.json").read_bytes() == b"\xff\xfe{"
+
+
+def test_a_leg_whose_run_failed_is_failed_for_every_reader_until_it_runs_again(tmp_path):
+    """Reviews of 32bf6ba and cba59d4 (P1): the result of an earlier run of a leg that its run could not set aside
+    came back in the next command (a run of another ligand: -19.120 kcal/mol; and -2.000 where the run that failed was
+    interrupted after the failure was recorded and before it combined the ligand). The failure is the error of the
+    leg, newer than that result (the scheduler writes it for a leg it could not start), and the one reader of the
+    state of a leg takes the leg as failed everywhere: the combination, the digests of the stored result of the
+    ligand, the analysis again from the samples. The other repeat is combined as before, and a run of the leg that
+    ends well makes it finished again."""
+    import time
+
+    from cufep.workflow import (
+        begin_leg,
+        combine_ligand,
+        leg_state,
+        refresh_leg_result,
+        stored_ligand_result,
+        write_leg_error,
+        write_leg_result,
+    )
+
+    lig = tmp_path / "lig"
+    for repeat, dg in ((0, 160.0), (1, 170.0)):
+        for leg in ("complex", "solvent"):
+            d = lig / f"repeat_{repeat}" / leg
+            d.mkdir(parents=True)
+            (d / "result.json").write_text(json.dumps(_leg_result(dg if leg == "complex" else 80.0, leg=leg)))
+    both = combine_ligand(lig, "lig", 2)                         # the run before: published with both repeats
+    assert both["n_repeats"] == 2
+    time.sleep(0.01)
+    leg = lig / "repeat_0" / "complex"
+    # a run of the leg fails as it starts: its earlier result stays, its error is newer; the run is interrupted
+    write_leg_error(leg, "the start of this leg could not be recorded (injected); it was not started",
+                    drop_result=False)
+    assert (leg / "result.json").exists() and leg_state(leg)[0] == "failed"
+    later = stored_ligand_result(lig, "lig")                     # a run of another ligand (--ligand)
+    assert later["n_repeats"] == 1 and [0, "complex"] in later["failed_leg_ids"] and later["dg_bind"] != both["dg_bind"]
+    assert combine_ligand(lig, "lig", 2, publish=False)["n_repeats"] == 1
+    assert refresh_leg_result(leg, None) == "not finished"
+    # the leg runs again and ends well
+    begin_leg(leg)
+    write_leg_result(leg, _leg_result(165.0))
+    assert leg_state(leg)[0] == "finished" and combine_ligand(lig, "lig", 2, publish=False)["n_repeats"] == 2
+
+
+def test_a_leg_added_to_the_run_that_failed_is_a_failed_leg_whether_or_not_its_repeat_combines(tmp_path):
+    """Review of 32bf6ba (P1): with receptor_reorganization.mode confine_release and --leg complex, the leg
+    receptor_apo the run adds by itself could not record its start and failed; with no solvent leg yet the repeat was
+    passed over before the legs that confine the receptor were read, the leg was not a failed leg, and the run ended
+    with 0. Every leg that failed in the run is a failed leg of it."""
+    import cufep.run as driver
+    from cufep.workflow import combine_ligand
+
+    lig = tmp_path / "lig"
+    d = lig / "repeat_0" / "complex"
+    d.mkdir(parents=True)
+    (d / "result.json").write_text(json.dumps(_leg_result(160.0)))
+    failed_now = {(0, "receptor_apo"): "the start of this leg could not be recorded (injected); it was not started"}
+    out = combine_ligand(lig, "lig", 1, publish=False, failed_now=failed_now)
+    assert [0, "receptor_apo"] in out["failed_leg_ids"] and "receptor_apo leg" in out["failed_legs"]
+    out["selected_legs"], out["n_repeats_planned"] = [[0, "complex"], [0, "receptor_apo"], [0, "receptor_holo"]], 1
+    assert driver.failed_legs([out]) == ["lig: receptor_apo leg failed or has no free energy"]
+
+
+def test_a_record_of_a_failure_beside_a_leg_decides_its_state_for_every_reader(tmp_path, monkeypatch):
+    """Review of 498d0eb (P1): a leg whose run failed and whose error could not be written, or was written with the
+    time of the result, or whose time could not be read, or which was not seen at the first read, was taken as the
+    result of its earlier run (3.000 kcal/mol in `cufep rbfe analyze --write`). The record of the failure beside the
+    directory of the leg comes first: the leg failed until a new result of it is written; a result written after it
+    (its digest differs) is finished. A record of a version before (P2: the records of left-out legs of 5448010 to
+    cba59d4) is read as such."""
+    import hashlib
+    import os
+
+    from cufep import workflow
+    from cufep.workflow import failure_record, leg_state, write_leg_error, write_leg_result
+
+    leg = tmp_path / "lig" / "repeat_0" / "complex"
+    leg.mkdir(parents=True)
+    old = json.dumps(_leg_result(160.0))
+    (leg / "result.json").write_text(old)
+    real = workflow._write_json
+
+    def no_error_written(path, data):
+        if str(path).endswith("/error.json"):
+            raise OSError(5, "Input/output error (injected)")
+        return real(path, data)
+
+    monkeypatch.setattr(workflow, "_write_json", no_error_written)
+    monkeypatch.setattr(workflow.time, "sleep", lambda seconds: None)
+    # one of the two records written: no failure raised, and the one not written is said (review of 180eaec)
+    err = write_leg_error(leg, "the start of this leg could not be recorded (injected)", drop_result=False)
+    assert "error.json" in err["records_not_written"]
+    monkeypatch.setattr(workflow, "_write_json", real)
+    assert not (leg / "error.json").exists() and failure_record(leg).exists()
+    assert leg_state(leg)[0] == "failed"
+    # with an error of the same time as the result, and a time that cannot be read: the record decides
+    write_leg_error(leg, "it failed", drop_result=False)
+    stamp = os.stat(leg / "result.json").st_mtime
+    os.utime(leg / "error.json", (stamp, stamp))
+    assert leg_state(leg)[0] == "failed"
+    monkeypatch.setattr(workflow, "_later", lambda a, b: "result")       # as if the times said: "the result"
+    assert leg_state(leg)[0] == "failed"
+    monkeypatch.undo()
+    # a record of a version before, with the digest of the result it left out, or none
+    failure_record(leg).write_text(json.dumps({"leg": "complex", "repeat": 0, "error": "left out by 5448010",
+                                               "result_sha256": hashlib.sha256(old.encode()).hexdigest()}))
+    (leg / "error.json").unlink()
+    assert leg_state(leg) == ("failed", leg_state(leg)[1]) and "left out by 5448010" in leg_state(leg)[1]["error"]
+    failure_record(leg).write_text(json.dumps({"leg": "complex", "error": "left out", "result_sha256": None}))
+    assert leg_state(leg)[0] == "failed"
+    # a result made again from the samples of the earlier run (another file) does not end it (review of d78e2a8:
+    # its digest differed, and the leg was taken as finished); a new result of the leg does
+    (leg / "result.json").write_text(json.dumps(_leg_result(161.0)))
+    assert leg_state(leg)[0] == "failed"
+    write_leg_result(leg, _leg_result(162.0))
+    assert not failure_record(leg).exists() and leg_state(leg)[1]["delta_g_decouple"] == 162.0
+
+
+def test_a_process_that_left_nothing_is_recorded_so_whatever_a_record_before_says(tmp_path):
+    """The record of a failure of a start before does not stand for the end of this process: one that left neither
+    a result nor an error ended without a result (not the fault the record names, which would start it again)."""
+    from cufep.workflow import begin_leg, failure_record, record_ended_job
+
+    job = LegJob(ligand="lig", leg="complex", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
+                 production_ns=5.0)
+    begin_leg(job.leg_dir, job)
+    failure_record(job.leg_dir).write_text(json.dumps({"leg": "complex", "result_sha256": "unknown",
+                                                       "error": "Exception: CUDA_ERROR_LAUNCH_FAILED (719)"}))
+    ended = record_ended_job(job, -9, lambda line: None)
+    assert ended["error"] == "the job process ended without a result (exit code -9, killed by signal 9)"
+    assert "719" not in json.loads(failure_record(job.leg_dir).read_text())["error"]
+
+
+def test_a_record_read_once_wrongly_neither_fails_a_leg_that_ended_well_nor_lets_an_earlier_result_count(
+        tmp_path, monkeypatch):
+    """Review of d78e2a8 (P1): one failed read of the record of a failure that was not there failed a leg that had
+    ended well (its error and a record were written, and the leg failed in the run after); and a record that was not
+    seen once gave the result of an earlier run (3.000 kcal/mol in `cufep rbfe analyze --write`), which the analysis
+    again from the samples then made a new file of, taken as a new result. Each record counts as it was last seen,
+    and a record not seen where a result is is looked for again."""
+    from cufep import workflow
+    from cufep.workflow import begin_leg, failure_record, leg_state, record_ended_job, refresh_leg_result
+
+    plan: dict = {}
+    _looks_that_fail(monkeypatch, workflow, plan)
+    job = LegJob(ligand="lig", leg="solvent", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
+                 production_ns=5.0)
+    begin_leg(job.leg_dir, job)
+    workflow.write_leg_result(job.leg_dir, _leg_result(80.0, leg="solvent"))     # (as a leg writes it: its start)
+    plan["solvent.excluded.json"] = ["unreadable"]                      # not there: one read failed
+    assert record_ended_job(job, 0)["delta_g_decouple"] == 80.0
+    assert not (job.leg_dir / "error.json").exists() and not failure_record(job.leg_dir).exists()
+    # a record of a failure there, not seen at the first look
+    failure_record(job.leg_dir).write_text(json.dumps({"leg": "solvent", "error": "its start failed"}))
+    plan["solvent.excluded.json"] = ["absent"]
+    assert leg_state(job.leg_dir)[0] == "failed"
+    plan["solvent.excluded.json"] = ["absent"]
+    assert refresh_leg_result(job.leg_dir, None) == "not finished"
+
+
+def test_the_copy_of_the_error_of_a_fault_stands_for_an_error_that_could_not_be_written(tmp_path, monkeypatch):
+    """Review of d78e2a8 (P2): the error of a fault (719) was written beside the leg and not in it (one write that
+    failed); the end of the job took the copy for one of a start before, wrote 'ended without a result' and the leg
+    was not started again. The copy is the error of the leg with the id of its start: the end of the job of that start
+    reads it as its own."""
+    from cufep import workflow
+    from cufep.workflow import begin_leg, failure_record, record_ended_job, write_leg_error
+
+    job = LegJob(ligand="lig", leg="complex", repeat=0, lig_dir=str(tmp_path / "lig"), devices=[], config={},
+                 production_ns=5.0)
+    begin_leg(job.leg_dir, job)
+    job.control, job.inline = object(), False
+    real = workflow._write_json
+
+    def write(path, data):
+        if str(path).endswith("/error.json"):
+            raise OSError(5, "Input/output error (injected)")
+        return real(path, data)
+
+    monkeypatch.setattr(workflow, "_write_json", write)
+    fault = RuntimeError("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+    err = write_leg_error(job.leg_dir, f"RuntimeError: {fault}", job, exc=fault)
+    assert "error.json" in err["records_not_written"] and failure_record(job.leg_dir).exists()
+    monkeypatch.setattr(workflow, "_write_json", real)
+    ended = record_ended_job(job, 1, lambda line: None)
+    assert ended["new_process"] is True and "CUDA_ERROR_LAUNCH_FAILED" in ended["error"]
+
+
+def test_a_leg_whose_records_cannot_be_written_stops_no_leg_after_it_on_the_cpu(tmp_path, monkeypatch):
+    """Review of d78e2a8 (P2): legs run one after the other (no GPU); the record of the failure of leg A could not be
+    written, the error reached the loop of the legs, and leg B never ran. What could not be written is said in the
+    result of A, and B runs."""
+    from cufep import scheduler, workflow
+
+    real = workflow._write_json
+    ran = []
+
+    def run_leg(job):
+        ran.append(job.ligand)
+        if job.ligand == "a":
+            raise RuntimeError("the MD failed")
+        return {"ligand": job.ligand, "leg": job.leg}
+
+    def write(path, data):
+        if "/a/" in str(path) and (str(path).endswith(".excluded.json") or str(path).endswith("/error.json")):
+            raise OSError(5, "Input/output error (injected)")
+        return real(path, data)
+
+    monkeypatch.setattr(workflow, "run_leg", run_leg)
+    monkeypatch.setattr(workflow, "_write_json", write)
+    jobs = [LegJob(ligand=name, leg="solvent", repeat=0, lig_dir=str(tmp_path / name), devices=[], config={},
+                   production_ns=1.0) for name in ("a", "b")]
+    results = scheduler.run_jobs(jobs, [None], log=lambda line: None)
+    assert ran == ["a", "b"] and "the MD failed" in results[0]["error"] and results[0]["not_written"]
+    assert "error" not in results[1]
+
+
+def test_the_units_that_did_not_run_are_carried_until_a_run_runs_them_and_never_lost_to_a_read(tmp_path, monkeypatch):
+    """Review of d78e2a8 (P1): the record of the units that did not run was lost to a second read that failed, or to a
+    run of other units, and their earlier results came back (RBFE 3.000; ABFE -2.000 for a ligand whose file was not
+    there). One record of the directory (not_run.json), read again where it cannot be read and never dropped: a run
+    carries the units it did not run, a run of a unit ends it, and a record that cannot be read stops the tables."""
+    from cufep import workflow
+    from cufep.workflow import WorkflowError, record_units_not_run, units_not_run
+
+    assert units_not_run(tmp_path) == {}
+    assert record_units_not_run(tmp_path, ["jmc_23", "ejm_31"], {"jmc_23": "its file is not there"}) == {
+        "jmc_23": "its file is not there"}
+    assert record_units_not_run(tmp_path, ["ejm_31"], {}) == {"jmc_23": "its file is not there"}     # carried
+    plan: dict = {}
+    _looks_that_fail(monkeypatch, workflow, plan)
+    plan["not_run.json"] = ["unreadable"]                                 # read again
+    assert units_not_run(tmp_path) == {"jmc_23": "its file is not there"}
+    plan["not_run.json"] = ["absent"]                                     # not seen once: looked for again
+    assert units_not_run(tmp_path) == {"jmc_23": "its file is not there"}
+    plan["not_run.json"] = ["unreadable"] * workflow.READ_ATTEMPTS
+    with pytest.raises(WorkflowError, match="not_run.json cannot be read"):
+        units_not_run(tmp_path)
+    plan.clear()
+    assert record_units_not_run(tmp_path, ["jmc_23"], {}) == {}                                     # run: ended
+    assert json.loads((tmp_path / "not_run.json").read_text()) == {"units": {}}

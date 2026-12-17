@@ -41,14 +41,17 @@ def test_a_backend_that_cannot_run_the_system_leaves_the_md_to_stock_openmm(othe
                             "not for the plugin)"]
 
 
-def test_an_md_that_fails_on_the_backend_is_repeated_on_stock_openmm_and_says_so(other_backend):
+def test_an_md_that_fails_on_the_backend_is_repeated_at_2_fs_on_it_and_never_on_stock_openmm(other_backend):
+    """The owner's decision of 2026-12-15 (issue #37): a run that fails on the plugin is not one of the plugin (its
+    faults came with NaN, which stock OpenMM gave on the same legs), so it is not repeated on stock OpenMM; it is
+    repeated at 2 fs on the same backend, and a run that fails there too is an error that names both."""
     system, positions, box = lj_particles()
     other_backend.fail = True
     lines = []
-    result = equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(), None, lines.append)
-    assert result.frames.shape[0] == 4 and result.timestep_fs == 4.0
-    assert result.notes == ["the pre-equilibration MD failed on cupotential and was repeated on stock OpenMM"]
-    assert lines == ["pre-equilibration MD failed on cupotential (the plugin stopped); repeating it on stock OpenMM"]
+    with pytest.raises(equilibrate.EquilibrationError, match=r"failed at every time step tried .*the plugin stopped"):
+        equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(), None, lines.append)
+    assert lines == ["pre-equilibration at 4 fs failed: the plugin stopped",
+                     "pre-equilibration at 2 fs failed: the plugin stopped"]   # stock OpenMM would have run it
 
 
 def test_an_unstable_md_is_repeated_once_at_2_fs_and_says_so(monkeypatch):
@@ -127,17 +130,6 @@ def test_without_a_fallback_a_backend_that_cannot_run_the_md_stops_the_leg(other
     # with the fallback of the default, stock OpenMM runs it
     assert equilibrate.pre_equilibrate(system, positions, box, list(range(8)), configured(), None,
                                        lines.append).backend == "openmm"
-
-
-def test_without_a_fallback_an_md_that_fails_on_the_backend_is_not_repeated_on_stock_openmm(other_backend):
-    system, positions, box = lj_particles()
-    other_backend.fail = True
-    lines = []
-    with pytest.raises(equilibrate.EquilibrationError, match=r"failed at every time step tried .*the plugin stopped"):
-        equilibrate.pre_equilibrate(system, positions, box, list(range(8)), configured("none"), None, lines.append)
-    assert lines[0] == ("pre-equilibration MD failed on cupotential (the plugin stopped); backend.fallback is none, "
-                        "so it is not repeated on stock OpenMM")
-    assert not [line for line in lines if "repeating it on stock OpenMM" in line]
 
 
 def test_the_plain_md_runs_the_backend_in_the_precision_of_the_alchemical_run(other_backend):
@@ -261,3 +253,221 @@ def test_a_pre_equilibration_can_hold_the_solute_where_it_was_given(monkeypatch)
                                 settings(md_backend="openmm", restrained_atoms=held_atoms), None, lambda line: None)
     assert made[-1] == (True, False, False)                                   # the free MD of the other selections
 
+
+
+def _raised_in_the_plugin(message: str) -> Exception:
+    """An exception as the Python wrapper of the cuPotential plugin raises one for an error of its kernels: a plain
+    ``Exception`` from a frame of the plugin's module."""
+    scope: dict = {}
+    exec(compile(f"def step():\n    raise Exception({message!r})\n",
+                 "/opt/conda/envs/cufep/lib/python3.12/site-packages/nv_openmm_plugin/nvplugin.py", "exec"), scope)
+    try:
+        scope["step"]()
+    except Exception as exc:  # noqa: BLE001
+        return exc
+    raise AssertionError("no exception")
+
+
+def test_a_fault_after_which_the_process_cannot_use_the_gpu_is_not_repeated_in_that_process(other_backend, monkeypatch):
+    """Stage A of issue #34, the owner's decision of 2026-12-15 and the review of b5f706b (P1): a kernel of the plugin
+    died (``Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)``, raised by the step of the plugin's
+    integrator). It is an error of the engine, and after it CUDA's process must be terminated and relaunched: the
+    repeat at 2 fs in the same process met the same fault again. Here, as in such a process, every run after the
+    fault fails: the MD is not repeated in it; NewProcessNeeded says to make it again in a new process at 2 fs.
+    Never on stock OpenMM."""
+    import openmm as mm
+
+    from cufep.backends.base import needs_a_new_process, raised_by_a_backend
+
+    died = _raised_in_the_plugin("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+    assert type(died) is Exception and raised_by_a_backend(died) and raised_by_a_backend(mm.OpenMMException("x"))
+    assert not raised_by_a_backend(Exception("Error invoking kernel")) and not raised_by_a_backend(OSError("disk"))
+    assert not raised_by_a_backend(ValueError("a mistake of cuFEP"))
+    assert needs_a_new_process(died) and not needs_a_new_process(equilibrate.EquilibrationError("energy is NaN"))
+    system, positions, box = lj_particles()
+    ran_on: list[tuple[str, float]] = []
+    process = {"broken": False}
+
+    def production(system, backend, start, frame_atoms, settings, dt_fs, *args, **kwargs):
+        ran_on.append((backend.name, dt_fs))
+        process["broken"] = True              # from here on every CUDA call of this process fails
+        raise _raised_in_the_plugin("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+
+    monkeypatch.setattr(equilibrate, "_production", production)
+    lines = []
+    with pytest.raises(equilibrate.NewProcessNeeded, match="made again in a new process at 2 fs") as caught:
+        equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(), None, lines.append)
+    assert ran_on == [("cupotential", 4.0)] and caught.value.timestep_fs == 2.0
+    assert needs_a_new_process(caught.value) and "CUDA_ERROR_LAUNCH_FAILED" in lines[0]
+    # an exception that is neither of the engine nor of the MD is raised as it is
+
+    def mistaken(system, backend, *args, **kwargs):
+        raise KeyError("a mistake of cuFEP")
+
+    monkeypatch.setattr(equilibrate, "_production", mistaken)
+    with pytest.raises(KeyError, match="a mistake of cuFEP"):
+        equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(), None, lines.append)
+
+
+def test_a_pre_equilibration_begins_at_2_fs_in_a_new_process_only_where_its_record_is_of_the_same_md(tmp_path,
+                                                                                                    monkeypatch):
+    """Reviews of b5f706b (P1) and 8309f92 (P2): a pre-equilibration whose process met an error after which it could
+    not use the GPU again records, beside its file, the time step it is made at in the new process (2 fs). The record
+    holds for the same MD alone (its settings and seed, the time step it began with): it changed the time step of
+    an MD of other settings (made at 1 fs after a record of 1 fs with seed 12, where 4 fs and seed 13 were asked).
+    It goes once the MD is made, and the file says how it was made."""
+    import json
+
+    from cufep.workflow import fatal_gpu_error_record
+
+    began: list[tuple[float, int]] = []
+
+    def pre_equilibrate(system, positions, box, frame_atoms, settings, device, log, on_lowered=None):
+        began.append((settings.timestep_fs, settings.seed))
+        if len(began) == 1:
+            raise equilibrate.NewProcessNeeded("pre-equilibration at 4 fs failed with an error after which this "
+                                               "process cannot use the GPU again (CUDA_ERROR_LAUNCH_FAILED)", 2.0)
+        return made(positions, box, settings)
+
+    monkeypatch.setattr(equilibrate, "pre_equilibrate", pre_equilibrate)
+    equil = tmp_path / "equil.npz"
+    record = fatal_gpu_error_record(equil)
+    run = pre_equilibration_of_eight_atoms(equil)
+
+    with pytest.raises(equilibrate.NewProcessNeeded):
+        run(12)
+    assert json.loads(record.read_text())["timestep_fs"] == 2.0
+    run(13)                                        # another seed: another MD, made at the time step asked
+    assert began[-1][0] == 4.0 and record.exists()
+    run(12)                                        # the same MD again, in a new process: at 2 fs
+    assert began[-1][0] == 2.0 and not record.exists()
+    with np.load(equil) as data:
+        assert float(data["timestep_fs"]) == 2.0
+        assert "made at 2 fs in a new process" in json.loads(str(data["notes"]))[0]
+
+
+def made(positions, box, settings):
+    """The result of a plain MD of eight atoms at the time step of ``settings``."""
+    return equilibrate.EquilibrationResult(
+        positions=np.asarray(positions), velocities=np.zeros((8, 3)), box=np.asarray(box),
+        frames=np.zeros((4, 8, 3)), frame_boxes=np.repeat(np.asarray(box)[None], 4, axis=0),
+        frame_atoms=list(range(8)), timestep_fs=settings.timestep_fs, notes=[], pocket_waters=np.array([]),
+        area_nm2=np.array([]))
+
+
+def pre_equilibration_of_eight_atoms(equil):
+    """``run(seed)``: the pre-equilibration of the solvent leg of eight atoms (:func:`run_pre_equilibration`) into
+    ``equil``."""
+    import openmm.app as app
+
+    from cufep.config.schema import Config
+    from cufep.workflow import run_pre_equilibration
+
+    system, positions, box = lj_particles()
+    topology = app.Topology()
+    chain = topology.addChain()
+    for _ in range(8):
+        topology.addAtom("C", app.element.carbon, topology.addResidue("LIG", chain))
+    prep = {"topology": topology, "positions": np.asarray(positions), "box": np.asarray(box),
+            "solute": list(range(8)), "ligand": list(range(8))}
+    cfg = Config.model_validate({"system": {"protein": "protein.pdb", "ligand": "ligand.sdf"},
+                                 "backend": {"platform": "Reference"}})
+
+    def run(seed):
+        run_pre_equilibration(cfg, "solvent", prep, system, "isotropic", {}, seed, equil, None, lambda line: None)
+
+    return run
+
+
+def test_a_pre_equilibration_keeps_its_lowered_time_step_as_it_is_lowered(tmp_path, monkeypatch):
+    """Review of 2f195c1 (P2, the same rule as the MD for the restraint): the time step lowered to 2 fs after an
+    unstable run at 4 fs was recorded only where the process then raised NewProcessNeeded; a process that ended
+    otherwise during the MD at 2 fs left no record, and the new process began at 4 fs again. It is kept as it is
+    lowered, and it goes once the MD is made."""
+    import json
+
+    from cufep.workflow import fatal_gpu_error_record
+
+    began: list[float] = []
+
+    def pre_equilibrate(system, positions, box, frame_atoms, settings, device, log, on_lowered=None):
+        began.append(settings.timestep_fs)
+        if len(began) == 1:                      # unstable at 4 fs, lowered; the process ends during the MD at 2 fs
+            on_lowered(2.0, "EquilibrationError: energy became non-finite")
+            raise SystemExit(143)
+        return made(positions, box, settings)
+
+    monkeypatch.setattr(equilibrate, "pre_equilibrate", pre_equilibrate)
+    equil = tmp_path / "equil.npz"
+    record = fatal_gpu_error_record(equil)
+    run = pre_equilibration_of_eight_atoms(equil)
+    with pytest.raises(SystemExit):
+        run(12)
+    assert json.loads(record.read_text())["timestep_fs"] == 2.0
+    run(12)                                        # the new process
+    assert began == [4.0, 2.0] and not record.exists()
+    with np.load(equil) as data:
+        assert float(data["timestep_fs"]) == 2.0
+
+
+def test_a_context_the_mps_server_does_not_take_is_made_again_at_the_same_time_step(other_backend, monkeypatch):
+    """Review of 502b183 (P1): the first Context of the pre-equilibration was refused by the MPS server (807: it takes
+    no new client while it clears a device), before any step; the recovery took it for an unstable run, made the MD
+    at 2 fs, and the leg went on at 2 fs. A refusal is made again at the same time step after a while, a limited
+    number of times; the last one is raised, and the leg is started again in a new process for it."""
+    from cufep.backends.base import starts_the_leg_again
+    from cufep.sampling import hrex
+
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    monkeypatch.setattr(hrex, "START_ATTEMPTS", 3)
+    refused = mm_exception("Error initializing CUDA: CUDA_ERROR_MPS_SERVER_NOT_READY (807)")
+    system, positions, box = lj_particles()
+    run = equilibrate._production
+    asked: list[float] = []
+    refusals = {"left": 1}
+
+    def production(system, backend, start, frame_atoms, settings, dt_fs, *args, **kwargs):
+        asked.append(dt_fs)
+        if refusals["left"] > 0:
+            refusals["left"] -= 1
+            raise refused
+        return run(system, backend, start, frame_atoms, settings, dt_fs, *args, **kwargs)
+
+    monkeypatch.setattr(equilibrate, "_production", production)
+    lines = []
+    result = equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(), None, lines.append)
+    assert asked == [4.0, 4.0] and result.timestep_fs == 4.0 and result.notes == []
+    assert sum("the MPS server did not take its Context" in line for line in lines) == 1
+    refusals["left"], asked[:] = 99, []
+    with pytest.raises(equilibrate.EquilibrationError, match="took no Context of it in 3 attempts") as caught:
+        equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(), None, lines.append)
+    assert asked == [4.0, 4.0, 4.0] and starts_the_leg_again(caught.value)       # never at 2 fs
+
+
+def mm_exception(message: str):
+    import openmm as mm
+
+    return mm.OpenMMException(message)
+
+
+def test_a_time_step_lowered_after_an_unstable_run_stays_lowered_when_the_mps_server_then_refuses(monkeypatch):
+    """Review of a0b838d (P2): the MD was unstable at 4 fs and lowered to 2 fs, where the MPS server refused every
+    Context; the last refusal was an ordinary error, the record of the lowered step was not written, and every new
+    process of the leg began at 4 fs again (4, 2, 2, 2 fs three times). The last refusal says the time step reached
+    (2 fs), which a new process begins with."""
+    from cufep.backends.base import starts_the_leg_again
+    from cufep.sampling import hrex
+
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    monkeypatch.setattr(hrex, "START_ATTEMPTS", 3)
+    asked: list[float] = []
+
+    def run(dt):
+        asked.append(dt)
+        if dt > 2.0:
+            raise equilibrate.EquilibrationError("energy became non-finite during the pre-equilibration MD")
+        raise mm_exception("Error initializing CUDA: CUDA_ERROR_MPS_SERVER_NOT_READY (807)")
+
+    with pytest.raises(equilibrate.NewProcessNeeded, match="took no Context of it in 3 attempts") as caught:
+        equilibrate.with_time_step_recovery(run, 4.0, lambda line: None)
+    assert asked == [4.0, 2.0, 2.0, 2.0] and caught.value.timestep_fs == 2.0 and starts_the_leg_again(caught.value)

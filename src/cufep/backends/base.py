@@ -19,6 +19,101 @@ class BackendError(RuntimeError):
     """Raised when a backend cannot run the requested configuration."""
 
 
+#: the module of the cuPotential plugin, as the file names of its Python frames hold it
+PLUGIN_MODULE = "nv_openmm_plugin"
+
+#: The CUDA errors after which a process cannot use CUDA again. For each, the CUDA Driver API (enum CUresult) says:
+#: "This leaves the process in an inconsistent state and any further CUDA work will return the same error. To
+#: continue using CUDA, the process must be terminated and relaunched." Under NVIDIA MPS such an error on a device
+#: ends the Contexts of every client process on it.
+STICKY_CUDA_ERRORS = ("CUDA_ERROR_ILLEGAL_ADDRESS", "CUDA_ERROR_HARDWARE_STACK_ERROR", "CUDA_ERROR_ILLEGAL_INSTRUCTION",
+                      "CUDA_ERROR_MISALIGNED_ADDRESS", "CUDA_ERROR_INVALID_ADDRESS_SPACE", "CUDA_ERROR_INVALID_PC",
+                      "CUDA_ERROR_LAUNCH_FAILED")
+
+
+#: what a worker says when the NVIDIA MPS server of the run does not take it as a client (after a fatal GPU error
+#: on its device the server takes no new client until every client of that device has left)
+MPS_NOT_READY = "CUDA_ERROR_MPS_SERVER_NOT_READY"
+
+#: what the error says of work that was given to new processes as often as it may be (a worker's iteration or
+#: window, a trajectory of the MD for a restraint): the leg is not started again for it
+#: (:func:`starts_the_leg_again`; reviews of 8309f92 and ed26a1b)
+GIVEN_UP = "it was given to new workers as often as it may be"
+
+
+def _raised_from(error: BaseException):
+    """The exception ``error`` was raised from, as Python shows it: its cause, else the exception being handled when
+    it was raised, unless it was raised ``from None`` (review of 7703a82: a trajectory given up, raised from None
+    while a refusal of the MPS server ended the stage, was read as that refusal)."""
+    if error.__cause__ is not None:
+        return error.__cause__
+    return None if error.__suppress_context__ else error.__context__
+
+
+def _texts(error) -> list[str]:
+    """The text of ``error`` and of every exception it was raised from (or its text alone)."""
+    texts, seen = [], set()
+    while isinstance(error, BaseException) and id(error) not in seen:
+        seen.add(id(error))
+        texts.append(str(error))
+        error = _raised_from(error)
+    if not isinstance(error, BaseException) and error is not None:
+        texts.append(str(error))
+    return texts
+
+
+def needs_a_new_process(error) -> bool:
+    """Whether ``error`` (an exception, with the exceptions it was raised from, or its text) is one of
+    :data:`STICKY_CUDA_ERRORS`: the process that met it cannot go on on the GPU, and what it was doing is done again
+    in a new process (review of b5f706b: a plain MD was repeated at 2 fs in the process whose CUDA had failed)."""
+    return any(name in text for text in _texts(error) for name in STICKY_CUDA_ERRORS)
+
+def refused_by_the_mps_server(error) -> bool:
+    """Whether ``error`` (an exception, with those it was raised from, or its text) is a Context the NVIDIA MPS
+    server did not take (:data:`MPS_NOT_READY`): no step was made; the same work is started again after a while
+    (one rule for the workers, the plain MD and the trajectories of the MD for a restraint)."""
+    return any(MPS_NOT_READY in text for text in _texts(error))
+
+
+
+def starts_the_leg_again(error) -> bool:
+    """Whether a leg that failed with ``error`` (the exception, with those it was raised from) is started again in a
+    new process (:mod:`cufep.scheduler`): an error after which its process cannot use the GPU again
+    (:func:`needs_a_new_process`), or a worker the MPS server would not take; not work given up on new workers or
+    processes (:data:`GIVEN_UP`), which is no failure of the process of the leg. Decided from the exception where
+    it is raised and recorded with the error of the leg (``new_process``), not read back from its text (review of
+    ed26a1b: an error raised from the fault did not name it in its own text). An error that stops the leg for good
+    (its class says ``stops_the_leg``: the water moves cannot go on) stops it whatever it was raised from (review
+    of 7da8871: a refusal of the water moves raised while a fault and a refusal of the MPS server were handled
+    started the leg again three times)."""
+    seen, link = set(), error
+    while isinstance(link, BaseException) and id(link) not in seen:
+        if getattr(type(link), "stops_the_leg", False):
+            return False
+        seen.add(id(link))
+        link = _raised_from(link)
+    texts = _texts(error)
+    if any(GIVEN_UP in text for text in texts):
+        return False
+    return needs_a_new_process(error) or refused_by_the_mps_server(error)
+
+
+def raised_by_a_backend(exc: BaseException) -> bool:
+    """Whether an exception is an error of the engine that runs the MD: an ``OpenMMException`` (OpenMM's own
+    wrapper raises it), or any exception raised from the module of the cuPotential plugin, whose wrapper raises
+    a plain ``Exception`` for an error of its kernels (``Exception: Error invoking kernel:
+    CUDA_ERROR_LAUNCH_FAILED`` from the step of its integrator). Such an error of a plain MD is a run that blew up:
+    it is repeated at 2 fs on the same backend (:func:`cufep.sampling.equilibrate.with_time_step_recovery`), never
+    on stock OpenMM (the owner's decision of 2026-12-15: the faults of the plugin came with NaN, which stock OpenMM
+    gave on the same legs)."""
+    if isinstance(exc, mm.OpenMMException):
+        return True
+    tb, last = exc.__traceback__, None
+    while tb is not None:
+        tb, last = tb.tb_next, tb
+    return last is not None and PLUGIN_MODULE in str(last.tb_frame.f_code.co_filename)
+
+
 def clone_system(system: mm.System) -> mm.System:
     """Deep copy of a System through XML serialization."""
     return mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(system))

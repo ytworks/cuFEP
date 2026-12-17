@@ -95,24 +95,22 @@ def test_the_frames_of_the_first_part_are_left_out_by_their_time(timestep_fs, fr
     assert whole.after(0.0).frames.shape[0] == 2 * frames
 
 
-def test_a_trajectory_recovers_as_every_plain_md_does_and_its_file_says_so(tmp_path, other_backend):
-    """The backend of the leg runs a trajectory; if it fails, stock OpenMM runs it and the file of
-    the trajectory records that backend and the note; without a fallback nothing else runs it."""
+def test_a_trajectory_runs_on_the_backend_of_the_leg_and_a_failure_there_is_not_repeated_on_stock_openmm(
+        tmp_path, other_backend):
+    """The backend of the leg runs a trajectory; a run that fails there is repeated at 2 fs on the same backend and
+    never on stock OpenMM (the owner's decision of 2026-12-15, issue #37), whatever ``backend.fallback`` says."""
     restraint_md.run_trajectories(tasks_in(tmp_path / "plugin", n=1, md_backend="cupotential"), [None],
                                   lambda line: None)
     assert restraint_md.read_trajectories(tmp_path / "plugin", 1).backends == ["cupotential"]
     assert other_backend.contexts == 1
     other_backend.fail = True
     lines = []
-    restraint_md.run_trajectories(tasks_in(tmp_path / "failed", n=1, md_backend="cupotential"), [None], lines.append)
-    read = restraint_md.read_trajectories(tmp_path / "failed", 1)
-    assert read.backends == ["openmm"]
-    assert read.notes == ["the MD 0 for the restraint failed on cupotential and was repeated on stock OpenMM"]
-    assert lines == ["MD 0 for the restraint failed on cupotential (the plugin stopped); repeating it on stock OpenMM"]
     with pytest.raises(Exception, match="the plugin stopped"):
-        restraint_md.run_trajectories(tasks_in(tmp_path / "none", n=1, md_backend="cupotential", fallback="none"),
-                                      [None], lambda line: None)
-    assert not restraint_md.trajectory_file(tmp_path / "none", 0).exists()
+        restraint_md.run_trajectories(tasks_in(tmp_path / "failed", n=1, md_backend="cupotential"), [None],
+                                      lines.append)
+    assert lines == ["MD 0 for the restraint at 4 fs failed: the plugin stopped",
+                     "MD 0 for the restraint at 2 fs failed: the plugin stopped"]
+    assert not restraint_md.trajectory_file(tmp_path / "failed", 0).exists()      # stock OpenMM would have run it
 
 
 def test_an_unstable_trajectory_is_repeated_at_2_fs_and_its_file_says_so(tmp_path, monkeypatch):
@@ -134,11 +132,11 @@ def test_an_unstable_trajectory_is_repeated_at_2_fs_and_its_file_says_so(tmp_pat
     assert read.time_ps.tolist() == pytest.approx([0.2, 0.4, 0.5])
 
 
-def test_a_process_that_reports_an_error_stops_the_others_and_one_that_dies_is_repeated_on_stock_openmm(
+def test_a_process_that_reports_an_error_stops_the_others_and_one_that_dies_is_run_once_more_on_its_backend(
         tmp_path, monkeypatch):
-    """An error in the process of a trajectory ends the stage with what it said. A process that
-    ends without a word is a failure of the backend: the trajectory runs once more on stock OpenMM
-    if the configuration allows that, and its note says so; otherwise the stage ends."""
+    """An error in the process of a trajectory ends the stage with what it said. A process that ends without a word
+    is run once more in a new process on the same backend, never on stock OpenMM (the owner's decision of
+    2026-12-15), and its note says so; a second such end ends the stage."""
     broken = tasks_in(tmp_path / "broken", n=2)
     broken[1].system_xml = "<not a system/>"
     with pytest.raises(restraint_md.TrajectoryError, match="MD 1 for the restraint failed"):
@@ -146,18 +144,16 @@ def test_a_process_that_reports_an_error_stops_the_others_and_one_that_dies_is_r
 
     # what the job does when a process has died, without killing one: the task it runs next
     task = tasks_in(tmp_path / "died", n=1, md_backend="cupotential")[0]
-    again = restraint_md._on_stock_openmm(task)
-    assert again.settings.md_backend == "openmm" and again.index == task.index and again.path == task.path
-    assert again.notes == ["the process of MD 0 for the restraint ended without a result on cupotential; it was "
-                           "repeated on stock OpenMM"]
-    assert restraint_md._on_stock_openmm(again) is None                              # once only
-    none = tasks_in(tmp_path / "died", n=1, md_backend="cupotential", fallback="none")[0]
-    assert restraint_md._on_stock_openmm(none) is None
+    again = restraint_md._once_more(task)
+    assert again.settings.md_backend == "cupotential" and again.index == task.index and again.path == task.path
+    assert again.notes == ["the process of MD 0 for the restraint ended without a result on cupotential; it was run "
+                           "once more on the same backend"]
+    assert restraint_md._once_more(again) is None                                    # once only
 
 
 def test_a_process_that_dies_is_seen_and_its_trajectory_is_run_again(tmp_path, monkeypatch):
     """A process killed in the middle of its trajectory (as a crash of the plugin ends it): the job
-    notices, and runs the trajectory again on stock OpenMM, in a new process."""
+    notices, and runs the trajectory once more in a new process on the same backend (never on stock OpenMM)."""
     import multiprocessing as mp
     import os
     import signal
@@ -190,14 +186,14 @@ def test_a_process_that_dies_is_seen_and_its_trajectory_is_run_again(tmp_path, m
 
     monkeypatch.setattr(restraint_md.mp, "get_context", lambda method: Context)
     lines = []
-    # the plugin is not in the processes (no fixture reaches them): "cupotential" cannot run there and
-    # stock OpenMM runs trajectory 1; trajectory 0 is the one whose process died
+    # the plugin is not in the processes (no fixture reaches them): "cupotential" cannot run there, which is found
+    # before each run, and stock OpenMM runs the trajectories; trajectory 0 is the one whose process died, and its
+    # task is run once more as it was, on the backend of the leg
     summaries = restraint_md.run_trajectories(tasks, [None, None], lines.append)
-    assert (0, "openmm") in started and started.count((0, "cupotential")) == 1
-    assert "the process of MD 0 for the restraint ended without a result; repeating the trajectory on stock OpenMM" \
-        in lines
-    assert summaries[0]["notes"] == ["the process of MD 0 for the restraint ended without a result on cupotential; "
-                                     "it was repeated on stock OpenMM"]
+    assert started.count((0, "cupotential")) == 2 and (0, "openmm") not in started
+    assert "the process of MD 0 for the restraint ended without a result; running the trajectory once more" in lines
+    assert summaries[0]["notes"][0] == ("the process of MD 0 for the restraint ended without a result on cupotential; "
+                                        "it was run once more on the same backend")
     assert restraint_md.read_trajectories(tmp_path, 2).frames.shape[0] == 2 * 20
 
 
@@ -362,3 +358,270 @@ def test_the_length_of_a_stored_trajectory_is_compared_in_whole_steps(tmp_path):
     with pytest.raises(WorkflowError, match="holds 399.996 ps where 400.002 ps are asked for"):
         check_restraint_md_file(tmp_path / "short.npz", 0, made_with, lambda line: None)
 
+
+
+def test_a_trajectory_whose_process_cannot_use_the_gpu_again_is_made_in_a_new_process_at_2_fs(tmp_path, monkeypatch):
+    """Review of b5f706b (P1): the process of a trajectory that reported the fault of a kernel of the plugin (719,
+    after which a process cannot use CUDA again) ended the stage; and in the process itself the repeat at 2 fs met
+    the same fault. Such a trajectory is made once more in a new process at 2 fs, on the same backend, and its
+    note says so; a second such end ends the stage."""
+    import job_doubles
+
+    monkeypatch.setattr(restraint_md, "_trajectory_process", job_doubles.trajectory_process_double)
+    tasks = tasks_in(tmp_path, n=2, production_ns=0.004)
+    lines = []
+    summaries = restraint_md.run_trajectories(tasks, [None, None], lines.append)
+    assert [s["timestep_fs"] for s in summaries] == [2.0, 2.0]
+    assert summaries[0]["notes"][0].startswith("MD 0 for the restraint failed on openmm at 4 fs with an error after "
+                                               "which its process could not use the GPU again; it was made again in a "
+                                               "new process at 2 fs")
+    assert sum("made again in a new process at 2 fs" in line for line in lines) == 2
+    again = restraint_md._at_the_lowered_step(tasks[0], "CUDA_ERROR_LAUNCH_FAILED")
+    assert again.timestep_fs == 2.0 and restraint_md._at_the_lowered_step(again, "CUDA_ERROR_LAUNCH_FAILED") is None
+
+
+def test_a_trajectory_that_fails_in_its_new_process_too_does_not_start_the_leg_again(tmp_path, monkeypatch):
+    """Review of ed26a1b (P2): a trajectory whose process met the fault at 4 fs and, made again in a new process,
+    at 2 fs too ended the stage with an error that named the fault, so the leg was started again in a new process
+    and made it at 4 fs and 2 fs again (six times in all). The error says now that it was given up, and the leg is
+    not started again for it."""
+    import job_doubles
+
+    from cufep.backends.base import GIVEN_UP, starts_the_leg_again
+
+    monkeypatch.setattr(restraint_md, "_trajectory_process", job_doubles.trajectory_process_always_faults)
+    with pytest.raises(restraint_md.TrajectoryError, match="given to new workers as often as it may be") as caught:
+        restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lambda line: None)
+    assert GIVEN_UP in str(caught.value) and "CUDA_ERROR_LAUNCH_FAILED" in str(caught.value)
+    assert not starts_the_leg_again(caught.value)
+
+
+def test_a_trajectory_lowered_to_2_fs_stays_there_when_its_process_is_refused_and_the_leg_starts_again(
+        tmp_path, monkeypatch):
+    """Review of 7da8871 (P2): a trajectory that met the fault at 4 fs was made again at 2 fs in a new process; the
+    MPS server refused that process, the leg was started again in a new process and the trajectory was made at 4 fs
+    again (three pairs of 4 and 2 fs with one seed). The process of a trajectory makes a refused Context again in
+    itself (cufep.sampling.equilibrate.with_time_step_recovery); one refused in all its attempts ends the stage, the
+    leg goes on in a new process, and the lowered time step is kept beside the trajectory for that new process."""
+    import job_doubles
+
+    from cufep.backends.base import starts_the_leg_again
+    from cufep.sampling import hrex
+
+    monkeypatch.setattr(restraint_md, "_trajectory_process", job_doubles.trajectory_process_fault_then_refused)
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    monkeypatch.setattr(hrex, "START_ATTEMPTS", 3)
+    here = restraint_md.trajectory_file(tmp_path, 0).parent
+    here.mkdir(parents=True, exist_ok=True)
+    (here / "refuse").write_text("")
+    lines = []
+    with pytest.raises(restraint_md.TrajectoryError, match="CUDA_ERROR_MPS_SERVER_NOT_READY") as caught:
+        restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lines.append)
+    assert starts_the_leg_again(caught.value)                  # the leg goes on in a new process
+    first = (here / "asked").read_text().split("\n")
+    (here / "asked").unlink()
+    (here / "refuse").unlink()
+    # the new process of the leg: the same tasks as the leg makes them, at 4 fs; they are made at 2 fs
+    summaries = restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None],
+                                              lines.append)
+    assert [s["timestep_fs"] for s in summaries] == [2.0, 2.0]
+    assert sorted((here / "asked").read_text().split()) == ["0", "1", "2", "2"]      # no 4 fs in the new process
+    assert "0 4" in first and "1 4" in first and any(line.endswith(" 2") for line in first)
+    assert not restraint_md.lowered_step_record(restraint_md.trajectory_file(tmp_path, 0)).exists()
+
+
+def test_a_trajectory_that_began_at_2_fs_keeps_its_one_new_process_across_processes_of_the_leg(tmp_path):
+    """Review of 502b183 (P2): the record of a trajectory made again in a new process was applied only where it
+    lowered the time step, so a trajectory that began at 2 fs lost the note that it had been made again once, and a
+    new process of the leg made it again a second time. The record is applied for the same trajectory whatever the
+    time step."""
+    task = tasks_in(tmp_path, n=1, timestep_fs=2.0)[0]
+    again = restraint_md._at_the_lowered_step(task, "Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+    assert again.timestep_fs == 2.0 and restraint_md.lowered_step_record(task.path).exists()
+    in_a_new_process = restraint_md.as_recorded(tasks_in(tmp_path, n=1, timestep_fs=2.0)[0])
+    assert in_a_new_process.notes == again.notes
+    assert restraint_md._at_the_lowered_step(in_a_new_process, "CUDA_ERROR_LAUNCH_FAILED") is None
+    other = tasks_in(tmp_path, n=1, timestep_fs=2.0, production_ns=0.001)[0]     # another trajectory: not applied
+    assert restraint_md.as_recorded(other).notes == []
+
+
+def test_a_trajectory_lowered_in_its_process_and_then_refused_begins_at_the_lowered_step_in_a_new_process(
+        tmp_path, monkeypatch):
+    """Review of a0b838d (P2): the process of a trajectory lowered it to 2 fs after an unstable run and then had its
+    Context refused in all attempts; the new process of the leg made it at 4 fs again. Review of 2f195c1 (P2): with
+    two trajectories that both did so, the first answer was kept and the other process stopped, so one began at 4 fs
+    again ([2, 4] or [4, 2] fs). The process of each trajectory keeps its step beside it as it lowers it."""
+    import job_doubles
+
+    from cufep.backends.base import starts_the_leg_again
+
+    monkeypatch.setattr(restraint_md, "_trajectory_process", job_doubles.trajectory_process_lowered_then_refused)
+    here = restraint_md.trajectory_file(tmp_path, 0).parent
+    here.mkdir(parents=True, exist_ok=True)
+    (here / "refuse").write_text("2")
+    with pytest.raises(restraint_md.TrajectoryError, match="CUDA_ERROR_MPS_SERVER_NOT_READY") as caught:
+        restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lambda line: None)
+    assert starts_the_leg_again(caught.value)
+    (here / "asked").unlink()
+    (here / "refuse").unlink()
+    summaries = restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None],
+                                              lambda line: None)
+    asked = (here / "asked").read_text().split()
+    assert sorted(asked) == ["0", "1", "2", "2"]                                  # no 4 fs in the new process
+    assert [s["timestep_fs"] for s in summaries] == [2.0, 2.0]                     # each at the step it reached
+    assert all(any("was lowered to 2 fs after an unstable run" in note for note in s["notes"]) for s in summaries)
+    assert not list(here.glob("*.lowered.json"))                                   # gone once they are made
+
+
+def test_a_trajectory_run_once_more_in_the_same_process_of_the_leg_keeps_its_lowered_step_and_history(
+        tmp_path, monkeypatch):
+    """Review of 16f5af5 (P2): the process of a trajectory lowered it to 2 fs after an unstable run at 4 fs, kept that
+    beside it, and ended without a word; the trajectory was run once more from the task as it was, at 4 fs. It is run
+    once more at the step kept, with the notes of both."""
+    import job_doubles
+
+    monkeypatch.setattr(restraint_md, "_trajectory_process", job_doubles.trajectory_process_lowered_then_dies)
+    here = restraint_md.trajectory_file(tmp_path, 0).parent
+    here.mkdir(parents=True, exist_ok=True)
+    (here / "die").write_text("")
+    lines = []
+    summaries = restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None],
+                                              lines.append)
+    asked = (here / "asked").read_text().split("\n")
+    assert "0 4" in asked and "0 2" in asked and asked.count("0 4") == 1                # once more at 2 fs
+    assert summaries[0]["timestep_fs"] == 2.0 and summaries[1]["timestep_fs"] == 4.0
+    notes = summaries[0]["notes"]
+    assert any("was lowered to 2 fs after an unstable run" in note for note in notes)
+    assert any("ended without a result" in note and "run once more" in note for note in notes)
+
+
+def test_a_fault_reported_while_another_trajectory_ends_the_stage_is_kept_for_the_new_process(tmp_path, monkeypatch):
+    """Review of 16f5af5 (P2): two trajectories had reported their end, one the fault of a kernel (719), the other
+    that the MPS server took no Context of it (807); the 807 was read first, the stage ended without the other answer
+    being read, and the new process of the leg made the first at 4 fs again ([4, 4] fs where [4, 2] is right). The
+    answers the processes have given are read before the stage ends."""
+    import job_doubles
+
+    from cufep.backends.base import starts_the_leg_again
+
+    monkeypatch.setattr(restraint_md, "_trajectory_process", job_doubles.trajectory_process_fault_and_refused)
+    here = restraint_md.trajectory_file(tmp_path, 0).parent
+    here.mkdir(parents=True, exist_ok=True)
+    (here / "both").write_text("")
+    with pytest.raises(restraint_md.TrajectoryError, match="CUDA_ERROR_MPS_SERVER_NOT_READY") as caught:
+        # each process is waited for up to 30 s in turn: the 807 of trajectory 0, sent after the 719, is read first
+        restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lambda line: None,
+                                      poll_seconds=30.0)
+    assert starts_the_leg_again(caught.value)
+    for name in ("asked", "both", "sent_1"):
+        (here / name).unlink()
+    summaries = restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None],
+                                              lambda line: None)
+    assert sorted((here / "asked").read_text().split("\n")[:-1]) == ["0 4", "1 2"]
+    assert [s["timestep_fs"] for s in summaries] == [4.0, 2.0]
+
+
+def test_the_process_of_a_trajectory_keeps_its_one_new_process_after_a_fault_as_it_fails(tmp_path, monkeypatch):
+    """Review of 16f5af5 (P2): a fault of a kernel (719) in the process of a trajectory was kept beside it only by the
+    process of the leg, which may not read the answer. The process of the trajectory keeps it as it fails: the
+    lowered step and the one attempt in a new process; a second fault after that gives the trajectory up."""
+    import openmm as mm
+
+    from cufep.backends.base import GIVEN_UP, needs_a_new_process
+    from cufep.sampling.equilibrate import NewProcessNeeded
+
+    def md(*args, **kwargs):
+        raise mm.OpenMMException("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+
+    monkeypatch.setattr(restraint_md, "unrestrained_md", md)
+    task = tasks_in(tmp_path, n=1)[0]
+    with pytest.raises(NewProcessNeeded) as caught:
+        restraint_md.run_trajectory(task, None, lambda line: None)
+    assert needs_a_new_process(caught.value)
+    again = restraint_md.as_recorded(task)
+    assert again.timestep_fs == 2.0 and any("made again in a new process at 2 fs" in note for note in again.notes)
+    with pytest.raises(restraint_md.TrajectoryError, match=GIVEN_UP.replace("(", r"\(")):
+        restraint_md.run_trajectory(again, None, lambda line: None)
+
+
+def test_a_trajectory_given_up_among_the_answers_ends_the_stage_before_a_refusal_of_the_mps_server(
+        tmp_path, monkeypatch):
+    """Review of 00ed004 (P2): a trajectory made again once after a fault (719) reported the fault again, and another
+    reported that the MPS server took no Context of it (807); the 807 was read first, the answers of the others were
+    read but the trajectory given up was dropped, and the leg was started again in a new process. A trajectory given
+    up is what ends the stage."""
+    import job_doubles
+
+    from cufep.backends.base import GIVEN_UP, starts_the_leg_again
+
+    monkeypatch.setattr(restraint_md, "_trajectory_process", job_doubles.trajectory_process_fault_and_refused)
+    tasks = tasks_in(tmp_path, n=2, production_ns=0.004)
+    # trajectory 1 was made again in a new process once already (in a process of the leg before)
+    restraint_md._at_the_lowered_step(tasks[1], "Exception: Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+    here = restraint_md.trajectory_file(tmp_path, 0).parent
+    (here / "both").write_text("")
+    with pytest.raises(restraint_md.TrajectoryError) as caught:
+        restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lambda line: None,
+                                      poll_seconds=30.0)
+    assert GIVEN_UP in str(caught.value) and "MD 1 for the restraint" in str(caught.value)
+    assert not starts_the_leg_again(caught.value)
+    # review of 7703a82 (P2): an MD that failed at every time step, read after the 807 of another, ends the stage for
+    # good as well (it was dropped, and the leg was started again)
+    for name in ("asked", "sent_1"):
+        (here / name).unlink()
+    restraint_md.lowered_step_record(tasks[1].path).unlink()
+    (here / "both").write_text("every step")
+    lines = []
+    with pytest.raises(restraint_md.TrajectoryError) as caught:
+        restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lines.append,
+                                      poll_seconds=30.0)
+    assert "failed at every time step" in str(caught.value) and not starts_the_leg_again(caught.value)
+    assert any("CUDA_ERROR_MPS_SERVER_NOT_READY" in line for line in lines)            # the other cause is told
+
+
+def test_a_trajectory_that_ended_without_a_word_again_ends_the_stage_before_a_refusal_of_the_server(
+        tmp_path, monkeypatch):
+    """Review of 32bf6ba (P2): a trajectory run once more already ended again without a word, and another reported
+    that the MPS server took no Context of it (807); with both processes ended, the leg was started again only where
+    the 807 was read first: the ends without a word were passed over as the stage ended. They are read as in the
+    stage, and the trajectory that has no attempt left ends it."""
+    from dataclasses import replace
+
+    import job_doubles
+
+    from cufep.backends.base import starts_the_leg_again
+
+    monkeypatch.setattr(restraint_md, "_trajectory_process", job_doubles.trajectory_process_fault_and_refused)
+    tasks = tasks_in(tmp_path, n=2, production_ns=0.004)
+    # trajectory 1 was run once more already (kept beside it, as a process of the leg before left it)
+    restraint_md.keep_the_lowered_step(replace(tasks[1], notes=restraint_md._once_more(tasks[1]).notes))
+    here = restraint_md.trajectory_file(tmp_path, 0).parent
+    (here / "both").write_text("dies")
+    with pytest.raises(restraint_md.TrajectoryError, match="MD 1 for the restraint ended without a result") as caught:
+        restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lambda line: None,
+                                      poll_seconds=30.0)
+    assert not starts_the_leg_again(caught.value)
+
+
+def test_a_trajectory_run_once_more_is_not_run_once_more_again_in_a_new_process_of_the_leg(tmp_path, monkeypatch):
+    """Review of cba59d4 (P2): a trajectory ended without a word and was run once more, that run was refused by the MPS
+    server (807), the leg went on in a new process, and the trajectory ended without a word again and was run once
+    more again (four starts): the attempt was held in memory alone. Every attempt is kept beside the trajectory
+    before it is made, the one record of its attempts."""
+    import job_doubles
+
+    from cufep.backends.base import starts_the_leg_again
+
+    monkeypatch.setattr(restraint_md, "_trajectory_process", job_doubles.trajectory_process_dies_refused_dies)
+    here = restraint_md.trajectory_file(tmp_path, 0).parent
+    here.mkdir(parents=True, exist_ok=True)
+    (here / "die").write_text("")
+    (here / "refuse").write_text("")
+    with pytest.raises(restraint_md.TrajectoryError, match="CUDA_ERROR_MPS_SERVER_NOT_READY") as caught:
+        restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lambda line: None)
+    assert starts_the_leg_again(caught.value)
+    (here / "die").write_text("")                         # the new process of the leg: it ends without a word again
+    with pytest.raises(restraint_md.TrajectoryError, match="ended without a result") as caught:
+        restraint_md.run_trajectories(tasks_in(tmp_path, n=2, production_ns=0.004), [None, None], lambda line: None)
+    assert not starts_the_leg_again(caught.value)
+    assert len((here / "starts").read_text().split()) == 3

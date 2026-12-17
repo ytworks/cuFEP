@@ -71,6 +71,10 @@ sampling:
   repeats: 3
   seed: 20261118
   checkpoint_interval_ps: 250.0
+  record_every_window: false
+  record_torsions: false
+  boosted_end_replicas: 0
+  record_whole_system_frames: false
 analysis:
   estimator: mbar
   lrc: reweight
@@ -99,14 +103,16 @@ resources:
   oversubscription_factor: auto
   cpu_threads_per_worker: 2
 output:
-  dir: runs/bench3_a2a_full_8465a80
+  dir: /work/runs/i34_z_a2a
 system:
-  protein: /opt/cufep/benchmarks/a2a/inputs/a2a_hip278_protein.pdb
-  ligand: /opt/cufep/benchmarks/a2a/ligands.sdf
+  protein: /work/benchmarks/a2a/inputs/a2a_hip278_protein.pdb
+  ligand: /work/benchmarks/a2a/ligands.sdf
   cofactors: []
-  ligand_names: null
+  ligand_names:
+  - 4j
 restraints:
   type: boresch
+  coordinates: group_centres
   selection: interactions
   force_constants: openfe
   k_r_kcal_per_A2: 10.0
@@ -134,6 +140,8 @@ alchemy:
   softcore_alpha: 0.5
   softcore_b: 1
   annihilate_electrostatics: false
+  restraint_schedule: staged
+  torsion_softening: rotatable
 lambda_schedule:
   mode: adaptive
   windows:
@@ -180,14 +188,19 @@ lambda_schedule:
     initial_windows:
       complex:
         restrain: 6
-        discharge: 11
-        vanish:
+        discharge:
         - 0.0
+        - 0.05
         - 0.1
+        - 0.15
         - 0.2
+        - 0.25
         - 0.3
+        - 0.35
         - 0.4
+        - 0.45
         - 0.5
+        - 0.55
         - 0.6
         - 0.65
         - 0.7
@@ -196,6 +209,51 @@ lambda_schedule:
         - 0.85
         - 0.9
         - 0.95
+        - 1.0
+        vanish:
+        - 0.0
+        - 0.04
+        - 0.08
+        - 0.1
+        - 0.13
+        - 0.15
+        - 0.18
+        - 0.2
+        - 0.22
+        - 0.25
+        - 0.27
+        - 0.29
+        - 0.32
+        - 0.34
+        - 0.37
+        - 0.39
+        - 0.42
+        - 0.44
+        - 0.47
+        - 0.5
+        - 0.52
+        - 0.55
+        - 0.57
+        - 0.59
+        - 0.62
+        - 0.64
+        - 0.66
+        - 0.67
+        - 0.69
+        - 0.71
+        - 0.72
+        - 0.73
+        - 0.74
+        - 0.75
+        - 0.76
+        - 0.77
+        - 0.79
+        - 0.8
+        - 0.81
+        - 0.83
+        - 0.86
+        - 0.89
+        - 0.93
         - 1.0
       solvent:
         discharge: 5
@@ -212,5 +270,19 @@ lambda_schedule:
     max_windows:
       complex: 100
       solvent: 100
+  start_configurations: walk
+  start_from: pre_equilibration
+  start_well: null
+  decoupled_end_start:
+    enabled: false
+    sterics_at_most: 0.25
+    end_md_ps: pooled
   fixed_walk_ps: 50.0
   file: null
+receptor_reorganization:
+  mode: 'off'
+  region_cutoff_nm: 0.6
+  distance_scale_nm: 0.1
+  boundary_percentile: 90.0
+  variance_floor: 0.01
+  windows: 8
