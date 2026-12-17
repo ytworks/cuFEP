@@ -103,7 +103,10 @@ Open items:
   the restraint on, distance and angles off); not verified on a GPU since the change. Plan
   `docs/plans/2026-12-17-plugin-fault.md` (issues #37, #38; draft PR #39, in progress): the records of the runs place
   every fault in complex legs of the staged path (now the default); step 1 (what a failed worker was given, its
-  process, the MPS logs, kept in the run) is implemented; the diagnostic run (step 3) waits for the owner's word.
+  process, the MPS logs, kept in the run) is implemented; the diagnostic run of ejm_54 (step 3) runs
+  (`runs/i37_diag_ejm_54`); the main text of Wu et al. 2025 could not be obtained (abstract only). The long blocks
+  of a GPU after a fault came from the processes of the legs, which held GPU 0 (what stock OpenMM leaves of the
+  CUDA runtime): released by PR #39 (GPU test without MPS passed; not yet seen in a run).
 - The conda environment is not locked (`docker/environment.yml` pins OpenMM 8.4, CUDA 13.4,
   ProLIF 2.2.3 and MDAnalysis 2.11 only); a rebuild of the image can change other packages.
 
@@ -116,6 +119,9 @@ Open items:
   process and error in `failures/` of the leg; the MPS logs are kept in `mps_log/<n>/` of the output directory.
 - Why: the owner's order of 2026-12-17: isolate the cause of the faults and plan the fixes of cuFEP.
 - Verified: 4 new unit tests fail on the code before and pass after; 30 related tests pass. GPU tests not run.
+- Then: the process of every leg held GPU 0 (stock OpenMM leaves the runtime's primary context there), which kept
+  GPU 0 from new workers through 61 refused starts after a fault (4q); `release_runtime_contexts` resets it where no
+  Context is alive (3 unit tests fail before and pass after; 1 GPU test passed, without MPS).
 - Refs: issues #37, #38; PR #39; `docs/protocol.md` (if a worker fails).
 
 ### 2026-12-17 — [design] The settings of the benchmark runs are the defaults

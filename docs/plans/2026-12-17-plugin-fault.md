@@ -58,6 +58,27 @@ cuPotential の上で、GPU 1 台に致命的エラー(`CUDA_ERROR_LAUNCH_FAILED
      脚のプロセスの Context。
    - c. GPU のリセットの回数と入れ替えたワーカーの数を、結果に数値で残す(判定の言葉は付けない)。
 
+## 記録(2026-12-17)
+
+- 手順 1: 済(2cf24a0、fefb683、dc6d5fe)。単体試験は 1576 件と、後のコミットで触れた 3 群の 702 件が通過。
+- 手順 2: 本文は入手できない(ChemRxiv の v1 と v2、ACS と SI は 403、PMC に無し、Europe PMC は 503)。要旨のみ:
+  「現行の ABFE はときに不安定になる」「数値的不安定を防ぐため、拘束を選ぶ新しいアルゴリズムを作った」。
+- 手順 3: ejm_54 を `cufep:i37-fefb683`、ベンチマークの設定ファイルのまま実行中(`runs/i37_diag_ejm_54`)。
+  再生は `spikes/m70_replay_failures.py`。
+- 手順 5a は新しい事実で変わった。GPU を長く塞いでいたのはワーカーではなく、脚のプロセス自身だった。
+  - stock OpenMM の CUDA プラットフォームは、プロセスが最初の Context を壊すと、CUDA ランタイムの GPU 0 の
+    primary context を残す。そのプロセスは、それを生涯持ち続ける(`spikes/m71_context_on_gpu_zero.py`。plugin は
+    残さない)。
+  - 脚の前平衡は脚のプロセスの中で stock OpenMM で走るので、すべての脚のプロセスが GPU 0 を持つ。生産中も同じで、
+    ejm_54 の計算では 562 MiB だった(repeat 1 と 2 の GPU は 2 と 4)。
+  - GPU 0 で致命的エラーが起きると、MPS はこれらのプロセスを待つ。A2A の 4q では、GPU 0 に 61 回の起動が断られ、新しい
+    ワーカーが入れなかった。
+  - 修正: `release_runtime_contexts`(`src/cufep/backends/base.py`)。前平衡の中で Context を壊すたびと、レプリカ
+    交換の前(`sample_leg`)に呼ぶ。プロセスの Context が 1 つも生きていなければ、その primary context を
+    リセットする。GPU 試験で、リセットの後プロセスがどの GPU にも載らないことを確かめた(MPS なし)。
+  - 5a の「スケジューラ経由で全脚のワーカーを止める」は、この原因には効かないので行わない。
+- 記録の計算では、ワーカーの試行回数の上限 5 に達した例は無い(最大で 4 回目)。#37 の点 2 は優先度を下げる。
+
 ## Invariants
 
 - 復旧はログと結果に残す。失敗は stock OpenMM でやり直さない(2026-12-15 のオーナーの決定)。

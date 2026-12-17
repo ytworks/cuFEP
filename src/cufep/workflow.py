@@ -5200,6 +5200,11 @@ def sample_leg(spec, hrex_dir: Path, job, configs, n_equil: int, total: int, cfg
         return n_windows * max(0, total - done) * replica_seconds[0] / max(1, job.oversubscription)
 
     t_sampling = time.perf_counter()
+    # the process of the leg does no GPU work while its workers sample: it holds no context of the CUDA runtime that
+    # would keep a GPU from new clients after a fatal GPU error there (issue #37)
+    from cufep.backends.base import release_runtime_contexts
+
+    release_runtime_contexts(log)
     # the method of exchange is the one of the spec (leg_spec: sampling.exchange)
     with ReplicaExchangeSampler(spec, hrex_dir, devices=job.devices, inline=job.inline, log=log) as sampler:
         if sampler.unrecorded:

@@ -33,6 +33,7 @@ from cufep.backends.base import (
     needs_a_new_process,
     raised_by_a_backend,
     refused_by_the_mps_server,
+    release_runtime_contexts,
 )
 
 
@@ -185,6 +186,8 @@ def _run_once(system, positions, box, frame_atoms, settings: EquilibrationSettin
     integ.step(steps(settings.nvt_ns))
     pos, vel, bx = _state_arrays(ctx)
     del ctx, integ
+    # stock OpenMM leaves a context of the CUDA runtime on GPU 0 when its first Context is destroyed (issue #37)
+    release_runtime_contexts(log)
 
     # ---- NPT (restraints still on) -------------------------------------------------------
     ctx, integ = _context(system, backend, settings, dt_fs, device, True, np.asarray(positions), settings.seed + 100)
@@ -192,6 +195,7 @@ def _run_once(system, positions, box, frame_atoms, settings: EquilibrationSettin
     integ.step(steps(settings.npt_ns))
     pos, vel, bx = _state_arrays(ctx)
     del ctx, integ
+    release_runtime_contexts(log)
 
     if settings.production_ns <= 0:
         # no MD after the NPT: its end is the end of the pre-equilibration, and its one frame
@@ -344,6 +348,7 @@ def _production(system, backend, start, frame_atoms, settings: EquilibrationSett
     # the time that was integrated, not the one asked for
     simulated_ns = steps_done * float(dt_fs) * 1.0e-6
     ctx = integ = None                  # release the Context (advance() is not called again)
+    release_runtime_contexts(log)       # and what stock OpenMM leaves of the CUDA runtime (issue #37)
     half = len(frames) // 2
     boxes_arr = np.asarray(boxes)
     return EquilibrationResult(positions=pos, velocities=vel, box=bx, frames=np.asarray(frames), frame_boxes=boxes_arr,

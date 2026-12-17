@@ -1876,6 +1876,14 @@ exchanged.
   MPS daemon (whose server names the clients of a device torn down after a fatal GPU error by
   their process) are kept in `mps_log/<n>/` of the output directory, one directory for each start
   of the daemon.
+- A process holds no context of the CUDA runtime that it no longer uses. Stock OpenMM's CUDA
+  platform leaves the primary context of the runtime on GPU 0 when a process destroys its first
+  Context, and the process of a leg, whose pre-equilibration runs on stock OpenMM, kept it through
+  its production; under MPS that kept GPU 0 from new workers after a fatal GPU error there until
+  such processes ended (issue #37). The pre-equilibration releases it after every Context it
+  destroys, and the process of a leg before its replica exchange: where no Context of the process
+  is alive and CuPy is not loaded, every primary context the process holds is reset, and the log
+  says so.
 - Several workers share one GPU at the same time through NVIDIA MPS; cuFEP starts its own
   MPS daemon. The oversubscription factor is the number of workers of a job per GPU; it is
   chosen from the size of the system (small systems leave most of a GPU idle); a size is a

@@ -4001,3 +4001,33 @@ def test_a_leg_started_anew_sets_aside_what_its_failed_workers_were_given(tmp_pa
     assert archive_leg(leg_dir) == leg_dir / "previous_1"
     assert (leg_dir / "previous_1" / "failures" / "start0_iteration3_worker1.npz").exists()
     assert not (leg_dir / "failures").exists()
+
+
+def test_the_process_of_a_leg_releases_the_cuda_runtime_before_its_replica_exchange(monkeypatch, tmp_path):
+    """Issue #37: the process of a leg does no GPU work while its workers sample, and held GPU 0 through its
+    production (what stock OpenMM left of the CUDA runtime). The release is made before the replica exchange starts,
+    on the one path of every protocol (sample_leg)."""
+    import types
+
+    import cufep.backends.base as base
+    import cufep.sampling.hrex as hrex
+    from cufep.workflow import sample_leg
+
+    order: list[str] = []
+
+    class Stop(Exception):
+        pass
+
+    class Sampler:
+        def __init__(self, *args, **kwargs):
+            order.append("sampler")
+            raise Stop
+
+    monkeypatch.setattr(base, "release_runtime_contexts", lambda log=None, runtime=None: order.append("release"))
+    monkeypatch.setattr(hrex, "ReplicaExchangeSampler", Sampler)
+    spec = types.SimpleNamespace(states=[{}, {}], n_atoms=10)
+    job = types.SimpleNamespace(control=None, devices=[None], inline=True, oversubscription=1)
+    cfg = types.SimpleNamespace(sampling=types.SimpleNamespace(time_per_iteration_ps=1.0))
+    with pytest.raises(Stop):
+        sample_leg(spec, tmp_path / "hrex", job, None, 0, 1, cfg, lambda line: None, {}, lambda *a: None, 100)
+    assert order == ["release", "sampler"]
