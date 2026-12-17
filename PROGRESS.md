@@ -114,7 +114,7 @@ Open items:
 - Why: the owner's decision (option A) after the run of ejm_54: every fatal GPU error came from a replica whose angle
   was 2 to 23 degrees from a straight line in states 13-24 (dihedrals on, angles off); the plugin's kernel dies on a
   coordinate that ran away (`spikes/m70`, `spikes/m72`).
-- Verified: unit tests of the changed modules (222 passed); whole suite and GPU tests: see the plan. No benchmark run.
+- Verified: whole unit suite 1581 passed, 0 failed (1e5f569); an independent review (1 finding, fixed). GPU: not run.
 - Refs: issue #37; PR #39; `docs/configuration.md` (alchemy.restraint_schedule), `docs/protocol.md` (Paths).
 
 ### 2026-12-17 — [progress] The GPU faults of issues #37 and #38: where the records place them, and what a failure keeps

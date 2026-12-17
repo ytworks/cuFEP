@@ -1856,7 +1856,14 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
 
     has_starts = False                               # the start configurations of the windows of the leg
     if sched_file.exists():
-        schedule = Schedule.load(sched_file)
+        # the windows the leg has, read as the run reads them, with the path they are of (independent review of
+        # 1e5f569: windows of the first version of the path staged passed here and were refused by run_leg after
+        # the leg had begun and its path.json had been written)
+        leg_path = path_of(cfg, leg)
+        try:
+            schedule = _schedule_of_this_leg(sched_file, leg, list(leg_path.stages), leg_path)
+        except WorkflowError as exc:
+            raise WorkflowError(f"{exc}. Nothing was changed; start the leg anew with --reschedule") from exc
         if abs(schedule.rest2_scale - rest2_scale) > 1e-9:
             raise WorkflowError(
                 f"the lambda schedule in {sched_file} was made with a REST2 scale of {schedule.rest2_scale:g} but "

@@ -945,3 +945,32 @@ def test_the_validation_softens_the_torsions_as_the_path_of_its_leg_does(prepare
             assert dataclasses.replace(state, lambda_torsions=1.0) == dataclasses.replace(flat, lambda_torsions=1.0)
         if softening == "off":
             assert all(state.lambda_torsions == 1.0 for state in schedule.states)
+
+
+def test_windows_of_the_first_version_of_the_path_staged_are_refused_before_the_run_writes_anything(tmp_path):
+    """Independent review of 1e5f569: a staged complex leg whose windows are of version 1 of the path (the angles of the
+    restraint with the distance) and that has no samples yet passed the check before the run, and run_leg refused it
+    only after the scheduler had begun the leg and its path.json had been written with version 2. The check before the
+    run reads the windows of the leg as the run does (with their path); the windows of version 2 still pass."""
+    from dataclasses import replace
+
+    from cufep.workflow import WorkflowError, check_leg_reuse
+
+    cfg = _config(alchemy={"restraint_schedule": "staged", "torsion_softening": "rotatable"},
+                  lambda_schedule={"mode": "reference_table"})
+    path = LegPath("complex", "staged", "rotatable")
+    now = schedule_from_table(path, rest2_scale=cfg.sampling.rest2.scale)
+    leg_dir = tmp_path / "lig" / "repeat_0" / "complex"
+    leg_dir.mkdir(parents=True)
+    sched_file = leg_dir / "schedule.yaml"
+    production = cfg.sampling.production("complex")
+    now.save(sched_file, leg="complex")
+    check_leg_reuse(cfg, tmp_path / "lig", "complex", 0, {"made_from": {}}, production)
+    # the same windows as version 1 wrote them: the angles not named, the version 1
+    first = replace(now, states=[replace(s, lambda_restraint_angles=None) for s in now.states],
+                    path={**path.to_dict(), "version": 1})
+    first.save(sched_file, leg="complex")
+    written = {p: p.read_bytes() for p in leg_dir.rglob("*") if p.is_file()}
+    with pytest.raises(WorkflowError, match="another path"):
+        check_leg_reuse(cfg, tmp_path / "lig", "complex", 0, {"made_from": {}}, production)
+    assert {p: p.read_bytes() for p in leg_dir.rglob("*") if p.is_file()} == written
