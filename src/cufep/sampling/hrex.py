@@ -286,6 +286,32 @@ def started_worker(make, timeout: float = 600.0, log=None, made=None, refused=No
     raise AssertionError("the last start returns or raises")
 
 
+def context_taken(make, what: str, log=None):
+    """``make()``, a Context of this process on a GPU, made again after :data:`START_WAIT_S` seconds while the NVIDIA
+    MPS server does not take it (:data:`MPS_NOT_READY`; it takes no new client while it clears a device after a fatal
+    GPU error there), :data:`START_ATTEMPTS` times at most, each told to ``log``; any other failure, and the last
+    refusal, is raised, and the leg goes on in a new process (:mod:`cufep.scheduler`). The rule of the workers
+    (:func:`started_worker`) and of the plain MD (``cufep.sampling.equilibrate.with_time_step_recovery``) for the
+    Context of the leg itself (plan of 2026-12-17, step 5b; control v1 of ejm_54: a leg started again after a fatal
+    GPU error on its device was refused at once in each of its three new processes and failed). A process that holds
+    a Context of its own does not wait: the server may wait for that one to leave, as it waits for every client of the
+    device (:data:`HOLDER_REFUSED`), and the refusal is raised at once."""
+    from cufep.backends.base import live_contexts, needs_a_new_process
+
+    for attempt in range(1, START_ATTEMPTS + 1):
+        try:
+            return make()
+        except Exception as exc:
+            if not refused_by_mps(exc) or needs_a_new_process(exc) or attempt == START_ATTEMPTS or live_contexts():
+                raise
+            if log is not None:
+                log(f"{what}: the MPS server did not take its Context (it takes no new client while it clears a "
+                    f"device, as after a fatal GPU error there); it is made again in {START_WAIT_S:.0f} s (attempt "
+                    f"{attempt + 1} of at most {START_ATTEMPTS})")
+            time.sleep(START_WAIT_S)
+    raise AssertionError("the last attempt returns or raises")
+
+
 def replace_worker(workers: list, w: int, make, number, tell, before_stopping=None, holder_device=None) -> list[int]:
     """Replace ``workers[w]``, a worker that failed, by a new process on its device, made by ``make(device, n)``
     with a new number ``n = number()`` (and with it a new random stream: with the old one the worker would draw the

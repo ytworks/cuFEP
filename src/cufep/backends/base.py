@@ -24,6 +24,11 @@ class BackendError(RuntimeError):
 
 #: every Context this process made through a backend (:meth:`Backend.make_context`) that is still alive
 _LIVE_CONTEXTS: weakref.WeakSet = weakref.WeakSet()
+
+
+def live_contexts() -> int:
+    """How many Contexts this process made through a backend are still alive."""
+    return len(_LIVE_CONTEXTS)
 #: whether this process is one cuFEP owns, in which every use of CUDA is cuFEP's (a job of the scheduler,
 #: :func:`own_this_process`); only there does :func:`release_runtime_contexts` reset anything
 _OWNED = False

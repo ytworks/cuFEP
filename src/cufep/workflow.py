@@ -2693,8 +2693,9 @@ def start_at_the_frame_of_a_well(cfg: Config, job: "LegJob", leg_dir: Path, prep
     return state, record
 
 
-def leg_context_at(spec, system, begin: dict, started_from: dict, device, seed: int, start: int = 0):
-    """The Context of a leg (:func:`cufep.engine.leg.leg_context`) at a configuration of an MD for its restraint
+def leg_context_at(spec, system, begin: dict, started_from: dict, device, seed: int, start: int = 0, log=None):
+    """The Context of a leg (:func:`cufep.engine.leg.leg_context`, which tells ``log`` of a Context the MPS server
+    did not take yet) at a configuration of an MD for its restraint
     (``begin``: positions, cell, velocities). A configuration that was stored without velocities
     (:func:`frame_of_the_well`) gets them drawn as its record says (``started_from["velocities"]``: the temperature
     and the seed, that of the leg raised by ``START_VELOCITY_SEED``), the constraints of the System kept: every
@@ -2704,7 +2705,7 @@ def leg_context_at(spec, system, begin: dict, started_from: dict, device, seed: 
     stored = begin["velocities"] is not None
     ctx, integ = leg_context(spec, system, begin["box"], begin["positions"],
                              begin["velocities"] if stored else np.zeros_like(begin["positions"]), device, seed,
-                             start=start)
+                             start=start, log=log)
     if not stored:
         import openmm.unit as unit
 
@@ -5631,13 +5632,13 @@ def run_leg(job: LegJob) -> dict:
                     begin, started_from = start_at_restraint_md(leg_dir, md_made_with, restraint, log)
                 # (a frame that was stored without velocities gets them drawn, as its record says)
                 ctx, integ = leg_context_at(pool_spec, alch.system, begin, started_from, device0, seed,
-                                            start=start_of_the_process(job))
+                                            start=start_of_the_process(job), log=log)
             else:
                 ctx, integ = leg_context(
                     pool_spec, alch.system, start_box,
                     eq["positions"] if np.array_equal(start_box, np.asarray(eq["box"], dtype=float)) else
                     (lambda c: positions_in_cell(eq["positions"], eq["box"], start_box, c.getMolecules())),
-                    eq["velocities"], device0, seed, start=start_of_the_process(job))
+                    eq["velocities"], device0, seed, start=start_of_the_process(job), log=log)
                 if job.leg == "solvent" and solvent_starts_with_the_frame(cfg):
                     # the solvent leg starts with the ligand of the representative frame of the complex leg
                     from openff.toolkit import Molecule

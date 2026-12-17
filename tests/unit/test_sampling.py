@@ -4209,6 +4209,59 @@ class _ThreadWorker:
         self.thread.join(60)
 
 
+def test_the_context_of_a_leg_waits_until_the_mps_server_takes_it(tiny_leg, monkeypatch):
+    """Plan of 2026-12-17, step 5b; control v1 of ejm_54 (issue #37): after a fatal GPU error a leg was started again
+    in a new process, and each of its three processes was refused by the MPS server as it made the Context of the leg
+    (807) and ended at once, while a worker waits for the server. The Context of the leg (cufep.engine.leg.leg_context,
+    the call of every leg) is made again after a while as a worker is, with an integrator of its own each time; a
+    fault of a kernel, and a refusal while the process holds a Context of its own, are raised at once; the last
+    refusal is raised."""
+    import cufep.sampling.hrex as hrex
+    from cufep.backends.openmm_stock import StockBackend
+    from cufep.engine.leg import leg_context
+
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    monkeypatch.setattr(hrex, "START_ATTEMPTS", 4)
+    spec, pos, box = tiny_leg
+    system = mm.XmlSerializer.deserialize(spec.system_xml)
+    real = StockBackend.make_context
+    calls: list = []
+
+    def failing(error: str, n: int):
+        def make(self, system, integrator, device_index=None):
+            calls.append(integrator)
+            if len(calls) <= n:
+                raise mm.OpenMMException(f"Error initializing CUDA: {error} at CudaContext.cpp:92")
+            return real(self, system, integrator, device_index)
+        return make
+
+    def made(error: str, n: int, lines: list):
+        calls.clear()
+        monkeypatch.setattr(StockBackend, "make_context", failing(error, n))
+        return leg_context(spec, system, box, pos, np.zeros_like(pos), None, 5, log=lines.append)
+
+    lines: list = []
+    ctx, integ = made("CUDA_ERROR_MPS_SERVER_NOT_READY (807)", 2, lines)
+    assert len(calls) == 3 and len({id(i) for i in calls}) == 3 and calls[-1] is integ
+    assert len(lines) == 2 and all("the MPS server did not take its Context" in line for line in lines)
+    # a refusal while this process holds a Context of its own (the one just made): raised at once
+    with pytest.raises(mm.OpenMMException, match="807"):
+        made("CUDA_ERROR_MPS_SERVER_NOT_READY (807)", 1, [])
+    assert len(calls) == 1
+    del ctx, integ
+    import gc
+
+    gc.collect()
+    # a fault of a kernel: raised at once
+    with pytest.raises(mm.OpenMMException, match="719"):
+        made("CUDA_ERROR_LAUNCH_FAILED (719)", 1, [])
+    assert len(calls) == 1
+    # refused every time: the last refusal is raised, after START_ATTEMPTS attempts
+    with pytest.raises(mm.OpenMMException, match="807"):
+        made("CUDA_ERROR_MPS_SERVER_NOT_READY (807)", 10, [])
+    assert len(calls) == 4
+
+
 def test_the_retry_line_of_a_failed_window_keeps_the_error_of_the_gpu(tiny_leg, monkeypatch):
     """Review of 97bd6a7: the worker named the window it was at with the whole state of the window, and the log line of
     the retry, which gives the first 300 characters, lost the fatal GPU error after it with a state of row 21 of the

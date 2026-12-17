@@ -680,7 +680,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         als = als_of_leg()
         pool_spec = spec_of(ends, backend, seed=seed + 23)
         ctx, integ = leg_context(pool_spec, hybrid.system, start[1], start[0], start[2], run.device0, seed,
-                                 start=start_of_the_process(run.job))
+                                 start=start_of_the_process(run.job), log=log)
         cfgs = starts_as_a_precalculation(run, pool_spec, ctx, integ, schedule, als, n_atoms)
         del ctx, integ
         return cfgs, precalculation_start_record(als, timestep_fs)
@@ -738,7 +738,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                 pool_spec = spec_of(ends, backend, seed=seed + 23)
                 # the Context of this process, which walks through the windows of the first iteration
                 ctx, integ = leg_context(pool_spec, hybrid.system, start[1], start[0], start[2], run.device0, seed,
-                                         start=start_of_the_process(run.job))
+                                         start=start_of_the_process(run.job), log=log)
                 schedule, cfgs = adaptive_windows(run, pool_spec, ctx, integ, STAGES, als, n_atoms)
                 del ctx, integ
                 how = {"start_configurations": als.start_configurations,

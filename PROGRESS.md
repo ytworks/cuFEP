@@ -102,11 +102,22 @@ Open items:
   each of the 9 GPU faults held the replica nearest a straight line on that GPU (dihedrals on, angles off). Replays
   showed near-collinear restraint angles; the angles now come on with the dihedrals (path staged version 2). The failing
   replica and the sequence to error 719 remain unconfirmed. A GPU was held after a fault by the processes of the legs
-  (the CUDA runtime on GPU 0): released. Comparison with version 1 and the benchmark sets: wait for the owner.
+  (the CUDA runtime on GPU 0): released. Replayed alone on one GPU (`spikes/m70`), the kept configuration of the one
+  replica of a fault's first reporter gave 719 again (replica 17, state 19, one random stream; theta_B 10.6 degrees from
+  a line 25 steps before). Control v1 of ejm_54 (`runs/i37_ctl_v1_ejm_54`): 9 faults, one leg failed (807, plan step
+  5b, now fixed). Control v2 runs; the benchmark sets wait for an image with 5b. Step 5c (counts in results): not done.
 - The conda environment is not locked (`docker/environment.yml` pins OpenMM 8.4, CUDA 13.4,
   ProLIF 2.2.3 and MDAnalysis 2.11 only); a rebuild of the image can change other packages.
 
 ## Change Log
+
+### 2026-12-17 — [progress] Issue #37: the fault replayed alone, control v1, the Context of a leg waits for MPS
+- What: the replay (`runs/configs/i37_isolation.sh`, 168 tries) gave 719 twice, both of replica 17 in state 19 with
+  one random stream (dihedrals 0.1585, angles 0; theta_B from 154.5 to 169.4 degrees, restraint force on G0 1207
+  kJ/mol/nm 25 steps before). Control v1 (image of 1115301): 9 faults, the 6 in the exchange all (a) and (b) of
+  `spikes/m73`; dG -10.38 ± 1.07 kcal/mol (SD, 2 repeats; repeat 1 complex failed with 807). Step 5b: the Context of
+  a leg waits for the MPS server as a worker does (`context_taken`). Results in `runs/i37_ctl_v1_ejm_54`.
+- Refs: plan `docs/plans/2026-12-17-plugin-fault.md`; PR #39; `docs/protocol.md` (if a worker fails).
 
 ### 2026-12-17 — [amendment] The owner's review of 39076f5: one comparison of the REST2 scale, one reader of schedules
 - What: a schedule's REST2 scale is finite, at least 1 and on or off as in the run (`rest2_scale_differs`, every

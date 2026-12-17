@@ -1884,7 +1884,12 @@ exchanged.
   the replacement of a worker is refused, the other workers of the leg on that device are
   stopped and replaced with it (the error has made their Contexts useless, and one of them
   that had nothing left to compute would keep the server waiting); what they computed in
-  the iteration before the error stays.
+  the iteration before the error stays. The Context of the leg's own process (the walk through
+  its windows and the start of its precalculation) waits in the same way, 10 s apart and 61
+  times at most, unless the process holds a Context already, which the server would wait for;
+  the plain MD (pre-equilibration, MD for the restraint) does the same at its time step
+  (control v1 of ejm_54 in issue #37: a leg started again in a new process after a fatal GPU
+  error was refused at once in each of its three new processes and failed).
 - Every failure of a worker keeps what it was given, so that the failure can be looked at and
   run again (issue #37): in `failures/` of the leg, one `.npz` per failure, the configurations
   (positions, velocities, box, and which waters interact where the leg makes grand canonical
