@@ -512,8 +512,9 @@ def test_the_example_configurations_of_the_methods_that_are_off_by_default_are_r
     tyk2 = repo / "examples" / "kinase_tyk2"
     default = load_config(tyk2 / "config.yaml")
     paths, lddm, receptor = (load_config(tyk2 / f"config_{name}.yaml") for name in ("paths", "lddm", "receptor"))
+    # the example takes the defaults, which are the settings of the benchmark runs since 2026-12-17
     assert (default.alchemy.restraint_schedule, default.alchemy.torsion_softening, default.restraints.type,
-            default.receptor_reorganization.mode) == ("sequential", "off", "boresch", "off")
+            default.receptor_reorganization.mode) == ("staged", "rotatable", "boresch", "off")
     assert (paths.alchemy.restraint_schedule, paths.alchemy.torsion_softening, paths.lambda_schedule.mode,
             paths.sampling.record_torsions) == ("staged", "rotatable", "reference_table", True)
     assert (lddm.restraints.type, lddm.restraints.force_constants, lddm.alchemy.restraint_schedule) == \

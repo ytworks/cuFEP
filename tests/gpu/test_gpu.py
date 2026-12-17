@@ -667,6 +667,8 @@ def test_the_system_of_a_validation_with_a_rest2_pocket_agrees_on_both_backends(
     prep = {"topology": top, "positions": pos, "ligand": ligand, "protein": other,
             "input_chains": {c.id: c.id for c in top.chains()}}
     cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}, "analysis": {"lrc": "none"},
+                                 # the first path: this System is built without the prepared ligand
+                                 "alchemy": {"restraint_schedule": "sequential", "torsion_softening": "off"},
                                  "sampling": {"rest2": {"scale": 1.5, "region": "pocket", "pocket_cutoff_nm": 5.0}}})
     built, schedule = validation_system(cfg, system, prep, box, "complex")
     assert built.rest2_on and built.hot_atoms == sorted(other)

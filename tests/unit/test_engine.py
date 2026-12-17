@@ -675,7 +675,10 @@ def test_samples_of_an_earlier_version_are_checked_against_the_windows_the_leg_i
     other.save(tmp_path / "given.yaml", leg="solvent")
 
     def config(given: str) -> Config:
+        # the schedules this test stores are of the first path, which the leg is therefore run on (the defaults
+        # are `staged` and `rotatable` since 2026-12-17, and a schedule of another path is refused)
         return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+                                      "alchemy": {"restraint_schedule": "sequential", "torsion_softening": "off"},
                                       "lambda_schedule": {"file": str(tmp_path / given)},
                                       "sampling": {"rest2": {"scale": 1.0}, "equilibration_ns": 0.0025}})
 
