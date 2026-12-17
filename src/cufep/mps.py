@@ -49,8 +49,13 @@ LOG_DIR = "mps_log"
 
 
 def log_directory(out_dir) -> str:
-    """A new directory for the logs of one daemon under ``out_dir/LOG_DIR``: the first number not taken."""
+    """A new directory for the logs of one daemon under ``out_dir/LOG_DIR``: the first number not taken. A
+    ``LOG_DIR`` that is a link or no directory is not written into (OSError; the run refuses it before it writes
+    anything, :func:`cufep.workflow.refuse_links_on_the_way`), nor is a numbered entry that is there: only a directory
+    this call makes holds the logs."""
     base = os.path.abspath(os.path.join(os.fspath(out_dir), LOG_DIR))
+    if os.path.islink(base) or (os.path.lexists(base) and not os.path.isdir(base)):
+        raise OSError(f"{base} is a link or no directory")
     os.makedirs(base, exist_ok=True)
     n = 1
     while True:

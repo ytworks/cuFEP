@@ -252,8 +252,9 @@ class AlchemyConfig(_Section):
     #: in a stage of its own (restrain), as cuFEP always did. staged: in parts while the ligand goes, by the
     #: bound leg of Table S1 of Wu et al. 2025: the three dihedral terms with the charges and the first part of
     #: the Lennard-Jones interactions, the distance with the rest of them; the two angles with the dihedral terms
-    #: (cuFEP's own, the owner's decision of 2026-12-17, issue #37: a dihedral without its angles diverged where
-    #: an angle came near a straight line). synchronous: the
+    #: (cuFEP's own, the owner's decision of 2026-12-17, issue #37: the force of a dihedral without its angles
+    #: grows without bound as an angle comes near a straight line; that this caused the fatal GPU errors of the
+    #: plugin is the leading hypothesis). synchronous: the
     #: whole restraint linearly with the progress of the leg. staged is the default by the owner's decision of
     #: 2026-12-17, the path both benchmark sets were run with (benchmarks/results/)
     restraint_schedule: Literal["sequential", "staged", "synchronous"] = "staged"

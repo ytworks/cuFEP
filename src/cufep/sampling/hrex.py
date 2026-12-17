@@ -1104,12 +1104,15 @@ class ReplicaExchangeSampler:
                 results[w], ran_by[w] = worker.result(timeout), worker.worker_id
             except WorkerError as exc:
                 failed.append((w, exc, worker))
-        replaced: set[int] = set()       # a worker that failed may have been replaced with another of its device
+        # what every worker that failed in this iteration was given is kept before any of them is replaced: a
+        # replacement that fails (refused by the MPS server, or work given up) ends the iteration, and the workers
+        # after it would not be kept (the owner's review of 1e5f569: the source of a fault may be among them)
         for w, exc, worker in failed:
+            self._keep_failure(worker, w, 1, exc)
+        replaced: set[int] = set()       # a worker that failed may have been replaced with another of its device
+        for w, exc, _worker in failed:
             if self.inline:
                 raise exc
-            # the worker that failed, also where it was replaced already with another of its device
-            self._keep_failure(worker, w, 1, exc)
             error, new = exc, w in replaced
             for attempt in range(2, WORK_ATTEMPTS + 1):
                 self.log(f"[{self.spec.name}] iteration {self.iteration}: {str(error).splitlines()[0][:200]}; "

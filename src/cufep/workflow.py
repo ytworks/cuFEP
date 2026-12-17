@@ -122,7 +122,9 @@ OUTPUT_ROOT_NAMES = frozenset({
     "edges", "network.json", "edges.csv", "ligands.csv", "rbfe_report.md", "rbfe_report.png",
     "rbfe_report_edges.csv", "rbfe_report_edges.png", "rbfe_report_ligands.csv",
     # a benchmark set as configuration files (cufep.benchmarks.configs): its files and the timing of its compounds
-    "configs", "timing"})
+    "configs", "timing",
+    # the logs of the MPS daemons of the runs (cufep.mps.LOG_DIR; the owner's review of 1e5f569)
+    "mps_log"})
 
 
 def ligand_dir_name(name: str) -> str:

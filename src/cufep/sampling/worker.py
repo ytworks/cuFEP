@@ -466,6 +466,10 @@ class ReplicaWorker:
             from cufep.alchemy.lddm import restraint_from_dict
 
             self.group_restraint = restraint_from_dict(spec.group_restraint)
+        #: what the worker is doing: the replica, its state and the step of the iteration (the MD, the moves, the
+        #: energies of every state), told with an error (worker_main; the owner's review of 1e5f569: which replica a
+        #: worker was at, and in which step, when a fatal GPU error reached it)
+        self.doing = "nothing (between iterations)"
 
     def window_mover(self) -> tuple:
         """(mover, MD steps between its moves) for a window of the precalculation in this Context."""
@@ -496,6 +500,7 @@ class ReplicaWorker:
         self.spec.check_segment(n_steps)            # the sampler checks it first; this is the last line
         out: dict = {"recorded": None}
         for replica, state_index in assignments:
+            self.doing = f"replica {replica} (state {state_index}), loading it"
             box = arrays.box[cur, replica]
             self.context.setPeriodicBoxVectors(*[self._mm.Vec3(*row) for row in box])
             self.context.setPositions(arrays.pos[cur, replica])
@@ -510,7 +515,9 @@ class ReplicaWorker:
             if self.gcmc is not None:                    # the waters that interact in this replica
                 self.gcmc.set_on(arrays.won[cur, replica] > 0.5)
             if n_steps > 0:
+                self.doing = f"replica {replica} (state {state_index}), the MD of the iteration"
                 self.integrator.step(n_steps)
+            self.doing = f"replica {replica} (state {state_index}), the moves after the MD"
             if self.mover is not None and n_steps > 0:
                 # the water relocation moves in the state the replica is simulated in, before the
                 # energies of this iteration are taken (cufep.sampling.relocation_mc)
@@ -530,6 +537,7 @@ class ReplicaWorker:
                 for _ in range(attempts_due(iteration, n_steps, self.flip_steps)):
                     move = self.flip.attempt(state)
                     out.setdefault("flip", []).append((int(state_index), int(move["group"]), bool(move["accepted"])))
+            self.doing = f"replica {replica} (state {state_index}), its configuration and the energies of every state"
             st = self.context.getState(getPositions=True, getVelocities=True)
             pos = st.getPositions(asNumpy=True).value_in_unit(u.nanometer)
             new_box = st.getPeriodicBoxVectors(asNumpy=True).value_in_unit(u.nanometer)
@@ -568,6 +576,7 @@ class ReplicaWorker:
                     rec["frame"] = np.asarray(pos[self.spec.frame_atoms], dtype=np.float32)
                     rec["box"] = np.asarray(new_box, dtype=np.float32)
                 out["recorded"] = rec
+        self.doing = "nothing (between iterations)"
         out["seconds"] = time.perf_counter() - t_start
         out["n_replicas"] = len(assignments)
         return out
@@ -632,7 +641,9 @@ def worker_main(conn, spec: LegSpec, device: int | None, shm_names: dict, worker
             if isinstance(exc, RelocationError):
                 conn.send(("refused", str(exc)))
             else:
-                conn.send(("error", f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=6)}"))
+                # where the worker was (a replica, its state and the step of the iteration), on the first line
+                doing = f" [while at {worker.doing}]" if worker is not None and hasattr(worker, "doing") else ""
+                conn.send(("error", f"{type(exc).__name__}{doing}: {exc}\n{traceback.format_exc(limit=6)}"))
         except Exception:  # noqa: BLE001
             pass
     finally:

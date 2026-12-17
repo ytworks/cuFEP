@@ -30,7 +30,7 @@ def case(run: str, ligand: str, repeat: int, file: str, k: int, backend: str, ch
     from cufep.sampling.states import set_state
     from cufep.sampling.worker import ReplicaWorker, SharedArrays
 
-    spec, restraint, leg_dir = leg_spec_of(Path(run), ligand, repeat)
+    spec, restraint, leg_dir, _schedule = leg_spec_of(Path(run), ligand, repeat)
     with np.load(leg_dir / "failures" / file) as f:
         record = json.loads(str(f["record"]))
         pos, box, vel = (np.array(f[key][k]) for key in ("positions", "boxes", "velocities"))

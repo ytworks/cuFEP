@@ -98,15 +98,23 @@ Open items:
 - `membrane.orientation: auto` stops unless two of its three methods agree within 15 degrees and
   5 A: a stop of cuFEP's own without a published basis. Kept as it is; waits for the owner's
   decision (`.claude/rules/fep-invariants.md`).
-- Issues #37, #38 (plan `docs/plans/2026-12-17-plugin-fault.md`, draft PR #39): the fatal GPU errors came from
-  replicas whose restraint angle was near a straight line in states of the path staged with the dihedrals on and the
-  angles off (run of ejm_54, `runs/i37_diag_ejm_54`); the angles now come on with the dihedrals (path staged version
-  2, the owner's decision; benchmark sets not run again: a review first). A GPU was held after a fault by the
-  processes of the legs (the CUDA runtime on GPU 0 that stock OpenMM leaves): released. GPU tests: not run for A.
+- Issues #37, #38 (plan `docs/plans/2026-12-17-plugin-fault.md`, draft PR #39): leading hypothesis, not established:
+  the fatal GPU errors came from replicas whose restraint angle was near a straight line in states of the path staged
+  with the dihedrals on and the angles off (run of ejm_54). The angles now come on with the dihedrals (path staged
+  version 2, the owner's decision; the controlled comparison with version 1 and the benchmark sets wait for the
+  owner). A GPU was held after a fault by the processes of the legs (the CUDA runtime on GPU 0): released.
 - The conda environment is not locked (`docker/environment.yml` pins OpenMM 8.4, CUDA 13.4,
   ProLIF 2.2.3 and MDAnalysis 2.11 only); a rebuild of the image can change other packages.
 
 ## Change Log
+
+### 2026-12-17 — [amendment] The owner's review of 1e5f569: the cause is a hypothesis; the release limited
+- What: corrects the entry "Path staged: the angles of the restraint come on with its dihedrals" below: the cause is
+  the leading hypothesis (in 8 of 9 errors the first worker to report held the replica nearest a straight line; MPS
+  names no source). The release only in job processes and for contexts made after their first Context; a schedule
+  on a path holds the path's states alone; every failed worker kept first; workers tell where an error reached them.
+- Why: the owner's review of 1e5f569 (3 P1, 6 P2).
+- Verified: a unit test per fix; GPU tests 125 passed (ab9db8e). Refs: PR #39; the plan.
 
 ### 2026-12-17 — [design] Path staged: the angles of the restraint come on with its dihedrals
 - What: the restraint in three parts (distance, angles, dihedrals); on `staged` the angles take the column dihedral of

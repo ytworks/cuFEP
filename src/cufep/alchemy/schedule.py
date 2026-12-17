@@ -279,6 +279,17 @@ class Schedule:
             if type(state) is not type(wanted) or any(abs(have[k] - want[k]) > 1e-9 for k in want):
                 raise ValueError(f"its {which} state ({described(state)}) is not the {which} end of the {leg} leg "
                                  f"({described(wanted)})")
+        if path is not None and not path.is_first_path:
+            # every state is the state of the path at its stage and lambda, with the REST2 scale of the schedule (the
+            # owner's review of 1e5f569: a file of the path staged whose states between the ends left out the angles
+            # of the restraint was taken, and its states had the angles at the coefficient of the distance)
+            for k, state in enumerate(self.states):
+                stage, lam = stages[self.stage_of_state[k]], float(self.stage_lambda[k])
+                wanted = path.state(stage, lam, self.rest2_scale)
+                have, want = coefficients(state), coefficients(wanted)
+                if type(state) is not type(wanted) or any(abs(have[key] - want[key]) > 1e-9 for key in want):
+                    raise ValueError(f"its state {k} ({described(state)}) is not the state of its path at {stage} "
+                                     f"{lam:g} ({described(wanted)})")
 
     def windows(self) -> dict[str, list[float]]:
         """Lambda values per stage, both ends included."""

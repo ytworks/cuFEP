@@ -24,6 +24,30 @@ class BackendError(RuntimeError):
 
 #: every Context this process made through a backend (:meth:`Backend.make_context`) that is still alive
 _LIVE_CONTEXTS: weakref.WeakSet = weakref.WeakSet()
+#: whether this process is one cuFEP owns, in which every use of CUDA is cuFEP's (a job of the scheduler,
+#: :func:`own_this_process`); only there does :func:`release_runtime_contexts` reset anything
+_OWNED = False
+#: the GPUs whose primary context was active when this process made its first Context through a backend: they were
+#: made by someone else, and are never reset (None: no Context made yet, or no CUDA driver to ask)
+_HELD_BEFORE: frozenset | None = None
+
+
+def own_this_process() -> None:
+    """Mark this process as one cuFEP owns: a job process of the scheduler (:func:`cufep.scheduler._entry`), which runs
+    cuFEP's code alone. The owner's review of 1e5f569: a reset in a process of a caller would destroy what the caller
+    holds in a primary context."""
+    global _OWNED
+    _OWNED = True
+
+
+def _note_held_before(runtime=None) -> None:
+    """At the first Context of this process: the GPUs whose primary context someone else made (:data:`_HELD_BEFORE`)."""
+    global _HELD_BEFORE
+    if _HELD_BEFORE is not None:
+        return
+    if runtime is None:
+        runtime = CudaRuntime.of_this_process()
+    _HELD_BEFORE = frozenset() if runtime is None else frozenset(g for g in runtime.devices() if runtime.active(g))
 
 
 def _loaded(name: str) -> str | None:
@@ -81,18 +105,24 @@ def release_runtime_contexts(log=None, runtime=None) -> list[int]:
     error there the server takes no new client on GPU 0 until every client has left, and a process that does no more
     GPU work never leaves (issue #37: the process of every leg held GPU 0 through its production, and after such an
     error on GPU 0 the workers of three legs were refused 61 times). Called where a process has made its
-    last Context for a while (after the pre-equilibration of a leg, before its replica exchange). Nothing is done
-    while a Context of this process made through a backend is alive, or where CuPy is loaded (its memory and modules
-    live in a primary context and would not survive a reset), or where the process has no CUDA driver loaded. Every
-    reset is told to ``log``. Returns the GPUs whose primary context was reset."""
+    last Context for a while (after the pre-equilibration of a leg, before its replica exchange). Only what cuFEP owns
+    is reset (the owner's review of 1e5f569: a reset destroys every allocation and stream of the process in that
+    context): nothing in a process cuFEP does not own (:func:`own_this_process`; a caller's process, the process of
+    a run itself), nothing on a GPU whose primary context was active before the process made its first Context
+    (:data:`_HELD_BEFORE`), nothing while a Context of this process made through a backend is alive or CuPy is loaded
+    (its memory and modules live in a primary context and would not survive a reset), nothing where the process has
+    no CUDA driver loaded. Every reset is told to ``log``. Returns the GPUs whose primary context was reset."""
     import sys
 
+    if not _OWNED:
+        return []
     gc.collect()                                   # Contexts no longer referenced are destroyed first
     if runtime is None:
         runtime = CudaRuntime.of_this_process()
     if runtime is None:
         return []
-    held = [gpu for gpu in runtime.devices() if runtime.active(gpu)]
+    before = _HELD_BEFORE or frozenset()
+    held = [gpu for gpu in runtime.devices() if runtime.active(gpu) and gpu not in before]
     if not held:
         return []
     if len(_LIVE_CONTEXTS) or "cupy" in sys.modules:
@@ -288,6 +318,8 @@ class Backend(abc.ABC):
         """Create a Context for an already prepared System; the properties asked for are read back
         from it, so that what a result records is what the Context does."""
         props = self.platform_properties(device_index)
+        if _OWNED:
+            _note_held_before()                      # (what release_runtime_contexts never resets)
         context = mm.Context(system, integrator, self.platform(), props)
         _LIVE_CONTEXTS.add(context)                  # (release_runtime_contexts waits for every one to be gone)
         platform = context.getPlatform()

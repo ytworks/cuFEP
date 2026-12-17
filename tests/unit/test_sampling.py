@@ -4031,3 +4031,122 @@ def test_the_process_of_a_leg_releases_the_cuda_runtime_before_its_replica_excha
     with pytest.raises(Stop):
         sample_leg(spec, tmp_path / "hrex", job, None, 0, 1, cfg, lambda line: None, {}, lambda *a: None, 100)
     assert order == ["release", "sampler"]
+
+
+def test_every_worker_that_failed_is_kept_before_a_replacement_that_fails_ends_the_iteration(tmp_path, tiny_leg,
+                                                                                            monkeypatch):
+    """The owner's review of 1e5f569: two workers failed with 719 at once and the replacement of the first was refused
+    by the MPS server every time; the iteration ended there and only the first was kept, though the source of the
+    fault may have been the second. Every worker that failed in the iteration is kept first."""
+    import cufep.sampling.hrex as hrex
+    from cufep.sampling.hrex import FAILURES_DIR, WorkerError
+
+    refusal = "OpenMMException: Error initializing CUDA: CUDA_ERROR_MPS_SERVER_NOT_READY (807)"
+
+    class Fake:
+        def __init__(self, ctx, spec, device, names, worker_id, start=0):
+            self.device, self.worker_id = device, worker_id
+            self.proc = SimpleNamespace(pid=5000 + worker_id)
+
+        def wait_ready(self, timeout):
+            if self.worker_id >= 2:                                  # every replacement is refused
+                raise WorkerError(f"worker {self.worker_id} failed to start: {refusal}")
+            return "ready"
+
+        def submit(self, *args):
+            pass
+
+        def result(self, timeout):
+            raise WorkerError(f"worker {self.worker_id} (device {self.device}): Exception: Error invoking kernel: "
+                              "CUDA_ERROR_LAUNCH_FAILED (719)")
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(hrex, "_Process", Fake)
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    monkeypatch.setattr(hrex, "START_ATTEMPTS", 2)
+    spec, pos, box = tiny_leg
+    s = ReplicaExchangeSampler(spec, tmp_path / "hrex", devices=[0, 1], inline=False, log=lambda line: None)
+    s.start()
+    with pytest.raises(WorkerError, match="MPS_SERVER_NOT_READY"):
+        s._advance(False, None)
+    kept = sorted((tmp_path / FAILURES_DIR).glob("*.npz"))
+    processes = []
+    for path in kept:
+        with np.load(path) as f:
+            processes.append(json.loads(str(f["record"]))["process"])
+    assert sorted(processes) == [5000, 5001]
+    s.close()
+
+
+@pytest.mark.parametrize("protocol", ["abfe", "rbfe"])
+def test_the_directory_of_the_mps_logs_is_held_to_the_rules_of_the_output_directory(tmp_path, monkeypatch, protocol):
+    """The owner's review of 1e5f569: mps_log/ under output.dir was not among the names a ligand cannot take, the
+    checks before a run did not look at it, and a link there was followed. A ligand cannot take the name; a run with a
+    link there is refused before it writes anything; the daemon does not write through a link and keeps its logs in
+    its temporary directory then."""
+    import subprocess as sp
+
+    from test_workflow import _a_run_of_some_legs, load_ligands
+
+    from cufep import mps, workflow
+
+    with pytest.raises(workflow.WorkflowError, match="cannot have a directory of its own"):
+        workflow.ligand_dir_name(mps.LOG_DIR)
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    if protocol == "abfe":
+        ligands = load_ligands(pathlib.Path("benchmarks/tyk2/inputs/tyk2_ligands.sdf"))
+        driver, cfg, out, a = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1)
+
+        def check():
+            return driver.check_before_writing(cfg, [a], [(a.name, 0, "solvent")], out, False, lambda m: None)
+    else:
+        from cufep.rbfe import prep
+        from cufep.rbfe import run as net
+
+        out = tmp_path / "out"
+        monkeypatch.setattr(prep, "prepared_edge", lambda *args: None)
+        for name in ("check_pre_equilibrations", "check_legs_reuse"):
+            monkeypatch.setattr(net, name, lambda *args: None)
+        cfg = SimpleNamespace(sampling=SimpleNamespace(repeats=1), solvation=SimpleNamespace(box_shape=None))
+
+        def check():
+            return net.check_before_writing(cfg, out, [SimpleNamespace(name=n) for n in "ab"], [("a", "b")],
+                                            [("a", "b")], ["solvent"], False, lambda m: None)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / mps.LOG_DIR).symlink_to(target, target_is_directory=True)
+    with pytest.raises(workflow.WorkflowError, match="link"):
+        check()
+    # the daemon itself, where a link is there all the same: its logs stay in its temporary directory
+    monkeypatch.setattr(mps.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(mps.subprocess, "run", lambda args, **kw: sp.CompletedProcess(args, 0, "", ""))
+    monkeypatch.delenv("CUDA_MPS_LOG_DIRECTORY", raising=False)
+    lines: list[str] = []
+    daemon = mps.start(lines.append, out)
+    assert not os.environ["CUDA_MPS_LOG_DIRECTORY"].startswith(str(out)) and "cannot be kept" in lines[0]
+    daemon.stop()
+    assert list(target.iterdir()) == []
+
+
+def test_a_worker_that_fails_tells_the_replica_and_the_step_it_was_at(tmp_path, tiny_leg, monkeypatch):
+    """The owner's review of 1e5f569: a worker gives its replicas one after another, and which of them it was at, and
+    in which step (the MD, the moves, the energies of every state), was not known when an error reached it. A real
+    worker process tells it on the first line of its error, and the record of the failure keeps it."""
+    import cufep.sampling.hrex as hrex
+    from cufep.sampling.hrex import FAILURES_DIR, WorkerError
+
+    monkeypatch.setattr(hrex, "WORK_ATTEMPTS", 2)
+    spec, pos, box = tiny_leg
+    with ReplicaExchangeSampler(spec, tmp_path / "hrex", devices=[None], inline=False, log=lambda line: None) as s:
+        s.initialize(pos, box)
+        s.start()
+        s.arrays.pos[s.cur][1] = np.nan                     # the second replica, which the one worker gives second
+        with pytest.raises(WorkerError, match=r"\[while at replica 1 \(state 1\), "):
+            s._advance(False, None)
+    kept = sorted((tmp_path / FAILURES_DIR).glob("*.npz"))
+    assert kept
+    with np.load(kept[0]) as f:
+        first_line = json.loads(str(f["record"]))["error"].splitlines()[0]
+    assert "[while at replica 1 (state 1), " in first_line

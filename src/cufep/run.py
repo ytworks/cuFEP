@@ -239,9 +239,11 @@ def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, res
                 numbers = repeats_a_stored_result_reads(lig_dirs[lig.name])
                 if numbers is not None:
                     units.append((lig_dirs[lig.name], numbers, ()))
+        # (and the directory of the logs of the MPS daemon, which the run writes: the owner's review of 1e5f569)
         refuse_links_on_the_way(out_dir, [*(lig_dirs[name] / "prep" for name in sorted(to_run)),
                                           *(lig_dirs[name] / f"repeat_{r}" / leg
-                                            for name, r, leg in sorted(ran | again))],
+                                            for name, r, leg in sorted(ran | again)),
+                                          out_dir / mps.LOG_DIR],
                                 units=units, repeats=repeats)
         for lig in ligands:
             if lig.name not in to_run:

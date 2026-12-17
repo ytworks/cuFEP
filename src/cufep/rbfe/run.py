@@ -656,9 +656,13 @@ def check_before_writing(rcfg: RbfeConfig, out_dir: Path, ligands, edges, select
               every - {(r, leg) for n, r, leg in ran if n == name}
               if name in left_out and name not in (left_legs or {}) else ())
              for name in (edge_name(a, b) for a, b in combined) if name in chosen or name in had]
+    # (and the directory of the logs of the MPS daemon, which the run writes: the owner's review of 1e5f569)
+    from cufep.mps import LOG_DIR
+
     refuse_links_on_the_way(out_dir, [*(out_dir / "edges" / edge_name(a, b) / "prep" for a, b in selected),
                                       *(out_dir / "edges" / name / f"repeat_{r}" / leg
-                                        for name, r, leg in sorted(ran))],
+                                        for name, r, leg in sorted(ran)),
+                                      out_dir / LOG_DIR],
                             units=units, repeats=repeats)
     by_name = {lig.name: lig for lig in ligands}
     prepared = {edge_name(a, b): prepared_edge(rcfg, by_name[a], by_name[b], out_dir / "edges" / edge_name(a, b),

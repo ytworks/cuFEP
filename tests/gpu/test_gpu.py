@@ -1648,7 +1648,9 @@ def _held_after_a_stock_context(queue) -> None:
     import openmm.app as app
     import openmm.unit as u
 
-    from cufep.backends.base import release_runtime_contexts
+    from cufep.backends.base import own_this_process, release_runtime_contexts
+
+    own_this_process()                     # (a process of cuFEP, as a job of the scheduler is)
 
     def listed() -> list[str]:
         out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,gpu_uuid", "--format=csv,noheader"],

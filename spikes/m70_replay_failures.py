@@ -3,27 +3,49 @@
 Every failure of a worker keeps the configurations its replicas start the iteration from, with their states
 (``failures/*.npz`` of the leg, :func:`cufep.sampling.hrex.keep_failure`). This script builds the System of the leg
 as the run builds it (the functions :func:`cufep.workflow.conditions_of_this_run` uses), checks that it is the System
-the samples were made with (their recorded conditions), and then runs each kept replica again in its state for one
-iteration, on the platform asked for (default: the CPU platform of stock OpenMM), a few times with new random
-streams. Every ``--chunk`` steps it records:
+the samples were made with (their recorded conditions), and runs each kept replica again in its state, a few times
+with new random streams. Every try runs in a process of its own, which writes its trace as it goes: a try that ends
+with an error after which CUDA cannot be used (719) or that kills its process leaves what it saw, and the next try
+starts in a clean process (the owner's review of 1e5f569).
 
-* the two angles and the distance of the Boresch restraint (theta_A = H1-H0-G0, theta_B = H0-G0-G1) and how near
-  each angle is to 0 or 180 degrees;
-* the largest force on an atom, and the largest force of the restraint alone (its force group);
-* whether a coordinate or the energy has become non-finite, or the platform raised.
+Two modes, kept apart:
+
+* ``production``: what a worker does with the replica in one iteration (``ReplicaWorker.run``: the MD of the
+  iteration in one call, then the energies of every state and the check of the result), with the waters that
+  interact restored for a leg with grand canonical moves. The trace has the start and the end.
+* ``integration``: the MD of the iteration in pieces of ``--chunk`` steps, without the energies of the other states;
+  after each piece the two angles and the distance of the Boresch restraint, how near each angle is to 0 or 180
+  degrees, and per force group the largest force on an atom and that atom, with the force of the group on each of the
+  six atoms of the restraint. Not for a leg with grand canonical moves of water (refused: the waters of the replica
+  are not set).
 
 The decision fixed in the plan before the run (H1): the configurations diverge with an angle of the restraint near
 0 or 180 degrees and the force of the restraint the largest. The script reports the numbers; it decides nothing.
 
-    scripts/in_docker.sh python spikes/m70_replay_failures.py runs/i37_diag_ejm_54 ejm_54 [--repeats 0,1,2]
-        [--tries 4] [--chunk 25] [--platform CPU|CUDA] [--threads 8] [--out spikes/out/m70]
+Run it with the source of the rule of the path the records were made on: the System is built by that source and
+held to the conditions of the samples. The records of ``runs/i37_diag_ejm_54`` (image of fefb683) are of version 1
+of the path staged; a tree with version 2 refuses them. To replay them, run this script with the source of 1115301
+(the last commit with version 1), the run directory mounted:
 
-Reads only the run directory; writes ``<out>/<ligand>_r<repeat>.json`` (untracked).
+    git worktree add ../wt_1115301 1115301 && cp spikes/m70_replay_failures.py ../wt_1115301/spikes/
+    cd ../wt_1115301 && scripts/in_docker.sh --gpus 7 --mount /home/y-takagi/cuFEP/runs/i37_diag_ejm_54:/data/run \
+        python spikes/m70_replay_failures.py /data/run ejm_54 --repeats 0 --only iteration877_worker21 \
+        --mode integration --platform CUDA --tries 8 --out spikes/out/m70
+
+Records made with the source of this tree run with it directly:
+
+    scripts/in_docker.sh [--gpus N] python spikes/m70_replay_failures.py RUN LIGAND [--repeats 0,1,2] [--only NAMES]
+        [--mode production|integration] [--tries 4] [--chunk 25] [--platform CPU|CUDA] [--threads 8]
+        [--out spikes/out/m70]
+
+Reads only the run directory; writes ``<out>/<ligand>_r<repeat>.json`` and the trace of every try in
+``<out>/traces/`` (untracked). Every result names the path of the records, the state and its coefficients.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import multiprocessing as mp
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -33,7 +55,7 @@ import numpy as np
 
 def leg_spec_of(run: Path, ligand: str, repeat: int):
     """The LegSpec of the complex leg of ``repeat`` as the run made it, checked against the conditions its samples
-    record, and its restraint."""
+    record, its restraint, the directory of the leg and its schedule."""
     from cufep.alchemy.lddm import restraint_from_dict
     from cufep.alchemy.schedule import Schedule
     from cufep.config.schema import Config, read_settings
@@ -64,9 +86,10 @@ def leg_spec_of(run: Path, ligand: str, repeat: int):
     _n, stored = stored_conditions(leg_dir / "hrex")
     differing = conditions_differences(stored or {}, spec.conditions())
     if stored is None or differing:
-        raise SystemExit(f"{leg_dir}: the System built here is not the one the samples were made with: "
+        raise SystemExit(f"{leg_dir}: the System built here is not the one the samples were made with (run this "
+                         "script with the source of the rule of their path, the module docstring): "
                          + ("; ".join(differing) if differing else "the samples record no conditions"))
-    return spec, restraint, leg_dir
+    return spec, restraint, leg_dir, schedule
 
 
 def minimum_image(d: np.ndarray, box: np.ndarray) -> np.ndarray:
@@ -97,75 +120,100 @@ def restraint_geometry(restraint, pos: np.ndarray, box: np.ndarray) -> dict:
             "theta_B_from_line": min(tb, 180.0 - tb), "r_nm": float(np.linalg.norm(g0 - h0))}
 
 
-def replay(spec, restraint, record: dict, arrays: dict, tries: int, chunk: int, platform: str, threads: int) -> list:
+def _write(trace_path: Path, row: dict) -> None:
+    with open(trace_path, "a") as fh:
+        fh.write(json.dumps(row) + "\n")
+        fh.flush()
+
+
+def one_try(run: str, ligand: str, repeat: int, file: str, k: int, t: int, mode: str, platform: str, threads: int,
+            chunk: int, trace_path: str) -> None:
+    """A try of replica ``k`` of a kept failure, in this process; every observation is appended to ``trace_path``."""
     import openmm as mm
     import openmm.unit as u
 
-    from cufep.alchemy.factory import RESTRAINT_GROUP
-    from cufep.sampling.states import set_state
     from cufep.sampling.worker import ReplicaWorker, SharedArrays
 
+    trace = Path(trace_path)
+    spec, restraint, leg_dir, _schedule = leg_spec_of(Path(run), ligand, repeat)
+    with np.load(leg_dir / "failures" / file) as f:
+        record = json.loads(str(f["record"]))
+        pos, box, vel = (np.array(f[key][k], dtype=float) for key in ("positions", "boxes", "velocities"))
+        water_on = np.array(f["water_on"][k]) if "water_on" in f.files else None
+    state_index = int(record["states"][k])
+    if mode == "integration" and spec.gcmc is not None:
+        _write(trace, {"what": "raised", "error": "--mode integration does not set the waters of a leg with grand "
+                       "canonical moves of water; use --mode production"})
+        return
     run_spec = replace(spec, backend="openmm", platform=platform, cpu_threads=threads) if platform == "CPU" \
         else replace(spec, platform=platform)
-    shared = SharedArrays(1, spec.n_atoms, spec.n_states)
-    out = []
+    shared = SharedArrays(1, spec.n_atoms, spec.n_states, n_waters=getattr(spec, "n_switched_waters", 0))
+    _write(trace, {"what": "start", "replica": int(record["replicas"][k]), "state": state_index,
+                   "coefficients": spec.states[state_index], **restraint_geometry(restraint, pos, box)})
     try:
-        for k, (replica, state_index) in enumerate(zip(record["replicas"], record["states"])):
-            for t in range(tries):
-                worker = ReplicaWorker(run_spec, 0 if platform == "CUDA" else None, shared, worker_id=1000 + t,
-                                       start=int(record.get("start", 0)) + 100)
-                ctx, integ = worker.context, worker.integrator
-                box = np.asarray(arrays["boxes"][k], dtype=float)
-                ctx.setPeriodicBoxVectors(*[mm.Vec3(*row) for row in box])
-                ctx.setPositions(arrays["positions"][k])
-                vel = np.asarray(arrays["velocities"][k])
-                if np.isnan(vel[0, 0]):
-                    ctx.setVelocitiesToTemperature(spec.temperature_K * u.kelvin, 1000 + t)
-                else:
-                    ctx.setVelocities(vel)
-                set_state(ctx, worker.states[state_index])
-                trace, ended = [], "ran the iteration"
-                for step in range(0, spec.steps_per_iteration + 1, chunk):
-                    try:
-                        if step:
-                            integ.step(chunk)
-                        st = ctx.getState(getPositions=True, getForces=True, getEnergy=True, enforcePeriodicBox=False)
-                        rst = ctx.getState(getForces=True, groups={RESTRAINT_GROUP})
-                    except Exception as exc:  # noqa: BLE001  what the platform says is the finding
-                        ended = f"raised at step {step}: {type(exc).__name__}: {str(exc).splitlines()[0][:200]}"
-                        break
-                    pos = st.getPositions(asNumpy=True).value_in_unit(u.nanometer)
-                    cell = st.getPeriodicBoxVectors(asNumpy=True).value_in_unit(u.nanometer)
-                    forces = st.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer)
-                    rforces = rst.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer)
-                    energy = st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
-                    finite = bool(np.all(np.isfinite(pos)) and np.isfinite(energy))
-                    row = {"step": step, "energy_kJ": float(energy) if np.isfinite(energy) else None,
-                           "max_force": float(np.nanmax(np.linalg.norm(forces, axis=1))),
-                           "max_restraint_force": float(np.nanmax(np.linalg.norm(rforces, axis=1)))}
-                    if finite:
-                        row.update(restraint_geometry(restraint, pos, np.asarray(cell)))
-                    trace.append(row)
-                    if not finite:
-                        ended = f"non-finite at step {step}"
-                        break
-                del ctx, integ, worker
-                near = [r for r in trace if "theta_A_from_line" in r]
-                out.append({"replica": int(replica), "state": int(state_index), "try": t, "ended": ended,
-                            "start": trace[0] if trace else None, "last": trace[-1] if trace else None,
-                            "closest_to_a_line_deg": min((min(r["theta_A_from_line"], r["theta_B_from_line"])
-                                                          for r in near), default=None),
-                            "largest_force": max((r["max_force"] for r in trace), default=None),
-                            "largest_restraint_force": max((r["max_restraint_force"] for r in trace), default=None),
-                            "trace": trace})
-                print(f"  replica {replica} state {state_index} try {t}: {ended}; start theta_A "
-                      f"{out[-1]['start'].get('theta_A', float('nan')):.1f}, theta_B "
-                      f"{out[-1]['start'].get('theta_B', float('nan')):.1f}; closest to a line "
-                      f"{out[-1]['closest_to_a_line_deg']}; largest force {out[-1]['largest_force']:.3g}, "
-                      f"of the restraint {out[-1]['largest_restraint_force']:.3g} kJ/mol/nm", flush=True)
+        worker = ReplicaWorker(run_spec, 0 if platform == "CUDA" else None, shared, worker_id=1000 + t,
+                               start=int(record.get("start", 0)) + 100)
+        if mode == "production":
+            shared.pos[0, 0], shared.box[0, 0], shared.vel[0, 0] = pos, box, vel
+            if water_on is not None:
+                shared.won[0, 0] = water_on
+            result = worker.run(0, [(0, state_index)], int(record.get("iteration", 0)), False)
+            end_pos, end_box = np.array(shared.pos[1, 0]), np.array(shared.box[1, 0])
+            _write(trace, {"what": "end", "seconds": float(result.get("seconds", 0.0)),
+                           "reduced_potentials_finite": bool(np.all(np.isfinite(shared.u[0]))),
+                           **restraint_geometry(restraint, end_pos, end_box)})
+            return
+        from cufep.sampling.states import set_state
+
+        ctx, integ = worker.context, worker.integrator
+        groups = sorted({force.getForceGroup() for force in ctx.getSystem().getForces()})
+        ctx.setPeriodicBoxVectors(*[mm.Vec3(*row) for row in box])
+        ctx.setPositions(pos)
+        if np.isnan(vel[0, 0]):
+            ctx.setVelocitiesToTemperature(spec.temperature_K * u.kelvin, 1000 + t)
+        else:
+            ctx.setVelocities(vel)
+        set_state(ctx, worker.states[state_index])
+        six = [*restraint.host_atoms[::-1], *restraint.guest_atoms]
+        unit_f = u.kilojoule_per_mole / u.nanometer
+        for step in range(0, spec.steps_per_iteration + 1, chunk):
+            if step:
+                integ.step(chunk)
+            st = ctx.getState(getPositions=True, getEnergy=True)
+            now = st.getPositions(asNumpy=True).value_in_unit(u.nanometer)
+            cell = np.asarray(st.getPeriodicBoxVectors(asNumpy=True).value_in_unit(u.nanometer))
+            energy = st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
+            row = {"what": "step", "step": step, "energy_kJ": float(energy) if np.isfinite(energy) else None,
+                   "finite": bool(np.all(np.isfinite(now)) and np.isfinite(energy)), "groups": {}}
+            for g in groups:
+                forces = np.linalg.norm(ctx.getState(getForces=True, groups={g}).getForces(asNumpy=True)
+                                        .value_in_unit(unit_f), axis=1)
+                atom = int(np.nanargmax(forces)) if np.any(np.isfinite(forces)) else -1
+                row["groups"][str(g)] = {"largest": float(np.nanmax(forces)) if atom >= 0 else None, "atom": atom,
+                                         "on_the_six": [float(forces[i]) for i in six]}
+            if row["finite"]:
+                row.update(restraint_geometry(restraint, now, cell))
+            _write(trace, row)
+            if not row["finite"]:
+                return
+    except Exception as exc:  # noqa: BLE001  what the platform says is the finding
+        _write(trace, {"what": "raised", "error": f"{type(exc).__name__}: {str(exc).splitlines()[0][:300]}"})
     finally:
         shared.close()
-    return out
+
+
+def summary(trace_path: Path, exitcode) -> dict:
+    """What a try left: how it ended, its last finite observation, how near an angle came to a straight line."""
+    rows = [json.loads(line) for line in trace_path.read_text().splitlines()] if trace_path.exists() else []
+    steps = [r for r in rows if r.get("what") == "step"]
+    near = [min(r["theta_A_from_line"], r["theta_B_from_line"]) for r in rows if "theta_A_from_line" in r]
+    raised = [r["error"] for r in rows if r.get("what") == "raised"]
+    ended = ("raised: " + raised[0] if raised else "non-finite" if any(not r["finite"] for r in steps)
+             else "ran the iteration" if exitcode == 0 else f"the process ended with exit code {exitcode}")
+    finite = [r for r in steps if r["finite"]]
+    return {"ended": ended, "exit_code": exitcode, "start": rows[0] if rows else None,
+            "last_finite_step": finite[-1] if finite else None, "closest_to_a_line_deg": min(near, default=None),
+            "trace": str(trace_path)}
 
 
 def main() -> int:
@@ -173,14 +221,17 @@ def main() -> int:
     parser.add_argument("run", type=Path)
     parser.add_argument("ligand")
     parser.add_argument("--repeats", default="0,1,2")
+    parser.add_argument("--only", default="", help="replay only the kept files whose names hold one of these (comma)")
+    parser.add_argument("--mode", default="integration", choices=("production", "integration"))
     parser.add_argument("--tries", type=int, default=4)
     parser.add_argument("--chunk", type=int, default=25)
     parser.add_argument("--platform", default="CPU", choices=("CPU", "CUDA"))
     parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--timeout", type=float, default=1800.0, help="seconds a try may take")
     parser.add_argument("--out", type=Path, default=Path("spikes/out/m70"))
-    parser.add_argument("--only", default="", help="replay only the kept files whose names hold one of these (comma)")
     args = parser.parse_args()
-    args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "traces").mkdir(parents=True, exist_ok=True)
+    ctx = mp.get_context("spawn")
     for repeat in (int(r) for r in args.repeats.split(",")):
         leg_dir = args.run / args.ligand / f"repeat_{repeat}" / "complex"
         kept = sorted((leg_dir / "failures").glob("*.npz")) if (leg_dir / "failures").is_dir() else []
@@ -189,21 +240,39 @@ def main() -> int:
         if not kept:
             print(f"{leg_dir}: no failure kept")
             continue
-        spec, restraint, _ = leg_spec_of(args.run, args.ligand, repeat)
-        print(f"{leg_dir}: {len(kept)} failure(s); the System is that of the samples ({spec.n_states} states)")
+        spec, _restraint, _leg, schedule = leg_spec_of(args.run, args.ligand, repeat)
+        print(f"{leg_dir}: {len(kept)} failure(s); the System is that of the samples ({spec.n_states} states, path "
+              f"{schedule.path})", flush=True)
         results = []
         for path in kept:
             with np.load(path) as f:
                 record = json.loads(str(f["record"]))
-                arrays = {key: np.array(f[key]) for key in ("positions", "velocities", "boxes")}
             if "replicas" not in record:          # a window of the precalculation: no state index of the exchange
                 print(f" {path.name}: a window of the precalculation, not replayed here")
                 continue
+            error = record["error"].splitlines()[0][:160]
             print(f" {path.name}: worker {record['worker']} (device {record['device']}, process {record['process']}), "
-                  f"iteration {record['iteration']}, states {record['states']}: {record['error'][:160]}", flush=True)
-            results.append({"file": path.name, "record": record,
-                            "replays": replay(spec, restraint, record, arrays, args.tries, args.chunk, args.platform,
-                                              args.threads)})
+                  f"iteration {record['iteration']}, states {record['states']}: {error}", flush=True)
+            replays = []
+            for k in range(len(record["replicas"])):
+                for t in range(args.tries):
+                    trace = args.out / "traces" / f"r{repeat}_{path.stem}_replica{k}_try{t}_{args.mode}.jsonl"
+                    trace.unlink(missing_ok=True)
+                    p = ctx.Process(target=one_try, args=(str(args.run), args.ligand, repeat, path.name, k, t,
+                                                          args.mode, args.platform, args.threads, args.chunk,
+                                                          str(trace)))
+                    p.start()
+                    p.join(args.timeout)
+                    if p.is_alive():
+                        p.kill()
+                        p.join(10)
+                    got = {"replica": int(record["replicas"][k]), "state": int(record["states"][k]), "try": t,
+                           **summary(trace, p.exitcode)}
+                    replays.append(got)
+                    print(f"  replica {got['replica']} state {got['state']} try {t}: {got['ended']}; closest to a "
+                          f"line {got['closest_to_a_line_deg']}", flush=True)
+            results.append({"file": path.name, "record": record, "mode": args.mode, "platform": args.platform,
+                            "path_of_the_records": schedule.path, "replays": replays})
         (args.out / f"{args.ligand}_r{repeat}.json").write_text(json.dumps(results, indent=1))
     return 0
 

@@ -18,14 +18,12 @@ Two settings choose the path (issue #34):
       Cossins (J. Chem. Theory Comput. 2025, 21, 8330, Supporting Information), the column dihedral for
       the dihedral terms and the column angle/bond for the distance. The two angles take the column
       dihedral (cuFEP's own, the owner's decision of 2026-12-17, issue #37): a dihedral is not defined
-      where an angle of its four points is 0 or 180 degrees, and with the angles free its force diverged
-      there (the faults of the plugin: a replica with an angle 2 to 23 degrees from a straight line in
-      states 13 to 24, spikes/m70_replay_failures.py). With the angles on, OpenFE's rule for the anchors
-      (10 kT from 0 and 180 degrees by the force constant of the angle) holds by the coefficient of the
-      state from row 10 on the side of 0 degrees and from row 17 on the side of 180 degrees for the
-      anchors of ejm_54 (reference angles 112.5 degrees, the force constants of
-      ``restraints.force_constants: openfe``); the rows differ with the reference angles. The first
-      version of the path (version 1) switched the angles on with the distance.
+      where an angle of its four points is 0 or 180 degrees, and its force grows without bound as an
+      angle comes near a straight line. That the fatal GPU errors of the plugin came from this is the
+      leading hypothesis, not established (docs/configuration.md gives the numbers; the angles are held
+      away from a straight line by the coefficient of the state, which is no bound for every window,
+      side and ligand). The first version of the path (version 1) switched the angles on with the
+      distance.
     * ``synchronous``: the whole restraint comes on linearly along the leg, while the ligand goes.
 
 ``torsion_softening``

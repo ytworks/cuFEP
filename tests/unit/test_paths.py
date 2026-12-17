@@ -974,3 +974,22 @@ def test_windows_of_the_first_version_of_the_path_staged_are_refused_before_the_
     with pytest.raises(WorkflowError, match="another path"):
         check_leg_reuse(cfg, tmp_path / "lig", "complex", 0, {"made_from": {}}, production)
     assert {p: p.read_bytes() for p in leg_dir.rglob("*") if p.is_file()} == written
+
+
+def test_a_schedule_of_a_path_whose_states_are_not_those_of_the_path_is_refused():
+    """The owner's review of 1e5f569: a schedule of the path staged (version 2) whose state 21 left out
+    lambda_restraint_angles (the angles then at the coefficient of the distance, 0, with the dihedrals at 0.2154)
+    passed validate_states and Schedule.check_leg, its ends and path being right. Every state of a schedule on a path
+    is the state of the path at its stage and lambda."""
+    from dataclasses import replace
+
+    path = LegPath("complex", "staged", "rotatable")
+    schedule = schedule_from_table(path, rest2_scale=1.5)
+    schedule.check_leg("complex", list(path.stages), path)
+    for k, changed in ((21, {"lambda_restraint_angles": None}), (30, {"lambda_torsions": 1.0}),
+                       (40, {"lambda_restraints": 0.5})):
+        states = list(schedule.states)
+        states[k] = replace(states[k], **changed)
+        validate_states(states)                                      # each a legal state on its own
+        with pytest.raises(ValueError, match=f"its state {k} .* is not the state of its path"):
+            replace(schedule, states=states).check_leg("complex", list(path.stages), path)

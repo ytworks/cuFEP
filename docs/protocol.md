@@ -193,10 +193,13 @@ source of each, and says what is cuFEP's own.
 - `alchemy.restraint_schedule: staged | synchronous`: the complex leg has no restrain stage. The
   restraint comes on while the ligand is decoupled: with `staged` its three dihedral terms and its
   two angles first and its distance later (the bound leg of Table S1 of Wu, König, Boresch and
-  Cossins 2025, whose column dihedral the angles take since issue #37: with the dihedrals on and the
-  angles off an angle came near a straight line, where a dihedral is not defined and its force
-  diverged, and on the plugin the configuration that ran away stopped a kernel and with it every
-  worker of the GPU), with `synchronous` all of it linearly with the progress of the leg. The first
+  Cossins 2025, whose column dihedral the angles take since issue #37, cuFEP's own: a dihedral is
+  not defined where an angle is 0 or 180 degrees. That the fatal GPU errors of the plugin came
+  from such configurations is the leading hypothesis, not established: in the run of ejm_54 the
+  worker that returned the error first mostly held the replica with an angle nearest to a
+  straight line, in a state with the dihedrals on and the angles off, and the plugin stops a
+  kernel on a coordinate that has run away, where stock OpenMM reports NaN; `docs/configuration.md`
+  gives the numbers), with `synchronous` all of it linearly with the progress of the leg. The first
   window is the complex without a restraint, the last the decoupled ligand with the whole
   restraint, and `dG(release)` is what it always is.
 - `alchemy.torsion_softening: rotatable`: the proper torsions about the rotatable bonds of the
@@ -466,12 +469,16 @@ six rows of its restrain stage before them, and the solvent leg the 48 of the ta
   not change when one is added (a state is a function of its stage and its lambda alone).
 - `schedule.yaml` holds, per state and in one order: `states` (the coefficients:
   `lambda_electrostatics`, `lambda_sterics`, `lambda_restraints`, `rest2_scale`, and
-  `lambda_restraint_dihedrals` and `lambda_torsions` where they are not `lambda_restraints` and
-  1), `stage_of_state` and `stage_lambda`, `state_ids` and `t`. One function gives a row per
-  state with all of it written out (`Schedule.state_table()`: ID, parent, t and the six
-  coefficients). `t` is written for the reader; it follows from the stage and the lambda of a
-  state and is not read back. A schedule from a file is read with the IDs it gives; a file
-  without them (every file written before they existed) has those of the positions.
+  `lambda_restraint_angles`, `lambda_restraint_dihedrals` and `lambda_torsions` where they are
+  not `lambda_restraints` and 1), `stage_of_state` and `stage_lambda`, `state_ids` and `t`. One
+  function gives a row per state with all of it written out (`Schedule.state_table()`: ID,
+  parent, t and the seven coefficients). `t` is written for the reader; it follows from the
+  stage and the lambda of a state and is not read back. A schedule from a file is read with the
+  IDs it gives; a file without them (every file written before they existed) has those of the
+  positions. A schedule on a path (`path` in the file) is used only if every state in it is the
+  state of that path at its stage and lambda, with the REST2 scale of the schedule: a state
+  that leaves out a coefficient, as the angles of the restraint, is refused before the leg
+  writes anything.
 - The boosted replicas of `sampling.boosted_end_replicas` are auxiliary windows: they are not
   in `schedule.yaml`. Each has an ID of its own, numbered on from those of the schedule, and
   names the window it was made from as its parent (`cufep.workflow.replica_state_table` gives the
