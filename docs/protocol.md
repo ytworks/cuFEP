@@ -134,6 +134,10 @@ solvent leg:                discharge  ->  vanish
 dG_bind = dG(solvent leg) - dG(complex leg) - dG(release)
 ```
 
+The restrain stage is that of the path `sequential`. On the default path (`staged`, below) the
+complex leg has no such stage: the restraint comes on while the ligand is decoupled, and the two
+other stages are those of the table it is read from.
+
 In the restrain stage the Boresch restraint is switched on, in the discharge stage the
 ligand's charges are switched off, and in the vanish stage its Lennard-Jones interactions
 are switched off with a soft-core potential (Beutler form, alpha 0.5). `dG(release)` is the
@@ -176,12 +180,15 @@ decoupled ligand keeps its internal hydrogen bonds at every lambda window, in bo
 them annihilated it does not. A complex leg and a solvent leg are combined only if both were
 run the same way.
 
-### Other paths, another restraint, the receptor (all off by default)
+### Other paths, another restraint, the receptor
 
-Four settings change the cycle above; with their defaults a calculation is the one this document
-describes, System and records unchanged. `docs/configuration.md` ("Paths" and "Basis of the
-recommended values") gives the rule and the source of each, and says what is cuFEP's own. None of
-them has been run on a benchmark set yet.
+Four settings change the cycle above. Two of them are the defaults since 2026-12-17, the settings
+both full benchmark sets were run with (`benchmarks/results/`): `alchemy.restraint_schedule:
+staged` and `alchemy.torsion_softening: rotatable`, so the complex leg of a default calculation
+has no restrain stage and the proper torsions about the ligand's rotatable bonds are scaled to
+zero along both legs. The other two are off by default and have not been run on a benchmark set.
+`docs/configuration.md` ("Paths" and "Basis of the recommended values") gives the rule and the
+source of each, and says what is cuFEP's own.
 
 - `alchemy.restraint_schedule: staged | synchronous`: the complex leg has no restrain stage. The
   restraint comes on while the ligand is decoupled: with `staged` its three dihedral terms first
@@ -443,9 +450,9 @@ analysis").
 Every state of a lambda schedule has a persistent ID, a whole number, and in a leg of the
 absolute calculation its progress `t` on the path of the leg: 0 at the physical end, 1 at the
 decoupled end, i / (N - 1) at row i of the N rows of the reference table of the path, and linear
-between two rows (`cufep.alchemy.paths.LegPath`; the default complex leg has the six rows of
-its restrain stage before the 64 of the bound leg of Table S1 of Wu, König, Boresch and Cossins
-2025, the solvent leg the 48 of its free leg).
+between two rows (`cufep.alchemy.paths.LegPath`; the default complex leg has the 64 rows of the
+bound leg of Table S1 of Wu, König, Boresch and Cossins 2025, a leg of the path `sequential` the
+six rows of its restrain stage before them, and the solvent leg the 48 of the table's free leg).
 
 - An ID names one state with its coefficients for as long as the leg has the schedule. A
   schedule that is made at once (fixed windows, the rows of the reference table, windows placed
