@@ -104,12 +104,20 @@ Open items:
   replica and the sequence to error 719 remain unconfirmed. A GPU was held after a fault by the processes of the legs
   (the CUDA runtime on GPU 0): released. Replayed alone on one GPU (`spikes/m70`), the kept configuration of the one
   replica of a fault's first reporter gave 719 again (replica 17, state 19, one random stream; theta_B 10.6 degrees from
-  a line 25 steps before). Control v1 of ejm_54 (`runs/i37_ctl_v1_ejm_54`): 9 faults, one leg failed (807, plan step
-  5b, now fixed). Control v2 runs; the benchmark sets wait for an image with 5b. Step 5c (counts in results): not done.
+  a line 25 steps before). Controls of ejm_54 from the same inputs on 8 GPUs: v1 9 faults (one leg failed with 807,
+  plan step 5b, now fixed), v2 none. Both benchmark sets run with image bb37263 (5b). Step 5c (counts): not done.
 - The conda environment is not locked (`docker/environment.yml` pins OpenMM 8.4, CUDA 13.4,
   ProLIF 2.2.3 and MDAnalysis 2.11 only); a rebuild of the image can change other packages.
 
 ## Change Log
+
+### 2026-12-17 — [progress] Issue #37: control v2 of ejm_54, no fatal GPU error
+- What: ejm_54, three repeats, from the pre-equilibration and restraint of `runs/i37_diag_ejm_54`, 8 GPUs, the
+  configuration of the full TYK2 tier. Fatal GPU errors (MPS teardowns) / dG (SD of repeats): v1 (image 1115301)
+  9 / -10.38 ± 1.07 kcal/mol over 2 repeats (one failed); v2 (image 7a87a94) 0 / -10.42 ± 1.01 over 3; the record
+  (fefb683, v1) 9 / -10.20 ± 0.70. Experiment -10.53. Lowest overlap of the complex legs 0.105 (v1), 0.107-0.108 (v2).
+  One ligand, one run per arm. Runs: `runs/i37_ctl_v1_ejm_54`, `runs/i37_ctl_v2_ejm_54`.
+- Refs: plan `docs/plans/2026-12-17-plugin-fault.md` (P1-2); PR #39.
 
 ### 2026-12-17 — [progress] Issue #37: the fault replayed alone, control v1, the Context of a leg waits for MPS
 - What: the replay (`runs/configs/i37_isolation.sh`, 168 tries) gave 719 twice, both of replica 17 in state 19 with
