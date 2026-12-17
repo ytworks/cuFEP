@@ -183,8 +183,8 @@ class Schedule:
         replica exchange are, :func:`cufep.workflow.replica_state_table`), ``t`` (None where it is not known)
         and every coefficient of the state by its name, those its dictionary leaves out too (for the ABFE
         ``AlchemicalState.coefficients``: lambda_electrostatics, the q of a path, lambda_sterics, its v,
-        lambda_restraints and lambda_restraint_dihedrals, the two parts of the restraint, lambda_torsions, its
-        a, and rest2_scale)."""
+        lambda_restraints, lambda_restraint_angles and lambda_restraint_dihedrals, the parts of the restraint,
+        lambda_torsions, its a, and rest2_scale)."""
         t = self.t
         return [{"state_id": i, "parent_state_id": None, "t": None if t is None else t[n],
                  **getattr(state, "coefficients", state.to_dict)()}
@@ -292,8 +292,9 @@ class Schedule:
 
     def to_dict(self) -> dict:
         """The schedule as its file holds it. Per state, in one order: ``states`` (the coefficients; a state
-        leaves out lambda_restraint_dihedrals where it is lambda_restraints and lambda_torsions where it is 1,
-        :meth:`state_table` gives all of them), ``stage_of_state`` and ``stage_lambda``, ``state_ids`` and,
+        leaves out lambda_restraint_angles and lambda_restraint_dihedrals where they are lambda_restraints and
+        lambda_torsions where it is 1, :meth:`state_table` gives all of them), ``stage_of_state`` and
+        ``stage_lambda``, ``state_ids`` and,
         where it is known, ``t``. ``t`` is written for the reader of the file: it follows from the stage and
         the lambda of a state and is not read back."""
         t = self.t

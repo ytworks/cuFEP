@@ -583,10 +583,11 @@ def boosted_parents(attrs: dict, path: int) -> list[int]:
         return [place[p] for p in parents[path:]]
 
     def lambdas(state: dict) -> tuple[float, ...]:
-        # every lambda value of a state, those it does not name too (a state written before the two parts of the
-        # restraint and the softened torsions existed names neither)
-        restraints = float(state.get("lambda_restraints", 1.0))
-        return (restraints, float(state.get("lambda_restraint_dihedrals", restraints)),
+        # every lambda value of a state, those it does not name too (a state written before the parts of the
+        # restraint and the softened torsions existed names none of them)
+        from cufep.sampling.states import restraint_coefficients
+
+        return (*restraint_coefficients(state),
                 float(state.get("lambda_electrostatics", 1.0)), float(state.get("lambda_sterics", 1.0)),
                 float(state.get("lambda_torsions", 1.0)))
 

@@ -98,19 +98,24 @@ Open items:
 - `membrane.orientation: auto` stops unless two of its three methods agree within 15 degrees and
   5 A: a stop of cuFEP's own without a published basis. Kept as it is; waits for the owner's
   decision (`.claude/rules/fep-invariants.md`).
-- Recovery from failures (issue #37, 2026-12-15): on the backend of the leg, never on stock OpenMM (Change Log of
-  that day). Open: why configurations of the staged path become non-finite in its states 22-26 (dihedral terms of
-  the restraint on, distance and angles off); not verified on a GPU since the change. Plan
-  `docs/plans/2026-12-17-plugin-fault.md` (issues #37, #38; draft PR #39, in progress): the records of the runs place
-  every fault in complex legs of the staged path (now the default); step 1 (what a failed worker was given, its
-  process, the MPS logs, kept in the run) is implemented; the diagnostic run of ejm_54 (step 3) runs
-  (`runs/i37_diag_ejm_54`); the main text of Wu et al. 2025 could not be obtained (abstract only). The long blocks
-  of a GPU after a fault came from the processes of the legs, which held GPU 0 (what stock OpenMM leaves of the
-  CUDA runtime): released by PR #39 (GPU test without MPS passed; not yet seen in a run).
+- Issues #37, #38 (plan `docs/plans/2026-12-17-plugin-fault.md`, draft PR #39): the fatal GPU errors came from
+  replicas whose restraint angle was near a straight line in states of the path staged with the dihedrals on and the
+  angles off (run of ejm_54, `runs/i37_diag_ejm_54`); the angles now come on with the dihedrals (path staged version
+  2, the owner's decision; benchmark sets not run again: a review first). A GPU was held after a fault by the
+  processes of the legs (the CUDA runtime on GPU 0 that stock OpenMM leaves): released. GPU tests: not run for A.
 - The conda environment is not locked (`docker/environment.yml` pins OpenMM 8.4, CUDA 13.4,
   ProLIF 2.2.3 and MDAnalysis 2.11 only); a rebuild of the image can change other packages.
 
 ## Change Log
+
+### 2026-12-17 — [design] Path staged: the angles of the restraint come on with its dihedrals
+- What: the restraint in three parts (distance, angles, dihedrals); on `staged` the angles take the column dihedral of
+  Table S1, the distance the column angle/bond (path version 2; legs of version 1 are not continued).
+- Why: the owner's decision (option A) after the run of ejm_54: every fatal GPU error came from a replica whose angle
+  was 2 to 23 degrees from a straight line in states 13-24 (dihedrals on, angles off); the plugin's kernel dies on a
+  coordinate that ran away (`spikes/m70`, `spikes/m72`).
+- Verified: unit tests of the changed modules (222 passed); whole suite and GPU tests: see the plan. No benchmark run.
+- Refs: issue #37; PR #39; `docs/configuration.md` (alchemy.restraint_schedule), `docs/protocol.md` (Paths).
 
 ### 2026-12-17 — [progress] The GPU faults of issues #37 and #38: where the records place them, and what a failure keeps
 - What: plan `docs/plans/2026-12-17-plugin-fault.md`. From the records alone: every fault (719) and every non-finite

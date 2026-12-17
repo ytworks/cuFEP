@@ -44,13 +44,15 @@ def test_the_group_restraint_is_the_boresch_restraint_between_the_centres_of_the
         assert centres.shape == (6, 3) and centres[2] == pytest.approx(pos[[0, 1, 2]].mean(axis=0))   # P0 is third
         between = r.between_points()
         assert r.values(pos) == pytest.approx(between.values(centres))
-        distance_angles, dihedrals = (float(x) for x in r.energy_parts(pos))
-        assert distance_angles + dihedrals == pytest.approx(float(r.energy(pos)))
+        distance, angles, dihedrals = (float(x) for x in r.energy_parts(pos))
+        assert distance + angles + dihedrals == pytest.approx(float(r.energy(pos)))
         ctx = reference_context(system, pos, BOX)
-        for b_rtheta, b_phi in ((1.0, 1.0), (1.0, 0.0), (0.0, 1.0), (0.3, 0.8)):
-            ctx.setParameter("lambda_restraints", b_rtheta)
+        for b_r, b_theta, b_phi in ((1.0, 1.0, 1.0), (1.0, 1.0, 0.0), (0.0, 0.0, 1.0), (0.3, 0.8, 0.8),
+                                    (1.0, 0.0, 0.0), (0.0, 0.5, 0.0)):
+            ctx.setParameter("lambda_restraints", b_r)
+            ctx.setParameter("lambda_restraint_angles", b_theta)
             ctx.setParameter("lambda_restraint_dihedrals", b_phi)
-            assert potential(ctx) == pytest.approx(b_rtheta * distance_angles + b_phi * dihedrals, rel=1e-6)
+            assert potential(ctx) == pytest.approx(b_r * distance + b_theta * angles + b_phi * dihedrals, rel=1e-6)
     # groups of one atom each: the Boresch restraint between those atoms, energy and forces
     single = GroupRestraint(((2,), (1,), (0,)), ((3,), (4,), (5,)), **REFERENCE)
     atoms = BoreschRestraint((2, 1, 0), (3, 4, 5), **REFERENCE)

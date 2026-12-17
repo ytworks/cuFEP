@@ -684,7 +684,7 @@ def test_the_force_of_openmm_has_the_energy_and_the_forces_of_the_coordinates(pl
     # the receptor atoms and the ligand are one molecule for OpenMM: what moves molecules moves them together
     together = [set(m) for m in ctx.getMolecules() if HOST[0] in m]
     assert together == [set(HOST) | set(GUEST)]
-    with pytest.raises(RestraintError, match="no two parts"):
+    with pytest.raises(RestraintError, match="no parts"):
         r.create_force(parts=True)
 
 
@@ -926,7 +926,7 @@ def test_the_coordinates_of_the_restraint_are_a_setting_and_its_default_is_recor
     for sections, said in (
             ({"restraints": {"coordinates": "spherical_euler"}}, "names coordinates of restraints.type: lddm"),
             ({"restraints": {"type": "lddm", "coordinates": "spherical_euler"},
-              "alchemy": {"restraint_schedule": "staged"}}, "the two parts of the staged schedule")):
+              "alchemy": {"restraint_schedule": "staged"}}, "the parts of the staged schedule")):
         with pytest.raises(ValidationError, match=said):
             _config(**sections)
     # what a restraint is recorded to be made with: the coordinates of before are not named, so that the

@@ -41,7 +41,7 @@ line a system is always simulated in water.
 
 `kinase_tyk2/` also holds four configurations of methods that are off by default and have not been
 run on a benchmark set yet (`docs/protocol.md`, "Other paths, another restraint, the receptor"):
-`config_paths.yaml` (the restraint switched on in two parts while the ligand is decoupled, and softened
+`config_paths.yaml` (the restraint switched on in parts while the ligand is decoupled, and softened
 torsions of the ligand), `config_lddm.yaml` (a restraint between the centres of groups of atoms, fitted to
 the unrestrained complex), `config_lddm_spherical_euler.yaml` (that restraint in spherical coordinates and
 Euler angles) and `config_receptor.yaml` (the reorganization of the receptor by confine and

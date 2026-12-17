@@ -16,7 +16,7 @@ TABLE = {"lambda_schedule": {"mode": "reference_table"}}
 def _vector(state) -> np.ndarray:
     c = state.coefficients()
     return np.array([c["lambda_electrostatics"], c["lambda_sterics"], c["lambda_restraint_dihedrals"],
-                     c["lambda_restraints"], c["lambda_torsions"]])
+                     c["lambda_restraint_angles"], c["lambda_restraints"], c["lambda_torsions"]])
 
 
 # ----------------------------------------------------------------------------- the table
@@ -46,16 +46,22 @@ def test_the_windows_of_a_staged_leg_are_the_rows_of_the_table():
     assert schedule.stage_of_state == [0] * 21 + [1] * 43
     for row, state in zip(table, schedule.states, strict=True):
         # the columns Coul and vdW are what is removed; a state has what is left
-        assert _vector(state) == pytest.approx([1.0 - row[0], 1.0 - row[1], row[3], row[2], 1.0], abs=1e-12)
-    # the rows of the issue in the coefficients of cuFEP: (q, v, dihedrals, distance and angles)
-    assert _vector(schedule.states[31])[:4] == pytest.approx([0.0, 0.7077, 1.0, 0.0])
-    assert _vector(schedule.states[32])[:4] == pytest.approx([0.0, 0.6836, 1.0, 0.0100])
+        # the angles come on with the dihedrals (issue #37), the distance with the column angle/bond
+        assert _vector(state) == pytest.approx([1.0 - row[0], 1.0 - row[1], row[3], row[3], row[2], 1.0], abs=1e-12)
+    # the rows of the issue in the coefficients of cuFEP: (q, v, dihedrals, angles, distance)
+    assert _vector(schedule.states[31])[:5] == pytest.approx([0.0, 0.7077, 1.0, 1.0, 0.0])
+    assert _vector(schedule.states[32])[:5] == pytest.approx([0.0, 0.6836, 1.0, 1.0, 0.0100])
+    # issue #37: no state has the dihedrals of the restraint without its angles; the states in which the plugin
+    # faulted (13, 18, 21, 24) have the angles at the coefficient of the dihedrals
+    assert all(s.restraint_angles == s.restraint_dihedrals for s in schedule.states)
+    assert [schedule.states[k].restraint_angles for k in (13, 18, 21, 24)] == pytest.approx(
+        [0.0631, 0.1359, 0.2154, 0.3415])
     # the ends are the ends of the complex leg as it always was
     assert schedule.states[0] == AlchemicalState(0.0, 1.0, 1.0) == stage_state("restrain", 0.0)
     assert schedule.states[-1] == AlchemicalState(1.0, 0.0, 0.0) == stage_state("vanish", 1.0)
     validate_states(schedule.states)
     assert schedule.path == {"leg": "complex", "restraint_schedule": "staged", "torsion_softening": "off",
-                             "version": 1}
+                             "version": 2}
     # every row has its ID and its progress t_i = i / (N - 1), and the file of the schedule holds both
     assert schedule.state_ids == list(range(64))
     assert schedule.t == pytest.approx([i / 63 for i in range(64)], abs=1e-12)
@@ -66,8 +72,8 @@ def test_the_windows_of_a_staged_leg_are_the_rows_of_the_table():
     row = schedule.state_table()[32]
     assert row == {"state_id": 32, "parent_state_id": None, "t": pytest.approx(32 / 63),
                    "lambda_electrostatics": 0.0, "lambda_sterics": pytest.approx(0.6836),
-                   "lambda_restraint_dihedrals": 1.0, "lambda_restraints": pytest.approx(0.0100),
-                   "lambda_torsions": 1.0, "rest2_scale": 1.0}
+                   "lambda_restraint_angles": 1.0, "lambda_restraint_dihedrals": 1.0,
+                   "lambda_restraints": pytest.approx(0.0100), "lambda_torsions": 1.0, "rest2_scale": 1.0}
 
 
 def test_the_windows_of_the_solvent_leg_are_the_rows_of_the_free_table():
@@ -75,7 +81,7 @@ def test_the_windows_of_the_solvent_leg_are_the_rows_of_the_free_table():
     table = free_table()
     assert schedule.stages == ["discharge", "vanish"] and len(schedule.states) == 48
     for row, state in zip(table, schedule.states, strict=True):
-        assert _vector(state) == pytest.approx([1.0 - row[0], 1.0 - row[1], 1.0, 1.0, 1.0 - row[2]], abs=1e-12)
+        assert _vector(state) == pytest.approx([1.0 - row[0], 1.0 - row[1], 1.0, 1.0, 1.0, 1.0 - row[2]], abs=1e-12)
     # without softened torsions the solvent leg is on the path of the first versions, whatever the restraint does
     plain = schedule_from_table(LegPath("solvent", "staged"))
     assert plain.path is None and "path" not in plain.to_dict()
@@ -98,14 +104,15 @@ def test_softened_torsions_go_linearly_with_the_rows_of_the_table(path, rows):
     if path.restraint_schedule == "synchronous":
         # the whole restraint comes on with the progress of the leg
         assert [s.lambda_restraints for s in schedule.states] == pytest.approx([1.0 - a for a in left], abs=1e-12)
-        assert all(s.lambda_restraint_dihedrals is None for s in schedule.states)
+        assert all(s.lambda_restraint_dihedrals is None and s.lambda_restraint_angles is None
+                   for s in schedule.states)
     if path.restraint_schedule == "sequential" and path.leg == "complex":
         # the restraint first, in six rows, then the charges and the Lennard-Jones interactions of the table
         assert schedule.stages == ["restrain", "discharge", "vanish"]
         assert [s.lambda_restraints for s in schedule.states[:6]] == pytest.approx([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
         table = bound_table()
         for row, state in zip(table, schedule.states[5:], strict=True):
-            assert _vector(state)[:4] == pytest.approx([1.0 - row[0], 1.0 - row[1], 1.0, 1.0], abs=1e-12)
+            assert _vector(state)[:5] == pytest.approx([1.0 - row[0], 1.0 - row[1], 1.0, 1.0, 1.0], abs=1e-12)
 
 
 def test_a_window_between_two_rows_is_linear_in_the_progress_and_moves_no_other_window():
@@ -318,7 +325,7 @@ def test_the_settings_of_the_path_reach_the_system_of_a_leg(prepared_ligand):
                        mm.XmlSerializer.deserialize(prep["system_xml"]), {**prep, "ligand_json": None}, box, None,
                        False)
 
-    # the restraint: in two parts on a staged complex leg, in one on every other
+    # the restraint: in parts on a staged complex leg, in one on every other
     waters = [a.index for a in prep["topology"].atoms() if a.name == "O" and a.residue.name == "HOH"][:3]
     restraint = BoreschRestraint(tuple(waters), tuple(prep["ligand"][:3]), 0.5, 1.5, 1.5, 0.0, 0.0, 0.0)
     no_rest2 = {"rest2": {"scale": 1.0}}
@@ -330,7 +337,8 @@ def test_the_settings_of_the_path_reach_the_system_of_a_leg(prepared_ligand):
 
     assert restraint_parameters() == ["lambda_restraints"]
     assert restraint_parameters(restraint_schedule="synchronous") == ["lambda_restraints"]
-    assert restraint_parameters(restraint_schedule="staged") == ["lambda_restraints", "lambda_restraint_dihedrals"]
+    assert restraint_parameters(restraint_schedule="staged") == ["lambda_restraints", "lambda_restraint_angles",
+                                                                 "lambda_restraint_dihedrals"]
 
 
 def test_the_windows_of_the_configuration_are_on_the_path_of_the_leg():
@@ -349,6 +357,7 @@ def test_the_windows_of_the_configuration_are_on_the_path_of_the_leg():
         "mode": "fixed", "windows": {"complex": {"discharge": 3, "vanish": [0.0, 0.2923, 0.6, 1.0]}}})
     states = configured_schedule(fixed, "complex").states
     assert len(states) == 6 and states[3].lambda_restraint_dihedrals == 1.0 and states[3].lambda_restraints == 0.0
+    assert states[3].lambda_restraint_angles == 1.0
     # the solvent leg has no restraint: its path, its windows and its record do not depend on the restraint schedule
     assert path_of(staged, "solvent") == LegPath("solvent", "sequential", "rotatable")
     only_staged = _config(alchemy={"restraint_schedule": "staged"}, **table)
@@ -525,8 +534,8 @@ def test_the_record_of_a_path_holds_every_softened_term_in_the_atoms_of_the_liga
     # softened torsions, in both legs
     for record in (c, s):
         assert record["decoupled_end"]["coefficients"] == {
-            "lambda_restraints": 1.0, "lambda_restraint_dihedrals": 1.0, "lambda_electrostatics": 0.0,
-            "lambda_sterics": 0.0, "lambda_torsions": 0.0, "rest2_scale": 1.0}
+            "lambda_restraints": 1.0, "lambda_restraint_angles": 1.0, "lambda_restraint_dihedrals": 1.0,
+            "lambda_electrostatics": 0.0, "lambda_sterics": 0.0, "lambda_torsions": 0.0, "rest2_scale": 1.0}
     # the atoms: the molecule the patterns are matched on, the prepared ligand, the System of the leg
     heavy = [a.molecule_atom_index for a in molecule.atoms if a.atomic_number > 1]
     for leg, record in records.items():
@@ -693,7 +702,7 @@ def test_the_states_of_a_path_are_those_of_a_context_set_to_each(dipeptides_in_w
     assert len(record["states_with_equal_restraint_coefficients"]) == (1 if coefficients == "different" else 5)
     assert 0.0 < states[3]["lambda_restraints"] < 1.0 and 0.0 < states[3]["lambda_torsions"] < 1.0
     assert (max(s["rest2_scale"] for s in states) == 2.0) == rest2 == record["system"]["rest2"]
-    assert record["system"]["restraint_in_two_parts"]
+    assert record["system"]["restraint_in_parts"]
     if softened == "no_axis":
         assert record["system"]["softened_terms"] == 0
     else:

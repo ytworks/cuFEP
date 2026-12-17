@@ -191,9 +191,12 @@ zero along both legs. The other two are off by default and have not been run on 
 source of each, and says what is cuFEP's own.
 
 - `alchemy.restraint_schedule: staged | synchronous`: the complex leg has no restrain stage. The
-  restraint comes on while the ligand is decoupled: with `staged` its three dihedral terms first
-  and its distance and two angles later (the bound leg of Table S1 of Wu, König, Boresch and
-  Cossins 2025), with `synchronous` all of it linearly with the progress of the leg. The first
+  restraint comes on while the ligand is decoupled: with `staged` its three dihedral terms and its
+  two angles first and its distance later (the bound leg of Table S1 of Wu, König, Boresch and
+  Cossins 2025, whose column dihedral the angles take since issue #37: with the dihedrals on and the
+  angles off an angle came near a straight line, where a dihedral is not defined and its force
+  diverged, and on the plugin the configuration that ran away stopped a kernel and with it every
+  worker of the GPU), with `synchronous` all of it linearly with the progress of the leg. The first
   window is the complex without a restraint, the last the decoupled ligand with the whole
   restraint, and `dG(release)` is what it always is.
 - `alchemy.torsion_softening: rotatable`: the proper torsions about the rotatable bonds of the

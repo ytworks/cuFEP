@@ -54,7 +54,7 @@ def path_state_record(system, first_path_system, states, positions, box, ligand,
                       pressure_bar: float | None = None, description: dict | None = None) -> dict:
     """The differences of the module docstring for one System of a path.
 
-    ``system`` is the alchemical System of the path with the restraint in two parts, ``first_path_system`` the
+    ``system`` is the alchemical System of the path with the restraint in parts, ``first_path_system`` the
     one of the path of the first versions for the same prepared System (the same REST2 region, no softened
     torsions, the restraint with one coefficient). ``states`` are states of the path from its physical end
     (first) to its decoupled end; ``ligand`` the atoms that are moved by the first cell vector.
@@ -69,7 +69,14 @@ def path_state_record(system, first_path_system, states, positions, box, ligand,
         RESTRAINT_GROUP,
         softened_terms,
     )
-    from cufep.sampling.states import BAR_NM3_TO_KJ_MOL, R_GAS, AlchemicalState, StateEnergyEvaluator, set_state
+    from cufep.sampling.states import (
+        BAR_NM3_TO_KJ_MOL,
+        R_GAS,
+        AlchemicalState,
+        StateEnergyEvaluator,
+        restraint_coefficients,
+        set_state,
+    )
 
     unknown = sorted(set(tolerances) - set(UNITS))
     if unknown:
@@ -77,7 +84,7 @@ def path_state_record(system, first_path_system, states, positions, box, ligand,
     states = list(states)
     first = states[0].coefficients()
     if (first["lambda_electrostatics"], first["lambda_sterics"], first["lambda_torsions"], first["rest2_scale"],
-            first["lambda_restraints"], first["lambda_restraint_dihedrals"]) != (1.0, 1.0, 1.0, 1.0, 0.0, 0.0):
+            *restraint_coefficients(states[0])) != (1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0):
         raise ValueError(f"the first state is not the physical end of a path: {states[0]}")
     positions, box = np.asarray(positions, dtype=float), np.asarray(box, dtype=float)
     beta = 1.0 / (R_GAS * temperature_K)
@@ -114,9 +121,9 @@ def path_state_record(system, first_path_system, states, positions, box, ligand,
     numbers["physical_end_force"] = float(np.max(np.abs(forces - old_forces)))
     largest_force = float(np.max(np.abs(old_forces)))
 
-    # the restraint with two equal coefficients against the restraint with one
+    # the restraint with its parts at equal coefficients against the restraint with one
     equal = [k for k, state in enumerate(states)
-             if state.lambda_restraint_dihedrals is None and state.lambda_restraints > 0.0]
+             if len(set(restraint_coefficients(state))) == 1 and state.lambda_restraints > 0.0]
     numbers["restraint_energy"] = numbers["restraint_force"] = None
     for k in equal:
         set_state(context, states[k])
@@ -154,7 +161,7 @@ def path_state_record(system, first_path_system, states, positions, box, ligand,
         "openmm": mm.Platform.getOpenMMVersion(),
         "temperature_K": float(temperature_K), "pressure_bar": pressure_bar, "n_atoms": system.getNumParticles(),
         "input": description,
-        "system": {"rest2": REST2_DS in parameters, "restraint_in_two_parts": LAMBDA_RESTRAINT_DIHEDRALS in parameters,
+        "system": {"rest2": REST2_DS in parameters, "restraint_in_parts": LAMBDA_RESTRAINT_DIHEDRALS in parameters,
                    "softened_terms": len(terms), "most_terms_of_a_torsion": max(of_a_torsion.values(), default=0)},
         "states": [state.coefficients() for state in states],
         "state_in_the_middle": middle, "states_with_equal_restraint_coefficients": equal,

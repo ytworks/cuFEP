@@ -18,7 +18,13 @@ from cufep.alchemy.factory import (
 from cufep.alchemy.lrc import TailEnergy, minimum_image, tail_free_energy
 from cufep.alchemy.restraints import BoreschRestraint
 from cufep.backends.base import clone_system
-from cufep.sampling.states import AlchemicalState, StateEnergyEvaluator, set_state, validate_states
+from cufep.sampling.states import (
+    AlchemicalState,
+    StateEnergyEvaluator,
+    restraint_coefficients,
+    set_state,
+    validate_states,
+)
 
 
 @pytest.fixture(scope="module")
@@ -233,7 +239,7 @@ def test_the_restraint_with_one_coefficient_is_built_as_before():
     assert [force.getGlobalParameterName(i) for i in range(force.getNumGlobalParameters())] == ["lambda_restraints"]
 
 
-def test_the_restraint_in_two_parts_is_the_restraint_when_both_coefficients_are_equal():
+def test_the_restraint_in_parts_is_the_restraint_when_all_coefficients_are_equal():
     r = _restraint()
     whole, parts = _six_particles(r.create_force()), _six_particles(r.create_force(parts=True))
     rng = np.random.default_rng(11)
@@ -243,31 +249,41 @@ def test_the_restraint_in_two_parts_is_the_restraint_when_both_coefficients_are_
         a, b = reference_context(whole, pos, np.eye(3) * 30), reference_context(parts, pos, np.eye(3) * 30)
         for coefficient in (1.0, 0.37, 0.0):
             a.setParameter("lambda_restraints", coefficient)
-            b.setParameter("lambda_restraints", coefficient)
-            b.setParameter("lambda_restraint_dihedrals", coefficient)
+            for name in ("lambda_restraints", "lambda_restraint_angles", "lambda_restraint_dihedrals"):
+                b.setParameter(name, coefficient)
             assert potential(b) == pytest.approx(potential(a), rel=1e-9, abs=1e-9)
             np.testing.assert_allclose(_forces(b), _forces(a), rtol=1e-9, atol=1e-7)
 
 
 def test_each_part_of_the_restraint_has_its_own_coefficient():
+    """The distance, the two angles and the three dihedrals have a coefficient each (issue #37: on the path staged
+    the angles come on with the dihedrals, the distance later)."""
     r = _restraint()
     system = _six_particles(r.create_force(parts=True))
     rng = np.random.default_rng(12)
     for _ in range(20):
         pos = rng.normal(scale=0.6, size=(6, 3)) + 15.0
-        distance_angles, dihedrals = (float(x) for x in r.energy_parts(pos))
-        assert distance_angles + dihedrals == pytest.approx(float(r.energy(pos)), rel=1e-12)
-        assert distance_angles > 0.0 and dihedrals > 0.0
+        distance, angles, dihedrals = (float(x) for x in r.energy_parts(pos))
+        assert distance + angles + dihedrals == pytest.approx(float(r.energy(pos)), rel=1e-12)
+        assert distance > 0.0 and angles > 0.0 and dihedrals > 0.0
         ctx = reference_context(system, pos, np.eye(3) * 30)
-        for b_rtheta, b_phi in ((1.0, 0.0), (0.0, 1.0), (0.25, 0.8), (0.0, 0.0)):
-            ctx.setParameter("lambda_restraints", b_rtheta)
+        for b_r, b_theta, b_phi in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (0.25, 0.8, 0.8),
+                                    (0.0, 0.3, 0.3), (0.0, 0.0, 0.0)):
+            ctx.setParameter("lambda_restraints", b_r)
+            ctx.setParameter("lambda_restraint_angles", b_theta)
             ctx.setParameter("lambda_restraint_dihedrals", b_phi)
-            assert potential(ctx) == pytest.approx(b_rtheta * distance_angles + b_phi * dihedrals, rel=1e-6, abs=1e-6)
+            assert potential(ctx) == pytest.approx(b_r * distance + b_theta * angles + b_phi * dihedrals,
+                                                   rel=1e-6, abs=1e-6)
         # with the dihedrals off, the atoms that only a dihedral holds (H2 and G2) feel nothing
         ctx.setParameter("lambda_restraints", 1.0)
+        ctx.setParameter("lambda_restraint_angles", 1.0)
         ctx.setParameter("lambda_restraint_dihedrals", 0.0)
         forces = _forces(ctx)
         assert np.all(forces[[0, 5]] == 0.0) and np.any(forces[[1, 2, 3, 4]] != 0.0)
+        # with the distance alone, H0 and G0 alone feel it
+        ctx.setParameter("lambda_restraint_angles", 0.0)
+        forces = _forces(ctx)
+        assert np.all(forces[[0, 1, 4, 5]] == 0.0) and np.all(np.any(forces[[2, 3]] != 0.0, axis=1))
 
 
 def _with_restraint(water_ligand_system, alch, parts: bool):
@@ -298,26 +314,43 @@ def test_a_state_without_a_coefficient_for_the_dihedrals_is_written_as_before():
     with pytest.raises(ValueError, match="outside"):
         validate_states([AlchemicalState(0.0, 1.0, 1.0),
                          AlchemicalState(1.0, 0.0, 0.0, lambda_restraint_dihedrals=1.2)])
+    # the angles likewise (issue #37): a state that does not name them has them at the coefficient of the distance,
+    # and is written as before; one that names them is read back as it was written
+    assert "lambda_restraint_angles" not in parts.to_dict() and parts.restraint_angles == 0.0
+    assert AlchemicalState(0.4, 1.0, 1.0, lambda_restraint_angles=0.4) == AlchemicalState(0.4, 1.0, 1.0)
+    angles = AlchemicalState(0.0, 0.0, 0.7, lambda_restraint_dihedrals=0.3, lambda_restraint_angles=0.3)
+    assert angles.to_dict()["lambda_restraint_angles"] == 0.3 and AlchemicalState(**angles.to_dict()) == angles
+    assert restraint_coefficients(angles) == restraint_coefficients(angles.to_dict()) == (0.0, 0.3, 0.3)
+    assert restraint_coefficients({"lambda_restraints": 0.5}) == (0.5, 0.5, 0.5)
+    assert restraint_coefficients({}) == (1.0, 1.0, 1.0)
+    with pytest.raises(ValueError, match="outside"):
+        validate_states([AlchemicalState(0.0, 1.0, 1.0),
+                         AlchemicalState(1.0, 0.0, 0.0, lambda_restraint_angles=1.2)])
 
 
 def test_evaluator_gives_the_energies_of_states_whose_restraint_parts_differ(water_ligand_system, alch):
     system, pos, box, ligand = water_ligand_system
     restrained, r = _with_restraint(water_ligand_system, alch, parts=True)
-    # the dihedrals come on while the charges go, the distance and the angles while the sterics go
-    states = [AlchemicalState(0.0, 1.0, 1.0), AlchemicalState(0.0, 0.5, 1.0, lambda_restraint_dihedrals=0.02),
-              AlchemicalState(0.0, 0.0, 1.0, lambda_restraint_dihedrals=0.18),
-              AlchemicalState(0.0, 0.0, 0.7, lambda_restraint_dihedrals=1.0),
-              AlchemicalState(0.1, 0.0, 0.4, lambda_restraint_dihedrals=1.0),
-              AlchemicalState(0.6, 0.0, 0.1, lambda_restraint_dihedrals=1.0), AlchemicalState(1.0, 0.0, 0.0)]
+    # the dihedrals and the angles come on while the charges go, the distance while the sterics go (the path staged
+    # since issue #37); one state has three different coefficients
+    def staged(distance, q, v, dihedrals_angles):
+        return AlchemicalState(distance, q, v, lambda_restraint_dihedrals=dihedrals_angles,
+                               lambda_restraint_angles=dihedrals_angles)
+
+    states = [AlchemicalState(0.0, 1.0, 1.0), staged(0.0, 0.5, 1.0, 0.02), staged(0.0, 0.0, 1.0, 0.18),
+              staged(0.0, 0.0, 0.7, 1.0), staged(0.1, 0.0, 0.4, 1.0),
+              AlchemicalState(0.6, 0.0, 0.1, lambda_restraint_dihedrals=1.0, lambda_restraint_angles=0.3),
+              AlchemicalState(1.0, 0.0, 0.0)]
     validate_states(states)
     ctx = reference_context(restrained, pos, box)
     T, P = 298.15, 1.0
     evaluator = StateEnergyEvaluator(ctx, states, T, P)
-    distance_angles, dihedrals = evaluator.restraint_parts()
+    parts = evaluator.restraint_parts()
     expected = [float(x) for x in r.energy_parts(np.asarray(pos))]
-    assert [distance_angles, dihedrals] == pytest.approx(expected, rel=1e-5) and min(expected) > 1e-3
+    assert list(parts) == pytest.approx(expected, rel=1e-5) and min(expected) > 1e-3
     red, vol = evaluator.reduced_potentials(restore=states[3])
     assert ctx.getParameter("lambda_restraints") == 0.0 and ctx.getParameter("lambda_restraint_dihedrals") == 1.0
+    assert ctx.getParameter("lambda_restraint_angles") == 1.0
     kt = 8.31446261815324e-3 * T
     for k, s in enumerate(states):
         set_state(ctx, s)
@@ -329,10 +362,20 @@ def test_evaluator_gives_the_energies_of_states_whose_restraint_parts_differ(wat
     equal = [states[0], states[-1]]
     red_whole, _vol = StateEnergyEvaluator(ctx_whole, equal, T, P).reduced_potentials()
     assert red_whole == pytest.approx([red[0], red[-1]], abs=1e-6)
-    with pytest.raises(ValueError, match="two parts"):
+    with pytest.raises(ValueError, match="built in parts"):
         StateEnergyEvaluator(ctx_whole, states, T, P)
-    with pytest.raises(ValueError, match="two parts"):
+    with pytest.raises(ValueError, match="built in parts"):
         set_state(ctx_whole, states[3])
+    # a System of the first version of the path staged (the restraint in two parts, the angles with the distance)
+    # is refused: its states would be evaluated with the angles at the coefficient of the distance
+    two = clone_system(alch.system)
+    old = mm.CustomCompoundBondForce(6, "lambda_restraints*0+lambda_restraint_dihedrals*0")
+    old.addGlobalParameter("lambda_restraints", 1.0)
+    old.addGlobalParameter("lambda_restraint_dihedrals", 1.0)
+    old.addBond([0, 1, 2, 3, 4, 5], [])
+    two.addForce(old)
+    with pytest.raises(ValueError, match="built in two parts"):
+        StateEnergyEvaluator(reference_context(two, pos, box), states, T, P)
 
 
 def test_restraint_values_at_reference_geometry_give_zero_energy():

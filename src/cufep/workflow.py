@@ -1009,7 +1009,7 @@ def _term_order(term: dict) -> tuple:
 def path_record(built, prep: dict) -> dict:
     """The path of a leg and the force-field terms it scales, as the leg writes them (``path.json``): the path
     with the version of its rule, its stages and the number of rows of its reference table, whether the restraint
-    is in two parts, and every coefficient of the decoupled end of the leg. For softened torsions also the two
+    is in parts, and every coefficient of the decoupled end of the leg. For softened torsions also the two
     patterns, every rotatable bond in the atom numbers of the prepared ligand and in those of the System of this
     leg with the number of torsion terms about it that are scaled, every such term (:func:`softened_term_record`,
     in the atom numbers of the prepared ligand and in ascending order, so that the records of the two legs of a
@@ -1356,8 +1356,9 @@ def boosted_windows(states: list) -> tuple[int, int]:
     the two ends of the replica exchange of the paper, whose holo end is restrained ("U(lambda_LJ=1, lambda_elec=1,
     lambda_rstr=1)"; the restraint is released in a stage of its own): a boosted replica of the unrestrained first
     window would let a heated ligand leave the site (review of 110b246)."""
-    holo = next(i for i, s in enumerate(states)
-                if s.lambda_restraints >= 1.0 - 1e-9 and s.restraint_dihedrals >= 1.0 - 1e-9)
+    from cufep.sampling.states import restraint_coefficients
+
+    holo = next(i for i, s in enumerate(states) if min(restraint_coefficients(s)) >= 1.0 - 1e-9)
     return len(states) - 1, holo
 
 
@@ -6423,9 +6424,10 @@ def restraint_release_of(leg_dir: Path, attrs: dict, temperature_K: float) -> tu
     stored states have a restrain stage must have the file.
     """
     from cufep.alchemy.lddm import restraint_from_dict
+    from cufep.sampling.states import restraint_coefficients
 
     states = attrs.get("states") if isinstance(attrs.get("states"), list) else []
-    restrained = any(float(state.get("lambda_restraints", 1.0)) < 1.0 for state in states)
+    restrained = any(min(restraint_coefficients(state)) < 1.0 for state in states)
     found = leg_files(leg_dir)["restraint.json"]
     if found is None:
         if restrained:
@@ -6435,9 +6437,8 @@ def restraint_release_of(leg_dir: Path, attrs: dict, temperature_K: float) -> tu
     if not restrained and states:
         return 0.0, 0.0
     if states:
-        # the release is that of the whole restraint: both of its parts must be on at the decoupled end
-        whole = float(states[-1].get("lambda_restraints", 1.0))
-        if min(whole, float(states[-1].get("lambda_restraint_dihedrals", whole))) < 1.0 - 1e-9:
+        # the release is that of the whole restraint: every part of it must be on at the decoupled end
+        if min(restraint_coefficients(states[-1])) < 1.0 - 1e-9:
             raise WorkflowError(f"the last lambda window of the samples in {leg_dir} does not have the whole "
                                 "restraint on: the release of the restraint cannot be computed")
     stored = _read_json(found) or {}

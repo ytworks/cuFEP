@@ -414,7 +414,7 @@ def test_rest2_backends_agree(rest2_leg):
 @pytest.fixture(scope="module")
 def path_leg():
     """Two dipeptides in a 3.2 nm water box on a staged path with softened torsions and REST2: one peptide is
-    the ligand, restrained to the other with the restraint in two parts, the torsions about its N-CA and CA-C
+    the ligand, restrained to the other with the restraint in parts, the torsions about its N-CA and CA-C
     bonds softened. Windows in both stages, where the dihedral part is on alone and where both parts are."""
     from conftest import build_dipeptides_in_water
 
@@ -474,7 +474,7 @@ def group_leg():
 @pytest.mark.parametrize("leg", ["path_leg", "group_leg"])
 @pytest.mark.parametrize("backend", ["openmm", pytest.param("cupotential", marks=needs_plugin)])
 def test_path_state_energies_match_setting_each_state(request, leg, backend):
-    """The restraint in two parts and the softened torsions, with REST2 (``path_leg``), and the restraint
+    """The restraint in parts and the softened torsions, with REST2 (``path_leg``), and the restraint
     between the centres of groups that comes on with the progress of the leg (``group_leg``): the evaluation of
     all state energies equals switching the Context to each state, after dynamics in a window where the
     restraint is partly on; and a ligand moved by a cell vector has the same energies. On the second leg the
@@ -586,7 +586,7 @@ def test_the_states_of_a_path_on_a_backend_are_those_of_a_context_set_to_each(bi
                                pressure_bar=1.0, **path_check_case(big_dipeptides, rest2, coefficients, softened))
     assert beyond_tolerance(record) == [], record["differences"]
     assert record["platform"] == "CUDA" and record["backend"] == backend and record["precision"] == "mixed"
-    assert record["system"]["rest2"] == rest2 and record["system"]["restraint_in_two_parts"]
+    assert record["system"]["rest2"] == rest2 and record["system"]["restraint_in_parts"]
     assert all(number["value"] is not None for number in record["differences"].values())
 
 

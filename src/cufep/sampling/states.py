@@ -2,10 +2,10 @@
 
 A state is the triple (lambda_restraints, lambda_electrostatics, lambda_sterics), and with
 REST2 the effective temperature of the hot region relative to that of the run. Where the restraint
-is built in two parts (a path that switches it on in two steps), a state also has
-lambda_restraint_dihedrals, the coefficient of the three dihedral terms; lambda_restraints is then
-that of the distance and the two angles, and lambda_restraints * G2 below is the two parts with a
-coefficient each. Where proper torsions inside the ligand are softened, a state has lambda_torsions,
+is built in parts (a path that switches it on in steps), a state also has lambda_restraint_angles and
+lambda_restraint_dihedrals, the coefficients of the two angles and of the three dihedral terms;
+lambda_restraints is then that of the distance, and lambda_restraints * G2 below is the three parts with
+a coefficient each. Where proper torsions inside the ligand are softened, a state has lambda_torsions,
 what is left of them, and the energy has the term lambda_torsions * s * G7 (s = 1 without REST2).
 The path for the complex leg is
 
@@ -48,11 +48,13 @@ import openmm.unit as unit
 
 from cufep.alchemy.factory import (
     LAMBDA_ELECTROSTATICS,
+    LAMBDA_RESTRAINT_ANGLES,
     LAMBDA_RESTRAINT_DIHEDRALS,
     LAMBDA_RESTRAINTS,
     LAMBDA_STERICS,
     LAMBDA_TORSIONS,
     MAIN_GROUP,
+    PART_PARAMETERS,
     REST2_DQ,
     REST2_DS,
     REST2_GROUP,
@@ -79,18 +81,24 @@ class AlchemicalState:
     #: (T_hot / T, the meaning of SOMD2's rest2_scale); 1 is the physical Hamiltonian
     rest2_scale: float = 1.0
     #: the coefficient of the three dihedral terms of the restraint, where it is not that of the rest
-    #: of the restraint (a path that switches the restraint on in two parts; `lambda_restraints` is then
-    #: the coefficient of the distance and the two angles). None: the dihedrals have `lambda_restraints`,
-    #: as in every state written before the two parts existed
+    #: of the restraint (a path that switches the restraint on in parts; `lambda_restraints` is then
+    #: the coefficient of the distance). None: the dihedrals have `lambda_restraints`, as in every state
+    #: written before the parts existed
     lambda_restraint_dihedrals: float | None = None
     #: what is left of the softened proper torsions inside the ligand (1: the force field's, as in
     #: every state written before torsions could be softened)
     lambda_torsions: float = 1.0
+    #: the coefficient of the two angles of the restraint, where it is not `lambda_restraints` (a path that
+    #: switches the restraint on in parts). None: the angles have `lambda_restraints`, as in every state written
+    #: before the angles had a coefficient of their own (issue #37; the first version of the path `staged`
+    #: switched them on with the distance)
+    lambda_restraint_angles: float | None = None
 
     def __post_init__(self) -> None:
-        # one way of writing a state: dihedrals with the coefficient of the rest are not named
-        if self.lambda_restraint_dihedrals is not None and self.lambda_restraint_dihedrals == self.lambda_restraints:
-            object.__setattr__(self, "lambda_restraint_dihedrals", None)
+        # one way of writing a state: a part with the coefficient of the distance is not named
+        for name in ("lambda_restraint_dihedrals", "lambda_restraint_angles"):
+            if getattr(self, name) is not None and getattr(self, name) == self.lambda_restraints:
+                object.__setattr__(self, name, None)
 
     @property
     def rest2_energy_scale(self) -> float:
@@ -102,10 +110,16 @@ class AlchemicalState:
         """The coefficient of the three dihedral terms of the restraint."""
         return self.lambda_restraints if self.lambda_restraint_dihedrals is None else self.lambda_restraint_dihedrals
 
+    @property
+    def restraint_angles(self) -> float:
+        """The coefficient of the two angles of the restraint."""
+        return self.lambda_restraints if self.lambda_restraint_angles is None else self.lambda_restraint_angles
+
     def as_parameters(self) -> dict[str, float]:
         s = self.rest2_energy_scale
         a = math.sqrt(s)
         return {LAMBDA_RESTRAINTS: self.lambda_restraints,
+                LAMBDA_RESTRAINT_ANGLES: self.restraint_angles,
                 LAMBDA_RESTRAINT_DIHEDRALS: self.restraint_dihedrals,
                 LAMBDA_TORSIONS: self.lambda_torsions,
                 # the ligand is hot: its charges carry sqrt(s) on top of lambda
@@ -116,7 +130,8 @@ class AlchemicalState:
     def coefficients(self) -> dict[str, float]:
         """Every coefficient of the state by its name, those that are not written too: two states are the
         same Hamiltonian if these agree."""
-        return {"lambda_restraints": self.lambda_restraints, "lambda_restraint_dihedrals": self.restraint_dihedrals,
+        return {"lambda_restraints": self.lambda_restraints, "lambda_restraint_angles": self.restraint_angles,
+                "lambda_restraint_dihedrals": self.restraint_dihedrals,
                 "lambda_electrostatics": self.lambda_electrostatics, "lambda_sterics": self.lambda_sterics,
                 "lambda_torsions": self.lambda_torsions, "rest2_scale": self.rest2_scale}
 
@@ -124,11 +139,24 @@ class AlchemicalState:
         """The state as it is written. A coefficient that is not there is not written, so a state
         without it is written as before the coefficient existed."""
         d = asdict(self)
-        if d["lambda_restraint_dihedrals"] is None:
-            del d["lambda_restraint_dihedrals"]
+        for name in ("lambda_restraint_dihedrals", "lambda_restraint_angles"):
+            if d[name] is None:
+                del d[name]
         if d["lambda_torsions"] == 1.0:
             del d["lambda_torsions"]
         return d
+
+
+def restraint_coefficients(state) -> tuple[float, float, float]:
+    """The coefficients of the distance, the two angles and the three dihedrals of the restraint in ``state``,
+    an :class:`AlchemicalState` or a state as it is written (a dict): a part a state does not name has the
+    coefficient of the distance, and a state without ``lambda_restraints`` has the whole restraint, as every state
+    written before the coefficient existed. The one reader of them for the run and every reading of samples."""
+    if isinstance(state, AlchemicalState):
+        return state.lambda_restraints, state.restraint_angles, state.restraint_dihedrals
+    distance = float(state.get("lambda_restraints", 1.0))
+    return (distance, float(state.get("lambda_restraint_angles", distance)),
+            float(state.get("lambda_restraint_dihedrals", distance)))
 
 
 #: Stages of a leg, in the order in which they are passed. The names are those of
@@ -169,8 +197,7 @@ def validate_states(states: list[AlchemicalState]) -> None:
     if len(states) < 2:
         raise ValueError("at least two thermodynamic states are needed")
     for s in states:
-        for v in (s.lambda_restraints, s.restraint_dihedrals, s.lambda_electrostatics, s.lambda_sterics,
-                  s.lambda_torsions):
+        for v in (*restraint_coefficients(s), s.lambda_electrostatics, s.lambda_sterics, s.lambda_torsions):
             if not 0.0 <= v <= 1.0:
                 raise ValueError(f"lambda outside [0, 1] in {s}")
         if s.lambda_sterics < 1.0 and s.lambda_electrostatics > 0.0:
@@ -187,10 +214,12 @@ def set_state(context: mm.Context, state: AlchemicalState) -> None:
     known = context.getParameters()
     if state.rest2_scale != 1.0 and REST2_DS not in known:
         raise ValueError("the state has a REST2 scale but the System was built without REST2")
-    # (a state of another protocol, which is set here too, has neither of the two coefficients below)
-    if getattr(state, "lambda_restraint_dihedrals", None) is not None and LAMBDA_RESTRAINT_DIHEDRALS not in known:
-        raise ValueError("the state has a coefficient of its own for the dihedrals of the restraint but the "
-                         "System has no restraint built in two parts")
+    # (a state of another protocol, which is set here too, has none of the coefficients below)
+    for name, parameter, what in (("lambda_restraint_dihedrals", LAMBDA_RESTRAINT_DIHEDRALS, "dihedrals"),
+                                  ("lambda_restraint_angles", LAMBDA_RESTRAINT_ANGLES, "angles")):
+        if getattr(state, name, None) is not None and parameter not in known:
+            raise ValueError(f"the state has a coefficient of its own for the {what} of the restraint but the "
+                             "System has no restraint built in parts")
     if getattr(state, "lambda_torsions", 1.0) != 1.0 and LAMBDA_TORSIONS not in known:
         raise ValueError("the state softens torsions of the ligand but the System was built without softened torsions")
     for name, value in state.as_parameters().items():
@@ -227,12 +256,18 @@ class StateEnergyEvaluator:
         self._le = np.array([s.lambda_electrostatics for s in self.states])
         self._ls = np.array([s.lambda_sterics for s in self.states])
         self._lr = np.array([s.lambda_restraints for s in self.states])
-        #: the restraint in two parts: the coefficients of the three dihedral terms
+        #: the restraint in parts: the coefficients of the two angles and of the three dihedral terms
         self.has_restraint_parts = LAMBDA_RESTRAINT_DIHEDRALS in params
+        self._la = np.array([s.restraint_angles for s in self.states])
         self._lp = np.array([s.restraint_dihedrals for s in self.states])
-        if not self.has_restraint_parts and any(s.lambda_restraint_dihedrals is not None for s in self.states):
-            raise ValueError("states with a coefficient of their own for the dihedrals of the restraint need a "
-                             "System whose restraint is built in two parts")
+        if not self.has_restraint_parts and any(s.lambda_restraint_dihedrals is not None
+                                                or s.lambda_restraint_angles is not None for s in self.states):
+            raise ValueError("states with a coefficient of their own for a part of the restraint need a "
+                             "System whose restraint is built in parts")
+        if self.has_restraint_parts and LAMBDA_RESTRAINT_ANGLES not in params:
+            # a System of the first version of the path staged (the angles with the distance) is not run again
+            raise ValueError("the restraint of this System is built in two parts (the angles with the distance), "
+                             "as the first version of the path staged built it; it is built in three now")
         #: the softened proper torsions inside the ligand: what is left of them in each state
         self.has_softened = LAMBDA_TORSIONS in params
         self._lt = np.array([s.lambda_torsions for s in self.states])
@@ -344,18 +379,19 @@ class StateEnergyEvaluator:
             return 0.0
         self.context.setParameter(LAMBDA_RESTRAINTS, 1.0)
         if self.has_restraint_parts:
+            self.context.setParameter(LAMBDA_RESTRAINT_ANGLES, 1.0)
             self.context.setParameter(LAMBDA_RESTRAINT_DIHEDRALS, 1.0)
         return self._group(RESTRAINT_GROUP)
 
-    def restraint_parts(self) -> tuple[float, float]:
-        """The energies of the two parts of the restraint with coefficient 1: the distance with the two
-        angles, and the three dihedrals. The force is linear in each coefficient."""
-        self.context.setParameter(LAMBDA_RESTRAINTS, 1.0)
-        self.context.setParameter(LAMBDA_RESTRAINT_DIHEDRALS, 0.0)
-        distance_angles = self._group(RESTRAINT_GROUP)
-        self.context.setParameter(LAMBDA_RESTRAINTS, 0.0)
-        self.context.setParameter(LAMBDA_RESTRAINT_DIHEDRALS, 1.0)
-        return distance_angles, self._group(RESTRAINT_GROUP)
+    def restraint_parts(self) -> tuple[float, float, float]:
+        """The energies of the three parts of the restraint with coefficient 1: the distance, the two angles
+        and the three dihedrals. The force is linear in each coefficient."""
+        energies = []
+        for on in PART_PARAMETERS:
+            for name in PART_PARAMETERS:
+                self.context.setParameter(name, 1.0 if name == on else 0.0)
+            energies.append(self._group(RESTRAINT_GROUP))
+        return energies[0], energies[1], energies[2]
 
     def volume_nm3(self) -> float:
         return self.context.getState().getPeriodicBoxVolume().value_in_unit(unit.nanometer ** 3)
@@ -373,8 +409,8 @@ class StateEnergyEvaluator:
         if self.has_softened:
             energy = energy + self.softened_group()
         if self.has_restraint_parts:
-            distance_angles, dihedrals = self.restraint_parts()
-            energy = energy + self._lr * distance_angles + self._lp * dihedrals
+            distance, angles, dihedrals = self.restraint_parts()
+            energy = energy + self._lr * distance + self._la * angles + self._lp * dihedrals
         elif self.has_restraint:
             energy = energy + self._lr * self.restraint_energy()
         volume = self.volume_nm3()
