@@ -9,10 +9,11 @@ FEP+, OpenFE and another ABFE method are in the wiki:
 
 - Every run used an image built from the commit named (`docker/Dockerfile`, with NVIDIA's cuPotential plugin), on one
   machine with eight GPUs, and the settings of the set's example (5 ns of production per lambda window; for A2A the
-  POPC bilayer, `membrane.enabled`). `resolved_config.yaml` holds every setting of the run. Read by the loader of
-  commit 773cb0f, each is the setting that commit writes for its set (`cufep benchmark configs`): the settings added
-  after the run take their defaults, which are the behaviour of the run, and `solvation.box_shape: auto` is recorded
-  as what it became (`dodecahedron` in water, `cube` in the bilayer).
+  POPC bilayer, `membrane.enabled`). `resolved_config.yaml` holds every setting of the run, as the run
+  wrote it (`solvation.box_shape: auto` is recorded as what it became: `dodecahedron` in water, `cube` in the
+  bilayer). For the relative records, read by the loader of commit 773cb0f, each is the setting that commit writes
+  for its set (`cufep benchmark configs`), and the settings added after the run take their defaults, which are the
+  behaviour of the run.
 
 ## Absolute binding free energies
 
@@ -24,8 +25,8 @@ FEP+, OpenFE and another ABFE method are in the wiki:
 | TYK2 (`tyk2`) | [tyk2](tyk2) | 16 of 16 | 2026-12-16, commit 502b183, 3 calculations per ligand | the one the run wrote |
 | A2A (`a2a`) | [a2a](a2a) | 17 of 17 | 2026-12-17, commit 502b183, 3 calculations per ligand | the one the run wrote |
 
-- Report: the one the run wrote at its end; `cufep benchmark report <set> <directory>` of commit 773cb0f gives the same
-  `benchmark_report.md` and `benchmark_report.csv` again from the run's `summary.json`.
+- Report: `cufep benchmark report <set> <directory>` of the commit that made these records (502b183), from the run's
+  `summary.json`; the same command gives `benchmark_report.md` and `benchmark_report.csv` again.
 - Files: `benchmark_report.md` (statistics and tables), `benchmark_report.csv` (per ligand),
   `benchmark_report.png` (calculated against experiment, error bars the standard deviation over the three
   calculations), `benchmark_report_ligands.png` (each ligand, and the signed errors), `summary.csv` and
