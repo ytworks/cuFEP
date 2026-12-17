@@ -1,6 +1,8 @@
 """The engine of a leg (cufep.engine): the protocols of a leg and what their files record."""
 from __future__ import annotations
 
+import pathlib
+
 import pytest
 import yaml
 
@@ -603,8 +605,8 @@ def test_the_md_at_the_decoupled_end_runs_before_workers_are_taken_with_the_one_
         return devices
 
     class Pool:
-        def __init__(self, spec, devices, log, holds=None, start=0):
-            pools.append((holds, start))
+        def __init__(self, spec, devices, log, holds=None, start=0, failures_dir=None):
+            pools.append((holds, start, failures_dir))
             order.append("pool")
 
         def __enter__(self):
@@ -638,7 +640,7 @@ def test_the_md_at_the_decoupled_end_runs_before_workers_are_taken_with_the_one_
         job = types.SimpleNamespace(inline=inline, devices=devices, control=None, recoveries=recoveries)
         run = types.SimpleNamespace(job=job,
                                     cfg=types.SimpleNamespace(sampling=types.SimpleNamespace(time_per_iteration_ps=1.0)),
-                                    log=lambda line: None)
+                                    log=lambda line: None, leg_dir=pathlib.Path("leg"))
         for call in (lambda leg: leg_module.starts_as_a_precalculation(leg, spec, None, None, schedule, als, 10,
                                                                        decoupled_end=end),
                      lambda leg: leg_module.adaptive_windows(leg, spec, None, None, stages, als, 10,
@@ -651,7 +653,9 @@ def test_the_md_at_the_decoupled_end_runs_before_workers_are_taken_with_the_one_
             kwargs = next(iter(handed.values()))
             assert kwargs["mover"] is mover and kwargs["decoupled_end"]["windows"] == 2
             assert ("pool" in kwargs) is not inline
-            assert set(starts) == {len(recoveries)} and pools == ([] if inline else [(None, len(recoveries))])
+            # a pool keeps what a worker that failed was given in the leg's directory (issue #37)
+            assert set(starts) == {len(recoveries)} and pools == (
+                [] if inline else [(None, len(recoveries), pathlib.Path("leg") / hrex_module.FAILURES_DIR)])
             starts.clear()
             pools.clear()
 
