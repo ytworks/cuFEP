@@ -96,7 +96,7 @@ def _ligands(tmp_path, out_dir):
     return ligands
 
 
-def _config(tmp_path, out_dir, mode: str, legs: str = "each"):
+def _config(tmp_path, out_dir, mode: str, legs: str = "each", windows: int = 3):
     from cufep.rbfe.config import RbfeConfig
 
     (tmp_path / "protein.pdb").write_text("REMARK built in the test\n")
@@ -117,10 +117,10 @@ def _config(tmp_path, out_dir, mode: str, legs: str = "each"):
                      "gcmc": {"interval_ps": 0.1, "attempts": 20, "batch_size": 10,
                               "excess_chemical_potential_kcal_per_mol": -6.09, "standard_volume_nm3": 0.030345}},
         "analysis": {"error_blocks": [2], "part_error_blocks": 2, "convergence_points": 2, "convergence_blocks": 2},
-        "lambda_schedule": {"mode": mode, "windows": 3,
-                            "adaptive": {"initial_windows": 3, "window_ps": 0.5, "sample_interval_ps": 0.1,
+        "lambda_schedule": {"mode": mode, "windows": windows,
+                            "adaptive": {"initial_windows": windows, "window_ps": 0.5, "sample_interval_ps": 0.1,
                                          "candidates": 11, "equilibration_ps": 0.0,
-                                         "walk_ps": 0.2, "overlap_threshold": 0.001, "max_windows": 4,
+                                         "walk_ps": 0.2, "overlap_threshold": 0.001, "max_windows": windows + 1,
                                          "legs": legs}},
         "resources": {"gpus": [], "cpu_threads_per_worker": 1},
         "output": {"dir": str(out_dir)}})
@@ -174,7 +174,11 @@ def test_an_edge_runs_from_its_preparation_to_its_ddg_and_again_to_the_same(tmp_
     monkeypatch.setattr(engine_leg, "starts_from", start_with_count)
     out_dir = tmp_path / "run"
     ligands = _ligands(tmp_path, out_dir)
-    rcfg = _config(tmp_path, out_dir, mode, legs)
+    # five windows: this test needs a free energy of both legs, and with three the windows of a leg were connected
+    # or not by the course its few picoseconds of MD took on the machine. With OpenMM 8.6.1 the complex leg of two
+    # of the three cases had no overlap on CI (dG nan) and of another one with one thread here; with five the
+    # lowest overlap of a leg is 0.007 to 0.150 in 36 legs (OpenMM 8.4 and 8.6.1, one, two and four threads)
+    rcfg = _config(tmp_path, out_dir, mode, legs, windows=5)
     edge_dir = out_dir / "edges" / "toluene~phenol"
     info = prepare_edge(rcfg, ligands[0], ligands[1], _protein(), edge_dir, "cube", print)
     assert info["legs"]["complex"]["core_atoms"] == info["legs"]["solvent"]["core_atoms"] >= 11
@@ -194,7 +198,7 @@ def test_an_edge_runs_from_its_preparation_to_its_ddg_and_again_to_the_same(tmp_
                 ("adaptive", "solvent"): "those of the solvent leg", ("fixed", "each"): "given"}
     assert made["windows"] == expected[(mode, legs)]
     if mode == "fixed":
-        assert len(solvent["lambda_windows"]["morph"]) == 3
+        assert len(solvent["lambda_windows"]["morph"]) == 5
     # the complex leg makes the grand canonical moves of water, the solvent leg none; its result says what its
     # samples were made with (review of PR #21: the edges of a network are compared by it)
     # (third review: with the rule of the mover for the velocities of an inserted water)

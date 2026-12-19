@@ -393,7 +393,10 @@ def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026
         # prepared pose. Benzene is not bound to the peptide: anchors near a straight line there (the first three
         # carbons that came, on another machine) leave the rule of the flat angle in the frames of the
         # pre-equilibration, whose MD is not the same to the bit on every machine (CI, 4285e73: theta_B 10.8 to
-        # 32.1 degrees). The free MD of that pre-equilibration is short for the same reason.
+        # 32.1 degrees). The free MD of that pre-equilibration is two steps for the same reason: in a picosecond
+        # of it benzene turned in its plane by tens of degrees (with OpenMM 8.6.1 on CI theta_B went from 17.6 to
+        # 118.7 degrees), and the rule was met or not by the course that MD took on the machine. Before the free
+        # MD the solute is held at the prepared pose.
         at = np.asarray(prep["positions"], dtype=float)
         backbone = [next(a.index for a in atoms if a.residue.name == "ALA" and a.name == n) for n in ("N", "CA", "C")]
         carbons = [i for i in prep["ligand"] if atoms[i].element.symbol == "C"]
@@ -421,7 +424,7 @@ def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026
         data["restraints"] = {**data["restraints"], "selection": "manual", "host_atoms": host, "guest_atoms": guest}
         data["sampling"] = {**data["sampling"], "record_every_window": True, "pre_equilibration": {
             **data["sampling"]["pre_equilibration"],
-            "complex": {**data["sampling"]["pre_equilibration"]["complex"], "md_ns": 0.001}}}
+            "complex": {**data["sampling"]["pre_equilibration"]["complex"], "md_ns": 0.000008}}}
         data["lambda_schedule"] = {
             **data["lambda_schedule"], "mode": "fixed", "start_configurations": "precalculation",
             "windows": {"complex": {"restrain": 2, "discharge": 2, "vanish": [0.0, 0.5, 0.8, 0.9, 1.0]}},
