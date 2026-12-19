@@ -3,12 +3,14 @@
 The conditions of the samples of a leg hold a checksum of the XML of its System (``LegSpec.conditions``), and
 the XML names the version of OpenMM that wrote it, in one attribute of its first element
 (``<System openmmVersion="8.4" ...>``). The records so far were written with OpenMM 8.4. In an image with another
-OpenMM every checksum differs by that attribute alone, and ``m39`` and ``m52`` report every leg as different
-whatever its System is (plan of 2026-12-20, check A3: the 44 legs of the relative TYK2 record, image with 8.6.1).
+OpenMM every checksum differs by that attribute, so samples are not continued after OpenMM has been upgraded
+(``docs/protocol.md``, the conditions of the samples), and ``m39`` and ``m52`` report every leg as different whatever
+its System is (plan of 2026-12-20, check A3: all 182 legs compared in the image with 8.6.1).
 
 This script runs one of the two with the attribute written as the records have it before the checksum is taken, and
 changes nothing else: a leg it reports as the same has, in this image, a System whose XML is that of the record
-byte for byte apart from that attribute. It reads only, and it changes nothing of what a run does.
+byte for byte apart from that attribute. It answers whether the image builds the System of the record; it reads
+only, and it changes nothing of what a run does or continues.
 
     scripts/in_docker.sh python spikes/m74_fingerprint_without_the_openmm_version.py \
         spikes/m39_same_system_as_a_record.py runs/benchmark_rbfe_tyk2_full_openff221_172ef9f [EDGE ...]
