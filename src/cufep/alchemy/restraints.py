@@ -23,7 +23,13 @@ from dataclasses import asdict, dataclass
 import numpy as np
 import openmm as mm
 
-from cufep.alchemy.factory import LAMBDA_RESTRAINT_DIHEDRALS, LAMBDA_RESTRAINTS, RESTRAINT_GROUP
+from cufep.alchemy.factory import (
+    LAMBDA_RESTRAINT_ANGLES,
+    LAMBDA_RESTRAINT_DIHEDRALS,
+    LAMBDA_RESTRAINTS,
+    PART_PARAMETERS,
+    RESTRAINT_GROUP,
+)
 
 KCAL = 4.184
 #: OpenFE defaults: 10 kcal/mol/A^2 and 80 kcal/mol/rad^2
@@ -44,20 +50,21 @@ RESTRAINT_PARAMETERS = ("k_r", "r0", "k_ta", "ta0", "k_tb", "tb0", "k_pa", "pa0"
 def restraint_energy_expression(parts: bool, point: str) -> str:
     """The energy of the six harmonic terms of a Boresch restraint between six points, as an OpenMM expression:
     ``point`` is "p" for the particles of a ``CustomCompoundBondForce`` and "g" for the group centres of a
-    ``CustomCentroidBondForce``, in the order H2, H1, H0, G0, G1, G2. With ``parts`` the distance and the two
-    angles are scaled by ``lambda_restraints`` and the three dihedral terms by ``lambda_restraint_dihedrals``;
-    without, the whole by ``lambda_restraints``. One text for every force of the restraint (for particles and
-    without parts it is the one the force always had: the checksum of the System of a stored leg is taken of it).
+    ``CustomCentroidBondForce``, in the order H2, H1, H0, G0, G1, G2. With ``parts`` the distance is scaled by
+    ``lambda_restraints``, the two angles by ``lambda_restraint_angles`` and the three dihedral terms by
+    ``lambda_restraint_dihedrals``; without, the whole by ``lambda_restraints``. One text for every force of the
+    restraint (for particles and without parts it is the one the force always had: the checksum of the System of a
+    stored leg is taken of it).
     """
     p = [None, *(f"{point}{i}" for i in range(1, 7))]
-    distance_angles = (f"0.5*k_r*(distance({p[3]},{p[4]})-r0)^2"
-                       f"+0.5*k_ta*(angle({p[2]},{p[3]},{p[4]})-ta0)^2+0.5*k_tb*(angle({p[3]},{p[4]},{p[5]})-tb0)^2")
+    distance = f"0.5*k_r*(distance({p[3]},{p[4]})-r0)^2"
+    angles = f"0.5*k_ta*(angle({p[2]},{p[3]},{p[4]})-ta0)^2+0.5*k_tb*(angle({p[3]},{p[4]},{p[5]})-tb0)^2"
     dihedrals = "0.5*k_pa*da^2+0.5*k_pb*db^2+0.5*k_pc*dc^2"
     if parts:
-        head = (f"{LAMBDA_RESTRAINTS}*Er+{LAMBDA_RESTRAINT_DIHEDRALS}*Ep;"
-                f"Er={distance_angles};Ep={dihedrals};")
+        head = (f"{LAMBDA_RESTRAINTS}*Er+{LAMBDA_RESTRAINT_ANGLES}*Ea+{LAMBDA_RESTRAINT_DIHEDRALS}*Ep;"
+                f"Er={distance};Ea={angles};Ep={dihedrals};")
     else:
-        head = f"{LAMBDA_RESTRAINTS}*E;E={distance_angles}+{dihedrals};"
+        head = f"{LAMBDA_RESTRAINTS}*E;E={distance}+{angles}+{dihedrals};"
     return (
         head +
         f"da=xa-floor(xa/twopi+0.5)*twopi; xa=dihedral({p[1]},{p[2]},{p[3]},{p[4]})-pa0;"
@@ -88,17 +95,16 @@ class BoreschRestraint:
     def create_force(self, parts: bool = False) -> mm.CustomCompoundBondForce:
         """The restraint as an OpenMM force, scaled by ``lambda_restraints``.
 
-        ``parts``: the restraint in two parts with a coefficient each, for a path that switches them on
-        one after the other: ``lambda_restraints`` scales the distance and the two angles,
-        ``lambda_restraint_dihedrals`` the three dihedral terms. The atoms, the reference values, the
-        force constants, the wrapping of the dihedrals and the periodic distances are those of the force
-        with one coefficient, so with both coefficients equal the energy and the forces are the same.
+        ``parts``: the restraint in three parts with a coefficient each, for a path that switches them on
+        at different points: ``lambda_restraints`` scales the distance, ``lambda_restraint_angles`` the two
+        angles and ``lambda_restraint_dihedrals`` the three dihedral terms. The atoms, the reference values,
+        the force constants, the wrapping of the dihedrals and the periodic distances are those of the force
+        with one coefficient, so with all coefficients equal the energy and the forces are the same.
         """
         force = mm.CustomCompoundBondForce(6, restraint_energy_expression(parts, "p"))
         force.setName("cufep_boresch_restraint")
-        force.addGlobalParameter(LAMBDA_RESTRAINTS, 1.0)
-        if parts:
-            force.addGlobalParameter(LAMBDA_RESTRAINT_DIHEDRALS, 1.0)
+        for name in PART_PARAMETERS if parts else (LAMBDA_RESTRAINTS,):
+            force.addGlobalParameter(name, 1.0)
         for n in RESTRAINT_PARAMETERS:
             force.addPerBondParameter(n)
         h0, h1, h2 = self.host_atoms
@@ -130,16 +136,17 @@ class BoreschRestraint:
         d[..., 3:] = (d[..., 3:] + np.pi) % (2 * np.pi) - np.pi
         return 0.5 * np.sum(k * d * d, axis=-1)
 
-    def energy_parts(self, positions: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """The two parts of the restraint energy (kJ/mol, coefficients 1): that of the distance and the
-        two angles, and that of the three dihedrals. Their sum is :meth:`energy`."""
+    def energy_parts(self, positions: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The three parts of the restraint energy (kJ/mol, coefficients 1), in the order of
+        :data:`PART_PARAMETERS`: that of the distance, of the two angles and of the three dihedrals. Their sum is
+        :meth:`energy`."""
         v = self.values(positions)
         ref = np.array([self.r0, self.theta_a0, self.theta_b0, self.phi_a0, self.phi_b0, self.phi_c0])
         k = np.array([self.k_r, self.k_theta_a, self.k_theta_b, self.k_phi_a, self.k_phi_b, self.k_phi_c])
         d = v - ref
         d[..., 3:] = (d[..., 3:] + np.pi) % (2 * np.pi) - np.pi
         terms = 0.5 * k * d * d
-        return np.sum(terms[..., :3], axis=-1), np.sum(terms[..., 3:], axis=-1)
+        return terms[..., 0], np.sum(terms[..., 1:3], axis=-1), np.sum(terms[..., 3:], axis=-1)
 
     # -- standard state ----------------------------------------------------------
     def release_free_energy(self, temperature_K: float, method: str = "numerical") -> float:

@@ -1,5 +1,6 @@
 """Replica mixing, MBAR, storage and an inline replica-exchange run on the CPU."""
 import json
+import os
 import pathlib
 from types import SimpleNamespace
 
@@ -3866,3 +3867,434 @@ def test_the_pre_equilibration_integrates_the_time_it_records(monkeypatch, asked
     assert result.frames.shape[0] == frames and result.frame_boxes.shape[0] == frames
     # what versions before the fix integrated: 20, 40 and 40 ps
     assert integrated_before_revision_15_ps(asked_ps, 20.0, 2.0) == {5.0: 20.0, 40.0: 40.0, 50.0: 40.0}[asked_ps]
+
+
+# ---- issue #37 (plan of 2026-12-17, step 1): what a worker that failed was given is kept -------------------------
+
+def test_the_configurations_a_failed_worker_was_given_are_kept_with_its_process_and_states(tmp_path, tiny_leg,
+                                                                                          monkeypatch):
+    """Issue #37: the configurations a fatal GPU error came with were lost with their worker, and the log did not
+    name the process the MPS server names its clients by. Each failure of a worker keeps the configurations its
+    replicas start the iteration from (those they are run again from), their states, the worker, its device and
+    process and the error; the log names them. A record that cannot be written changes nothing of the work."""
+    import cufep.sampling.hrex as hrex
+    from cufep.sampling.hrex import FAILURES_DIR, WorkerError
+
+    class Fake:
+        dies: dict = {}            # worker number -> failures still to come
+
+        def __init__(self, ctx, spec, device, names, worker_id, start=0):
+            self.device, self.worker_id = device, worker_id
+            self.proc = SimpleNamespace(pid=4000 + worker_id)
+
+        def wait_ready(self, timeout):
+            return "ready"
+
+        def submit(self, *args):
+            pass
+
+        def result(self, timeout):
+            if Fake.dies.get(self.worker_id, 0) > 0:
+                Fake.dies[self.worker_id] -= 1
+                raise WorkerError(f"worker {self.worker_id} (device {self.device}): Exception: Error invoking kernel: "
+                                  "CUDA_ERROR_LAUNCH_FAILED (719)")
+            return {"recorded": None}
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(hrex, "_Process", Fake)
+    monkeypatch.setenv("CUDA_MPS_LOG_DIRECTORY", str(tmp_path / "mps_log" / "3"))   # the start of the MPS daemon
+    spec, pos, box = tiny_leg
+    lines: list[str] = []
+    s = ReplicaExchangeSampler(spec, tmp_path / "hrex", devices=[0, 1], inline=False, log=lines.append)
+    s.start()
+    k = s.k
+    s.arrays.pos[s.cur] = np.arange(k, dtype=float)[:, None, None] + np.zeros_like(s.arrays.pos[s.cur])
+    s.arrays.vel[s.cur] = -s.arrays.pos[s.cur]
+    s.arrays.box[s.cur] = np.eye(3)[None] * (3.0 + np.arange(k))[:, None, None]
+    s.state_of_replica = np.roll(np.arange(k), 1)
+    s.iteration = 7
+    # worker 1 fails; its first replacement (worker 2) fails too; the second (worker 3) computes the replicas
+    Fake.dies = {1: 1, 2: 1}
+    assert s._advance(False, None) == [{"recorded": None}, {"recorded": None}]
+    kept = sorted((tmp_path / FAILURES_DIR).glob("*.npz"))
+    assert [p.name for p in kept] == [f"start0_iteration7_worker{n}.npz" for n in (1, 2)]
+    replicas = [r for r in range(k) if r % 2 == 1]
+    for path, (worker, attempt) in zip(kept, [(1, 1), (2, 2)]):
+        with np.load(path) as f:
+            record = json.loads(str(f["record"]))
+            assert np.array_equal(f["positions"][:, 0, 0], replicas)
+            assert np.array_equal(f["velocities"], -f["positions"])
+            assert np.array_equal(f["boxes"][:, 0, 0], 3.0 + np.array(replicas))
+        assert record["worker"] == worker and record["attempt"] == attempt and record["process"] == 4000 + worker
+        assert record["replicas"] == replicas and record["states"] == [int(s.state_of_replica[r]) for r in replicas]
+        assert record["iteration"] == 7 and record["device"] == 1 and record["mps_log"] == "3"
+        assert "CUDA_ERROR_LAUNCH_FAILED (719)" in record["error"]
+    named = [line for line in lines if "failed with replica(s)" in line]
+    assert len(named) == 2 and "worker 1 (device 1, process 4001)" in named[0] and str(kept[0]) in named[0]
+
+    # a record that cannot be written: told, and the replicas are computed as they would be without it
+    s.failures_dir = tmp_path / "a_file"
+    s.failures_dir.write_text("")
+    Fake.dies = {3: 1}
+    assert s._advance(False, None) == [{"recorded": None}, {"recorded": None}]
+    assert any("could not be kept" in line for line in lines)
+    s.close()
+
+
+def test_a_failed_window_of_a_pool_keeps_its_configuration_and_state(tmp_path, tiny_leg, monkeypatch):
+    """Issue #37, step 1 of the plan of 2026-12-17: the windows of a precalculation failed with the same fatal GPU
+    error (4o, ejm_55 of the benchmark runs). Each failure of a window keeps the configuration and the state it was
+    given, with its worker; a window without a configuration of its own keeps nothing."""
+    import cufep.sampling.hrex as hrex
+    from cufep.sampling.hrex import WindowPool
+
+    monkeypatch.setattr(hrex, "_Process", _PoolWorker)
+    spec, pos, box = tiny_leg
+    _PoolWorker.made, _PoolWorker.sent, _PoolWorker.refuse, _PoolWorker.dead = [], [], 0, 0
+    _PoolWorker.fail, _PoolWorker.moves_refused, _PoolWorker.die, _PoolWorker.hold = {1: 2}, set(), {}, {}
+    lines: list[str] = []
+    pool = WindowPool(spec, [0, 1], log=lines.append, start=3, failures_dir=tmp_path / "failures")
+    vel = np.full_like(pos, 0.5)
+    tasks = [{"window": k, "state": {"lambda": k}, "config": (pos + k, box, vel)} for k in range(3)]
+    assert [r["window"] for r in pool.run(tasks)] == [0, 1, 2]
+    kept = sorted((tmp_path / "failures").glob("*.npz"))
+    assert len(kept) == 2 and all(p.name.startswith("precalculation_start3_window1_worker") for p in kept)
+    with np.load(kept[0]) as f:
+        record = json.loads(str(f["record"]))
+        assert np.array_equal(f["positions"][0], pos + 1) and np.array_equal(f["velocities"][0], vel)
+        assert np.array_equal(f["boxes"][0], box)
+    assert record["window"] == 1 and record["state"] == {"lambda": 1} and record["attempt"] in (1, 2)
+    assert sum("failed with window 1; what it was given is kept in" in line for line in lines) == 2
+    pool.close()
+
+
+def test_the_logs_of_the_mps_daemon_are_kept_in_the_output_directory_one_directory_per_start(tmp_path, monkeypatch):
+    """Issue #37: the log of the MPS server names the clients of a device torn down after a fatal GPU error by their
+    process; it was in a temporary directory that went with the container. With the output directory of the run each
+    start of the daemon keeps its logs in a directory of its own there, and stopping the daemon leaves them."""
+    import subprocess as sp
+
+    from cufep import mps
+
+    monkeypatch.setattr(mps.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(mps.subprocess, "run", lambda args, **kw: sp.CompletedProcess(args, 0, "", ""))
+    monkeypatch.delenv("CUDA_MPS_LOG_DIRECTORY", raising=False)
+    for n in (1, 2):
+        daemon = mps.start(lambda m: None, tmp_path)
+        assert os.environ["CUDA_MPS_LOG_DIRECTORY"] == str(tmp_path / mps.LOG_DIR / str(n))
+        (tmp_path / mps.LOG_DIR / str(n) / "server.log").write_text("kept")
+        daemon.stop()
+        assert (tmp_path / mps.LOG_DIR / str(n) / "server.log").read_text() == "kept"
+    assert "CUDA_MPS_LOG_DIRECTORY" not in os.environ
+
+
+def test_a_leg_started_anew_sets_aside_what_its_failed_workers_were_given(tmp_path):
+    """The records of the failures of a run belong to its samples: a leg whose windows are determined again
+    (--reschedule, archive_leg) sets them aside with the samples."""
+    from cufep.workflow import archive_leg
+
+    leg_dir = tmp_path / "complex"
+    (leg_dir / "hrex").mkdir(parents=True)
+    (leg_dir / "failures").mkdir()
+    (leg_dir / "failures" / "start0_iteration3_worker1.npz").write_bytes(b"x")
+    assert archive_leg(leg_dir) == leg_dir / "previous_1"
+    assert (leg_dir / "previous_1" / "failures" / "start0_iteration3_worker1.npz").exists()
+    assert not (leg_dir / "failures").exists()
+
+
+def test_the_process_of_a_leg_releases_the_cuda_runtime_before_its_replica_exchange(monkeypatch, tmp_path):
+    """Issue #37: the process of a leg does no GPU work while its workers sample, and held GPU 0 through its
+    production (what stock OpenMM left of the CUDA runtime). The release is made before the replica exchange starts,
+    on the one path of every protocol (sample_leg)."""
+    import types
+
+    import cufep.backends.base as base
+    import cufep.sampling.hrex as hrex
+    from cufep.workflow import sample_leg
+
+    order: list[str] = []
+
+    class Stop(Exception):
+        pass
+
+    class Sampler:
+        def __init__(self, *args, **kwargs):
+            order.append("sampler")
+            raise Stop
+
+    monkeypatch.setattr(base, "release_runtime_contexts", lambda log=None, runtime=None: order.append("release"))
+    monkeypatch.setattr(hrex, "ReplicaExchangeSampler", Sampler)
+    spec = types.SimpleNamespace(states=[{}, {}], n_atoms=10)
+    job = types.SimpleNamespace(control=None, devices=[None], inline=True, oversubscription=1)
+    cfg = types.SimpleNamespace(sampling=types.SimpleNamespace(time_per_iteration_ps=1.0))
+    with pytest.raises(Stop):
+        sample_leg(spec, tmp_path / "hrex", job, None, 0, 1, cfg, lambda line: None, {}, lambda *a: None, 100)
+    assert order == ["release", "sampler"]
+
+
+def test_every_worker_that_failed_is_kept_before_a_replacement_that_fails_ends_the_iteration(tmp_path, tiny_leg,
+                                                                                            monkeypatch):
+    """The owner's review of 1e5f569: two workers failed with 719 at once and the replacement of the first was refused
+    by the MPS server every time; the iteration ended there and only the first was kept, though the source of the
+    fault may have been the second. Every worker that failed in the iteration is kept first."""
+    import cufep.sampling.hrex as hrex
+    from cufep.sampling.hrex import FAILURES_DIR, WorkerError
+
+    refusal = "OpenMMException: Error initializing CUDA: CUDA_ERROR_MPS_SERVER_NOT_READY (807)"
+
+    class Fake:
+        def __init__(self, ctx, spec, device, names, worker_id, start=0):
+            self.device, self.worker_id = device, worker_id
+            self.proc = SimpleNamespace(pid=5000 + worker_id)
+
+        def wait_ready(self, timeout):
+            if self.worker_id >= 2:                                  # every replacement is refused
+                raise WorkerError(f"worker {self.worker_id} failed to start: {refusal}")
+            return "ready"
+
+        def submit(self, *args):
+            pass
+
+        def result(self, timeout):
+            raise WorkerError(f"worker {self.worker_id} (device {self.device}): Exception: Error invoking kernel: "
+                              "CUDA_ERROR_LAUNCH_FAILED (719)")
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(hrex, "_Process", Fake)
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    monkeypatch.setattr(hrex, "START_ATTEMPTS", 2)
+    spec, pos, box = tiny_leg
+    s = ReplicaExchangeSampler(spec, tmp_path / "hrex", devices=[0, 1], inline=False, log=lambda line: None)
+    s.start()
+    with pytest.raises(WorkerError, match="MPS_SERVER_NOT_READY"):
+        s._advance(False, None)
+    kept = sorted((tmp_path / FAILURES_DIR).glob("*.npz"))
+    processes = []
+    for path in kept:
+        with np.load(path) as f:
+            processes.append(json.loads(str(f["record"]))["process"])
+    assert sorted(processes) == [5000, 5001]
+    s.close()
+
+
+@pytest.mark.parametrize("protocol", ["abfe", "rbfe"])
+def test_the_directory_of_the_mps_logs_is_held_to_the_rules_of_the_output_directory(tmp_path, monkeypatch, protocol):
+    """The owner's review of 1e5f569: mps_log/ under output.dir was not among the names a ligand cannot take, the
+    checks before a run did not look at it, and a link there was followed. A ligand cannot take the name; a run with a
+    link there is refused before it writes anything; the daemon does not write through a link and keeps its logs in
+    its temporary directory then."""
+    import subprocess as sp
+
+    from test_workflow import _a_run_of_some_legs, load_ligands
+
+    from cufep import mps, workflow
+
+    with pytest.raises(workflow.WorkflowError, match="cannot have a directory of its own"):
+        workflow.ligand_dir_name(mps.LOG_DIR)
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    if protocol == "abfe":
+        ligands = load_ligands(pathlib.Path("benchmarks/tyk2/inputs/tyk2_ligands.sdf"))
+        driver, cfg, out, a = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1)
+
+        def check():
+            return driver.check_before_writing(cfg, [a], [(a.name, 0, "solvent")], out, False, lambda m: None)
+    else:
+        from cufep.rbfe import prep
+        from cufep.rbfe import run as net
+
+        out = tmp_path / "out"
+        monkeypatch.setattr(prep, "prepared_edge", lambda *args: None)
+        for name in ("check_pre_equilibrations", "check_legs_reuse"):
+            monkeypatch.setattr(net, name, lambda *args: None)
+        cfg = SimpleNamespace(sampling=SimpleNamespace(repeats=1), solvation=SimpleNamespace(box_shape=None))
+
+        def check():
+            return net.check_before_writing(cfg, out, [SimpleNamespace(name=n) for n in "ab"], [("a", "b")],
+                                            [("a", "b")], ["solvent"], False, lambda m: None)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / mps.LOG_DIR).symlink_to(target, target_is_directory=True)
+    with pytest.raises(workflow.WorkflowError, match="link"):
+        check()
+    # the daemon itself, where a link is there all the same: its logs stay in its temporary directory
+    monkeypatch.setattr(mps.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(mps.subprocess, "run", lambda args, **kw: sp.CompletedProcess(args, 0, "", ""))
+    monkeypatch.delenv("CUDA_MPS_LOG_DIRECTORY", raising=False)
+    lines: list[str] = []
+    daemon = mps.start(lines.append, out)
+    assert not os.environ["CUDA_MPS_LOG_DIRECTORY"].startswith(str(out)) and "cannot be kept" in lines[0]
+    daemon.stop()
+    assert list(target.iterdir()) == []
+
+
+def test_a_worker_that_fails_tells_the_replica_and_the_step_it_was_at(tmp_path, tiny_leg, monkeypatch):
+    """The owner's review of 1e5f569: a worker gives its replicas one after another, and which of them it was at, and
+    in which step (the MD, the moves, the energies of every state), was not known when an error reached it. A real
+    worker process tells it on the first line of its error, and the record of the failure keeps it."""
+    import cufep.sampling.hrex as hrex
+    from cufep.sampling.hrex import FAILURES_DIR, WorkerError
+
+    monkeypatch.setattr(hrex, "WORK_ATTEMPTS", 2)
+    spec, pos, box = tiny_leg
+    with ReplicaExchangeSampler(spec, tmp_path / "hrex", devices=[None], inline=False, log=lambda line: None) as s:
+        s.initialize(pos, box)
+        s.start()
+        s.arrays.pos[s.cur][1] = np.nan                     # the second replica, which the one worker gives second
+        with pytest.raises(WorkerError, match=r"\[while at replica 1 \(state 1\), "):
+            s._advance(False, None)
+    kept = sorted((tmp_path / FAILURES_DIR).glob("*.npz"))
+    assert kept
+    with np.load(kept[0]) as f:
+        first_line = json.loads(str(f["record"]))["error"].splitlines()[0]
+    assert "[while at replica 1 (state 1), " in first_line
+
+
+def test_a_worker_that_fails_in_a_window_of_the_precalculation_says_so(tiny_leg):
+    """The owner's review of 2728474: a worker whose window of the lambda precalculation failed told the error as one
+    that reached it between iterations. A real worker process names the window on the first line of its error."""
+    import multiprocessing as mp
+
+    from cufep.sampling.hrex import _Process
+
+    spec, pos, box = tiny_leg
+    worker = _Process(mp.get_context("spawn"), spec, None, None, 0)
+    try:
+        worker.wait_ready(120)
+        worker.parent.send(("window", {"state": {"lambda_restraints": 0.0}, "config": None}))
+        assert worker.parent.poll(120)
+        kind, text = worker.parent.recv()
+    finally:
+        worker.stop()
+    first = text.splitlines()[0]
+    assert kind == "error" and "[while at a window of the lambda precalculation" in first
+    assert "between" not in first
+
+
+class _ThreadWorker:
+    """A worker of the lambda precalculation that runs the real ``worker_main`` in a thread of this process (so that a
+    test can replace what a window runs), with the pipe of a process."""
+
+    def __init__(self, ctx, spec, device, names, worker_id, start=0):
+        import multiprocessing as mp
+        import threading
+
+        from cufep.sampling.worker import worker_main
+
+        self.parent, child = mp.Pipe()
+        self.device, self.worker_id, self.start = device, worker_id, start
+        self.thread = threading.Thread(target=worker_main, args=(child, spec, device, names, worker_id, start),
+                                       daemon=True)
+        self.thread.start()
+        self.proc = SimpleNamespace(is_alive=self.thread.is_alive)
+
+    def wait_ready(self, timeout):
+        from cufep.sampling.hrex import WorkerError
+
+        if not self.parent.poll(timeout):
+            raise WorkerError(f"worker {self.worker_id} did not start in {timeout:.0f} s")
+        msg = self.parent.recv()
+        if msg[0] != "ready":
+            raise WorkerError(f"worker {self.worker_id} failed to start: {msg[1]}")
+        return msg[1]
+
+    def stop(self):
+        try:
+            self.parent.send(("stop",))
+        except (BrokenPipeError, OSError):
+            pass
+        self.thread.join(60)
+
+
+def test_the_context_of_a_leg_waits_until_the_mps_server_takes_it(tiny_leg, monkeypatch):
+    """Plan of 2026-12-17, step 5b; control v1 of ejm_54 (issue #37): after a fatal GPU error a leg was started again
+    in a new process, and each of its three processes was refused by the MPS server as it made the Context of the leg
+    (807) and ended at once, while a worker waits for the server. The Context of the leg (cufep.engine.leg.leg_context,
+    the call of every leg) is made again after a while as a worker is, with an integrator of its own each time; a
+    fault of a kernel, and a refusal while the process holds a Context of its own, are raised at once; the last
+    refusal is raised."""
+    import cufep.sampling.hrex as hrex
+    from cufep.backends.openmm_stock import StockBackend
+    from cufep.engine.leg import leg_context
+
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    monkeypatch.setattr(hrex, "START_ATTEMPTS", 4)
+    spec, pos, box = tiny_leg
+    system = mm.XmlSerializer.deserialize(spec.system_xml)
+    real = StockBackend.make_context
+    calls: list = []
+
+    def failing(error: str, n: int):
+        def make(self, system, integrator, device_index=None):
+            calls.append(integrator)
+            if len(calls) <= n:
+                raise mm.OpenMMException(f"Error initializing CUDA: {error} at CudaContext.cpp:92")
+            return real(self, system, integrator, device_index)
+        return make
+
+    def made(error: str, n: int, lines: list):
+        calls.clear()
+        monkeypatch.setattr(StockBackend, "make_context", failing(error, n))
+        return leg_context(spec, system, box, pos, np.zeros_like(pos), None, 5, log=lines.append)
+
+    lines: list = []
+    ctx, integ = made("CUDA_ERROR_MPS_SERVER_NOT_READY (807)", 2, lines)
+    assert len(calls) == 3 and len({id(i) for i in calls}) == 3 and calls[-1] is integ
+    assert len(lines) == 2 and all("the MPS server did not take its Context" in line for line in lines)
+    # a refusal while this process holds a Context of its own (the one just made): raised at once
+    with pytest.raises(mm.OpenMMException, match="807"):
+        made("CUDA_ERROR_MPS_SERVER_NOT_READY (807)", 1, [])
+    assert len(calls) == 1
+    del ctx, integ
+    import gc
+
+    gc.collect()
+    # a fault of a kernel: raised at once
+    with pytest.raises(mm.OpenMMException, match="719"):
+        made("CUDA_ERROR_LAUNCH_FAILED (719)", 1, [])
+    assert len(calls) == 1
+    # refused every time: the last refusal is raised, after START_ATTEMPTS attempts
+    with pytest.raises(mm.OpenMMException, match="807"):
+        made("CUDA_ERROR_MPS_SERVER_NOT_READY (807)", 10, [])
+    assert len(calls) == 4
+
+
+def test_the_retry_line_of_a_failed_window_keeps_the_error_of_the_gpu(tiny_leg, monkeypatch):
+    """Review of 97bd6a7: the worker named the window it was at with the whole state of the window, and the log line of
+    the retry, which gives the first 300 characters, lost the fatal GPU error after it with a state of row 21 of the
+    path staged with softened torsions and REST2 1.5 (seven coefficients). The real worker names the step alone (the
+    state is in the record of the failure), and the line has the step and the error."""
+    import openmm
+
+    import cufep.alchemy.schedule as schedule_module
+    import cufep.sampling.hrex as hrex
+    import cufep.sampling.worker as worker_module
+    from cufep.alchemy.paths import LegPath
+    from cufep.alchemy.schedule import schedule_from_table
+    from cufep.sampling.hrex import WindowPool, WorkerError
+
+    def launch_failed(*args, **kwargs):
+        raise openmm.OpenMMException("Error invoking kernel: CUDA_ERROR_LAUNCH_FAILED (719)")
+
+    monkeypatch.setattr(schedule_module, "run_window", launch_failed)
+    monkeypatch.setattr(worker_module, "worker_environment", lambda *args: None)   # (the variables of this process)
+    monkeypatch.setattr(hrex, "_Process", _ThreadWorker)
+    monkeypatch.setattr(hrex, "START_WAIT_S", 0.0)
+    monkeypatch.setattr(hrex, "WORK_ATTEMPTS", 2)
+    state = schedule_from_table(LegPath("complex", "staged", "rotatable"), 1.5).states[21].to_dict()
+    assert len(state) == 7
+    spec, _pos, _box = tiny_leg
+    lines: list[str] = []
+    pool = WindowPool(spec, [None], log=lines.append)
+    try:
+        with pytest.raises(WorkerError, match=r"CUDA_ERROR_LAUNCH_FAILED \(719\)"):
+            pool.run([{"window": 0, "state": state, "config": None}])
+    finally:
+        pool.close()
+    retried = [line for line in lines if "restarting it and running its window again" in line]
+    assert len(retried) == 1
+    assert "a window of the lambda precalculation" in retried[0]
+    assert "CUDA_ERROR_LAUNCH_FAILED (719)" in retried[0]

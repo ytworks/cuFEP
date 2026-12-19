@@ -79,10 +79,14 @@ from cufep.backends.base import clone_system, find_forces
 LAMBDA_ELECTROSTATICS = "lambda_electrostatics"
 LAMBDA_STERICS = "lambda_sterics"
 LAMBDA_RESTRAINTS = "lambda_restraints"
-#: the three dihedral terms of the Boresch restraint, where the restraint is built in two parts
-#: (`BoreschRestraint.create_force(parts=True)`); `lambda_restraints` is then the coefficient of the
-#: distance and the two angles
+#: the three dihedral terms of the Boresch restraint, where the restraint is built in parts
+#: (`BoreschRestraint.create_force(parts=True)`); `lambda_restraints` is then the coefficient of the distance
 LAMBDA_RESTRAINT_DIHEDRALS = "lambda_restraint_dihedrals"
+#: the two angles of the Boresch restraint, where the restraint is built in parts (issue #37: on the path
+#: `staged` the angles come on with the dihedrals, which are not defined where an angle is 0 or 180 degrees)
+LAMBDA_RESTRAINT_ANGLES = "lambda_restraint_angles"
+#: the global parameters of a restraint built in parts, in the order of its parts (distance, angles, dihedrals)
+PART_PARAMETERS = (LAMBDA_RESTRAINTS, LAMBDA_RESTRAINT_ANGLES, LAMBDA_RESTRAINT_DIHEDRALS)
 SOFTCORE_FORCE_NAME = "cufep_softcore_lj"
 
 #: Force groups. Keeping the three lambda-dependent terms in separate groups lets the

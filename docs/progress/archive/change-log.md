@@ -5,6 +5,85 @@ Frozen history: entries are inserted at the marker and never edited or deleted.
 
 <!-- ARCHIVE-INSERT-POINT -->
 
+### 2026-12-17 — [progress] The GPU faults of issues #37 and #38: where the records place them, and what a failure keeps
+- What: plan `docs/plans/2026-12-17-plugin-fault.md`. From the records alone: every fault (719) and every non-finite
+  replica is in a complex leg of the staged path (none in solvent legs, none in the 198 legs of the sequential path);
+  the 7 non-finite replicas were in states 22-26. Step 1: each failure of a worker keeps its configurations, states,
+  process and error in `failures/` of the leg; the MPS logs are kept in `mps_log/<n>/` of the output directory.
+- Why: the owner's order of 2026-12-17: isolate the cause of the faults and plan the fixes of cuFEP.
+- Verified: 4 new unit tests fail on the code before and pass after; 30 related tests pass. GPU tests not run.
+- Then: the process of every leg held GPU 0 (stock OpenMM leaves the runtime's primary context there), which kept
+  GPU 0 from new workers through 61 refused starts after a fault (4q); `release_runtime_contexts` resets it where no
+  Context is alive (3 unit tests fail before and pass after; 1 GPU test passed, without MPS).
+- Refs: issues #37, #38; PR #39; `docs/protocol.md` (if a worker fails).
+
+### 2026-12-17 — [design] The settings of the benchmark runs are the defaults
+- What: `alchemy.restraint_schedule` sequential -> staged, `alchemy.torsion_softening` off -> rotatable, and the
+  complex leg of adaptive lambda scheduling starts from the rows of the bound leg of Table S1 of Wu, Koenig,
+  Boresch and Cossins 2025 (21 discharge and 44 vanish values: 64 windows, from 30; `staged` has no restrain
+  stage, and a leg on `sequential` starts with 69). The solvent leg is
+  unchanged. The records of both full sets are those runs, and the wiki and both READMEs give their numbers.
+- Why: the owner's decision of 2026-12-17 — what both benchmark sets were run with becomes the default.
+- Results (mean of 3 calculations per ligand, the images of commits e9fc5fe, b5f706b and 502b183, the last of
+  which put the sets together): TYK2 16 of 16, MUE 1.23, centred RMSE 0.89,
+  Kendall tau 0.62; A2A 17 of 17, MUE 3.79, centred RMSE 1.53, tau 0.35. No result NOT RELIABLE in either set
+  (before: centred RMSE 0.88 and 1.73, tau 0.43 and 0.37, one NOT RELIABLE).
+- Refs: PR #36 (410d166, 33192f4, ce3f656); `docs/configuration.md`, `benchmarks/results/README.md`,
+  `docs/wiki/Accuracy*.md`.
+
+### 2026-12-16 — [amendment] The owner's review of 1d54b9a: one read of the record of the samples of a leg
+- What: within `one_read_of_the_records` the record of the samples of a leg is read once by one analysis, so every
+  value of it (the water, the bonded terms of the dummies, the rule of the mover) is one value in the summary and
+  in its checks; the checks of the water take the repeats the directory combines now.
+- Why: a read that failed left a value unknown for one reader and not for the next: the network of one water was
+  written in place of a summary that gave none, and a record replaced under a leg was saved. A directory whose
+  `sampling.repeats` was lowered was combined by a run and refused by the analysis.
+- Verified: the reviewer's 5 cases (4 fail on 1d54b9a) and 74 tests of the water and the network pass on 39d414d;
+  whole unit suite 1562 passed, 0 failed on 39d414d.
+- Refs: PR #36 (39d414d); `docs/protocol.md` (running again in the same output directory).
+
+### 2026-12-16 — [amendment] An independent review of f65fcda: the moves made known from the result alone
+- What: whether a complex leg made the moves is read from its result alone (the counts of the moves); the record of
+  its samples gives the values of the water and the rule only. The analysis and the run read what a summary holds
+  of the water of each repeat with a ddG through one function (also of a summary that holds it of the edge alone).
+- Why: records of samples without the moves put under legs with the counts wrote the network of one water in place
+  of a summary without one; f65fcda refused the analysis after legs run again for a repeat without a ddG.
+- Verified: the reviewer's cases and one guard (12; 9 fail on f65fcda) and 243 related tests pass on 22e8bc0;
+  whole unit suite 1532 passed on d332327, 1541 on f65fcda, 1553 on 22e8bc0.
+- Refs: PR #36 (22e8bc0); `docs/protocol.md` (running again in the same output directory).
+
+### 2026-12-16 — [amendment] An independent review of 22e8bc0: the water read from the leg itself
+- What: the analysis that writes the summary again and the check before a run both read what the complex leg of a
+  repeat gives of the water from the leg itself (`water_read_now`), whatever that repeat has now; a result that
+  cannot be read refuses. An edge whose `conditions` are not a record holds no water, and the repeats named among
+  those that did not record the values are numbers.
+- Why: the analysis read the repeats of the edge made again, which hold the water only while they have a ddG: a
+  repeat whose solvent leg a stopped run had begun was not compared, and once that leg had finished again the next
+  analysis took a record of the samples replaced under its complex leg.
+- Verified: the reviewer's 3 reproductions (4 cases, all fail on 22e8bc0) and 16 of the module pass; 65 tests of
+  the water and the network pass; whole unit suite 1557 passed, 0 failed on 72ef974.
+- Refs: PR #36 (72ef974); `docs/protocol.md` (running again in the same output directory).
+
+### 2026-12-16 — [amendment] The owner's review of d3f7278: where the water comes from, value by value
+- What: where each value of the water that a summary holds comes from is told as it is read: every value where the
+  result of the leg records none, the rule for the velocities of an inserted water alone where it records the values
+  and not the rule; where a value is read as another and the result cannot be read, nothing is written.
+- Why: three failed reads of a result wrote the network of another water (a +0.67, b -0.83, c +0.17 kcal/mol) with
+  no leg run again; a rule changed in the record of the samples of such a result was taken.
+- Verified: the reviewer's 9 cases (3 fail on d332327) and 83 tests of the water and the network pass on f65fcda;
+  whole unit suite of f65fcda running.
+- Refs: PR #36 (f65fcda); `docs/protocol.md` (running again in the same output directory).
+
+### 2026-12-16 — [amendment] An independent review of bec134b: the water check refuses only values of the samples
+- What: values of the water that a summary holds and that legs not run again give as others are refused only where
+  they are read from the record of the samples (a result that does not record them); a result that records them is
+  the leg's own record, and a leg run again writes a new one.
+- Why: complex legs run again with a corrected value, the summary not yet written again, refused every analysis.
+- Verified: the reviewer's 2 cases (fail on bec134b) and the 44 of 8913d6d pass on d332327; whole unit suite 1530
+  passed on bec134b, d332327 running.
+- Refs: PR #36 (d332327); `docs/protocol.md` (running again in the same output directory).
+
+
 ### 2026-12-16 — [amendment] The owner's review of 8913d6d: sets stopped between legs, solvent windows, reads
 - What: a compound of a set stopped between its legs stays not run with the legs it did not settle; the windows of a
   solvent leg are looked at from the output directory down and its state read before a complex-only run sets

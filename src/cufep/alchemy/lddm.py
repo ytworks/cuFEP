@@ -49,7 +49,7 @@ from dataclasses import asdict, dataclass
 import numpy as np
 import openmm as mm
 
-from cufep.alchemy.factory import LAMBDA_RESTRAINT_DIHEDRALS, LAMBDA_RESTRAINTS, RESTRAINT_GROUP
+from cufep.alchemy.factory import LAMBDA_RESTRAINTS, PART_PARAMETERS, RESTRAINT_GROUP
 from cufep.alchemy.restraints import (
     K_ANGLE_DEFAULT,
     K_R_DEFAULT,
@@ -113,9 +113,8 @@ class GroupRestraint:
         energy of the Boresch restraint (:func:`cufep.alchemy.restraints.restraint_energy_expression`)."""
         force = mm.CustomCentroidBondForce(6, restraint_energy_expression(parts, "g"))
         force.setName(GROUP_FORCE_NAME)
-        force.addGlobalParameter(LAMBDA_RESTRAINTS, 1.0)
-        if parts:
-            force.addGlobalParameter(LAMBDA_RESTRAINT_DIHEDRALS, 1.0)
+        for name in PART_PARAMETERS if parts else (LAMBDA_RESTRAINTS,):
+            force.addGlobalParameter(name, 1.0)
         for name in RESTRAINT_PARAMETERS:
             force.addPerBondParameter(name)
         for group in self.chain():
@@ -139,8 +138,8 @@ class GroupRestraint:
         """Restraint energy (kJ/mol, coefficients 1)."""
         return self.between_points().energy(self.centres(positions))
 
-    def energy_parts(self, positions: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """The energy of the distance and the two angles, and that of the three dihedrals (kJ/mol)."""
+    def energy_parts(self, positions: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The energy of the distance, of the two angles and of the three dihedrals (kJ/mol)."""
         return self.between_points().energy_parts(self.centres(positions))
 
     # -- standard state ----------------------------------------------------------
@@ -800,8 +799,8 @@ class SphericalEulerRestraint:
         cell and where a barostat scales their places. ``parts``: the staged schedule switches on the two
         parts of Boresch's six coordinates; this scheme has no such parts."""
         if parts:
-            raise RestraintError(f"the coordinates {SPHERICAL_EULER} have no two parts to switch on one after the "
-                                 "other (alchemy.restraint_schedule: staged is of Boresch's six coordinates)")
+            raise RestraintError(f"the coordinates {SPHERICAL_EULER} have no parts to switch on at different points "
+                                 "(alchemy.restraint_schedule: staged is of Boresch's six coordinates)")
         products = [(i, j) for i in range(4) for j in range(i, 4)]
         if particles is None:
             particles = max(*self.host_atoms, *self.guest_atoms) + 1

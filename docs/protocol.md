@@ -191,9 +191,16 @@ zero along both legs. The other two are off by default and have not been run on 
 source of each, and says what is cuFEP's own.
 
 - `alchemy.restraint_schedule: staged | synchronous`: the complex leg has no restrain stage. The
-  restraint comes on while the ligand is decoupled: with `staged` its three dihedral terms first
-  and its distance and two angles later (the bound leg of Table S1 of Wu, König, Boresch and
-  Cossins 2025), with `synchronous` all of it linearly with the progress of the leg. The first
+  restraint comes on while the ligand is decoupled: with `staged` its three dihedral terms and its
+  two angles first and its distance later (the bound leg of Table S1 of Wu, König, Boresch and
+  Cossins 2025, whose column dihedral the angles take since issue #37, cuFEP's own: a dihedral is
+  not defined where an angle is 0 or 180 degrees. In ejm_54, in each of the 9 fatal GPU errors
+  of the run the first worker to report the error held the replica nearest to a straight line on
+  that GPU, in a state with the dihedrals on and the angles off. Replays showed near-collinear
+  restraint angles, and the plugin stops a kernel on a coordinate that has run away, where stock
+  OpenMM reports NaN. We introduced the angle restraints earlier to reduce this risk. The failing
+  replica and the sequence leading to error 719 remain unconfirmed; `docs/configuration.md` gives
+  the numbers), with `synchronous` all of it linearly with the progress of the leg. The first
   window is the complex without a restraint, the last the decoupled ligand with the whole
   restraint, and `dG(release)` is what it always is.
 - `alchemy.torsion_softening: rotatable`: the proper torsions about the rotatable bonds of the
@@ -463,12 +470,25 @@ six rows of its restrain stage before them, and the solvent leg the 48 of the ta
   not change when one is added (a state is a function of its stage and its lambda alone).
 - `schedule.yaml` holds, per state and in one order: `states` (the coefficients:
   `lambda_electrostatics`, `lambda_sterics`, `lambda_restraints`, `rest2_scale`, and
-  `lambda_restraint_dihedrals` and `lambda_torsions` where they are not `lambda_restraints` and
-  1), `stage_of_state` and `stage_lambda`, `state_ids` and `t`. One function gives a row per
-  state with all of it written out (`Schedule.state_table()`: ID, parent, t and the six
-  coefficients). `t` is written for the reader; it follows from the stage and the lambda of a
-  state and is not read back. A schedule from a file is read with the IDs it gives; a file
-  without them (every file written before they existed) has those of the positions.
+  `lambda_restraint_angles`, `lambda_restraint_dihedrals` and `lambda_torsions` where they are
+  not `lambda_restraints` and 1), `stage_of_state` and `stage_lambda`, `state_ids` and `t`. One
+  function gives a row per state with all of it written out (`Schedule.state_table()`: ID,
+  parent, t and the seven coefficients). `t` is written for the reader; it follows from the
+  stage and the lambda of a state and is not read back. A schedule from a file is read with the
+  IDs it gives; a file without them (every file written before they existed) has those of the
+  positions. A schedule on a path (`path` in the file) is used only if every state in it is the
+  state of that path at its stage and lambda in every coefficient but the REST2 scale: a state
+  that leaves out a coefficient, as the angles of the restraint, is refused before the leg
+  writes anything. A schedule without one (the path of the first versions, `sequential` without
+  softened torsions) places its windows as it likes, but each state has one coefficient for the
+  distance, the angles and the dihedrals of the restraint and `lambda_torsions` 1, as the System
+  of that path has them. A window may have a REST2 scale of its own, finite and at least 1; in a
+  schedule of scale 1 (a leg without REST2, whose System has no REST2) every window has exactly 1.
+  The scale of the file is finite and at least 1, and REST2 is on (above 1) in the file exactly
+  where it is on in the run, before the two scales are compared (`rest2_scale_differs`, the one
+  comparison of every reader). These are checked before the leg writes anything, for a given
+  file before `--reschedule` sets the windows and samples of the leg aside; a file the checks
+  cannot read is refused with its name and what to do.
 - The boosted replicas of `sampling.boosted_end_replicas` are auxiliary windows: they are not
   in `schedule.yaml`. Each has an ID of its own, numbered on from those of the schedule, and
   names the window it was made from as its parent (`cufep.workflow.replica_state_table` gives the
@@ -1864,7 +1884,31 @@ exchanged.
   the replacement of a worker is refused, the other workers of the leg on that device are
   stopped and replaced with it (the error has made their Contexts useless, and one of them
   that had nothing left to compute would keep the server waiting); what they computed in
-  the iteration before the error stays.
+  the iteration before the error stays. The Context of the leg's own process (the walk through
+  its windows and the start of its precalculation) waits in the same way, 10 s apart and 61
+  times at most, unless the process holds a Context already, which the server would wait for;
+  the plain MD (pre-equilibration, MD for the restraint) does the same at its time step
+  (control v1 of ejm_54 in issue #37: a leg started again in a new process after a fatal GPU
+  error was refused at once in each of its three new processes and failed).
+- Every failure of a worker keeps what it was given, so that the failure can be looked at and
+  run again (issue #37): in `failures/` of the leg, one `.npz` per failure, the configurations
+  (positions, velocities, box, and which waters interact where the leg makes grand canonical
+  moves of water) that its replicas start the iteration from, or that its window of a
+  precalculation was given, with a record of the leg, the iteration or window, the states, the
+  worker, its device, its process and the error; the log names the replicas, the states and the
+  process. A record that cannot be written is told in the log and changes nothing of the work.
+  The records go with the samples when a leg is started anew (`--reschedule`). The logs of cuFEP's
+  MPS daemon (whose server names the clients of a device torn down after a fatal GPU error by
+  their process) are kept in `mps_log/<n>/` of the output directory, one directory for each start
+  of the daemon.
+- A process holds no context of the CUDA runtime that it no longer uses. Stock OpenMM's CUDA
+  platform leaves the primary context of the runtime on GPU 0 when a process destroys its first
+  Context, and the process of a leg, whose pre-equilibration runs on stock OpenMM, kept it through
+  its production; under MPS that kept GPU 0 from new workers after a fatal GPU error there until
+  such processes ended (issue #37). The pre-equilibration releases it after every Context it
+  destroys, and the process of a leg before its replica exchange: where no Context of the process
+  is alive and CuPy is not loaded, every primary context the process holds is reset, and the log
+  says so.
 - Several workers share one GPU at the same time through NVIDIA MPS; cuFEP starts its own
   MPS daemon. The oversubscription factor is the number of workers of a job per GPU; it is
   chosen from the size of the system (small systems leave most of a GPU idle); a size is a

@@ -418,6 +418,11 @@ def _entry(job: Job, conn, scheduler_pid: int | None = None, function=None) -> N
         die_with_parent(scheduler_pid)
     lock = hold_job_lock(job.leg_dir)           # noqa: F841  held until this process ends
     job.control = JobControl(conn)
+    # every use of CUDA in this process is cuFEP's: what stock OpenMM leaves of the CUDA runtime may be released here
+    # (cufep.backends.base.release_runtime_contexts; issue #37)
+    from cufep.backends.base import own_this_process
+
+    own_this_process()
     (function or job.runner())(job)
 
 

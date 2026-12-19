@@ -13,9 +13,17 @@ Two settings choose the path (issue #34):
       go (discharge), then the Lennard-Jones interactions (vanish). The path of every run before paths
       existed.
     * ``staged``: no stage of its own for the restraint. Its dihedral terms come on while the charges
-      and the first part of the Lennard-Jones interactions go, its distance and angles while the rest
-      of the Lennard-Jones interactions go: the 64 rows of the bound leg of Table S1 of Wu, König,
-      Boresch and Cossins (J. Chem. Theory Comput. 2025, 21, 8330, Supporting Information).
+      and the first part of the Lennard-Jones interactions go, its distance while the rest of the
+      Lennard-Jones interactions go: the 64 rows of the bound leg of Table S1 of Wu, König, Boresch and
+      Cossins (J. Chem. Theory Comput. 2025, 21, 8330, Supporting Information), the column dihedral for
+      the dihedral terms and the column angle/bond for the distance. The two angles take the column
+      dihedral (cuFEP's own, the owner's decision of 2026-12-17, issue #37): a dihedral is not defined
+      where an angle of its four points is 0 or 180 degrees, and its force grows without bound as an
+      angle comes near a straight line. That the fatal GPU errors of the plugin came from this is the
+      leading hypothesis, not established (docs/configuration.md gives the numbers; the angles are held
+      away from a straight line by the coefficient of the state, which is no bound for every window,
+      side and ligand). The first version of the path (version 1) switched the angles on with the
+      distance.
     * ``synchronous``: the whole restraint comes on linearly along the leg, while the ligand goes.
 
 ``torsion_softening``
@@ -54,8 +62,10 @@ from cufep.sampling.states import STAGES_COMPLEX, STAGES_SOLVENT, AlchemicalStat
 
 RESTRAINT_SCHEDULES = ("sequential", "staged", "synchronous")
 TORSION_SOFTENING = ("off", "rotatable")
-#: raised when the rule of a path changes, so that samples of the path as it was are not continued
-PATH_VERSION = 1
+#: the version of the rule of each path of a complex leg, raised when that rule changes, so that samples of the path
+#: as it was are not continued; every other path has version 1. ``staged`` 2: the angles of the restraint come on
+#: with its dihedrals (issue #37; version 1 switched them on with the distance)
+PATH_VERSIONS = {"staged": 2}
 
 # ---------------------------------------------------------------------------- Table S1 of Wu et al. 2025
 # Bound leg ("RXRX Bound"), 64 rows. Coul: rows 0 to 20 in steps of 0.05, then 1.
@@ -71,7 +81,8 @@ _BOUND_DIHEDRAL = (
     0.0000, 0.0100, 0.0117, 0.0136, 0.0158, 0.0185, 0.0215, 0.0251, 0.0293, 0.0341, 0.0398, 0.0464,
     0.0541, 0.0631, 0.0736, 0.0858, 0.1000, 0.1166, 0.1359, 0.1585, 0.1848, 0.2154, 0.2512, 0.2929,
     0.3415, 0.3981, 0.4642, 0.5412, 0.6310, 0.7356, 0.8577, 1.0000)
-#: the column "angle/bond" (the distance and the two angles of the restraint), rows 32 to 63 (0 before)
+#: the column "angle/bond", rows 32 to 63 (0 before): the distance of the restraint (the two angles take the column
+#: "dihedral" since issue #37, the module docstring)
 _BOUND_DISTANCE_ANGLES = (
     0.0100, 0.0116, 0.0135, 0.0156, 0.0181, 0.0210, 0.0244, 0.0283, 0.0328, 0.0381, 0.0442, 0.0512,
     0.0595, 0.0690, 0.0800, 0.0928, 0.1077, 0.1250, 0.1450, 0.1682, 0.1951, 0.2264, 0.2626, 0.3047,
@@ -141,7 +152,8 @@ class LegPath:
 
     @property
     def restraint_in_parts(self) -> bool:
-        """Whether the two parts of the restraint have coefficients of their own on this path."""
+        """Whether the parts of the restraint (distance, angles, dihedrals) have coefficients of their own on this
+        path."""
         return self.restrained and self.restraint_schedule == "staged"
 
     @property
@@ -203,10 +215,12 @@ class LegPath:
             state = (AlchemicalState(0.0, 1.0 - lam, 1.0) if stage == "discharge"
                      else AlchemicalState(0.0, 0.0, 1.0 - lam))
             if self.restraint_schedule == "staged":
-                distance_angles, dihedrals = self._restraint_parts(stage, lam)
+                distance, dihedrals = self._restraint_parts(stage, lam)
+                angles = dihedrals                       # (module docstring: the angles with the dihedrals)
             else:
-                distance_angles = dihedrals = self.progress(stage, lam)
-            state = replace(state, lambda_restraints=distance_angles, lambda_restraint_dihedrals=dihedrals)
+                distance = angles = dihedrals = self.progress(stage, lam)
+            state = replace(state, lambda_restraints=distance, lambda_restraint_angles=angles,
+                            lambda_restraint_dihedrals=dihedrals)
             if rest2_scale != 1.0:
                 state = replace(state, rest2_scale=rest2_scale_along_leg(stages, stage, lam, rest2_scale))
         else:
@@ -217,7 +231,8 @@ class LegPath:
 
     @staticmethod
     def _restraint_parts(stage: str, lam: float) -> tuple[float, float]:
-        """The coefficients (distance and angles, dihedrals) of the staged path, from the bound leg of Table S1."""
+        """The coefficients of the staged path from the bound leg of Table S1: the column angle/bond (the distance)
+        and the column dihedral (the dihedrals, and the angles: :meth:`state`)."""
         table = bound_table()
         n_coul = len(_BOUND_COUL)
         rows = table[:n_coul] if stage == "discharge" else table[n_coul - 1:]
@@ -230,13 +245,19 @@ class LegPath:
         return self.state(stages[0], 0.0), self.state(stages[-1], 1.0)
 
     # -- written and read ---------------------------------------------------------------
+    @property
+    def version(self) -> int:
+        """The version of the rule of this path (:data:`PATH_VERSIONS`)."""
+        return PATH_VERSIONS.get(self.restraint_schedule, 1) if self.restrained else 1
+
     def to_dict(self) -> dict:
         return {"leg": self.leg, "restraint_schedule": self.restraint_schedule,
-                "torsion_softening": self.torsion_softening, "version": PATH_VERSION}
+                "torsion_softening": self.torsion_softening, "version": self.version}
 
     @classmethod
     def from_dict(cls, d: dict) -> "LegPath":
-        if int(d.get("version", PATH_VERSION)) != PATH_VERSION:
-            raise ValueError(f"the path is of version {d.get('version')}, this code has version {PATH_VERSION}")
-        return cls(leg=str(d["leg"]), restraint_schedule=str(d["restraint_schedule"]),
+        path = cls(leg=str(d["leg"]), restraint_schedule=str(d["restraint_schedule"]),
                    torsion_softening=str(d["torsion_softening"]))
+        if int(d.get("version", path.version)) != path.version:
+            raise ValueError(f"the path is of version {d.get('version')}, this code has version {path.version} of it")
+        return path

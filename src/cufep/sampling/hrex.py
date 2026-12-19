@@ -17,6 +17,7 @@ import multiprocessing as mp
 import os
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -182,6 +183,60 @@ WORK_ATTEMPTS = 5
 START_ROUNDS = 2
 #: the file beside the samples of a leg that holds the last number of a start given out (``_new_start_number``)
 STARTS_FILE = "starts.json"
+#: the directory of a leg (beside its samples, ``hrex``) that keeps what a worker was given when it failed
+#: (:func:`keep_failure`; issue #37)
+FAILURES_DIR = "failures"
+
+
+def keep_failure(directory, name: str, record: dict, positions, boxes, velocities, water_on=None) -> Path:
+    """Keep what a worker that failed was given, so that the failure can be looked at and run again (issue #37: the
+    configurations that a fatal GPU error came with were lost with their worker): the configurations of its replicas
+    or of its window (``positions``, ``boxes`` and ``velocities``, one row each; ``water_on``, which waters interact,
+    for a leg with grand canonical moves of water) and ``record`` (the leg, the worker, its device and process, the
+    iteration or window, the states and the error), in ``directory/<name>.npz``, written in one step. A name that is
+    there already gets a number: nothing kept is written over. The one writer of these records, for the exchange
+    (:meth:`ReplicaExchangeSampler._advance`) and the windows of a pool (:meth:`WindowPool.run`)."""
+    from cufep.files import publish_npz
+
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    path, n = directory / f"{name}.npz", 1
+    while path.exists():
+        n += 1
+        path = directory / f"{name}_{n}.npz"
+    arrays = {"positions": np.asarray(positions, dtype=float), "boxes": np.asarray(boxes, dtype=float),
+              "velocities": np.asarray(velocities, dtype=float)}
+    if water_on is not None:
+        arrays["water_on"] = np.asarray(water_on, dtype=bool)
+    return publish_npz(path, record=np.array(json.dumps(record, default=str)), **arrays)
+
+
+def kept_failure(directory, name: str, record: dict, positions, boxes, velocities, water_on=None) -> str:
+    """:func:`keep_failure`, told as a part of a line of the log: where it is kept, or why it could not be. A record
+    that cannot be written does not change what happens to the work of the worker: it is told, and the work goes on
+    as it would without it."""
+    if directory is None:
+        return "what it was given is not kept (no directory for it)"
+    try:
+        path = keep_failure(directory, name, record, positions, boxes, velocities, water_on)
+    except Exception as exc:  # noqa: BLE001  a record of the failure, not a part of the calculation
+        return f"what it was given could not be kept ({type(exc).__name__}: {exc})"
+    return f"what it was given is kept in {path}"
+
+
+def process_of(worker) -> int | None:
+    """The process number of a worker in its own process (None for one without): the number the MPS server names its
+    clients by in its log."""
+    return getattr(getattr(worker, "proc", None), "pid", None)
+
+
+def mps_log_of_this_run() -> str | None:
+    """The directory of the logs of the MPS daemon this process is a client of (``mps_log/<n>`` of the output directory,
+    :func:`cufep.mps.log_directory`), as its last part, or None without one: a process number is reused across starts
+    of the daemon, and a record of a failure is joined to the log of its own start by both (the owner's review of
+    2728474)."""
+    path = os.environ.get("CUDA_MPS_LOG_DIRECTORY")
+    return os.path.basename(os.path.normpath(path)) if path else None
 
 
 def refused_by_mps(exc: BaseException) -> bool:
@@ -229,6 +284,32 @@ def started_worker(make, timeout: float = 600.0, log=None, made=None, refused=No
                     f"again in {START_WAIT_S:.0f} s (start {attempt + 1} of at most {START_ATTEMPTS})")
             time.sleep(START_WAIT_S)
     raise AssertionError("the last start returns or raises")
+
+
+def context_taken(make, what: str, log=None):
+    """``make()``, a Context of this process on a GPU, made again after :data:`START_WAIT_S` seconds while the NVIDIA
+    MPS server does not take it (:data:`MPS_NOT_READY`; it takes no new client while it clears a device after a fatal
+    GPU error there), :data:`START_ATTEMPTS` times at most, each told to ``log``; any other failure, and the last
+    refusal, is raised, and the leg goes on in a new process (:mod:`cufep.scheduler`). The rule of the workers
+    (:func:`started_worker`) and of the plain MD (``cufep.sampling.equilibrate.with_time_step_recovery``) for the
+    Context of the leg itself (plan of 2026-12-17, step 5b; control v1 of ejm_54: a leg started again after a fatal
+    GPU error on its device was refused at once in each of its three new processes and failed). A process that holds
+    a Context of its own does not wait: the server may wait for that one to leave, as it waits for every client of the
+    device (:data:`HOLDER_REFUSED`), and the refusal is raised at once."""
+    from cufep.backends.base import live_contexts, needs_a_new_process
+
+    for attempt in range(1, START_ATTEMPTS + 1):
+        try:
+            return make()
+        except Exception as exc:
+            if not refused_by_mps(exc) or needs_a_new_process(exc) or attempt == START_ATTEMPTS or live_contexts():
+                raise
+            if log is not None:
+                log(f"{what}: the MPS server did not take its Context (it takes no new client while it clears a "
+                    f"device, as after a fatal GPU error there); it is made again in {START_WAIT_S:.0f} s (attempt "
+                    f"{attempt + 1} of at most {START_ATTEMPTS})")
+            time.sleep(START_WAIT_S)
+    raise AssertionError("the last attempt returns or raises")
 
 
 def replace_worker(workers: list, w: int, make, number, tell, before_stopping=None, holder_device=None) -> list[int]:
@@ -374,9 +455,16 @@ class WindowPool:
     noise again in the new process).
     """
 
-    def __init__(self, spec: LegSpec, devices: list, log=print, holds=None, start: int = 0) -> None:
+    #: where what a worker was given is kept when its window fails (:func:`keep_failure`; None: nothing is kept), and
+    #: the start of the leg: those of a pool that is not given them
+    failures_dir = None
+    start = 0
+
+    def __init__(self, spec: LegSpec, devices: list, log=print, holds=None, start: int = 0,
+                 failures_dir=None) -> None:
         ctx = mp.get_context("spawn")
         self.spec, self.log, self.holds = spec, log, holds
+        self.failures_dir, self.start = failures_dir, start
         self._make = lambda device, number: _Process(ctx, spec, device, None, number, start)
         self._next_worker_id = len(devices)
         self.workers, _described = start_workers(
@@ -414,8 +502,9 @@ class WindowPool:
         failures: dict[int, int] = {}                      # task index -> how often its window failed
         undelivered: dict[int, int] = {}                   # worker position -> workers in a row that took nothing
 
-        def count(i: int, error: WorkerError) -> None:
+        def count(i: int, error: WorkerError, worker) -> None:
             failures[i] = failures.get(i, 0) + 1
+            self._keep_failure(tasks[i], i, failures[i], worker, error)
             if failures[i] >= WORK_ATTEMPTS:
                 raise WorkerError(f"a window of the lambda precalculation failed {WORK_ATTEMPTS} times ({GIVEN_UP}): "
                                   f"{error}") \
@@ -448,7 +537,7 @@ class WindowPool:
             if died:
                 i = busy.pop(v)
                 started.pop(v, None)
-                count(i, WorkerError(f"a worker of the lambda precalculation died (device {worker.device})"))
+                count(i, WorkerError(f"a worker of the lambda precalculation died (device {worker.device})"), worker)
                 retry[v] = i
                 return
             if msg is None:
@@ -457,7 +546,7 @@ class WindowPool:
                 return
             failure = answered(v, msg)
             if failure is not None:
-                count(*failure)
+                count(*failure, worker)
                 retry[v] = failure[0]
 
         def replace(pos: int, what: str) -> None:
@@ -469,7 +558,7 @@ class WindowPool:
         def failed(pos: int, i: int, error: WorkerError) -> None:
             busy.pop(pos, None)
             started.pop(pos, None)
-            count(i, error)
+            count(i, error, self.workers[pos])
             retry[pos] = i
             replace(pos, f"{str(error)[:300]}; restarting it and running its window again")
 
@@ -535,6 +624,24 @@ class WindowPool:
                     raise MovesError(msg[1]) from ended
             raise
         return results
+
+    def _keep_failure(self, task: dict, i: int, failures: int, worker, error: BaseException) -> None:
+        """Keep the configuration and the state of window ``i`` (``task``), whose run on ``worker`` failed for the
+        ``failures``-th time, with what names the worker and the failure (:func:`keep_failure`), and tell the log."""
+        config = task.get("config")
+        process = process_of(worker)
+        record = {"leg": self.spec.name, "window": int(i), "attempt": int(failures), "start": int(self.start),
+                  "worker": int(worker.worker_id), "device": worker.device, "process": process,
+                  "state": task.get("state"), "error": str(error), "mps_log": mps_log_of_this_run()}
+        if config is None:
+            kept = "it was given no configuration of its own"
+        else:
+            pos, box, vel, *water_on = config
+            kept = kept_failure(self.failures_dir, f"precalculation_start{self.start}_window{i}_worker"
+                                f"{worker.worker_id}", record, [pos], [box], [vel],
+                                [water_on[0]] if water_on else None)
+        self._tell(f"lambda precalculation: worker {worker.worker_id} (device {worker.device}, process {process}) "
+                   f"failed with window {i}; {kept}")
 
     def close(self) -> None:
         for w in self.workers:
@@ -626,6 +733,8 @@ class ReplicaExchangeSampler:
         self.device_history: list[tuple[int, list]] = []
         self.accepted = self.attempted = 0
         self.restarts = 0
+        #: where what a worker that failed was given is kept (:func:`keep_failure`): beside the samples, in the leg
+        self.failures_dir = Path(storage_dir).parent / FAILURES_DIR
 
     # -- life cycle -------------------------------------------------------------------
     def start(self) -> None:
@@ -988,6 +1097,26 @@ class ReplicaExchangeSampler:
             lambda device, n: _Process(ctx, self.spec, device, self.arrays.names, n, self.start_number),
             number, lambda text: self.log(f"[{self.spec.name}] {text}")))
 
+    def _keep_failure(self, worker, w: int, attempt: int, error: BaseException) -> None:
+        """Keep the configurations ``worker`` (at position ``w``) was given in this iteration, from which its replicas
+        are run again, with what names it and its failure (:func:`keep_failure`), and tell the log which replicas and
+        states it had and its process (the MPS server names its clients by their process: issue #37)."""
+        replicas = [r for r, _ in self._assignments(w)]
+        states = [int(self.state_of_replica[r]) for r in replicas]
+        process = process_of(worker)
+        record = {"leg": self.spec.name, "iteration": int(self.iteration), "attempt": int(attempt),
+                  "start": int(self.start_number), "worker": int(worker.worker_id), "device": worker.device,
+                  "process": process, "replicas": replicas, "states": states, "error": str(error),
+                  "mps_log": mps_log_of_this_run()}
+        if self.spec.state_ids is not None:
+            record["state_ids"] = [int(self.spec.state_ids[s]) for s in states]
+        water_on = None if self.spec.gcmc is None else self.arrays.won[self.cur][replicas] > 0.5
+        kept = kept_failure(self.failures_dir, f"start{self.start_number}_iteration{self.iteration}_worker"
+                            f"{worker.worker_id}", record, self.arrays.pos[self.cur][replicas],
+                            self.arrays.box[self.cur][replicas], self.arrays.vel[self.cur][replicas], water_on)
+        self.log(f"[{self.spec.name}] iteration {self.iteration}: worker {worker.worker_id} (device {worker.device}, "
+                 f"process {process}) failed with replica(s) {replicas} in state(s) {states}; {kept}")
+
     def _advance(self, record: bool, steps: int | None) -> list[dict]:
         """One iteration on every worker.
 
@@ -1005,14 +1134,19 @@ class ReplicaExchangeSampler:
         # the worker that gave each result, fixed when it gave it: a worker that gave its result can be replaced
         # later in this iteration with another of its device (review of b5f706b: the record named the successor)
         ran_by: list[int] = [worker.worker_id for worker in self.workers]
-        failed: list[tuple[int, WorkerError]] = []
+        failed: list[tuple[int, WorkerError, object]] = []
         for w, worker in enumerate(self.workers):
             try:
                 results[w], ran_by[w] = worker.result(timeout), worker.worker_id
             except WorkerError as exc:
-                failed.append((w, exc))
+                failed.append((w, exc, worker))
+        # what every worker that failed in this iteration was given is kept before any of them is replaced: a
+        # replacement that fails (refused by the MPS server, or work given up) ends the iteration, and the workers
+        # after it would not be kept (the owner's review of 1e5f569: the source of a fault may be among them)
+        for w, exc, worker in failed:
+            self._keep_failure(worker, w, 1, exc)
         replaced: set[int] = set()       # a worker that failed may have been replaced with another of its device
-        for w, exc in failed:
+        for w, exc, _worker in failed:
             if self.inline:
                 raise exc
             error, new = exc, w in replaced
@@ -1030,6 +1164,7 @@ class ReplicaExchangeSampler:
                     break
                 except WorkerError as again:
                     error = again
+                    self._keep_failure(self.workers[w], w, attempt, again)
             else:
                 raise WorkerError(f"worker {w} failed {WORK_ATTEMPTS} times from the same configurations at iteration "
                                   f"{self.iteration} ({GIVEN_UP}): {error}") from error

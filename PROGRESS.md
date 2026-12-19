@@ -98,77 +98,81 @@ Open items:
 - `membrane.orientation: auto` stops unless two of its three methods agree within 15 degrees and
   5 A: a stop of cuFEP's own without a published basis. Kept as it is; waits for the owner's
   decision (`.claude/rules/fep-invariants.md`).
-- Recovery from failures (issue #37, 2026-12-15): on the backend of the leg, never on stock OpenMM (Change Log of
-  that day). Open: why configurations of the staged path become non-finite in its states 22-26 (dihedral terms of
-  the restraint on, distance and angles off); not verified on a GPU since the change.
+- Issues #37, #38 (plan `docs/plans/2026-12-17-plugin-fault.md`, draft PR #39): in ejm_54, the first worker to report
+  each of the 9 GPU faults held the replica nearest a straight line on that GPU (dihedrals on, angles off). Replays
+  showed near-collinear restraint angles; the angles now come on with the dihedrals (path staged version 2). The failing
+  replica and the sequence to error 719 remain unconfirmed. A GPU was held after a fault by the processes of the legs
+  (the CUDA runtime on GPU 0): released. Replayed alone on one GPU (`spikes/m70`), the kept configuration of the one
+  replica of a fault's first reporter gave 719 again (replica 17, state 19, one random stream; theta_B 10.6 degrees from
+  a line 25 steps before). Controls of ejm_54 from the same inputs on 8 GPUs: v1 9 faults (one leg failed with 807,
+  plan step 5b, now fixed), v2 none. Both full sets with image bb37263 (path staged v2, 5b): no fatal GPU error; TYK2
+  RMSE 1.18 (record 1.29), A2A 4.18 (record 4.09); not in `benchmarks/results/`. Step 5c (counts): issue #40, not here.
 - The conda environment is not locked (`docker/environment.yml` pins OpenMM 8.4, CUDA 13.4,
   ProLIF 2.2.3 and MDAnalysis 2.11 only); a rebuild of the image can change other packages.
 
 ## Change Log
 
-### 2026-12-17 — [design] The settings of the benchmark runs are the defaults
-- What: `alchemy.restraint_schedule` sequential -> staged, `alchemy.torsion_softening` off -> rotatable, and the
-  complex leg of adaptive lambda scheduling starts from the rows of the bound leg of Table S1 of Wu, Koenig,
-  Boresch and Cossins 2025 (21 discharge and 44 vanish values: 64 windows, from 30; `staged` has no restrain
-  stage, and a leg on `sequential` starts with 69). The solvent leg is
-  unchanged. The records of both full sets are those runs, and the wiki and both READMEs give their numbers.
-- Why: the owner's decision of 2026-12-17 — what both benchmark sets were run with becomes the default.
-- Results (mean of 3 calculations per ligand, the images of commits e9fc5fe, b5f706b and 502b183, the last of
-  which put the sets together): TYK2 16 of 16, MUE 1.23, centred RMSE 0.89,
-  Kendall tau 0.62; A2A 17 of 17, MUE 3.79, centred RMSE 1.53, tau 0.35. No result NOT RELIABLE in either set
-  (before: centred RMSE 0.88 and 1.73, tau 0.43 and 0.37, one NOT RELIABLE).
-- Refs: PR #36 (410d166, 33192f4, ce3f656); `docs/configuration.md`, `benchmarks/results/README.md`,
-  `docs/wiki/Accuracy*.md`.
+### 2026-12-19 — [progress] Issue #37: both full benchmark sets on path staged v2, no fatal GPU error
+- What: `cufep benchmark run <set> --tier full`, image bb37263, the defaults, 3 repeats, 8 GPUs; every ligand has a
+  result, no failed leg. MPS teardowns, worker 719s, 807 waits, non-finite: 0 in both sets. Against the record of
+  `benchmarks/results/` on the same ligands: TYK2 (16) RMSE 1.18 [0.95, 1.38] / 1.29, centred RMSE 0.95 / 0.89,
+  Kendall tau 0.48 / 0.62; A2A (17) RMSE 4.18 [3.48, 4.82] / 4.09, centred 1.65 / 1.53, tau 0.32 / 0.35 (95%
+  bootstrap, `cufep.benchmarks.stats`). Runs: `runs/benchmark_{tyk2,a2a}_full_i37-bb37263`. Not recorded in
+  `benchmarks/results/` (the owner decides).
+- Refs: plan `docs/plans/2026-12-17-plugin-fault.md`; PR #39.
 
-### 2026-12-16 — [amendment] The owner's review of 1d54b9a: one read of the record of the samples of a leg
-- What: within `one_read_of_the_records` the record of the samples of a leg is read once by one analysis, so every
-  value of it (the water, the bonded terms of the dummies, the rule of the mover) is one value in the summary and
-  in its checks; the checks of the water take the repeats the directory combines now.
-- Why: a read that failed left a value unknown for one reader and not for the next: the network of one water was
-  written in place of a summary that gave none, and a record replaced under a leg was saved. A directory whose
-  `sampling.repeats` was lowered was combined by a run and refused by the analysis.
-- Verified: the reviewer's 5 cases (4 fail on 1d54b9a) and 74 tests of the water and the network pass on 39d414d;
-  whole unit suite 1562 passed, 0 failed on 39d414d.
-- Refs: PR #36 (39d414d); `docs/protocol.md` (running again in the same output directory).
+### 2026-12-17 — [progress] Issue #37: control v2 of ejm_54, no fatal GPU error
+- What: ejm_54, three repeats, from the pre-equilibration and restraint of `runs/i37_diag_ejm_54`, 8 GPUs, the
+  configuration of the full TYK2 tier. Fatal GPU errors (MPS teardowns) / dG (SD of repeats): v1 (image 1115301)
+  9 / -10.38 ± 1.07 kcal/mol over 2 repeats (one failed); v2 (image 7a87a94) 0 / -10.42 ± 1.01 over 3; the record
+  (fefb683, v1) 9 / -10.20 ± 0.70. Experiment -10.53. Lowest overlap of the complex legs 0.105 (v1), 0.107-0.108 (v2).
+  One ligand, one run per arm. Runs: `runs/i37_ctl_v1_ejm_54`, `runs/i37_ctl_v2_ejm_54`.
+- Refs: plan `docs/plans/2026-12-17-plugin-fault.md` (P1-2); PR #39.
 
-### 2026-12-16 — [amendment] An independent review of f65fcda: the moves made known from the result alone
-- What: whether a complex leg made the moves is read from its result alone (the counts of the moves); the record of
-  its samples gives the values of the water and the rule only. The analysis and the run read what a summary holds
-  of the water of each repeat with a ddG through one function (also of a summary that holds it of the edge alone).
-- Why: records of samples without the moves put under legs with the counts wrote the network of one water in place
-  of a summary without one; f65fcda refused the analysis after legs run again for a repeat without a ddG.
-- Verified: the reviewer's cases and one guard (12; 9 fail on f65fcda) and 243 related tests pass on 22e8bc0;
-  whole unit suite 1532 passed on d332327, 1541 on f65fcda, 1553 on 22e8bc0.
-- Refs: PR #36 (22e8bc0); `docs/protocol.md` (running again in the same output directory).
+### 2026-12-17 — [progress] Issue #37: the fault replayed alone, control v1, the Context of a leg waits for MPS
+- What: the replay (`runs/configs/i37_isolation.sh`, 168 tries) gave 719 twice, both of replica 17 in state 19 with
+  one random stream (dihedrals 0.1585, angles 0; theta_B from 154.5 to 169.4 degrees, restraint force on G0 1207
+  kJ/mol/nm 25 steps before). Control v1 (image of 1115301): 9 faults, the 6 in the exchange all (a) and (b) of
+  `spikes/m73`; dG -10.38 ± 1.07 kcal/mol (SD, 2 repeats; repeat 1 complex failed with 807). Step 5b: the Context of
+  a leg waits for the MPS server as a worker does (`context_taken`). Results in `runs/i37_ctl_v1_ejm_54`.
+- Refs: plan `docs/plans/2026-12-17-plugin-fault.md`; PR #39; `docs/protocol.md` (if a worker fails).
 
-### 2026-12-16 — [amendment] An independent review of 22e8bc0: the water read from the leg itself
-- What: the analysis that writes the summary again and the check before a run both read what the complex leg of a
-  repeat gives of the water from the leg itself (`water_read_now`), whatever that repeat has now; a result that
-  cannot be read refuses. An edge whose `conditions` are not a record holds no water, and the repeats named among
-  those that did not record the values are numbers.
-- Why: the analysis read the repeats of the edge made again, which hold the water only while they have a ddG: a
-  repeat whose solvent leg a stopped run had begun was not compared, and once that leg had finished again the next
-  analysis took a record of the samples replaced under its complex leg.
-- Verified: the reviewer's 3 reproductions (4 cases, all fail on 22e8bc0) and 16 of the module pass; 65 tests of
-  the water and the network pass; whole unit suite 1557 passed, 0 failed on 72ef974.
-- Refs: PR #36 (72ef974); `docs/protocol.md` (running again in the same output directory).
+### 2026-12-17 — [amendment] The owner's review of 39076f5: one comparison of the REST2 scale, one reader of schedules
+- What: a schedule's REST2 scale is finite, at least 1 and on or off as in the run (`rest2_scale_differs`, every
+  reader); windows of a scale-1 file exactly 1. Checks before a run read schedules by one reader that names the file
+  and the remedy. `spikes/m73`, `m70` leave out repeats with precalculation failures only; m73 counts a record once.
+- Why: the owner's review of 39076f5 and an independent review. Verified: tests fail on 39076f5. Refs: PR #39.
 
-### 2026-12-16 — [amendment] The owner's review of d3f7278: where the water comes from, value by value
-- What: where each value of the water that a summary holds comes from is told as it is read: every value where the
-  result of the leg records none, the rule for the velocities of an inserted water alone where it records the values
-  and not the rule; where a value is read as another and the result cannot be read, nothing is written.
-- Why: three failed reads of a result wrote the network of another water (a +0.67, b -0.83, c +0.17 kcal/mol) with
-  no leg run again; a rule changed in the record of the samples of such a result was taken.
-- Verified: the reviewer's 9 cases (3 fail on d332327) and 83 tests of the water and the network pass on f65fcda;
-  whole unit suite of f65fcda running.
-- Refs: PR #36 (f65fcda); `docs/protocol.md` (running again in the same output directory).
+### 2026-12-17 — [amendment] The owner's review of 97bd6a7: windows a leg's System cannot take, the barrier corrected
+- What: refused before a run writes or `--reschedule` sets a leg aside: a window with a REST2 scale in a schedule of
+  scale 1 (REST2 off), and on the path of the first versions a window with a coefficient of its own for the angles or
+  dihedrals of the restraint or softened torsions. `docs/configuration.md` corrected: the barrier on the side the angle
+  was near is 12.7 to 92.4 kT (3 of the 9 near 180 degrees), not 16 to 89; below 10 kT in some windows only. `spikes/m73`
+  compares the clients of one GPU and joins a record to its own start (still 9 of 9); `spikes/m70` replays a leg
+  without samples; the retry line keeps the GPU error.
+- Why: the owner's review of 97bd6a7. Verified: a unit test per fix (fails on 97bd6a7). Refs: PR #39; the plan.
 
-### 2026-12-16 — [amendment] An independent review of bec134b: the water check refuses only values of the samples
-- What: values of the water that a summary holds and that legs not run again give as others are refused only where
-  they are read from the record of the samples (a result that does not record them); a result that records them is
-  the leg's own record, and a leg run again writes a new one.
-- Why: complex legs run again with a corrected value, the summary not yet written again, refused every analysis.
-- Verified: the reviewer's 2 cases (fail on bec134b) and the 44 of 8913d6d pass on d332327; whole unit suite 1530
-  passed on bec134b, d332327 running.
-- Refs: PR #36 (d332327); `docs/protocol.md` (running again in the same output directory).
+### 2026-12-17 — [amendment] The owner's review of 2728474: the counts of the faults, the windows read safely
+- What: corrects the entry below ("8 of 9"): in all 9 fatal GPU errors of the run of ejm_54 the first worker to report
+  held the replica nearest a straight line, in a state with the dihedrals on and the angles off (`spikes/m73`, joined
+  by the start of the MPS daemon and the process). The failing replica and the sequence to 719 remain unconfirmed.
+  Windows checked for their arrays before they are read, a window's own REST2 scale kept; no release in a process
+  without a Context of its own; a worker in a window of the precalculation says so.
+- Why: the owner's review of 2728474. Verified: a unit test per fix (fails on 2728474). Refs: PR #39; the plan.
 
+### 2026-12-17 — [amendment] The owner's review of 1e5f569: the cause is a hypothesis; the release limited
+- What: corrects the entry "Path staged: the angles of the restraint come on with its dihedrals" below: the cause is
+  the leading hypothesis (in 8 of 9 errors the first worker to report held the replica nearest a straight line; MPS
+  names no source). The release only in job processes and for contexts made after their first Context; a schedule
+  on a path holds the path's states alone; every failed worker kept first; workers tell where an error reached them.
+- Why: the owner's review of 1e5f569 (3 P1, 6 P2).
+- Verified: a unit test per fix; GPU tests 125 passed (ab9db8e). Refs: PR #39; the plan.
+
+### 2026-12-17 — [design] Path staged: the angles of the restraint come on with its dihedrals
+- What: the restraint in three parts (distance, angles, dihedrals); on `staged` the angles take the column dihedral of
+  Table S1, the distance the column angle/bond (path version 2; legs of version 1 are not continued).
+- Why: the owner's decision (option A) after the run of ejm_54: every fatal GPU error came from a replica whose angle
+  was 2 to 23 degrees from a straight line in states 13-24 (dihedrals on, angles off); the plugin's kernel dies on a
+  coordinate that ran away (`spikes/m70`, `spikes/m72`).
+- Verified: whole unit suite 1581 passed, 0 failed (1e5f569); an independent review (1 finding, fixed). GPU: not run.
+- Refs: issue #37; PR #39; `docs/configuration.md` (alchemy.restraint_schedule), `docs/protocol.md` (Paths).

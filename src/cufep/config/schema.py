@@ -249,9 +249,12 @@ class AlchemyConfig(_Section):
     #: inside the ligand are kept either way. Both legs of a ligand must use the same
     annihilate_electrostatics: bool = False
     #: how the Boresch restraint comes on along the complex leg (:mod:`cufep.alchemy.paths`). sequential: first,
-    #: in a stage of its own (restrain), as cuFEP always did. staged: in two parts while the ligand goes, by the
+    #: in a stage of its own (restrain), as cuFEP always did. staged: in parts while the ligand goes, by the
     #: bound leg of Table S1 of Wu et al. 2025: the three dihedral terms with the charges and the first part of
-    #: the Lennard-Jones interactions, the distance and the two angles with the rest of them. synchronous: the
+    #: the Lennard-Jones interactions, the distance with the rest of them; the two angles with the dihedral terms
+    #: (cuFEP's own, the owner's decision of 2026-12-17, issue #37: the force of a dihedral without its angles
+    #: grows without bound as an angle comes near a straight line; that this caused the fatal GPU errors of the
+    #: plugin is the leading hypothesis). synchronous: the
     #: whole restraint linearly with the progress of the leg. staged is the default by the owner's decision of
     #: 2026-12-17, the path both benchmark sets were run with (benchmarks/results/)
     restraint_schedule: Literal["sequential", "staged", "synchronous"] = "staged"
@@ -1220,8 +1223,8 @@ def path_problems(cfg: "Config") -> list[str]:
                             "in another system than the one of the leg; not available")
         if rc.coordinates == "spherical_euler" and a.restraint_schedule == "staged":
             problems.append("restraints.coordinates: spherical_euler with alchemy.restraint_schedule: staged: the "
-                            "two parts of the staged schedule are those of Boresch's six coordinates (the distance "
-                            "with the two angles, and the three dihedral angles); use sequential or synchronous")
+                            "parts of the staged schedule are those of Boresch's six coordinates (the distance, "
+                            "the two angles and the three dihedral angles); use sequential or synchronous")
     else:
         if rc.force_constants == "fitted":
             problems.append("restraints.force_constants: fitted is the fit of restraints.type: lddm; a Boresch "

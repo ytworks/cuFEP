@@ -920,7 +920,7 @@ def test_a_compound_is_not_prepared_again_between_its_preparation_and_its_jobs(s
         (lig_dir / "prep").mkdir(parents=True, exist_ok=True)
         (lig_dir / "prep" / "prep.json").write_text(json.dumps({"n_atoms_complex": 100, "n_atoms_solvent": 50}))
 
-    def the_gpus(jobs, gpus, factor, log):
+    def the_gpus(jobs, gpus, factor, log, out_dir=None):
         reached.append(sorted({job.ligand for job in jobs}))
         raise RuntimeError("the jobs are reached")
 

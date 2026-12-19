@@ -414,7 +414,7 @@ def test_rest2_backends_agree(rest2_leg):
 @pytest.fixture(scope="module")
 def path_leg():
     """Two dipeptides in a 3.2 nm water box on a staged path with softened torsions and REST2: one peptide is
-    the ligand, restrained to the other with the restraint in two parts, the torsions about its N-CA and CA-C
+    the ligand, restrained to the other with the restraint in parts, the torsions about its N-CA and CA-C
     bonds softened. Windows in both stages, where the dihedral part is on alone and where both parts are."""
     from conftest import build_dipeptides_in_water
 
@@ -474,7 +474,7 @@ def group_leg():
 @pytest.mark.parametrize("leg", ["path_leg", "group_leg"])
 @pytest.mark.parametrize("backend", ["openmm", pytest.param("cupotential", marks=needs_plugin)])
 def test_path_state_energies_match_setting_each_state(request, leg, backend):
-    """The restraint in two parts and the softened torsions, with REST2 (``path_leg``), and the restraint
+    """The restraint in parts and the softened torsions, with REST2 (``path_leg``), and the restraint
     between the centres of groups that comes on with the progress of the leg (``group_leg``): the evaluation of
     all state energies equals switching the Context to each state, after dynamics in a window where the
     restraint is partly on; and a ligand moved by a cell vector has the same energies. On the second leg the
@@ -586,7 +586,7 @@ def test_the_states_of_a_path_on_a_backend_are_those_of_a_context_set_to_each(bi
                                pressure_bar=1.0, **path_check_case(big_dipeptides, rest2, coefficients, softened))
     assert beyond_tolerance(record) == [], record["differences"]
     assert record["platform"] == "CUDA" and record["backend"] == backend and record["precision"] == "mixed"
-    assert record["system"]["rest2"] == rest2 and record["system"]["restraint_in_two_parts"]
+    assert record["system"]["rest2"] == rest2 and record["system"]["restraint_in_parts"]
     assert all(number["value"] is not None for number in record["differences"].values())
 
 
@@ -1636,3 +1636,66 @@ def test_the_restraint_in_spherical_coordinates_and_euler_angles_is_that_of_nump
     red_moved, direct_moved = energies()
     assert np.max(np.abs((red_moved - red_moved[0]) - (red - red[0]))) < 0.02
     assert np.max(np.abs((direct_moved - direct_moved[0]) - (direct - direct[0]))) < 0.02
+
+
+def _held_after_a_stock_context(queue) -> None:
+    """In a process of its own: the GPUs on which nvidia-smi lists the process after it destroyed a Context of stock
+    OpenMM on GPU 0, then after release_runtime_contexts, and whether a Context made after that integrates."""
+    import gc
+    import os
+    import subprocess
+
+    import openmm.app as app
+    import openmm.unit as u
+
+    from cufep.backends.base import own_this_process, release_runtime_contexts
+
+    own_this_process()                     # (a process of cuFEP, as a job of the scheduler is)
+
+    def listed() -> list[str]:
+        out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,gpu_uuid", "--format=csv,noheader"],
+                             capture_output=True, text=True).stdout.splitlines()
+        return sorted(line.split(", ")[1] for line in out if line.split(", ")[0] == str(os.getpid()))
+
+    ff = app.ForceField("amber14/tip3p.xml")
+    modeller = app.Modeller(app.Topology(), [])
+    modeller.addSolvent(ff, boxSize=mm.Vec3(2.5, 2.5, 2.5) * u.nanometer)
+    system = ff.createSystem(modeller.topology, nonbondedMethod=app.PME, nonbondedCutoff=0.9 * u.nanometer,
+                             constraints=app.HBonds)
+    stock = get_backend("openmm", platform="CUDA", precision="mixed")
+
+    def run() -> float:
+        integrator = mm.LangevinMiddleIntegrator(300 * u.kelvin, 1 / u.picosecond, 0.002 * u.picoseconds)
+        context = stock.make_context(stock.prepare_system(system), integrator, 0)
+        context.setPositions(modeller.positions)
+        integrator.step(10)
+        return context.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
+
+    run()
+    gc.collect()
+    after_destroy = listed()
+    released = release_runtime_contexts()
+    after_release = listed()
+    energy = run()
+    gc.collect()
+    queue.put({"after_destroy": after_destroy, "released": released, "after_release": after_release,
+               "energy": energy, "at_the_end": listed()})
+
+
+@needs_cuda
+def test_a_process_that_destroyed_a_stock_context_holds_no_gpu_after_the_release():
+    """Issue #37 (spikes/m71_context_on_gpu_zero.py): stock OpenMM leaves the primary context of the CUDA runtime on
+    GPU 0 when a process destroys its first Context, and a process of a leg kept it through its production, which
+    kept GPU 0 from new clients of the MPS server after a fatal GPU error there. After release_runtime_contexts the
+    process holds no GPU, and a Context made after it integrates."""
+    import math
+    import multiprocessing as mp
+
+    ctx = mp.get_context("spawn")
+    queue = ctx.Queue()
+    process = ctx.Process(target=_held_after_a_stock_context, args=(queue,))
+    process.start()
+    seen = queue.get(timeout=600)
+    process.join(60)
+    assert seen["after_destroy"] and seen["released"] == [0], seen
+    assert seen["after_release"] == [] and seen["at_the_end"] == [] and math.isfinite(seen["energy"]), seen

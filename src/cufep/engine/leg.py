@@ -121,14 +121,16 @@ def leg_seeds(seed: int, start: int = 0) -> tuple[int, int]:
             stream_seed(seed, start, LEG_PROCESS_WORKER, BAROSTAT_STREAM))
 
 
-def leg_context(spec, system, box, positions, velocities, device, seed: int, start: int = 0):
+def leg_context(spec, system, box, positions, velocities, device, seed: int, start: int = 0, log=None):
     """A Context of this process for the windows of a leg: the System prepared by the backend of ``spec``, its
     barostat (none for ``spec.barostat`` none), the integrator, and the configuration (``positions`` may be a
     function of the Context, for positions that depend on its molecules). ``seed`` is the seed of the leg, ``start``
-    the start of its process (:func:`leg_seeds`)."""
+    the start of its process (:func:`leg_seeds`). A Context the NVIDIA MPS server does not take yet is made again
+    after a while, as a worker is (:func:`cufep.sampling.hrex.context_taken`, told to ``log``)."""
     import openmm as mm
     import openmm.unit as u
 
+    from cufep.sampling.hrex import context_taken
     from cufep.sampling.worker import backend_of
 
     backend = backend_of(spec)
@@ -141,9 +143,13 @@ def leg_context(spec, system, box, positions, velocities, device, seed: int, sta
     elif spec.barostat != "none":
         prepared.addForce(backend.make_isotropic_barostat(spec.pressure_bar * u.bar, T, spec.barostat_frequency,
                                                           seed=barostat_seed))
-    integ = backend.make_integrator(T, spec.friction_per_ps / u.picosecond, spec.timestep_fs * u.femtoseconds,
-                                    seed=integrator_seed)
-    ctx = backend.make_context(prepared, integ, device)
+    def made() -> tuple:
+        # an integrator of its own for every attempt: one given to a Context that failed may be bound to it
+        integ = backend.make_integrator(T, spec.friction_per_ps / u.picosecond, spec.timestep_fs * u.femtoseconds,
+                                        seed=integrator_seed)
+        return backend.make_context(prepared, integ, device), integ
+
+    ctx, integ = context_taken(made, "the Context of the leg", log)
     ctx.setPeriodicBoxVectors(*[mm.Vec3(*row) for row in box])
     ctx.setPositions(positions(ctx) if callable(positions) else positions)
     ctx.setVelocities(velocities)
@@ -244,7 +250,7 @@ def window_workers(run: LegRun, pool_spec, ctx, n_windows: int, window_ps: float
     makes them (:func:`cufep.sampling.worker.window_mover_on`). ``moves``: the mover of ``ctx`` and its MD steps
     where this process has one already (:func:`from_both_ends`): a Context has one mover, which knows which waters
     interact in it."""
-    from cufep.sampling.hrex import WindowPool
+    from cufep.sampling.hrex import FAILURES_DIR, WindowPool
     from cufep.sampling.worker import window_mover_on
     from cufep.workflow import md_work
 
@@ -259,7 +265,7 @@ def window_workers(run: LegRun, pool_spec, ctx, n_windows: int, window_ps: float
         # the Context of the leg (ctx), on the GPU it was made on (after the MD for the restraint that need not be
         # run.device0: review of 8309f92): the pool must not wait there for a server that waits for it
         with WindowPool(pool_spec, devices[:n_windows], run.log, holds=context_device(ctx),
-                        start=start_of_the_process(job)) as pool:
+                        start=start_of_the_process(job), failures_dir=run.leg_dir / FAILURES_DIR) as pool:
             yield pool_workers(pool, pool_spec, ctx, None if moves is None else moves[0])
 
 
@@ -315,7 +321,7 @@ def starts_from(run: LegRun, start_spec, schedule, start: tuple, system, n_atoms
     either way (:func:`cufep.sampling.worker.window_mover_on`), and a configuration of a leg with grand canonical
     moves of water comes with the waters that interact in it."""
     from cufep.alchemy.schedule import run_window
-    from cufep.sampling.hrex import WindowPool
+    from cufep.sampling.hrex import FAILURES_DIR, WindowPool
     from cufep.sampling.worker import window_mover_on
     from cufep.steps import md_steps
     from cufep.workflow import md_work
@@ -328,11 +334,11 @@ def starts_from(run: LegRun, start_spec, schedule, start: tuple, system, n_atoms
                               f"the start of {len(tasks)} lambda windows")
     if not job.inline and len(devices) >= 2:
         with WindowPool(start_spec, devices[:len(tasks)], run.log,
-                        start=start_of_the_process(job)) as pool:
+                        start=start_of_the_process(job), failures_dir=run.leg_dir / FAILURES_DIR) as pool:
             done = pool.run(tasks)
     else:
         ctx, integ = leg_context(start_spec, system, start[1], start[0], start[2], run.device0, run.seed,
-                                 start=start_of_the_process(job))
+                                 start=start_of_the_process(job), log=run.log)
         mover, interval_steps = window_mover_on(start_spec, ctx, start=start_of_the_process(job))
         done = [run_window(ctx, integ, task, mover, interval_steps) for task in tasks]
         del ctx, integ, mover

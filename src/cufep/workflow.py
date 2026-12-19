@@ -122,7 +122,9 @@ OUTPUT_ROOT_NAMES = frozenset({
     "edges", "network.json", "edges.csv", "ligands.csv", "rbfe_report.md", "rbfe_report.png",
     "rbfe_report_edges.csv", "rbfe_report_edges.png", "rbfe_report_ligands.csv",
     # a benchmark set as configuration files (cufep.benchmarks.configs): its files and the timing of its compounds
-    "configs", "timing"})
+    "configs", "timing",
+    # the logs of the MPS daemons of the runs (cufep.mps.LOG_DIR; the owner's review of 1e5f569)
+    "mps_log"})
 
 
 def ligand_dir_name(name: str) -> str:
@@ -1009,7 +1011,7 @@ def _term_order(term: dict) -> tuple:
 def path_record(built, prep: dict) -> dict:
     """The path of a leg and the force-field terms it scales, as the leg writes them (``path.json``): the path
     with the version of its rule, its stages and the number of rows of its reference table, whether the restraint
-    is in two parts, and every coefficient of the decoupled end of the leg. For softened torsions also the two
+    is in parts, and every coefficient of the decoupled end of the leg. For softened torsions also the two
     patterns, every rotatable bond in the atom numbers of the prepared ligand and in those of the System of this
     leg with the number of torsion terms about it that are scaled, every such term (:func:`softened_term_record`,
     in the atom numbers of the prepared ligand and in ascending order, so that the records of the two legs of a
@@ -1356,8 +1358,9 @@ def boosted_windows(states: list) -> tuple[int, int]:
     the two ends of the replica exchange of the paper, whose holo end is restrained ("U(lambda_LJ=1, lambda_elec=1,
     lambda_rstr=1)"; the restraint is released in a stage of its own): a boosted replica of the unrestrained first
     window would let a heated ligand leave the site (review of 110b246)."""
-    holo = next(i for i, s in enumerate(states)
-                if s.lambda_restraints >= 1.0 - 1e-9 and s.restraint_dihedrals >= 1.0 - 1e-9)
+    from cufep.sampling.states import restraint_coefficients
+
+    holo = next(i for i, s in enumerate(states) if min(restraint_coefficients(s)) >= 1.0 - 1e-9)
     return len(states) - 1, holo
 
 
@@ -1847,20 +1850,40 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
     windows = sched_file if sched_file.exists() else (src if src is not None and src.exists() else None)
 
     def samples_have_their_windows() -> None:
+        # the windows the leg has, read as the run reads them, with the path they are of (independent review of
+        # 1e5f569: windows of the first version of the path staged passed here and were refused by run_leg after
+        # the leg had begun and its path.json had been written). Last of the checks of the leg, so that a refusal
+        # of its samples or start configurations, which says more of them, comes first (both before the run writes)
+        if sched_file.exists():
+            leg_path = path_of(cfg, leg)
+            try:
+                _schedule_of_this_leg(sched_file, leg, list(leg_path.stages), leg_path)
+            except WorkflowError as exc:
+                raise WorkflowError(f"{exc}. Nothing was changed; start the leg anew with --reschedule") from exc
         # (the states of the replica exchange: with boosted replicas more than the windows, review of 110b246;
         # and their IDs, which samples that record them are held to)
-        used = None if windows is None else Schedule.load(windows)
+        used = None if windows is None else read_schedule(windows, leg, own=windows == sched_file)
         check_samples_have_their_windows(leg_dir, None if used is None else replica_states(cfg, leg, used),
                                          None if used is None else replica_state_ids(cfg, leg, used))
 
     has_starts = False                               # the start configurations of the windows of the leg
     if sched_file.exists():
-        schedule = Schedule.load(sched_file)
-        if abs(schedule.rest2_scale - rest2_scale) > 1e-9:
+        try:
+            # what the file holds per state, before anything reads it (the owner's review of 2728474); its reading too,
+            # whose refusal names the file and what to do (review of 97bd6a7: a state with a coefficient above 1 was
+            # refused by Schedule.load without either)
+            schedule = Schedule.load(sched_file)
+            schedule.check_arrays()
+        except ValueError as exc:
+            raise WorkflowError(f"the lambda schedule {sched_file} cannot be used for the {leg} leg: {exc}. Nothing "
+                                "was changed; start the leg anew with --reschedule") from exc
+        from cufep.alchemy.schedule import rest2_scale_differs, scale_named
+
+        if rest2_scale_differs(schedule.rest2_scale, rest2_scale):
             raise WorkflowError(
-                f"the lambda schedule in {sched_file} was made with a REST2 scale of {schedule.rest2_scale:g} but "
-                f"sampling.rest2.scale is {rest2_scale:g}. Nothing was changed. Use the same value, or start the "
-                "leg anew with --reschedule.")
+                f"the lambda schedule in {sched_file} was made with a REST2 scale of "
+                f"{scale_named(schedule.rest2_scale)} but sampling.rest2.scale is {scale_named(rest2_scale)}. Nothing "
+                "was changed. Use the same value, or start the leg anew with --reschedule.")
         start_file = leg_dir / "start_configs.npz"
         if start_file.exists():
             made = start_record_of(start_file)
@@ -1895,7 +1918,8 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
             float(np.load(equil_file)["timestep_fs"]) if equil_file.exists() else float(cfg.dynamics.timestep_fs)
         )
         # the windows the leg will use: its own, or those it is given (sixth review of PR #18)
-        states = None if windows is None else replica_states(cfg, leg, Schedule.load(windows))
+        states = None if windows is None else replica_states(cfg, leg, read_schedule(windows, leg,
+                                                                                     own=windows == sched_file))
         problems = unrecorded_samples_problems(stored_attributes(leg_dir / "hrex")[1], n_stored, leg_dir, cfg, leg,
                                                production_ns, states, used_timestep)
         if problems:
@@ -2307,7 +2331,6 @@ def check_solvent_start_of_the_representative_frame(cfg: Config, lig_dir: Path, 
     the complex leg of its repeat, which must be there with the whole system (the complex leg runs it first; a run
     of both legs at once that has no such MD yet is refused). A solvent leg that keeps its start configurations
     starts nothing."""
-    from cufep.alchemy.schedule import Schedule
     from cufep.sampling.restraint_md import trajectory_file
 
     if leg != "solvent" or not solvent_starts_with_the_frame(cfg):
@@ -2315,7 +2338,7 @@ def check_solvent_start_of_the_representative_frame(cfg: Config, lig_dir: Path, 
     leg_dir = Path(lig_dir) / f"repeat_{repeat}" / leg
     complex_dir = Path(lig_dir) / f"repeat_{repeat}" / "complex"
     own = leg_dir / "schedule.yaml"
-    if own.exists() and not reschedule and has_starts_of(leg_dir, Schedule.load(own)):
+    if own.exists() and not reschedule and has_starts_of(leg_dir, read_schedule(own, leg)):
         # starts the solvent leg keeps: of the frame its complex leg started from, where both say (review of
         # 1c2ce58: a complex leg run again with a new MD 0 left the solvent leg with the ligand of another frame)
         mine = windows_start_of(leg_dir) or {}
@@ -2670,8 +2693,9 @@ def start_at_the_frame_of_a_well(cfg: Config, job: "LegJob", leg_dir: Path, prep
     return state, record
 
 
-def leg_context_at(spec, system, begin: dict, started_from: dict, device, seed: int, start: int = 0):
-    """The Context of a leg (:func:`cufep.engine.leg.leg_context`) at a configuration of an MD for its restraint
+def leg_context_at(spec, system, begin: dict, started_from: dict, device, seed: int, start: int = 0, log=None):
+    """The Context of a leg (:func:`cufep.engine.leg.leg_context`, which tells ``log`` of a Context the MPS server
+    did not take yet) at a configuration of an MD for its restraint
     (``begin``: positions, cell, velocities). A configuration that was stored without velocities
     (:func:`frame_of_the_well`) gets them drawn as its record says (``started_from["velocities"]``: the temperature
     and the seed, that of the leg raised by ``START_VELOCITY_SEED``), the constraints of the System kept: every
@@ -2681,7 +2705,7 @@ def leg_context_at(spec, system, begin: dict, started_from: dict, device, seed: 
     stored = begin["velocities"] is not None
     ctx, integ = leg_context(spec, system, begin["box"], begin["positions"],
                              begin["velocities"] if stored else np.zeros_like(begin["positions"]), device, seed,
-                             start=start)
+                             start=start, log=log)
     if not stored:
         import openmm.unit as unit
 
@@ -2889,19 +2913,17 @@ def check_decoupled_side(cfg: Config, lig_dir: Path, leg: str, repeat: int, resc
     configurations are started so only as a precalculation starts given windows
     (:func:`refuse_a_walk_for_the_decoupled_end`). The windows a precalculation of this run starts with are held
     to the rule by the configuration."""
-    from cufep.alchemy.schedule import Schedule
-
     if decoupled_end_of(cfg, leg) is None:
         return
     leg_dir = Path(lig_dir) / f"repeat_{repeat}" / leg
     own, given = leg_dir / "schedule.yaml", given_schedule_file(cfg, Path(lig_dir).name, leg, repeat)
     if own.exists() and not reschedule:
-        schedule = Schedule.load(own)
+        schedule = read_schedule(own, leg)
         if has_starts_of(leg_dir, schedule):
             return
         refuse_a_walk_for_the_decoupled_end(cfg, leg)
     elif given is not None and given.exists():
-        schedule = Schedule.load(given)
+        schedule = read_schedule(given, leg, own=False)
     else:
         # the windows of the configuration (mode fixed, or the rows of the reference table), on the path of the leg
         schedule = configured_schedule(cfg, leg)
@@ -3778,9 +3800,10 @@ class LegJob(Job):
         return run_leg_safe
 
 
-#: what a leg directory holds of its lambda windows and its replica-exchange run
+#: what a leg directory holds of its lambda windows and its replica-exchange run ("failures": what workers that failed
+#: were given, cufep.sampling.hrex.FAILURES_DIR)
 LEG_RUN_FILES = ("schedule.yaml", "start_configs.npz", "hrex", "hrex_failed_cupotential", "result.json", "error.json",
-                 "result.previous.json", "timing.json")
+                 "result.previous.json", "timing.json", "failures")
 
 
 #: where earlier versions kept the samples of a cuPotential run that failed, before they repeated the leg on stock
@@ -5199,6 +5222,11 @@ def sample_leg(spec, hrex_dir: Path, job, configs, n_equil: int, total: int, cfg
         return n_windows * max(0, total - done) * replica_seconds[0] / max(1, job.oversubscription)
 
     t_sampling = time.perf_counter()
+    # the process of the leg does no GPU work while its workers sample: it holds no context of the CUDA runtime that
+    # would keep a GPU from new clients after a fatal GPU error there (issue #37)
+    from cufep.backends.base import release_runtime_contexts
+
+    release_runtime_contexts(log)
     # the method of exchange is the one of the spec (leg_spec: sampling.exchange)
     with ReplicaExchangeSampler(spec, hrex_dir, devices=job.devices, inline=job.inline, log=log) as sampler:
         if sampler.unrecorded:
@@ -5516,11 +5544,13 @@ def run_leg(job: LegJob) -> dict:
         sched_file = leg_dir / "schedule.yaml"
 
         def check_scale(schedule) -> None:
-            if abs(schedule.rest2_scale - (rest2.scale if rest2_on else 1.0)) > 1e-9:
+            from cufep.alchemy.schedule import rest2_scale_differs, scale_named
+
+            if rest2_scale_differs(schedule.rest2_scale, rest2.scale if rest2_on else 1.0):
                 raise WorkflowError(
-                    f"the lambda schedule of this leg was made with a REST2 scale of {schedule.rest2_scale:g} but "
-                    f"sampling.rest2.scale is {rest2.scale:g}; use the same value, or remove {sched_file} to make a "
-                    "new one")
+                    f"the lambda schedule of this leg was made with a REST2 scale of "
+                    f"{scale_named(schedule.rest2_scale)} but sampling.rest2.scale is {scale_named(rest2.scale)}; use "
+                    f"the same value, or remove {sched_file} to make a new one")
 
         # ---- 4. lambda schedule ----------------------------------------------------------------
         ls = cfg.lambda_schedule
@@ -5602,13 +5632,13 @@ def run_leg(job: LegJob) -> dict:
                     begin, started_from = start_at_restraint_md(leg_dir, md_made_with, restraint, log)
                 # (a frame that was stored without velocities gets them drawn, as its record says)
                 ctx, integ = leg_context_at(pool_spec, alch.system, begin, started_from, device0, seed,
-                                            start=start_of_the_process(job))
+                                            start=start_of_the_process(job), log=log)
             else:
                 ctx, integ = leg_context(
                     pool_spec, alch.system, start_box,
                     eq["positions"] if np.array_equal(start_box, np.asarray(eq["box"], dtype=float)) else
                     (lambda c: positions_in_cell(eq["positions"], eq["box"], start_box, c.getMolecules())),
-                    eq["velocities"], device0, seed, start=start_of_the_process(job))
+                    eq["velocities"], device0, seed, start=start_of_the_process(job), log=log)
                 if job.leg == "solvent" and solvent_starts_with_the_frame(cfg):
                     # the solvent leg starts with the ligand of the representative frame of the complex leg
                     from openff.toolkit import Molecule
@@ -5883,6 +5913,22 @@ def als_settings(cfg, leg: str, rest2_scale: float = 1.0):
                        path=None if path_of(cfg, leg).is_first_path else path_of(cfg, leg).to_dict())
 
 
+def read_schedule(path: Path, leg: str, own: bool = True):
+    """The lambda schedule in ``path`` as a check before a run reads it: a file that cannot be read is refused with what
+    to do, before the run writes anything (:meth:`Schedule.load` names the file and the reason). ``own``: the windows
+    of the leg, which --reschedule sets aside; else a file it is given (``lambda_schedule.file``). The one reader of
+    those checks (the owner's review of 97bd6a7 and the independent review of 39076f5: the checks of the decoupled
+    side and of the start of a solvent leg read the windows of a leg without either)."""
+    from cufep.alchemy.schedule import Schedule
+
+    try:
+        return Schedule.load(path)
+    except ValueError as exc:
+        remedy = "start the leg anew with --reschedule" if own else "give a schedule that can be read"
+        raise WorkflowError(f"the lambda schedule {path} cannot be read for the {leg} leg: {exc}. Nothing was "
+                            f"changed; {remedy}") from exc
+
+
 def _schedule_of_this_leg(path: Path, leg: str, stages: list[str], leg_path=None):
     """Load a lambda schedule and make sure it is one of this leg (see ``Schedule.check_leg``)."""
     from cufep.alchemy.schedule import Schedule
@@ -5910,17 +5956,17 @@ def check_given_schedule_scale(src: Path, rest2_scale: float) -> None:
     takes it over (review of 2861b93: it was refused after its windows and their start
     configurations had been written with the settings of the run, and the run with the scale
     corrected to that of the schedule was then refused for those start configurations)."""
-    from cufep.alchemy.schedule import Schedule
+    from cufep.alchemy.schedule import Schedule, rest2_scale_differs, scale_named
 
     try:
         given = float(Schedule.load(src).rest2_scale)
     except ValueError as exc:
         raise WorkflowError(f"the lambda schedule {src} cannot be read: {exc}") from exc
-    if abs(given - rest2_scale) > 1e-9:
+    if rest2_scale_differs(given, rest2_scale):
         raise WorkflowError(
-            f"the lambda schedule {src} (lambda_schedule.file) was made with a REST2 scale of {given:g} but this "
-            f"leg runs with {rest2_scale:g} (sampling.rest2.scale). Nothing of the windows of the leg was written. "
-            "Use the same value, or a schedule made with it.")
+            f"the lambda schedule {src} (lambda_schedule.file) was made with a REST2 scale of {scale_named(given)} "
+            f"but this leg runs with {scale_named(rest2_scale)} (sampling.rest2.scale). Nothing of the windows of the "
+            "leg was written. Use the same value, or a schedule made with it.")
 
 
 def check_given_schedule(cfg: Config, lig_dir: Path, leg: str, repeat: int, reschedule: bool = False) -> None:
@@ -6417,9 +6463,10 @@ def restraint_release_of(leg_dir: Path, attrs: dict, temperature_K: float) -> tu
     stored states have a restrain stage must have the file.
     """
     from cufep.alchemy.lddm import restraint_from_dict
+    from cufep.sampling.states import restraint_coefficients
 
     states = attrs.get("states") if isinstance(attrs.get("states"), list) else []
-    restrained = any(float(state.get("lambda_restraints", 1.0)) < 1.0 for state in states)
+    restrained = any(min(restraint_coefficients(state)) < 1.0 for state in states)
     found = leg_files(leg_dir)["restraint.json"]
     if found is None:
         if restrained:
@@ -6429,9 +6476,8 @@ def restraint_release_of(leg_dir: Path, attrs: dict, temperature_K: float) -> tu
     if not restrained and states:
         return 0.0, 0.0
     if states:
-        # the release is that of the whole restraint: both of its parts must be on at the decoupled end
-        whole = float(states[-1].get("lambda_restraints", 1.0))
-        if min(whole, float(states[-1].get("lambda_restraint_dihedrals", whole))) < 1.0 - 1e-9:
+        # the release is that of the whole restraint: every part of it must be on at the decoupled end
+        if min(restraint_coefficients(states[-1])) < 1.0 - 1e-9:
             raise WorkflowError(f"the last lambda window of the samples in {leg_dir} does not have the whole "
                                 "restraint on: the release of the restraint cannot be computed")
     stored = _read_json(found) or {}

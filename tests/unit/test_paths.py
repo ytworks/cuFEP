@@ -16,7 +16,7 @@ TABLE = {"lambda_schedule": {"mode": "reference_table"}}
 def _vector(state) -> np.ndarray:
     c = state.coefficients()
     return np.array([c["lambda_electrostatics"], c["lambda_sterics"], c["lambda_restraint_dihedrals"],
-                     c["lambda_restraints"], c["lambda_torsions"]])
+                     c["lambda_restraint_angles"], c["lambda_restraints"], c["lambda_torsions"]])
 
 
 # ----------------------------------------------------------------------------- the table
@@ -46,16 +46,23 @@ def test_the_windows_of_a_staged_leg_are_the_rows_of_the_table():
     assert schedule.stage_of_state == [0] * 21 + [1] * 43
     for row, state in zip(table, schedule.states, strict=True):
         # the columns Coul and vdW are what is removed; a state has what is left
-        assert _vector(state) == pytest.approx([1.0 - row[0], 1.0 - row[1], row[3], row[2], 1.0], abs=1e-12)
-    # the rows of the issue in the coefficients of cuFEP: (q, v, dihedrals, distance and angles)
-    assert _vector(schedule.states[31])[:4] == pytest.approx([0.0, 0.7077, 1.0, 0.0])
-    assert _vector(schedule.states[32])[:4] == pytest.approx([0.0, 0.6836, 1.0, 0.0100])
+        # the angles come on with the dihedrals (issue #37), the distance with the column angle/bond
+        assert _vector(state) == pytest.approx([1.0 - row[0], 1.0 - row[1], row[3], row[3], row[2], 1.0], abs=1e-12)
+    # the rows of the issue in the coefficients of cuFEP: (q, v, dihedrals, angles, distance)
+    assert _vector(schedule.states[31])[:5] == pytest.approx([0.0, 0.7077, 1.0, 1.0, 0.0])
+    assert _vector(schedule.states[32])[:5] == pytest.approx([0.0, 0.6836, 1.0, 1.0, 0.0100])
+    # issue #37: no state has the dihedrals of the restraint without its angles. Reference-table rows only: the windows
+    # of an adaptive run are not these rows, and the states of its faults are read with the state IDs and the
+    # coefficients its schedule records (spikes/m73_fault_events.py)
+    assert all(s.restraint_angles == s.restraint_dihedrals for s in schedule.states)
+    assert [schedule.states[k].restraint_angles for k in (13, 18, 21, 24)] == pytest.approx(
+        [0.0631, 0.1359, 0.2154, 0.3415])
     # the ends are the ends of the complex leg as it always was
     assert schedule.states[0] == AlchemicalState(0.0, 1.0, 1.0) == stage_state("restrain", 0.0)
     assert schedule.states[-1] == AlchemicalState(1.0, 0.0, 0.0) == stage_state("vanish", 1.0)
     validate_states(schedule.states)
     assert schedule.path == {"leg": "complex", "restraint_schedule": "staged", "torsion_softening": "off",
-                             "version": 1}
+                             "version": 2}
     # every row has its ID and its progress t_i = i / (N - 1), and the file of the schedule holds both
     assert schedule.state_ids == list(range(64))
     assert schedule.t == pytest.approx([i / 63 for i in range(64)], abs=1e-12)
@@ -66,8 +73,8 @@ def test_the_windows_of_a_staged_leg_are_the_rows_of_the_table():
     row = schedule.state_table()[32]
     assert row == {"state_id": 32, "parent_state_id": None, "t": pytest.approx(32 / 63),
                    "lambda_electrostatics": 0.0, "lambda_sterics": pytest.approx(0.6836),
-                   "lambda_restraint_dihedrals": 1.0, "lambda_restraints": pytest.approx(0.0100),
-                   "lambda_torsions": 1.0, "rest2_scale": 1.0}
+                   "lambda_restraint_angles": 1.0, "lambda_restraint_dihedrals": 1.0,
+                   "lambda_restraints": pytest.approx(0.0100), "lambda_torsions": 1.0, "rest2_scale": 1.0}
 
 
 def test_the_windows_of_the_solvent_leg_are_the_rows_of_the_free_table():
@@ -75,7 +82,7 @@ def test_the_windows_of_the_solvent_leg_are_the_rows_of_the_free_table():
     table = free_table()
     assert schedule.stages == ["discharge", "vanish"] and len(schedule.states) == 48
     for row, state in zip(table, schedule.states, strict=True):
-        assert _vector(state) == pytest.approx([1.0 - row[0], 1.0 - row[1], 1.0, 1.0, 1.0 - row[2]], abs=1e-12)
+        assert _vector(state) == pytest.approx([1.0 - row[0], 1.0 - row[1], 1.0, 1.0, 1.0, 1.0 - row[2]], abs=1e-12)
     # without softened torsions the solvent leg is on the path of the first versions, whatever the restraint does
     plain = schedule_from_table(LegPath("solvent", "staged"))
     assert plain.path is None and "path" not in plain.to_dict()
@@ -98,14 +105,15 @@ def test_softened_torsions_go_linearly_with_the_rows_of_the_table(path, rows):
     if path.restraint_schedule == "synchronous":
         # the whole restraint comes on with the progress of the leg
         assert [s.lambda_restraints for s in schedule.states] == pytest.approx([1.0 - a for a in left], abs=1e-12)
-        assert all(s.lambda_restraint_dihedrals is None for s in schedule.states)
+        assert all(s.lambda_restraint_dihedrals is None and s.lambda_restraint_angles is None
+                   for s in schedule.states)
     if path.restraint_schedule == "sequential" and path.leg == "complex":
         # the restraint first, in six rows, then the charges and the Lennard-Jones interactions of the table
         assert schedule.stages == ["restrain", "discharge", "vanish"]
         assert [s.lambda_restraints for s in schedule.states[:6]] == pytest.approx([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
         table = bound_table()
         for row, state in zip(table, schedule.states[5:], strict=True):
-            assert _vector(state)[:4] == pytest.approx([1.0 - row[0], 1.0 - row[1], 1.0, 1.0], abs=1e-12)
+            assert _vector(state)[:5] == pytest.approx([1.0 - row[0], 1.0 - row[1], 1.0, 1.0, 1.0], abs=1e-12)
 
 
 def test_a_window_between_two_rows_is_linear_in_the_progress_and_moves_no_other_window():
@@ -318,7 +326,7 @@ def test_the_settings_of_the_path_reach_the_system_of_a_leg(prepared_ligand):
                        mm.XmlSerializer.deserialize(prep["system_xml"]), {**prep, "ligand_json": None}, box, None,
                        False)
 
-    # the restraint: in two parts on a staged complex leg, in one on every other
+    # the restraint: in parts on a staged complex leg, in one on every other
     waters = [a.index for a in prep["topology"].atoms() if a.name == "O" and a.residue.name == "HOH"][:3]
     restraint = BoreschRestraint(tuple(waters), tuple(prep["ligand"][:3]), 0.5, 1.5, 1.5, 0.0, 0.0, 0.0)
     no_rest2 = {"rest2": {"scale": 1.0}}
@@ -330,7 +338,8 @@ def test_the_settings_of_the_path_reach_the_system_of_a_leg(prepared_ligand):
 
     assert restraint_parameters() == ["lambda_restraints"]
     assert restraint_parameters(restraint_schedule="synchronous") == ["lambda_restraints"]
-    assert restraint_parameters(restraint_schedule="staged") == ["lambda_restraints", "lambda_restraint_dihedrals"]
+    assert restraint_parameters(restraint_schedule="staged") == ["lambda_restraints", "lambda_restraint_angles",
+                                                                 "lambda_restraint_dihedrals"]
 
 
 def test_the_windows_of_the_configuration_are_on_the_path_of_the_leg():
@@ -349,6 +358,7 @@ def test_the_windows_of_the_configuration_are_on_the_path_of_the_leg():
         "mode": "fixed", "windows": {"complex": {"discharge": 3, "vanish": [0.0, 0.2923, 0.6, 1.0]}}})
     states = configured_schedule(fixed, "complex").states
     assert len(states) == 6 and states[3].lambda_restraint_dihedrals == 1.0 and states[3].lambda_restraints == 0.0
+    assert states[3].lambda_restraint_angles == 1.0
     # the solvent leg has no restraint: its path, its windows and its record do not depend on the restraint schedule
     assert path_of(staged, "solvent") == LegPath("solvent", "sequential", "rotatable")
     only_staged = _config(alchemy={"restraint_schedule": "staged"}, **table)
@@ -525,8 +535,8 @@ def test_the_record_of_a_path_holds_every_softened_term_in_the_atoms_of_the_liga
     # softened torsions, in both legs
     for record in (c, s):
         assert record["decoupled_end"]["coefficients"] == {
-            "lambda_restraints": 1.0, "lambda_restraint_dihedrals": 1.0, "lambda_electrostatics": 0.0,
-            "lambda_sterics": 0.0, "lambda_torsions": 0.0, "rest2_scale": 1.0}
+            "lambda_restraints": 1.0, "lambda_restraint_angles": 1.0, "lambda_restraint_dihedrals": 1.0,
+            "lambda_electrostatics": 0.0, "lambda_sterics": 0.0, "lambda_torsions": 0.0, "rest2_scale": 1.0}
     # the atoms: the molecule the patterns are matched on, the prepared ligand, the System of the leg
     heavy = [a.molecule_atom_index for a in molecule.atoms if a.atomic_number > 1]
     for leg, record in records.items():
@@ -693,7 +703,7 @@ def test_the_states_of_a_path_are_those_of_a_context_set_to_each(dipeptides_in_w
     assert len(record["states_with_equal_restraint_coefficients"]) == (1 if coefficients == "different" else 5)
     assert 0.0 < states[3]["lambda_restraints"] < 1.0 and 0.0 < states[3]["lambda_torsions"] < 1.0
     assert (max(s["rest2_scale"] for s in states) == 2.0) == rest2 == record["system"]["rest2"]
-    assert record["system"]["restraint_in_two_parts"]
+    assert record["system"]["restraint_in_parts"]
     if softened == "no_axis":
         assert record["system"]["softened_terms"] == 0
     else:
@@ -936,3 +946,221 @@ def test_the_validation_softens_the_torsions_as_the_path_of_its_leg_does(prepare
             assert dataclasses.replace(state, lambda_torsions=1.0) == dataclasses.replace(flat, lambda_torsions=1.0)
         if softening == "off":
             assert all(state.lambda_torsions == 1.0 for state in schedule.states)
+
+
+def test_windows_of_the_first_version_of_the_path_staged_are_refused_before_the_run_writes_anything(tmp_path):
+    """Independent review of 1e5f569: a staged complex leg whose windows are of version 1 of the path (the angles of the
+    restraint with the distance) and that has no samples yet passed the check before the run, and run_leg refused it
+    only after the scheduler had begun the leg and its path.json had been written with version 2. The check before the
+    run reads the windows of the leg as the run does (with their path); the windows of version 2 still pass."""
+    from dataclasses import replace
+
+    from cufep.workflow import WorkflowError, check_leg_reuse
+
+    cfg = _config(alchemy={"restraint_schedule": "staged", "torsion_softening": "rotatable"},
+                  lambda_schedule={"mode": "reference_table"})
+    path = LegPath("complex", "staged", "rotatable")
+    now = schedule_from_table(path, rest2_scale=cfg.sampling.rest2.scale)
+    leg_dir = tmp_path / "lig" / "repeat_0" / "complex"
+    leg_dir.mkdir(parents=True)
+    sched_file = leg_dir / "schedule.yaml"
+    production = cfg.sampling.production("complex")
+    now.save(sched_file, leg="complex")
+    check_leg_reuse(cfg, tmp_path / "lig", "complex", 0, {"made_from": {}}, production)
+    # the same windows as version 1 wrote them: the angles not named, the version 1
+    first = replace(now, states=[replace(s, lambda_restraint_angles=None) for s in now.states],
+                    path={**path.to_dict(), "version": 1})
+    first.save(sched_file, leg="complex")
+    written = {p: p.read_bytes() for p in leg_dir.rglob("*") if p.is_file()}
+    with pytest.raises(WorkflowError, match="another path"):
+        check_leg_reuse(cfg, tmp_path / "lig", "complex", 0, {"made_from": {}}, production)
+    assert {p: p.read_bytes() for p in leg_dir.rglob("*") if p.is_file()} == written
+
+
+def test_a_schedule_of_a_path_whose_states_are_not_those_of_the_path_is_refused():
+    """The owner's review of 1e5f569: a schedule of the path staged (version 2) whose state 21 left out
+    lambda_restraint_angles (the angles then at the coefficient of the distance, 0, with the dihedrals at 0.2154)
+    passed validate_states and Schedule.check_leg, its ends and path being right. Every state of a schedule on a path
+    is the state of the path at its stage and lambda."""
+    from dataclasses import replace
+
+    path = LegPath("complex", "staged", "rotatable")
+    schedule = schedule_from_table(path, rest2_scale=1.5)
+    schedule.check_leg("complex", list(path.stages), path)
+    for k, changed in ((21, {"lambda_restraint_angles": None}), (30, {"lambda_torsions": 1.0}),
+                       (40, {"lambda_restraints": 0.5})):
+        states = list(schedule.states)
+        states[k] = replace(states[k], **changed)
+        validate_states(states)                                      # each a legal state on its own
+        with pytest.raises(ValueError, match=f"its state {k} .* is not the state of its path"):
+            replace(schedule, states=states).check_leg("complex", list(path.stages), path)
+
+
+def test_the_windows_a_leg_has_are_held_to_its_path_and_read_safely_before_the_run_writes_anything(tmp_path):
+    """The owner's reviews of 1e5f569 and 2728474, through the check before a run (check_leg_reuse), each refusal with
+    the file it is of and nothing written: a file of the path staged (version 2) whose state 21 leaves out the angles
+    of the restraint, named by the coefficient; a stage number -1, arrays one short, a lambda of 1.1 (taken as the last
+    stage, an IndexError, the end of the stage before). A window that differs from the path in its REST2 scale alone
+    is accepted, as Schedule.t allows several scales at one lambda."""
+    from dataclasses import replace
+
+    import yaml
+
+    from cufep.workflow import WorkflowError, check_leg_reuse
+
+    cfg = _config(alchemy={"restraint_schedule": "staged", "torsion_softening": "rotatable"},
+                  lambda_schedule={"mode": "reference_table"})
+    path = LegPath("complex", "staged", "rotatable")
+    now = schedule_from_table(path, rest2_scale=cfg.sampling.rest2.scale)
+    leg_dir = tmp_path / "lig" / "repeat_0" / "complex"
+    leg_dir.mkdir(parents=True)
+    sched_file = leg_dir / "schedule.yaml"
+    production = cfg.sampling.production("complex")
+
+    def check():
+        check_leg_reuse(cfg, tmp_path / "lig", "complex", 0, {"made_from": {}}, production)
+
+    states = list(now.states)
+    states[30] = replace(states[30], rest2_scale=1.25)
+    replace(now, states=states).save(sched_file, leg="complex")
+    check()                                                       # the REST2 scale of a window is its own
+    states = list(now.states)
+    states[21] = replace(states[21], lambda_restraint_angles=None)
+    replace(now, states=states).save(sched_file, leg="complex")
+    with pytest.raises(WorkflowError, match=r"schedule.yaml.*state 21 \(ID 21\).*lambda_restraint_angles 0 where "
+                                            r"the path has 0\.21"):
+        check()
+    now.save(sched_file, leg="complex")
+    good = yaml.safe_load(sched_file.read_text())
+    for name, change in (("stage -1", lambda d: d["stage_of_state"].__setitem__(-1, -1)),
+                         ("one short", lambda d: d["stage_lambda"].pop()),
+                         ("lambda 1.1", lambda d: d["stage_lambda"].__setitem__(-1, 1.1))):
+        bad = {**good, "stage_of_state": list(good["stage_of_state"]), "stage_lambda": list(good["stage_lambda"])}
+        change(bad)
+        sched_file.write_text(yaml.safe_dump(bad, sort_keys=False))
+        written = sched_file.read_bytes()
+        with pytest.raises(WorkflowError, match="schedule.yaml"):
+            check()
+        assert sched_file.read_bytes() == written, name
+    # review of 97bd6a7: a file that cannot be read at all (a coefficient above 1) is refused with the file and what
+    # to do, as the others are
+    bad = {**good, "states": [dict(s) for s in good["states"]]}
+    bad["states"][21]["lambda_restraint_angles"] = 1.2
+    sched_file.write_text(yaml.safe_dump(bad, sort_keys=False))
+    written = sched_file.read_bytes()
+    with pytest.raises(WorkflowError, match=r"schedule\.yaml.*--reschedule"):
+        check()
+    assert sched_file.read_bytes() == written
+
+
+@pytest.mark.parametrize("leg", ["complex", "solvent"])
+def test_a_check_before_a_run_names_a_schedule_it_cannot_read_and_what_to_do(tmp_path, leg):
+    """Independent review of 39076f5, the class of the owner's review of 97bd6a7: with
+    lambda_schedule.decoupled_end_start the check of the decoupled side of a complex leg, and with start_from
+    representative_frame the check of the start of a solvent leg, read the windows of the leg before the check that
+    names the file, and a state with lambda_sterics 1.2 was refused as a bare ValueError, without the file or what to
+    do. Every check before a run reads them by one reader; nothing is written."""
+    from cufep.workflow import WorkflowError, check_leg_reuse, check_solvent_start_of_the_representative_frame
+
+    if leg == "complex":
+        cfg = _config(lambda_schedule={"mode": {"complex": "fixed", "solvent": "adaptive"},
+                                       "start_configurations": "precalculation",
+                                       "decoupled_end_start": {"enabled": True}})
+    else:
+        cfg = _config(lambda_schedule={"start_from": "representative_frame"},
+                      sampling={"record_whole_system_frames": True})
+    lig = tmp_path / "lig"
+    leg_dir = lig / "repeat_0" / leg
+    leg_dir.mkdir(parents=True)
+    sched_file = leg_dir / "schedule.yaml"
+    schedule_from_table(LegPath(leg), rest2_scale=cfg.sampling.rest2.scale).save(sched_file, leg=leg)
+    sched_file.write_text(sched_file.read_text().replace("lambda_sterics: 1.0", "lambda_sterics: 1.2", 1))
+    written = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    with pytest.raises(WorkflowError, match=rf"schedule\.yaml cannot be read for the {leg} leg: .*lambda outside "
+                                            r"\[0, 1\].*--reschedule"):
+        if leg == "complex":
+            check_leg_reuse(cfg, lig, leg, 0, {"made_from": {}}, cfg.sampling.production(leg))
+        else:
+            check_solvent_start_of_the_representative_frame(cfg, lig, leg, 0, False, None)
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == written
+
+
+def _restrained_window(schedule) -> int:
+    """The first window of ``schedule`` whose restraint is partly on."""
+    return next(k for k, s in enumerate(schedule.states) if 0.0 < s.lambda_restraints < 1.0)
+
+
+@pytest.mark.parametrize("given", [False, True])
+def test_a_window_with_a_rest2_scale_is_refused_for_a_leg_without_rest2(tmp_path, given):
+    """Review of 97bd6a7: with REST2 off (sampling.rest2.scale 1) a file of scale 1 with one window at 1.25 passed the
+    checks, the leg's own at a resume and a given one before --reschedule set the windows and samples of the leg aside;
+    the System of the leg is built without REST2 and refused the window when the run set it. It is refused there, and
+    with REST2 on a window of a scale of its own is still taken. Review of 39076f5: so are a file of scale nan (neither
+    on nor off), a window at 1.0000000005 in a file of scale 1 (within the tolerance of 1e-9, while the run sets a
+    window of exactly 1 only), and a file of scale 1.0000000005 (REST2 on) for a leg without REST2."""
+    from dataclasses import replace
+
+    from cufep.workflow import WorkflowError, check_given_schedule, check_leg_reuse
+
+    path = LegPath("complex", "staged", "rotatable")
+    lig = tmp_path / "lig"
+    leg_dir = lig / "repeat_0" / "complex"
+    leg_dir.mkdir(parents=True)
+    # (the scale of the file, that of window 30, that of the run, the refusal)
+    for of_file, window, run, refused in (
+            (1.0, 1.25, 1.0, r"state 30 has a REST2 scale of 1\.25"),
+            (float("nan"), 1.25, 1.0, r"its REST2 scale is nan"),
+            (1.0, 1.0000000005, 1.0, r"state 30 has a REST2 scale of 1\.0000000005"),
+            (1.0000000005, 1.0, 1.0, r"REST2 scale of 1\.0000000005 but .* 1\b"),
+            (1.5, 1.25, 1.5, None)):
+        schedule = schedule_from_table(path, rest2_scale=1.5 if of_file == 1.5 else 1.0)
+        states = list(schedule.states)
+        states[30] = replace(states[30], rest2_scale=window)
+        target = tmp_path / "given.yaml" if given else leg_dir / "schedule.yaml"
+        replace(schedule, states=states, rest2_scale=of_file).save(target, leg="complex")
+        settings = {"file": str(target)} if given else {"mode": "reference_table"}
+        cfg = _config(alchemy={"restraint_schedule": "staged", "torsion_softening": "rotatable"},
+                      lambda_schedule=settings, sampling={"rest2": {"scale": run}})
+        written = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+        def check(cfg=cfg):
+            if given:
+                check_given_schedule(cfg, lig, "complex", 0, reschedule=True)
+            else:
+                check_leg_reuse(cfg, lig, "complex", 0, {"made_from": {}}, cfg.sampling.production("complex"))
+
+        if refused:
+            with pytest.raises(WorkflowError, match=r"(given|schedule)\.yaml.*" + refused):
+                check()
+        else:
+            check()
+        assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == written
+
+
+def test_a_window_with_a_part_of_the_restraint_of_its_own_is_refused_on_the_path_of_the_first_versions(tmp_path):
+    """Review of 97bd6a7: on the path `sequential` without softening the restraint is built whole, and a given file
+    whose window of the restrain stage at lambda_restraints 0.2 had lambda_restraint_angles 0.1 passed the check before
+    --reschedule, its ends being right; the energies of the window and its setting refused it when the run came to it.
+    It is refused there, as is softened torsions on this path; the angles at 0.2, or not named, pass."""
+    from dataclasses import replace
+
+    from cufep.workflow import WorkflowError, check_given_schedule
+
+    schedule = schedule_from_table(LegPath("complex"), rest2_scale=1.0)
+    k = _restrained_window(schedule)
+    given = tmp_path / "given.yaml"
+    cfg = _config(lambda_schedule={"file": str(given)}, sampling={"rest2": {"scale": 1.0}})
+    lig = tmp_path / "lig"
+    distance = schedule.states[k].lambda_restraints
+    for changed, refused in (({"lambda_restraint_angles": distance / 2}, "lambda_restraint_angles"),
+                             ({"lambda_restraint_dihedrals": distance / 2}, "lambda_restraint_dihedrals"),
+                             ({"lambda_torsions": 0.5}, "lambda_torsions"),
+                             ({"lambda_restraint_angles": distance}, None), ({}, None)):
+        states = list(schedule.states)
+        states[k] = replace(states[k], **changed)
+        replace(schedule, states=states).save(given, leg="complex")
+        if refused:
+            with pytest.raises(WorkflowError, match=rf"given\.yaml.*its state {k} \(ID {k}\) has {refused}"):
+                check_given_schedule(cfg, lig, "complex", 0, reschedule=True)
+        else:
+            check_given_schedule(cfg, lig, "complex", 0, reschedule=True)

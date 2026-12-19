@@ -65,6 +65,7 @@ The identity of a state (issue #34)
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, replace
 from numbers import Integral
 from pathlib import Path
@@ -93,6 +94,25 @@ __all__ = ["Schedule", "AlsSettings", "stage_values", "schedule_from_windows", "
 
 
 # ============================================================================ the schedule
+def rest2_scale_differs(of_file, of_run) -> bool:
+    """Whether a schedule of REST2 scale ``of_file`` is not one of a leg run with ``of_run`` (1: without REST2): a scale
+    of the file that is no finite number of at least 1, REST2 on in one and off in the other (above 1 or not; the System
+    of the leg has REST2 or not), or two scales of REST2 apart. The one comparison of every reader of a schedule with
+    the run (the owner's review of 39076f5: a file of scale nan, and one of 1.0000000005 for a leg without REST2,
+    passed a comparison within 1e-9)."""
+    file_scale, run_scale = float(of_file), float(of_run)
+    if not math.isfinite(file_scale) or file_scale < 1.0:
+        return True
+    return (file_scale > 1.0) != (run_scale > 1.0) or abs(file_scale - run_scale) > 1e-9
+
+
+def scale_named(scale) -> str:
+    """A REST2 scale as a message gives it: short, but never the same text for two scales (1.0000000005 is not
+    '1')."""
+    text = f"{float(scale):g}"
+    return text if float(text) == float(scale) else repr(float(scale))
+
+
 def new_state_id(issued) -> int:
     """The ID of a state that is made after the states with the IDs ``issued``: one above the largest of them,
     so that no ID names two states. The one rule for a window a precalculation adds (:func:`adaptive_schedule`),
@@ -183,8 +203,8 @@ class Schedule:
         replica exchange are, :func:`cufep.workflow.replica_state_table`), ``t`` (None where it is not known)
         and every coefficient of the state by its name, those its dictionary leaves out too (for the ABFE
         ``AlchemicalState.coefficients``: lambda_electrostatics, the q of a path, lambda_sterics, its v,
-        lambda_restraints and lambda_restraint_dihedrals, the two parts of the restraint, lambda_torsions, its
-        a, and rest2_scale)."""
+        lambda_restraints, lambda_restraint_angles and lambda_restraint_dihedrals, the parts of the restraint,
+        lambda_torsions, its a, and rest2_scale)."""
         t = self.t
         return [{"state_id": i, "parent_state_id": None, "t": None if t is None else t[n],
                  **getattr(state, "coefficients", state.to_dict)()}
@@ -241,6 +261,41 @@ class Schedule:
                        state_ids=[*self.state_ids[:at], new_state_id(self.state_ids), *self.state_ids[at:]],
                        provenance=dict(self.provenance), notes=list(self.notes))
 
+    def check_arrays(self) -> None:
+        """Raise ValueError unless the file holds one stage number and one lambda for each state, each stage number one
+        of its stages and each lambda a number from 0 to 1, and each state a REST2 scale the file can have (1 in a
+        file of scale 1): what is checked before anything reads them (the owner's review of 2728474: a stage number
+        -1 was taken as the last stage, and arrays one too short raised an IndexError where a refusal with the file
+        was meant)."""
+        n = len(self.states)
+        if len(self.stage_of_state) != n or len(self.stage_lambda) != n:
+            raise ValueError(f"it has {n} states, {len(self.stage_of_state)} stage numbers and "
+                             f"{len(self.stage_lambda)} lambda values")
+        for k, (number, lam) in enumerate(zip(self.stage_of_state, self.stage_lambda, strict=True)):
+            if isinstance(number, bool) or not isinstance(number, Integral) or not 0 <= number < len(self.stages):
+                raise ValueError(f"the stage number of its state {k} is {number!r}, not one of 0 to "
+                                 f"{len(self.stages) - 1}")
+            if isinstance(lam, bool) or not isinstance(lam, (int, float, np.floating)) \
+                    or not math.isfinite(float(lam)) or not 0.0 <= lam <= 1.0:
+                raise ValueError(f"the lambda of its state {k} is {lam!r}, not a number from 0 to 1")
+        # the REST2 scale of each window: a window may have one of its own (Schedule.t allows several scales at one
+        # lambda), but a file of a leg without REST2 (its scale 1) has windows of scale 1 only, since the System of
+        # such a leg is built without REST2 and refuses a scaled window when the run sets it (the owner's review of
+        # 97bd6a7: a file of scale 1 with one window at 1.25 passed every check, also before --reschedule set the
+        # windows and samples of the leg aside). Exactly 1, as the run sets a window (cufep.sampling.states.set_state;
+        # review of 39076f5: a window at 1.0000000005 passed a tolerance, and a file of scale nan was neither on nor
+        # off). The scale of the file is held to that of the run where it is read (rest2_scale_differs)
+        if not math.isfinite(float(self.rest2_scale)) or float(self.rest2_scale) < 1.0:
+            raise ValueError(f"its REST2 scale is {self.rest2_scale!r}, not a finite number of at least 1")
+        off = float(self.rest2_scale) == 1.0
+        for k, state in enumerate(self.states):
+            scale = float(getattr(state, "rest2_scale", 1.0))
+            if off and scale != 1.0:
+                raise ValueError(f"it is of a leg without REST2 (its REST2 scale is 1), but its state {k} has a "
+                                 f"REST2 scale of {scale_named(scale)}; a leg without REST2 has none")
+            if not math.isfinite(scale) or scale < 1.0:
+                raise ValueError(f"the REST2 scale of its state {k} is {scale!r}, not a finite number of at least 1")
+
     def check_leg(self, leg: str, stages: list[str], path=None) -> None:
         """Raise ValueError unless this is a schedule of the given leg, and of the given path
         (:class:`cufep.alchemy.paths.LegPath`; None: the path of every run before paths existed).
@@ -279,6 +334,42 @@ class Schedule:
             if type(state) is not type(wanted) or any(abs(have[k] - want[k]) > 1e-9 for k in want):
                 raise ValueError(f"its {which} state ({described(state)}) is not the {which} end of the {leg} leg "
                                  f"({described(wanted)})")
+        # (the ends read the first and the last state alone; what follows reads the stage and lambda of every state)
+        self.check_arrays()
+        ids = list(self.state_ids) if self.state_ids is not None else list(range(len(self.states)))
+        if path is None or path.is_first_path:
+            # the path of the first versions, whose System has the restraint whole and the torsions of the ligand as
+            # the force field has them: a state has one coefficient for the distance, the angles and the dihedrals of
+            # the restraint, and torsions at 1. Where its windows are is the file's (the owner's review of 97bd6a7: a
+            # window of the restrain stage with lambda_restraint_angles 0.1 and lambda_restraints 0.2 was taken, and
+            # the evaluator of the energies and the setting of the window refused it when the run came to it)
+            for k, state in enumerate(self.states):
+                own = [(name, getattr(state, name)) for name in ("lambda_restraint_angles",
+                                                                 "lambda_restraint_dihedrals")
+                       if getattr(state, name, None) is not None]
+                if own:
+                    raise ValueError(f"its state {k} (ID {ids[k]}) has " + ", ".join(f"{name} {value:g}"
+                                                                                  for name, value in own)
+                                     + f" where lambda_restraints is {state.lambda_restraints:g}; on the path of "
+                                     "the first versions the restraint is switched on whole, with one coefficient")
+                if getattr(state, "lambda_torsions", 1.0) != 1.0:
+                    raise ValueError(f"its state {k} (ID {ids[k]}) has lambda_torsions {state.lambda_torsions:g}; on "
+                                     "the path of the first versions the torsions of the ligand are not softened")
+        else:
+            # every state is the state of the path at its stage and lambda (the owner's review of 1e5f569: a file of the
+            # path staged whose states between the ends left out the angles of the restraint was taken, and its states
+            # had the angles at the coefficient of the distance). Every coefficient but the REST2 scale, which a
+            # window may have of its own (Schedule.t allows several scales at one lambda; the owner's review of
+            # 2728474: a window at the lambda of another with another scale was refused)
+            for k, state in enumerate(self.states):
+                stage, lam = stages[self.stage_of_state[k]], float(self.stage_lambda[k])
+                wanted = path.state(stage, lam, self.rest2_scale)
+                have, want = coefficients(state), coefficients(wanted)
+                differing = [key for key in want if key != "rest2_scale" and abs(have[key] - want[key]) > 1e-9]
+                if type(state) is not type(wanted) or differing:
+                    raise ValueError(f"its state {k} (ID {ids[k]}) is not the state of its path at {stage} {lam:g}: "
+                                     + ", ".join(f"{key} {have[key]:g} where the path has {want[key]:g}"
+                                                 for key in differing))
 
     def windows(self) -> dict[str, list[float]]:
         """Lambda values per stage, both ends included."""
@@ -292,8 +383,9 @@ class Schedule:
 
     def to_dict(self) -> dict:
         """The schedule as its file holds it. Per state, in one order: ``states`` (the coefficients; a state
-        leaves out lambda_restraint_dihedrals where it is lambda_restraints and lambda_torsions where it is 1,
-        :meth:`state_table` gives all of them), ``stage_of_state`` and ``stage_lambda``, ``state_ids`` and,
+        leaves out lambda_restraint_angles and lambda_restraint_dihedrals where they are lambda_restraints and
+        lambda_torsions where it is 1, :meth:`state_table` gives all of them), ``stage_of_state`` and
+        ``stage_lambda``, ``state_ids`` and,
         where it is known, ``t``. ``t`` is written for the reader of the file: it follows from the stage and
         the lambda of a state and is not read back."""
         t = self.t
@@ -323,17 +415,20 @@ class Schedule:
 
     @classmethod
     def load(cls, path: str | Path) -> "Schedule":
-        d = yaml.safe_load(Path(path).read_text())
-        # the protocol the file names; a file that names none (every file of the ABFE, and those of the relative
-        # legs of version 0.1 before the engine) is of the protocol of its stages
-        name = protocol_of_stages(d["stages"])
-        if d.get("protocol") not in (None, name):
-            raise ValueError(f"{path}: the stages {', '.join(d['stages'])} are not those of the protocol "
-                             f"{d['protocol']}")
-        states = [state_from_dict(s, name) for s in d["states"]]
-        validate_states(states)
-        n = len(states)
+        """The schedule in the file ``path``. Every reason it cannot be read is a ValueError that names the file (the
+        independent review of 39076f5: a state with a coefficient above 1 was refused without it); a file that is
+        not there is a FileNotFoundError."""
+        text = Path(path).read_text()
         try:
+            d = yaml.safe_load(text)
+            # the protocol the file names; a file that names none (every file of the ABFE, and those of the relative
+            # legs of version 0.1 before the engine) is of the protocol of its stages
+            name = protocol_of_stages(d["stages"])
+            if d.get("protocol") not in (None, name):
+                raise ValueError(f"the stages {', '.join(d['stages'])} are not those of the protocol {d['protocol']}")
+            states = [state_from_dict(s, name) for s in d["states"]]
+            validate_states(states)
+            n = len(states)
             # (a file written before the states had IDs, or one of a user that gives none: those of the positions)
             return cls(stages=[canonical_stage(s) for s in d["stages"]], states=states,
                        stage_of_state=list(d.get("stage_of_state", [0] * n)),
@@ -342,7 +437,9 @@ class Schedule:
                        notes=list(d.get("notes", [])), rest2_scale=float(d.get("rest2_scale", 1.0)),
                        leg=d.get("leg"), path=None if d.get("path") is None else dict(d["path"]),
                        state_ids=list(d.get("state_ids") or []))
-        except ValueError as exc:
+        except KeyError as exc:
+            raise ValueError(f"{path}: it has no {exc}") from exc
+        except (ValueError, TypeError, AttributeError, yaml.YAMLError) as exc:
             raise ValueError(f"{path}: {exc}") from exc
 
 

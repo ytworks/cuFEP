@@ -471,3 +471,146 @@ def test_a_time_step_lowered_after_an_unstable_run_stays_lowered_when_the_mps_se
     with pytest.raises(equilibrate.NewProcessNeeded, match="took no Context of it in 3 attempts") as caught:
         equilibrate.with_time_step_recovery(run, 4.0, lambda line: None)
     assert asked == [4.0, 2.0, 2.0, 2.0] and caught.value.timestep_fs == 2.0 and starts_the_leg_again(caught.value)
+
+
+# ---- issue #37 (plan of 2026-12-17, step 5): what stock OpenMM leaves of the CUDA runtime is released ------------
+
+class _Runtime:
+    """A stand-in for :class:`cufep.backends.base.CudaRuntime`: four GPUs, the primary contexts active on
+    ``active``, a reset that returns ``codes[gpu]`` (0 by default) and ends the context where it returns 0."""
+
+    def __init__(self, active, codes=None):
+        self.held, self.codes, self.resets = set(active), dict(codes or {}), []
+
+    def devices(self):
+        return [0, 1, 2, 3]
+
+    def active(self, gpu):
+        return gpu in self.held
+
+    def reset(self, gpu):
+        self.resets.append(gpu)
+        code = self.codes.get(gpu, 0)
+        if code == 0:
+            self.held.discard(gpu)
+        return code
+
+
+def test_a_context_of_the_cuda_runtime_the_process_no_longer_uses_is_released_and_one_in_use_is_kept(monkeypatch):
+    """Issue #37: stock OpenMM leaves the primary context of the CUDA runtime on GPU 0 when a process destroys its
+    first Context (spikes/m71_context_on_gpu_zero.py), and the process of every leg kept it through its production;
+    after a fatal GPU error on GPU 0 the MPS server took no new client there until such processes ended (4q: 61 refused
+    starts). It is reset where the process has no Context alive; it is kept, and that is told, while one is alive
+    or CuPy is loaded; a reset that fails is told and not counted."""
+    import sys
+    import types
+
+    import openmm as mm
+
+    from cufep.backends import base, get_backend
+    from cufep.backends.base import release_runtime_contexts
+
+    monkeypatch.delitem(sys.modules, "cupy", raising=False)
+    # a process of a job of the scheduler, the one kind of process where anything is reset
+    monkeypatch.setattr(base, "_OWNED", True)
+    monkeypatch.setattr(base, "_HELD_BEFORE", frozenset())
+    lines: list[str] = []
+    assert release_runtime_contexts(lines.append, _Runtime([])) == [] and lines == []          # nothing held
+    runtime = _Runtime([0])
+    assert release_runtime_contexts(lines.append, runtime) == [0] and runtime.resets == [0]
+    assert "GPU 0" in lines[-1] and "released" in lines[-1]
+
+    stock = get_backend("openmm", platform="Reference")
+    system = mm.System()
+    system.addParticle(1.0)
+    context = stock.make_context(system, mm.VerletIntegrator(0.001))
+    runtime = _Runtime([0])
+    assert release_runtime_contexts(lines.append, runtime) == [] and runtime.resets == []
+    assert "1 Context(s) of this process are alive" in lines[-1]
+    del context
+    runtime = _Runtime([0])
+    assert release_runtime_contexts(lines.append, runtime) == [0]                            # gone: released
+
+    monkeypatch.setitem(sys.modules, "cupy", types.ModuleType("cupy"))
+    runtime = _Runtime([0])
+    assert release_runtime_contexts(lines.append, runtime) == [] and "CuPy" in lines[-1]
+    monkeypatch.delitem(sys.modules, "cupy")
+
+    runtime = _Runtime([0, 2], codes={2: 999})
+    assert release_runtime_contexts(lines.append, runtime) == [0] and runtime.resets == [0, 2]
+    assert "returned 999" in lines[-1]
+
+
+def test_the_pre_equilibration_releases_the_cuda_runtime_after_every_context_it_destroys(monkeypatch):
+    """Issue #37: the release is made where the pre-equilibration has destroyed a Context (after the NVT, the NPT and
+    the MD), each time with no Context of the process alive, so that it can act."""
+    import gc
+
+    from cufep.backends import base
+
+    alive: list[int] = []
+
+    def release(log=None, runtime=None):
+        gc.collect()
+        alive.append(len(base._LIVE_CONTEXTS))
+        return []
+
+    monkeypatch.setattr(equilibrate, "release_runtime_contexts", release)
+    system, positions, box = lj_particles()
+    equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(md_backend="openmm"), None,
+                                lambda line: None)
+    assert alive == [0, 0, 0]
+
+
+def test_only_what_a_process_of_cufep_made_is_released(monkeypatch, tmp_path):
+    """The owner's review of 1e5f569: the release reset every primary context of the process, and a process of a
+    caller that holds CUDA memory on a GPU and runs a pre-equilibration on the CPU would lose it. Nothing is reset in a
+    process cuFEP does not own (here, the test's own: also after a pre-equilibration on the CPU); in a process of a job
+    of the scheduler, nothing on a GPU whose primary context was active before its first Context."""
+    import sys
+
+    from cufep import scheduler
+    from cufep.backends import base
+    from cufep.backends.base import release_runtime_contexts
+
+    monkeypatch.delitem(sys.modules, "cupy", raising=False)
+    monkeypatch.setattr(base, "_OWNED", False)
+    monkeypatch.setattr(base, "_HELD_BEFORE", None)
+    callers = _Runtime([1])                      # the caller's memory on GPU 1
+    monkeypatch.setattr(base.CudaRuntime, "of_this_process", classmethod(lambda cls: callers))
+    system, positions, box = lj_particles()
+    equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(md_backend="openmm"), None,
+                                lambda line: None)
+    assert release_runtime_contexts() == [] and callers.resets == [] and callers.held == {1}
+
+    # a process of a job that has made no Context through a backend (one that reuses its pre-equilibration, restraint
+    # and windows): nothing is known to be cuFEP's, nothing is reset (the owner's review of 2728474)
+    monkeypatch.setattr(base, "_OWNED", True)
+    assert base._HELD_BEFORE is None
+    assert release_runtime_contexts() == [] and callers.resets == [] and callers.held == {1}
+    # a process of a job: GPU 1 was held before its first Context, GPU 0 after (what stock OpenMM leaves)
+    import openmm as mm
+
+    from cufep.backends import get_backend
+
+    single = mm.System()
+    single.addParticle(1.0)
+    context = get_backend("openmm", platform="Reference").make_context(single, mm.VerletIntegrator(0.001))
+    assert base._HELD_BEFORE == frozenset({1})
+    del context
+    callers.held.add(0)
+    assert release_runtime_contexts() == [0] and callers.resets == [0] and callers.held == {1}
+
+    # the job processes of the scheduler are the processes that are owned
+    import signal
+    from types import SimpleNamespace
+
+    import cufep.processes as processes
+
+    monkeypatch.setattr(base, "_OWNED", False)
+    monkeypatch.setattr(scheduler.os, "setpgrp", lambda: None)            # (the test's process stays as it is)
+    monkeypatch.setattr(signal, "signal", lambda *args: None)
+    monkeypatch.setattr(processes, "hold_job_lock", lambda leg_dir: None)
+    seen = []
+    scheduler._entry(SimpleNamespace(leg_dir=tmp_path), None, None, function=lambda job: seen.append(base._OWNED))
+    assert seen == [True]

@@ -140,6 +140,7 @@ def check_windows_of_the_solvent_leg(rcfg: RbfeConfig, out_dir: Path, edges, onl
     the solvent leg is read as the one reader of the state of a leg reads it: one that failed, or that says it is
     started again in a new process, is started by no run of complex legs alone (review of 8913d6d: the complex leg
     was set aside first, and then ended, or waited 89 looks for a start that never came)."""
+    from cufep.alchemy.schedule import rest2_scale_differs, scale_named
     from cufep.rbfe.leg import STAGES
     from cufep.workflow import _kind_of, _schedule_of_this_leg, leg_state, link_on_the_way
 
@@ -172,9 +173,9 @@ def check_windows_of_the_solvent_leg(rcfg: RbfeConfig, out_dir: Path, edges, onl
             except Exception as exc:  # noqa: BLE001  (what it cannot be read as is said)
                 problems.append(f"{edge_name(a, b)}/repeat_{r}: {exc}")
                 continue
-            if scale is not None and abs(schedule.rest2_scale - scale) > 1e-9:
-                problems.append(f"{edge_name(a, b)}/repeat_{r} has them for a REST2 scale of {schedule.rest2_scale:g}, "
-                                f"and this run has {scale:g}")
+            if scale is not None and rest2_scale_differs(schedule.rest2_scale, scale):
+                problems.append(f"{edge_name(a, b)}/repeat_{r} has them for a REST2 scale of "
+                                f"{scale_named(schedule.rest2_scale)}, and this run has {scale_named(scale)}")
     if problems:
         raise WorkflowError("--leg complex with lambda_schedule.adaptive.legs: solvent takes the windows of the "
                             f"solvent leg: {'; '.join(problems[:5])}. Nothing was changed: run the solvent leg too")
@@ -184,8 +185,8 @@ def check_legs_have_their_windows(out_dir: Path, edges, repeats: int, only_legs)
     """Before a run moves or writes anything: every leg it runs that has samples (or the checkpoint of their start)
     has the schedule of their windows (:func:`cufep.engine.leg.check_samples_have_their_windows`), so that a leg is
     not refused after its result was set aside (fifth review of PR #18, the class of the ABFE's)."""
-    from cufep.alchemy.schedule import Schedule
     from cufep.engine.leg import check_samples_have_their_windows
+    from cufep.workflow import read_schedule
 
     for a, b in edges:
         for r in range(repeats):
@@ -194,8 +195,8 @@ def check_legs_have_their_windows(out_dir: Path, edges, repeats: int, only_legs)
                     continue
                 leg_dir = out_dir / "edges" / edge_name(a, b) / f"repeat_{r}" / leg
                 sched = leg_dir / "schedule.yaml"
-                check_samples_have_their_windows(
-                    leg_dir, [state.to_dict() for state in Schedule.load(sched).states] if sched.exists() else None)
+                states = [state.to_dict() for state in read_schedule(sched, leg).states] if sched.exists() else None
+                check_samples_have_their_windows(leg_dir, states)
 
 
 def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict, only_legs) -> None:
@@ -656,9 +657,13 @@ def check_before_writing(rcfg: RbfeConfig, out_dir: Path, ligands, edges, select
               every - {(r, leg) for n, r, leg in ran if n == name}
               if name in left_out and name not in (left_legs or {}) else ())
              for name in (edge_name(a, b) for a, b in combined) if name in chosen or name in had]
+    # (and the directory of the logs of the MPS daemon, which the run writes: the owner's review of 1e5f569)
+    from cufep.mps import LOG_DIR
+
     refuse_links_on_the_way(out_dir, [*(out_dir / "edges" / edge_name(a, b) / "prep" for a, b in selected),
                                       *(out_dir / "edges" / name / f"repeat_{r}" / leg
-                                        for name, r, leg in sorted(ran))],
+                                        for name, r, leg in sorted(ran)),
+                                      out_dir / LOG_DIR],
                             units=units, repeats=repeats)
     by_name = {lig.name: lig for lig in ligands}
     prepared = {edge_name(a, b): prepared_edge(rcfg, by_name[a], by_name[b], out_dir / "edges" / edge_name(a, b),
@@ -780,7 +785,8 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
         begin_not_run_record(out_dir, base, base.ahead(planned_legs), log)
     try:
         try:
-            results, monitor, mps_used = execute_jobs(jobs, gpus, rcfg.resources.oversubscription_factor, log)
+            results, monitor, mps_used = execute_jobs(jobs, gpus, rcfg.resources.oversubscription_factor, log,
+                                                      out_dir)
         except RootRecordError as exc:
             # the record at the root stops the run: the jobs the scheduler decided before it count as a batch that
             # returned, the others are the batch being run (review of f73730c)
