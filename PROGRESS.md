@@ -108,7 +108,7 @@ Open items:
   plan step 5b, now fixed), v2 none. Both full sets with image bb37263 (path staged v2, 5b): no fatal GPU error; TYK2
   RMSE 1.18 (record 1.29), A2A 4.18 (record 4.09); not in `benchmarks/results/`. Step 5c (counts): issue #40, not here.
 - Plan `docs/plans/2026-12-20-openmm-8.6-fork-plugin.md` (in progress, draft PR #41): OpenMM 8.6.1, the plugin built from `ytworks/cuPotential` (92c0a4f, runs constraints that need CCMA), the conda
-  packages locked (`docker/conda-linux-64.lock`). Checked in the new image: Change Log. Not run: unit suite to its end, the speed (B, C4), the full calculations (A6, C5); they wait for the owner.
+  packages locked (`docker/conda-linux-64.lock`). Checked in the new image: Change Log (the same System XML apart from the version attribute for all 284 recorded legs since). Not run: unit suite to its end, the speed (B, C4), the full calculations (A6, C5); they wait for the owner.
 
 ## Change Log
 
