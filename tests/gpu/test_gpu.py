@@ -1232,6 +1232,96 @@ def test_replica_exchange_of_a_hybrid_leg(tmp_path, hybrid_leg, backend):
     assert data["swaps"][:, :, 1].sum() > 0
 
 
+# ---- a hybrid with constraints that need CCMA, on the plugin ----------------------------------------------------
+@pytest.fixture(scope="module")
+def ccma_hybrid_leg():
+    """Toluene into phenol with the methyl carbon mapped onto the oxygen: that atom of the hybrid holds the three
+    hydrogens of the methyl group and the hydrogen of the hydroxyl group, constraints of two lengths on one atom.
+    They are no SHAKE cluster and need CCMA, as the hydrogens of both ends on one core atom do in the edges whose
+    legs NVIDIA's plugin 0.3.5 refused."""
+    from conftest import RING_MAP, build_hybrid_edge
+
+    from cufep.backends.cupotential import constraints_needing_ccma
+    from cufep.rbfe.hybrid import make_hybrid_system
+
+    system_a, pos_a, ligand_a, system_b, pos_b, ligand_b, core, box = build_hybrid_edge(
+        core_b={**RING_MAP, 0: 0}, box_nm=3.2)
+    hybrid = make_hybrid_system(system_a, pos_a, ligand_a, system_b, pos_b, ligand_b, core)
+    assert constraints_needing_ccma(hybrid.system) == 4
+    return hybrid, fixed_schedule(["morph"], {"morph": 8}), box
+
+
+@needs_plugin
+def test_a_leg_whose_constraints_need_ccma_stays_on_the_plugin_of_the_image(ccma_hybrid_leg):
+    """The plugin of the image, asked itself, solves constraints that need CCMA, so such a leg is not sent to
+    stock OpenMM (plan of 2026-12-20; with NVIDIA's 0.3.5 the legs of six edges of the benchmarks were)."""
+    from cufep.backends.cupotential import integrator_solves_ccma
+    from cufep.config.schema import Config
+    from cufep.workflow import _choose_backend
+
+    hybrid, _schedule, _box = ccma_hybrid_leg
+    assert integrator_solves_ccma() is True
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}})
+    assert _choose_backend(cfg, hybrid.system, lambda m: None) == ("cupotential", [])
+
+
+@needs_plugin
+def test_backends_agree_at_every_state_of_a_hybrid_with_constraints_that_need_ccma(ccma_hybrid_leg):
+    hybrid, schedule, box = ccma_hybrid_leg
+    assert_backends_give_the_energies_of_a_tight_ewald_sum(hybrid.system, schedule.states, hybrid.positions, box,
+                                                           pressure=1.0)
+
+
+@needs_cuda
+@pytest.mark.parametrize("backend", ["openmm", pytest.param("cupotential", marks=needs_plugin)])
+def test_md_of_a_hybrid_with_constraints_that_need_ccma_holds_every_constraint(ccma_hybrid_leg, backend):
+    """After MD with the integrator of the backend every constrained distance of the System (those that need CCMA,
+    the SHAKE clusters and the waters) is its length within the tolerance of the integrator (1e-6, relative)."""
+    import openmm.unit as u
+
+    from cufep.sampling.states import set_state
+
+    hybrid, schedule, box = ccma_hybrid_leg
+    be = get_backend(backend)
+    integ = be.make_integrator(300 * u.kelvin, 1 / u.picosecond, 2 * u.femtoseconds, seed=3)
+    ctx = be.make_context(be.prepare_system(hybrid.system), integ, 0)
+    ctx.setPeriodicBoxVectors(*[mm.Vec3(*r) for r in box])
+    k = len(schedule.states) // 2
+    ctx.setPositions(minimised_on_stock_openmm(hybrid.system, hybrid.positions, box, schedule.states[k]))
+    set_state(ctx, schedule.states[k])
+    ctx.setVelocitiesToTemperature(300 * u.kelvin, 5)
+    integ.step(500)
+    state = ctx.getState(getPositions=True, getEnergy=True)
+    assert np.isfinite(state.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole))
+    pos = np.asarray(state.getPositions(asNumpy=True).value_in_unit(u.nanometer))
+    system = hybrid.system
+    pairs = [system.getConstraintParameters(c) for c in range(system.getNumConstraints())]
+    first, second = np.array([p[0] for p in pairs]), np.array([p[1] for p in pairs])
+    length = np.array([p[2].value_in_unit(u.nanometer) for p in pairs])
+    deviation = np.abs(np.linalg.norm(pos[first] - pos[second], axis=1) - length) / length
+    assert integ.getConstraintTolerance() == 1e-6 and deviation.max() <= 1e-6, deviation.max()
+
+
+@needs_plugin
+def test_replica_exchange_of_a_hybrid_leg_with_constraints_that_need_ccma_on_the_plugin(tmp_path, ccma_hybrid_leg):
+    """Replica exchange of such a leg in worker processes on the plugin, with the barostat: finite energies,
+    accepted swaps, no worker started again."""
+    hybrid, schedule, box = ccma_hybrid_leg
+    spec = LegSpec(name="gpu-hybrid-ccma", system_xml=mm.XmlSerializer.serialize(hybrid.system),
+                   states=[s.to_dict() for s in schedule.states], n_atoms=hybrid.system.getNumParticles(),
+                   protocol="hybrid", backend="cupotential", temperature_K=300.0, pressure_bar=1.0,
+                   barostat="isotropic", timestep_fs=2.0, steps_per_iteration=50, seed=3,
+                   frame_atoms=list(hybrid.ligand_atoms))
+    with ReplicaExchangeSampler(spec, tmp_path / "hrex", devices=[0], log=lambda m: None) as s:
+        s.initialize(hybrid.positions, box)
+        s.run(10, record_stride=2, checkpoint_stride=5)
+        assert s.restarts == 0
+    data = read_samples(tmp_path / "hrex")
+    k = len(schedule.states)
+    assert data["u"].shape == (10, k, k) and np.all(np.isfinite(data["u"]))
+    assert data["swaps"][:, :, 1].sum() > 0
+
+
 @needs_cuda
 @pytest.mark.parametrize("backend", ["openmm", pytest.param("cupotential", marks=needs_plugin)])
 @pytest.mark.parametrize("anchor, pivot", [(0, 1), (1, 0)], ids=["ring", "methyl"])
