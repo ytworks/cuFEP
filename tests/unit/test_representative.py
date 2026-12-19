@@ -175,8 +175,14 @@ def test_the_ligand_is_put_in_place_and_the_box_minimised_on_the_processor(water
     """The solvent leg of ``start_from: representative_frame``: another conformation of the ligand is superposed on
     the ligand of the box (all its atoms), the box is minimised on the processor with the ligand's interactions
     switched on in stages, and the Context of the leg gets the minimised configuration: the ligand where the
-    superposition put it, within what the minimisation of a strained conformation moves it (0.07 nm here), and a
-    finite energy lower than that of the conformation dropped in."""
+    superposition put it, within what the minimisation of a strained conformation moves it, and a finite energy
+    lower than that of the conformation dropped in.
+
+    How far the minimisation moves it depends on the waters around it and on the threads of the minimisation:
+    0.043 to 0.078 nm in six runs with the box OpenMM 8.4 gives the fixture, 0.094 to 0.124 nm with that of OpenMM
+    8.6.1 (the 200 steps of Langevin dynamics of the fixture take another course there; its water box and its
+    minimisation are the same). Held to 0.2 nm, less than the 0.28 nm between neighbouring waters: the ligand has
+    not left its place."""
     import openmm as mm
     import openmm.unit as unit
 
@@ -201,4 +207,4 @@ def test_the_ligand_is_put_in_place_and_the_box_minimised_on_the_processor(water
     energy = after.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
     placed = np.asarray(after.getPositions(asNumpy=True).value_in_unit(unit.nanometer))[ligand]
     assert rmsd > 0.0 and np.isfinite(energy) and energy < before
-    assert float(np.sqrt(((placed - dropped) ** 2).sum(axis=1).mean())) < 0.1
+    assert float(np.sqrt(((placed - dropped) ** 2).sum(axis=1).mean())) < 0.2
