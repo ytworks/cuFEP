@@ -107,10 +107,19 @@ Open items:
   a line 25 steps before). Controls of ejm_54 from the same inputs on 8 GPUs: v1 9 faults (one leg failed with 807,
   plan step 5b, now fixed), v2 none. Both full sets with image bb37263 (path staged v2, 5b): no fatal GPU error; TYK2
   RMSE 1.18 (record 1.29), A2A 4.18 (record 4.09); not in `benchmarks/results/`. Step 5c (counts): issue #40, not here.
-- Plan `docs/plans/2026-12-20-openmm-8.6-fork-plugin.md` (in progress): OpenMM 8.6.1, the plugin built from `ytworks/cuPotential` (92c0a4f, runs constraints that need CCMA), the conda
-  packages locked (`docker/conda-linux-64.lock`). The image builds; not yet verified: the checks A2 to A6, B and C of the plan.
+- Plan `docs/plans/2026-12-20-openmm-8.6-fork-plugin.md` (in progress, draft PR #41): OpenMM 8.6.1, the plugin built from `ytworks/cuPotential` (92c0a4f, runs constraints that need CCMA), the conda
+  packages locked (`docker/conda-linux-64.lock`). Checked in the new image: Change Log. Not run: unit suite to its end, the speed (B, C4), the full calculations (A6, C5); they wait for the owner.
 
 ## Change Log
+
+### 2026-12-20 — [progress] OpenMM 8.6.1 and the plugin from the fork: the checks without long runs
+- What (image `cufep:omm86-wip`; old = image bb37263): the same System XML apart from the OpenMM version attribute for
+  182 of 182 recorded legs compared (`spikes/m74`; the checksum itself differs by that attribute, so samples of the old
+  image are not continued, as `docs/protocol.md` says); state energies and forces of 5 legs, old against new: plugin
+  identical, stock OpenMM within 1.7e-4 kT between windows; GPU tests 125 passed, 2 skipped (45ebec1), 5 new ones of a
+  CCMA hybrid passed; the 12 recorded CCMA legs on the plugin, 20 iterations each: no restart, finite, constraints
+  within 5.2e-7 (tolerance 1e-6); plugin against stock on them: energy 7.2e-5, forces 8.2e-4 (relative).
+- Refs: plan `docs/plans/2026-12-20-openmm-8.6-fork-plugin.md` (record of 2026-12-20); PR #41.
 
 ### 2026-12-20 — [design] The image: OpenMM 8.6.1, the plugin built from ytworks/cuPotential, conda packages locked
 - What: `docker/Dockerfile` installs `docker/conda-linux-64.lock` (the packages of image bb37263 with OpenMM 8.6.1;
