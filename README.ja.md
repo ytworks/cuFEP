@@ -3,7 +3,7 @@
 [![CI](https://github.com/ytworks/cuFEP/actions/workflows/ci.yml/badge.svg)](https://github.com/ytworks/cuFEP/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 ![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)
-![OpenMM 8.4](https://img.shields.io/badge/OpenMM-8.4-blue.svg)
+![OpenMM 8.6](https://img.shields.io/badge/OpenMM-8.6-blue.svg)
 
 [English](README.md) | **日本語**
 
@@ -97,7 +97,7 @@ exchange をマシンの全 GPU で行い、結合自由エネルギーを標準
   に従います。
 - イメージと計算結果を置くディスク容量。
 
-それ以外 (OpenMM 8.4、cuPotential プラグイン、OpenFF、AmberTools、pymbar、PDBFixer、RDKit) は
+それ以外 (OpenMM 8.6、cuPotential プラグイン、OpenFF、AmberTools、pymbar、PDBFixer、RDKit) は
 すべて Docker イメージに入っています。
 
 ## インストール

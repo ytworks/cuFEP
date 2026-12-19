@@ -76,8 +76,8 @@ Apply these rules whenever a change adds, removes, moves or reclassifies behavio
 - Tests: `tests/unit/` (CPU), `tests/gpu/` (GPU); shared fixtures: `tests/conftest.py`
 - Investigation scripts: `spikes/` (their output goes to `spikes/out/`, untracked); run
   directories: `runs/` (untracked)
-- The official image: `docker/Dockerfile`, `docker/environment.yml`, `docker/entrypoint.sh`;
-  wrapper: `scripts/in_docker.sh`
+- The official image: `docker/Dockerfile`, `docker/conda-linux-64.lock` (the packages it installs),
+  `docker/environment.yml`, `docker/entrypoint.sh`; wrapper: `scripts/in_docker.sh`
 - Archived progress history: `docs/progress/archive/`
 
 ## Dev commands

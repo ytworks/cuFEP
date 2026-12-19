@@ -11,9 +11,13 @@ cuFEP uses NVIDIA's cuPotential OpenMM plugin as its default compute backend.
 - The plugin's source is Apache-2.0. The cuPotential runtime library (`libcupo`) is
   proprietary and governed by the **NVIDIA Software License Agreement**
   (`LICENSE-cupo.txt` in the cuPotential repository).
-- cuFEP does not contain or redistribute the runtime. `docker/Dockerfile` downloads
-  NVIDIA's release channel from GitHub when *you* build the image and copies the NVIDIA
-  licence texts to `/licenses` inside it.
+- The image builds the plugin from source: the tree of
+  [ytworks/cuPotential](https://github.com/ytworks/cuPotential) at the commit named in
+  `docker/Dockerfile` (NVIDIA's plugin 0.3.5 with an integrator that also runs Systems whose
+  constraints need CCMA, for OpenMM 8.6). That source is Apache-2.0 as NVIDIA's is.
+- cuFEP does not contain or redistribute the runtime. `docker/Dockerfile` downloads it from
+  NVIDIA's release on GitHub when *you* build the image, checks it against a checksum, and
+  copies the NVIDIA licence texts to `/licenses` inside the image.
 - If you push an image that contains the runtime to a registry, you are redistributing it.
   The agreement allows distribution only as part of an application with material
   additional functionality and under its other conditions. Read it before publishing.

@@ -107,10 +107,30 @@ Open items:
   a line 25 steps before). Controls of ejm_54 from the same inputs on 8 GPUs: v1 9 faults (one leg failed with 807,
   plan step 5b, now fixed), v2 none. Both full sets with image bb37263 (path staged v2, 5b): no fatal GPU error; TYK2
   RMSE 1.18 (record 1.29), A2A 4.18 (record 4.09); not in `benchmarks/results/`. Step 5c (counts): issue #40, not here.
-- The conda environment is not locked (`docker/environment.yml` pins OpenMM 8.4, CUDA 13.4,
-  ProLIF 2.2.3 and MDAnalysis 2.11 only); a rebuild of the image can change other packages.
+- Plan `docs/plans/2026-12-20-openmm-8.6-fork-plugin.md` (in progress, draft PR #41): OpenMM 8.6.1, the plugin built from `ytworks/cuPotential` (92c0a4f, runs constraints that need CCMA), the conda
+  packages locked (`docker/conda-linux-64.lock`). Checked in the new image: Change Log (the same System XML apart from the version attribute for all 284 recorded legs since). Not run: unit suite to its end, the speed (B, C4), the full calculations (A6, C5); they wait for the owner.
 
 ## Change Log
+
+### 2026-12-20 — [progress] OpenMM 8.6.1 and the plugin from the fork: the checks without long runs
+- What (image `cufep:omm86-wip`; old = image bb37263): the same System XML apart from the OpenMM version attribute for
+  182 of 182 recorded legs compared (`spikes/m74`; the checksum itself differs by that attribute, so samples of the old
+  image are not continued, as `docs/protocol.md` says); state energies and forces of 5 legs, old against new: plugin
+  identical, stock OpenMM within 1.7e-4 kT between windows; GPU tests 125 passed, 2 skipped (45ebec1), 5 new ones of a
+  CCMA hybrid passed; the 12 recorded CCMA legs on the plugin, 20 iterations each: no restart, finite, constraints
+  within 5.2e-7 (tolerance 1e-6); plugin against stock on them: energy 7.2e-5, forces 8.2e-4 (relative).
+- Refs: plan `docs/plans/2026-12-20-openmm-8.6-fork-plugin.md` (record of 2026-12-20); PR #41.
+
+### 2026-12-20 — [design] The image: OpenMM 8.6.1, the plugin built from ytworks/cuPotential, conda packages locked
+- What: `docker/Dockerfile` installs `docker/conda-linux-64.lock` (the packages of image bb37263 with OpenMM 8.6.1;
+  rocm-core and librocm-core came with it) and builds the plugin from `ytworks/cuPotential` at 92c0a4f (NVIDIA's
+  runtime v0.3.5, checksum pinned). `check_system` refuses constraints that need CCMA only where the installed plugin,
+  asked once in a process of its own (`integrator_solves_ccma`), does not solve them.
+- Why: the owner's order of 2026-12-19: the 12 legs of the RBFE records that run on stock OpenMM for CCMA on
+  cuPotential, OpenMM at its latest; the lock because a new solve moved about 100 packages (ambertools, rdkit ...).
+- Verified: the image builds; the plugin of the new image answers that it solves CCMA, that of bb37263 that it does
+  not; `cufep check-env` passed; 17 unit tests of the check. Not yet: the whole unit suite, GPU tests, the comparisons.
+- Refs: plan `docs/plans/2026-12-20-openmm-8.6-fork-plugin.md`; `docs/protocol.md` (if a worker fails).
 
 ### 2026-12-19 — [progress] Issue #37: both full benchmark sets on path staged v2, no fatal GPU error
 - What: `cufep benchmark run <set> --tier full`, image bb37263, the defaults, 3 repeats, 8 GPUs; every ligand has a
