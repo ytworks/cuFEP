@@ -1,7 +1,8 @@
 # Runtime environment for cuFEP: what it needs, by name.
-# The image installs docker/conda-linux-64.lock, the packages this file and
-# docker/environment-rbfe.yml were resolved to, so a rebuild changes none of them; the
-# `unit` job of CI resolves this file anew.
+# The image and the `unit` job of CI install docker/conda-linux-64.lock, the packages this
+# file and docker/environment-rbfe.yml were resolved to, so a rebuild changes none of them.
+# A change here needs the lock made again (scripts/check_environment_lock.py holds the two
+# to each other).
 # The cuPotential plugin (nv-openmm-plugin) is NOT on conda-forge; the Dockerfile
 # builds it from source on top of this environment.
 name: cufep

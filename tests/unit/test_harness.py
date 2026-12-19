@@ -270,3 +270,26 @@ def test_the_scripts_import_only_names_that_cufep_has():
                     if names is None or alias.name not in names:
                         missing.append(f"{script.relative_to(ROOT)}: from {node.module} import {alias.name}")
     assert missing == []
+
+
+def test_the_lock_holds_what_the_environment_files_ask_for(tmp_path, monkeypatch):
+    """The image and the unit job of CI install the lock and resolve nothing: an environment file that asks for a
+    package the lock does not hold, or for another version of one, is reported (the files of the repository are
+    not)."""
+    import check_environment_lock as check
+
+    assert check.problems() == []
+    lock = tmp_path / "conda-linux-64.lock"
+    lock.write_text("# platform: linux-64\n@EXPLICIT\n"
+                    "https://conda.anaconda.org/conda-forge/linux-64/openmm-8.6.1-py312hb1e61a7_1.conda#a5\n"
+                    "https://conda.anaconda.org/conda-forge/linux-64/python-3.12.16-h5f976f7_0_cpython.conda#b6\n"
+                    "https://conda.anaconda.org/conda-forge/noarch/pydantic-2.14.4-pyhcf101f3_0.conda#c7\n")
+    spec = tmp_path / "environment.yml"
+    spec.write_text("name: cufep\nchannels:\n  - conda-forge\ndependencies:\n  - python=3.12\n  - openmm=8.4.*\n"
+                    "  # a comment\n  - pydantic>=2\n  - rdkit\n")
+    monkeypatch.setattr(check, "ROOT", tmp_path)
+    monkeypatch.setattr(check, "LOCK", lock)
+    monkeypatch.setattr(check, "FILES", (spec,))
+    found = check.problems()
+    assert len(found) == 2
+    assert "openmm=8.4.*" in found[0] and "has openmm 8.6.1" in found[0] and "rdkit is not in" in found[1]
