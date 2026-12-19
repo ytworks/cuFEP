@@ -105,11 +105,21 @@ Open items:
   (the CUDA runtime on GPU 0): released. Replayed alone on one GPU (`spikes/m70`), the kept configuration of the one
   replica of a fault's first reporter gave 719 again (replica 17, state 19, one random stream; theta_B 10.6 degrees from
   a line 25 steps before). Controls of ejm_54 from the same inputs on 8 GPUs: v1 9 faults (one leg failed with 807,
-  plan step 5b, now fixed), v2 none. Both benchmark sets run with image bb37263 (5b). Step 5c (counts): issue #40, not here.
+  plan step 5b, now fixed), v2 none. Both full sets with image bb37263 (path staged v2, 5b): no fatal GPU error; TYK2
+  RMSE 1.18 (record 1.29), A2A 4.18 (record 4.09); not in `benchmarks/results/`. Step 5c (counts): issue #40, not here.
 - The conda environment is not locked (`docker/environment.yml` pins OpenMM 8.4, CUDA 13.4,
   ProLIF 2.2.3 and MDAnalysis 2.11 only); a rebuild of the image can change other packages.
 
 ## Change Log
+
+### 2026-12-19 — [progress] Issue #37: both full benchmark sets on path staged v2, no fatal GPU error
+- What: `cufep benchmark run <set> --tier full`, image bb37263, the defaults, 3 repeats, 8 GPUs; every ligand has a
+  result, no failed leg. MPS teardowns, worker 719s, 807 waits, non-finite: 0 in both sets. Against the record of
+  `benchmarks/results/` on the same ligands: TYK2 (16) RMSE 1.18 [0.95, 1.38] / 1.29, centred RMSE 0.95 / 0.89,
+  Kendall tau 0.48 / 0.62; A2A (17) RMSE 4.18 [3.48, 4.82] / 4.09, centred 1.65 / 1.53, tau 0.32 / 0.35 (95%
+  bootstrap, `cufep.benchmarks.stats`). Runs: `runs/benchmark_{tyk2,a2a}_full_i37-bb37263`. Not recorded in
+  `benchmarks/results/` (the owner decides).
+- Refs: plan `docs/plans/2026-12-17-plugin-fault.md`; PR #39.
 
 ### 2026-12-17 — [progress] Issue #37: control v2 of ejm_54, no fatal GPU error
 - What: ejm_54, three repeats, from the pre-equilibration and restraint of `runs/i37_diag_ejm_54`, 8 GPUs, the
