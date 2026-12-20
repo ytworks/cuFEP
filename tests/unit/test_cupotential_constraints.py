@@ -22,6 +22,7 @@ from cufep.backends.cupotential import (
     MIN_BOX_CUTOFF_RATIO,
     REQUIRED_EWALD_TOLERANCE,
     SOLVES_CCMA_ENV,
+    CcmaRefused,
     CuPotentialBackend,
     constraints_needing_ccma,
     integrator_solves_ccma,
@@ -217,10 +218,14 @@ def test_the_process_that_asks_tells_a_refusal_for_the_constraints_from_every_ot
 
     def refuse(self, system, integrator, device_index=None):
         made.append(constraints_needing_ccma(system))
-        raise mm.OpenMMException("LangevinMiddleIntegrator does not support 3 constraint(s) that require CCMA")
+        raise mm.OpenMMException("LangevinMiddleIntegrator does not support 3 constraint(s) that require CCMA "
+                                 "(only SETTLE and SHAKE constraints are implemented).")
 
     def fail(self, system, integrator, device_index=None):
         raise mm.OpenMMException("No compatible CUDA device is available")
+
+    def fail_naming_them(self, system, integrator, device_index=None):
+        raise mm.OpenMMException("out of memory for the 3 constraint(s) that require CCMA")
 
     monkeypatch.setattr(CuPotentialBackend, "converted", lambda self, system: system)
     monkeypatch.setattr(CuPotentialBackend, "make_integrator", lambda self, *a, **k: mm.VerletIntegrator(0.002))
@@ -230,6 +235,10 @@ def test_the_process_that_asks_tells_a_refusal_for_the_constraints_from_every_ot
     assert cupotential._ccma_probe() == cupotential._PROBE_SOLVED
     monkeypatch.setattr(CuPotentialBackend, "make_context", fail)
     with pytest.raises(mm.OpenMMException, match="No compatible CUDA device"):
+        cupotential._ccma_probe()
+    # the refusal is the whole sentence of the plugin: another failure that names such constraints is no answer
+    monkeypatch.setattr(CuPotentialBackend, "make_context", fail_naming_them)
+    with pytest.raises(mm.OpenMMException, match="out of memory"):
         cupotential._ccma_probe()
 
 
@@ -277,7 +286,7 @@ def test_the_plugin_is_asked_on_the_gpu_of_the_one_who_asks(monkeypatch, unasked
     import types
 
     from cufep.config.schema import Config
-    from cufep.engine.leg import chosen_backend
+    from cufep.engine.leg import LegRun, chosen_backend
     from cufep.workflow import _choose_backend
 
     # the process that asks: its argument is the GPU of its Context
@@ -310,11 +319,58 @@ def test_the_plugin_is_asked_on_the_gpu_of_the_one_who_asks(monkeypatch, unasked
     cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}})
     chain = pme_system(*CHAIN)
     assert _choose_backend(cfg, chain, lambda m: None, 1) == ("cupotential", [])
-    run = types.SimpleNamespace(cfg=cfg, log=lambda m: None, device0=1, notes=[], leg_dir=tmp_path)
-    assert chosen_backend(run, chain) == "cupotential"
+    # the GPU of a leg is the first one its job holds now: the MD for the restraint leaves the job on the first GPU
+    # of its grant, which need not be the one the leg began on (the review of this fix: the number the leg began
+    # with was kept, and the question after that MD went to a GPU the job had left)
+    job = types.SimpleNamespace(devices=[0])
+    run = LegRun(job=job, cfg=cfg, leg_dir=tmp_path, log=lambda m: None, seed=0)
+    assert run.device0 == 0
+    job.devices = [1]
+    assert run.device0 == 1 and chosen_backend(run, chain) == "cupotential"
+    job.devices = []
+    assert run.device0 is None
+    job.devices = [1]
     monkeypatch.setattr(cupotential, "_load", lambda: object())
     backend = CuPotentialBackend.__new__(CuPotentialBackend)
     backend.integrator_kind, backend.box_safety = "nv", None
     backend.prepare_system(chain, 1)
     CuPotentialBackend.check_system(chain, device_index=1)
     assert answer.devices == [1, 1, 1, 1]
+
+
+def test_a_refusal_of_the_plugin_is_told_from_a_question_that_got_no_answer(monkeypatch, unasked, tmp_path):
+    """Review of e68de0d (P2): the error of a question that got no answer names the constraints "that need CCMA" as
+    the refusal does, and the measurement of the plan (``spikes/m75``), which told them apart by that part of the
+    text, recorded a question that failed (the CUDA runtime did not start, the process timed out) as the refusal of
+    the old plugin and ended with the status 0 though a measurement was missing. The refusal has an error of its
+    own; the measurement goes by it, counts a refusal as no failure only where it is told that the image may
+    refuse, and reads a record of the earlier kind by the whole text of the refusal."""
+    import importlib.util
+    import pathlib
+
+    chain = pme_system(*CHAIN)
+    asking(monkeypatch, (1, "Traceback\nopenmm.OpenMMException: No compatible CUDA device is available"),
+           (cupotential._PROBE_REFUSED, ""))
+    with pytest.raises(BackendError, match="could not be asked.*No compatible CUDA device") as no_answer:
+        CuPotentialBackend.check_system(chain)
+    assert not isinstance(no_answer.value, CcmaRefused) and "that need CCMA" in str(no_answer.value)
+    with pytest.raises(CcmaRefused, match="3 constraint.*CCMA") as refusal:
+        CuPotentialBackend.check_system(chain)
+
+    file = pathlib.Path(__file__).resolve().parents[2] / "spikes" / "m75_states_on_two_images.py"
+    spec = importlib.util.spec_from_file_location("m75", file)
+    m75 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m75)
+    assert m75.outcome(refusal.value, "cupotential", may_refuse=True) == "refused"
+    assert m75.outcome(refusal.value, "cupotential", may_refuse=False) == "failed"     # (an image that may not)
+    assert m75.outcome(no_answer.value, "cupotential", may_refuse=True) == "failed"
+    assert m75.outcome(refusal.value, "openmm", may_refuse=True) == "failed"
+    # a record: what it holds as refused is the refusal only by its whole text
+    monkeypatch.setattr(m75, "OUT", tmp_path)
+    done = {"written": [], "failed": {}, "refused": {
+        "now.npz": f"CcmaRefused: {refusal.value}", "before.npz": f"BackendError: {refusal.value}",
+        "no_answer.npz": f"BackendError: {no_answer.value}"}}
+    assert m75.measured("tag", done, "now.npz") == (None, "refused for constraints that need CCMA")
+    assert m75.measured("tag", done, "before.npz") == (None, "refused for constraints that need CCMA")
+    assert m75.measured("tag", done, "no_answer.npz")[1].startswith("FAILED: recorded as refused")
+    assert m75.measured("tag", done, "absent.npz")[1].startswith("FAILED")

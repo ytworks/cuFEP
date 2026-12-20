@@ -12,18 +12,23 @@ Three steps, each a mode:
     7, 8 and 9, written to ``NAME@7.pkl`` and so on. A name that is kept already is not written again. The System is
     built once, here, and every image is given its XML.
 
-``energies TAG [--device 0]``
+``energies TAG [--device 0] [--plugin-may-refuse] [--legs NAME,NAME]``
     In any image, one GPU, into ``spikes/out/m75/TAG``, which must not hold anything yet (review of 5ba5c8a: a
     measurement repeated under a tag whose Context was refused this time left the file of the time before, and the
-    comparisons took it). For each kept leg and each of stock OpenMM, cuPotential and the reference (stock OpenMM
+    comparisons took it). ``--legs`` measures only the kept configurations named. For each kept leg and each of
+    stock OpenMM, cuPotential and the reference (stock OpenMM
     in double precision with an Ewald tolerance of 1e-6, the reference of ``tests/gpu/test_gpu.py``): the Context a
     worker of the leg makes (``ReplicaWorker``: the System prepared by the backend, the barostat, the integrator),
     loaded with the kept configuration; the reduced potentials of every state (the evaluator of the worker); then,
     for every state, the state set as the worker sets it before its MD (``set_state``) and the potential energy and
     the forces taken at once (review of 5ba5c8a: they were taken once, after the evaluator, which leaves the
     parameters of the Context where its last evaluation put them). Written to ``TAG/NAME.BACKEND.npz``;
-    ``TAG/done.json`` names what this run wrote, what was refused for constraints that need CCMA (NVIDIA's plugin
-    0.3.5) and what failed. A failure is the exit status 1.
+    ``TAG/done.json`` names what this run wrote, with the checksum of each kept configuration it measured, what
+    was refused and what failed. A failure is the exit status 1. A refusal is one thing only: the plugin answered
+    that it does not solve constraints that need CCMA (``CcmaRefused`` of ``CuPotentialBackend.check_system``), and
+    it is no failure only with ``--plugin-may-refuse``, which is said for an image of NVIDIA's plugin 0.3.5 and for
+    no other. A plugin that could not be asked is a failure (review of e68de0d: its error names the same
+    constraints, and by a part of that text it was taken for the refusal, with the exit status 0).
 
 ``compare TAG_A TAG_B``, ``backends TAG`` and ``reference TAG [--states NAME]``
     The largest differences per leg, only among what the runs of the tags wrote (``done.json``): between two images
@@ -31,11 +36,13 @@ Three steps, each a mode:
     potentials in kT (as they are, and between the windows: each minus that of the first state); the potential
     energy and the forces relative, the largest over the states with its state. ``reference`` adds an analysis of
     the states within 50 kT of the lowest of the reference, each minus the lowest one; ``--states NAME`` lists every
-    state of one kept configuration. A pair that cannot be compared, other than for
-    the known refusal, is the exit status 1. The script reports numbers; it decides nothing.
+    state of one kept configuration. A pair that cannot be compared, other than for the refusal, is the exit status
+    1, in ``--states`` too; so are two tags that measured another configuration under one name. The script reports
+    numbers; it decides nothing.
 
     scripts/in_docker.sh --image cufep:OLD python spikes/m75_states_on_two_images.py keep ...
-    scripts/in_docker.sh --image cufep:OLD --gpus 1 python spikes/m75_states_on_two_images.py energies old
+    scripts/in_docker.sh --image cufep:OLD --gpus 1 python spikes/m75_states_on_two_images.py energies old \
+        --plugin-may-refuse
     scripts/in_docker.sh --image cufep:NEW --gpus 1 python spikes/m75_states_on_two_images.py energies new
     scripts/in_docker.sh python spikes/m75_states_on_two_images.py compare old new
     scripts/in_docker.sh python spikes/m75_states_on_two_images.py reference new
@@ -43,9 +50,11 @@ Three steps, each a mode:
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import importlib.util
 import json
 import pickle
+import re
 import sys
 from pathlib import Path
 
@@ -57,9 +66,12 @@ BACKENDS = ("openmm", "cupotential")
 #: (assert_backends_give_the_energies_of_a_tight_ewald_sum)
 REFERENCE = "reference"
 REFERENCE_EWALD_TOLERANCE = 1e-6
-#: how a System with constraints that need CCMA is refused: by cuFEP for a plugin that does not solve them
-#: (CuPotentialBackend.check_system), by NVIDIA's plugin 0.3.5 itself
-KNOWN_REFUSALS = ("that need CCMA", "require CCMA")
+#: the whole text of the refusal as ``done.json`` holds it (CuPotentialBackend.check_system; ``BackendError`` in the
+#: records made before the refusal had an error of its own). What is recorded as refused with another text is no
+#: refusal
+RECORDED_REFUSAL = re.compile(r"(?:CcmaRefused|BackendError): the System has \d+ constraint\(s\) that need CCMA, "
+                              r"which the integrator of the plugin cannot solve \(it solves only SETTLE and SHAKE "
+                              r"clusters\)")
 #: the states of the added analysis of ``reference``: within this many kT of the lowest reduced potential
 NEAR_KT = 50.0
 
@@ -205,13 +217,21 @@ def energies(tag: str, *options: str) -> int:
     from cufep.sampling.worker import ReplicaWorker, SharedArrays
 
     device = int(options[options.index("--device") + 1]) if "--device" in options else 0
+    may_refuse = "--plugin-may-refuse" in options
+    only = options[options.index("--legs") + 1].split(",") if "--legs" in options else None
     out = OUT / tag
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"{out} holds something already: a measurement is written under a tag of its own")
+    files = [file for file in sorted((OUT / "legs").glob("*.pkl")) if only is None or file.stem in only]
+    if only is not None and set(only) != {file.stem for file in files}:
+        raise SystemExit(f"--legs {','.join(only)}: not all of them are kept in {OUT / 'legs'}")
     out.mkdir(parents=True, exist_ok=True)
-    done = {"openmm": mm.version.full_version, "written": [], "refused": {}, "failed": {}}
-    for file in sorted((OUT / "legs").glob("*.pkl")):
-        kept = pickle.loads(file.read_bytes())
+    done = {"openmm": mm.version.full_version, "plugin_may_refuse": may_refuse, "kept": {}, "written": [],
+            "refused": {}, "failed": {}}
+    for file in files:
+        content = file.read_bytes()
+        done["kept"][file.stem] = hashlib.sha256(content).hexdigest()
+        kept = pickle.loads(content)
         for backend in (REFERENCE, *BACKENDS):
             name = f"{file.stem}.{backend}.npz"
             if backend == REFERENCE:
@@ -225,9 +245,11 @@ def energies(tag: str, *options: str) -> int:
                 worker = ReplicaWorker(spec, device, arrays)
             except Exception as exc:  # noqa: BLE001  a backend that refuses the System is said so
                 said = f"{type(exc).__name__}: {str(exc)[:300]}"
-                known = backend == "cupotential" and any(text in str(exc) for text in KNOWN_REFUSALS)
-                done["refused" if known else "failed"][name] = said
-                print(f"{file.stem} on {backend}: {'REFUSED' if known else 'FAILED'}: {said}", flush=True)
+                kind = outcome(exc, backend, may_refuse)
+                done[kind][name] = said
+                print(f"{file.stem} on {backend}: {kind.upper()}: {said}"
+                      + (" (a refusal is no failure only with --plugin-may-refuse)"
+                         if kind == "failed" and is_the_refusal(exc, backend) else ""), flush=True)
                 arrays.close()
                 continue
             ctx = worker.context
@@ -262,6 +284,19 @@ def energies(tag: str, *options: str) -> int:
     return 1 if done["failed"] else 0
 
 
+def is_the_refusal(exc: BaseException, backend: str) -> bool:
+    """Whether ``exc`` is the plugin's answer that it does not solve constraints that need CCMA, by its type."""
+    from cufep.backends.cupotential import CcmaRefused
+
+    return backend == "cupotential" and isinstance(exc, CcmaRefused)
+
+
+def outcome(exc: BaseException, backend: str, may_refuse: bool) -> str:
+    """Under which name ``done.json`` records a Context that was not made: "refused" for the refusal where the
+    image may refuse (``--plugin-may-refuse``), "failed" for everything else."""
+    return "refused" if may_refuse and is_the_refusal(exc, backend) else "failed"
+
+
 def written(tag: str) -> dict:
     """What the run of ``tag`` wrote (``done.json``); a tag without it is not compared."""
     file = OUT / tag / "done.json"
@@ -271,12 +306,23 @@ def written(tag: str) -> dict:
     return json.loads(file.read_text())
 
 
+def legs_of(*records: dict) -> list[str]:
+    """The kept configurations the runs of these records measured (all that are kept, for a record made before it
+    named them), in the order of their names: what a comparison has a row for."""
+    names = set()
+    for done in records:
+        names |= set(done["kept"]) if "kept" in done else {file.stem for file in (OUT / "legs").glob("*.pkl")}
+    return sorted(names)
+
+
 def measured(tag: str, done: dict, name: str) -> tuple[Path | None, str]:
     """(the file, "") of what the run of ``tag`` wrote as ``name``, or (None, why it is not there)."""
     if name in done["written"]:
         return OUT / tag / name, ""
     if name in done["refused"]:
-        return None, "refused for constraints that need CCMA"
+        if RECORDED_REFUSAL.fullmatch(done["refused"][name]):
+            return None, "refused for constraints that need CCMA"
+        return None, f"FAILED: recorded as refused, but it is not the refusal: {done['refused'][name]}"
     return None, f"FAILED: {done['failed'].get(name, 'not measured')}"
 
 
@@ -318,6 +364,10 @@ def table(rows: list[tuple[str, dict | str]]) -> int:
 
 
 def pair(tag_a: str, done_a: dict, name_a: str, tag_b: str, done_b: dict, name_b: str) -> dict | str:
+    stem = name_a.rsplit(".", 2)[0]
+    sums = [done.get("kept", {}).get(stem) for done in (done_a, done_b)]
+    if None not in sums and sums[0] != sums[1]:
+        return f"FAILED: {tag_a} and {tag_b} measured another kept configuration under the name {stem}"
     (one, why_a), (other, why_b) = measured(tag_a, done_a, name_a), measured(tag_b, done_b, name_b)
     if one is None or other is None:
         return "; ".join(f"{tag} {name}: {why}" for tag, name, why in ((tag_a, name_a, why_a), (tag_b, name_b, why_b))
@@ -328,18 +378,22 @@ def pair(tag_a: str, done_a: dict, name_a: str, tag_b: str, done_b: dict, name_b
 def compare(tag_a: str, tag_b: str) -> int:
     done_a, done_b = written(tag_a), written(tag_b)
     rows = []
-    for file in sorted((OUT / "legs").glob("*.pkl")):
+    for leg in legs_of(done_a, done_b):
         for backend in (REFERENCE, *BACKENDS):
-            name = f"{file.stem}.{backend}.npz"
-            rows.append((f"{file.stem} {backend}", pair(tag_a, done_a, name, tag_b, done_b, name)))
+            name = f"{leg}.{backend}.npz"
+            rows.append((f"{leg} {backend}", pair(tag_a, done_a, name, tag_b, done_b, name)))
     print(f"{tag_a} (OpenMM {done_a['openmm']}) against {tag_b} (OpenMM {done_b['openmm']}), the same backend")
+    for tag, done in ((tag_a, done_a), (tag_b, done_b)):
+        if "kept" not in done:
+            print(f"({tag} was measured before the checksums of the kept configurations were recorded: that both "
+                  "tags measured the same configurations is not checked for it)")
     return 1 if table(rows) else 0
 
 
 def backends(tag: str) -> int:
     done = written(tag)
-    rows = [(file.stem, pair(tag, done, f"{file.stem}.cupotential.npz", tag, done, f"{file.stem}.openmm.npz"))
-            for file in sorted((OUT / "legs").glob("*.pkl"))]
+    rows = [(leg, pair(tag, done, f"{leg}.cupotential.npz", tag, done, f"{leg}.openmm.npz"))
+            for leg in legs_of(done)]
     print(f"{tag}: cuPotential against stock OpenMM")
     return 1 if table(rows) else 0
 
@@ -349,10 +403,10 @@ def reference(tag: str, *options: str) -> int:
     if "--states" in options:
         return states_of(tag, done, options[options.index("--states") + 1])
     rows = []
-    for file in sorted((OUT / "legs").glob("*.pkl")):
+    for leg in legs_of(done):
         for backend in BACKENDS:
-            rows.append((f"{file.stem} {backend}", pair(tag, done, f"{file.stem}.{backend}.npz",
-                                                        tag, done, f"{file.stem}.{REFERENCE}.npz")))
+            rows.append((f"{leg} {backend}", pair(tag, done, f"{leg}.{backend}.npz",
+                                                  tag, done, f"{leg}.{REFERENCE}.npz")))
     print(f"{tag}: each backend against the reference (stock OpenMM, double precision, Ewald tolerance "
           f"{REFERENCE_EWALD_TOLERANCE:g}), all states")
     missing = table(rows)
@@ -377,10 +431,13 @@ def states_of(tag: str, done: dict, leg: str) -> int:
           "reference")
     print(f"{'state':>5s} {'u - min, kT':>12s} " + " ".join(
         f"{backend + ': ' + what:>24s}" for backend in BACKENDS for what in ("windows, kT", "energy", "forces")))
-    loaded = {}
+    loaded, missing = {}, 0
     for backend in BACKENDS:
         file, why = measured(tag, done, f"{leg}.{backend}.npz")
         loaded[backend] = None if file is None else np.load(file)
+        if file is None:
+            print(f"{backend}: not measured: {why}")
+            missing += "FAILED" in why
     for k in range(len(ref["u"])):
         cells = []
         for backend in BACKENDS:
@@ -392,7 +449,7 @@ def states_of(tag: str, done: dict, leg: str) -> int:
                       f"{abs(got['energy'][k] - ref['energy'][k]) / abs(ref['energy'][k]):.2e}",
                       f"{np.linalg.norm(got['forces'][k] - ref['forces'][k]) / np.linalg.norm(ref['forces'][k]):.2e}"]
         print(f"{k:5d} {ref['u'][k] - np.min(ref['u']):12.4e} " + " ".join(f"{cell:>24s}" for cell in cells))
-    return 0
+    return 1 if missing else 0
 
 
 if __name__ == "__main__":

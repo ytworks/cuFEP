@@ -35,9 +35,18 @@ class LegRun:
     leg_dir: Path
     log: object
     seed: int
-    device0: int | None
     notes: list[str] = field(default_factory=list)
     timing: dict = field(default_factory=lambda: {"phases": {}, "started": time.time()})
+
+    @property
+    def device0(self) -> int | None:
+        """The GPU the job goes on with: the first of those it holds now (None without GPUs). Read from the job
+        each time: the MD for the restraint leaves the job on the first GPU of its grant
+        (:func:`cufep.workflow.restraint_trajectories`), which need not be the one the leg began on, and what is
+        asked or made on "the GPU of the leg" after it (the question to the plugin of :func:`chosen_backend`) must
+        go there, not to a GPU the job has left."""
+        devices = self.job.devices
+        return devices[0] if devices else None
 
     def timed(self, name: str, t_start: float) -> None:
         self.timing["phases"][name] = self.timing["phases"].get(name, 0.0) + (time.perf_counter() - t_start)
@@ -62,7 +71,7 @@ def open_leg(job, cfg) -> LegRun:
     for note in recoveries:
         log(note)
     return LegRun(job=job, cfg=cfg, leg_dir=leg_dir, log=log, seed=leg_seed(cfg, job.repeat, job.leg),
-                  device0=job.devices[0] if job.devices else None, notes=recoveries)
+                  notes=recoveries)
 
 
 def pre_equilibrated(run: LegRun, prep: dict, system, barostat: str, membrane_info: dict):
