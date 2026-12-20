@@ -2,6 +2,9 @@
 
     spikes/run.sh -m pytest tests/gpu -m gpu -q
 """
+import re
+from pathlib import Path
+
 import numpy as np
 import openmm as mm
 import pytest
@@ -24,6 +27,30 @@ HAS_CUDA = "CUDA" in [mm.Platform.getPlatform(i).getName() for i in range(mm.Pla
 HAS_PLUGIN = CuPotentialBackend.available()[0]
 needs_cuda = pytest.mark.skipif(not HAS_CUDA, reason="no CUDA platform")
 needs_plugin = pytest.mark.skipif(not (HAS_CUDA and HAS_PLUGIN), reason="cuPotential plugin not available")
+#: where an image built with the plugin (WITH_CUPOTENTIAL=1, the default) records the commit of the source it was
+#: built from (docker/Dockerfile); an image of stock OpenMM alone has no such file
+PLUGIN_COMMIT_FILE = Path("/licenses/cuPotential-COMMIT")
+DOCKERFILE = Path(__file__).resolve().parents[2] / "docker" / "Dockerfile"
+
+
+def test_an_image_built_with_the_plugin_has_the_plugin_of_the_dockerfile_and_it_solves_ccma():
+    """Review of 5ba5c8a (P2): every test of the plugin is skipped where the plugin does not load, and
+    ``cufep check-env`` says there that cuFEP falls back to stock OpenMM and passes: a GPU verification of the
+    default image would pass without its plugin (a wheel that no longer loads after an update of OpenMM, say). In an
+    image built with the plugin this test does not skip: the image was built from the commit ``docker/Dockerfile``
+    names, the plugin loads on a CUDA platform, and it solves constraints that need CCMA. Only an image that
+    records no such commit skips it: one of stock OpenMM alone (``WITH_CUPOTENTIAL=0``)."""
+    if not PLUGIN_COMMIT_FILE.exists():
+        pytest.skip(f"the image records no commit of the plugin ({PLUGIN_COMMIT_FILE}): stock OpenMM alone "
+                    "(WITH_CUPOTENTIAL=0), or an image of an earlier Dockerfile")
+    from cufep.backends.cupotential import integrator_solves_ccma
+
+    (wanted,) = re.findall(r"^ARG CUPOTENTIAL_COMMIT=([0-9a-f]{40})$", DOCKERFILE.read_text(), flags=re.MULTILINE)
+    assert PLUGIN_COMMIT_FILE.read_text().strip() == wanted
+    assert HAS_CUDA
+    loaded, why = CuPotentialBackend.available()
+    assert loaded, why
+    assert integrator_solves_ccma(device_index=0) is True
 
 
 @needs_cuda
