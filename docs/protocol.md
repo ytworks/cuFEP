@@ -1715,7 +1715,9 @@ belong together:
   Context is made). The plugin of the image gives all constraints of such a System to the CUDA solvers
   of OpenMM and runs it. Which of the two the installed plugin is, it is asked itself, once, and only for
   a System that has such constraints: the Context of four atoms chained by three constraints is made with
-  its integrator in a process of its own (`integrator_solves_ccma` in
+  its integrator in a process of its own, on the GPU of the one who asks (that of the pre-equilibration,
+  of the leg, of a worker; the first GPU of the run where a leg is checked before it has one), never on a
+  GPU the run was not given (`integrator_solves_ccma` in
   `src/cufep/backends/cupotential.py`); a plugin that could not be asked does not run the leg. Earlier
   versions repeated a failed leg on stock OpenMM and kept what the failed run left in
   `hrex_failed_cupotential/`, `hrex_failed_cupotential_2/`, ...

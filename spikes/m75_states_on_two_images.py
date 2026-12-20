@@ -29,9 +29,9 @@ Three steps, each a mode:
     The largest differences per leg, only among what the runs of the tags wrote (``done.json``): between two images
     on each backend; between the two backends in one image; of each backend against the reference. Reduced
     potentials in kT (as they are, and between the windows: each minus that of the first state); the potential
-    energy and the forces relative, the largest over the states with its state. ``reference`` gives the differences
-    between the windows twice: over all states, and over the states within 50 kT of the lowest of the reference;
-    ``--states NAME`` lists every state of one kept configuration. A pair that cannot be compared, other than for
+    energy and the forces relative, the largest over the states with its state. ``reference`` adds an analysis of
+    the states within 50 kT of the lowest of the reference, each minus the lowest one; ``--states NAME`` lists every
+    state of one kept configuration. A pair that cannot be compared, other than for
     the known refusal, is the exit status 1. The script reports numbers; it decides nothing.
 
     scripts/in_docker.sh --image cufep:OLD python spikes/m75_states_on_two_images.py keep ...
@@ -288,10 +288,14 @@ def differences(one: Path, other: Path) -> dict:
     """``one`` against ``other``: each largest difference with the state it is at."""
     a, b = np.load(one), np.load(other)
     windows = np.abs((a["u"] - a["u"][0]) - (b["u"] - b["u"][0]))
-    near = (b["u"] - np.min(b["u"])) <= NEAR_KT
+    # the added analysis: the states near the lowest of ``other``, each minus the lowest one (minus the first
+    # state, a first state far above the lowest would put its own difference into every one of them)
+    lowest = int(np.argmin(b["u"]))
+    near = (b["u"] - b["u"][lowest]) <= NEAR_KT
+    from_lowest = np.abs((a["u"] - a["u"][lowest]) - (b["u"] - b["u"][lowest]))
     return {"u": largest(np.abs(a["u"] - b["u"])), "windows": largest(windows),
-            "windows_near": (float(np.max(windows[near])), int(np.flatnonzero(near)[np.argmax(windows[near])]),
-                             int(np.sum(near))),
+            "windows_near": (float(np.max(from_lowest[near])),
+                             int(np.flatnonzero(near)[np.argmax(from_lowest[near])]), int(np.sum(near)), lowest),
             "energy": largest(np.abs(a["energy"] - b["energy"]) / np.abs(b["energy"])),
             "forces": largest(np.linalg.norm(a["forces"] - b["forces"], axis=(1, 2))
                               / np.linalg.norm(b["forces"], axis=(1, 2))),
@@ -352,13 +356,13 @@ def reference(tag: str, *options: str) -> int:
     print(f"{tag}: each backend against the reference (stock OpenMM, double precision, Ewald tolerance "
           f"{REFERENCE_EWALD_TOLERANCE:g}), all states")
     missing = table(rows)
-    print(f"\n{tag}: the same differences between the windows over the states within {NEAR_KT:g} kT of the lowest "
-          "reduced potential of the reference (an added analysis, no criterion of the plan)")
-    print(f"{'leg and backend':46s} {'windows, kT (state)':>20s} {'states':>12s}")
+    print(f"\n{tag}: the states within {NEAR_KT:g} kT of the lowest reduced potential of the reference, each minus "
+          "the lowest one, against the same of the reference (an added analysis, no criterion of the plan)")
+    print(f"{'leg and backend':46s} {'difference, kT (state)':>23s} {'states':>12s} {'lowest':>7s}")
     for name, d in rows:
         if not isinstance(d, str):
-            value, state, count = d["windows_near"]
-            print(f"{name:46s} {value:15.2e} ({state:2d}) {count:5d} of {d['states']:2d}")
+            value, state, count, lowest = d["windows_near"]
+            print(f"{name:46s} {value:18.2e} ({state:2d}) {count:5d} of {d['states']:2d} {lowest:7d}")
     return 1 if missing else 0
 
 
