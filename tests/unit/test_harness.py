@@ -299,3 +299,33 @@ def test_the_lock_holds_what_the_environment_files_ask_for(tmp_path, monkeypatch
     found = check.problems()
     assert len(found) == 2 and all("does not read that form" in line for line in found)
     assert "openmm>=8.4,<8.6" in found[0] and "python=3.12|3.13" in found[1]
+    # review of e68de0d (P3): nor does a dependency drop out of the check before it is compared. Each of these
+    # lines asks for an OpenMM the lock does not hold and was passed over: the pattern of a dependency did not match
+    # it (quoted, the version after a space, a channel, a list of conditions), or its whole list was not found
+    # (a comment after the key, no indentation)
+    passed_over = ['  - "openmm>=8.4,<8.6"', "  - openmm 8.4.*", "  - conda-forge::openmm=8.4.*",
+                   "  - openmm[version='>=8.4,<8.6']", "  - pip:"]
+    for line in passed_over:
+        spec.write_text(f"dependencies:\n{line}\n  - pydantic>=2\n")
+        found = check.problems()
+        assert len(found) == 1 and "does not read" in found[0] and line.strip() in found[0], (line, found)
+    for text in ("dependencies: # what runs\n  - openmm=8.4.*\n", "dependencies:\n- openmm=8.4.*\nname: cufep\n",
+                 "dependencies:\n  - openmm~=8.4\n", "dependencies:\n  - openmm=8.4*\n"):
+        spec.write_text(text)
+        found = check.problems()
+        assert len(found) == 1 and "openmm" in found[0], (text, found)
+    for text in ("name: cufep\n", "dependencies: [openmm=8.4.*]\n"):
+        spec.write_text(text)
+        assert check.problems() and all("does not read" in line for line in check.problems()), text
+    # the lock: a line that is not the address of one package, and a package named twice, are reported
+    spec.write_text("dependencies:\n  - openmm=8.6.*\n")
+    for line in ("file:///opt/openmm-8.6.1-py312_1.conda", "https://conda.anaconda.org/conda-forge/linux-64/openmm.conda",
+                 "https://conda.anaconda.org/conda-forge/linux-64/openmm-8.4.0-py312_0.conda#d8"):
+        lock.write_text("@EXPLICIT\nhttps://conda.anaconda.org/conda-forge/linux-64/openmm-8.6.1-py312_1.conda#a5\n"
+                        f"{line}\n")
+        found = check.problems()
+        assert len(found) == 1 and "does not read the line" in found[0] and line in found[0], (line, found)
+    # ``>=`` is read between versions that are numbers alone: a release candidate is not later than its release
+    lock.write_text("@EXPLICIT\nhttps://conda.anaconda.org/conda-forge/noarch/pydantic-2.0rc1-pyh_0.conda#c7\n")
+    spec.write_text("dependencies:\n  - pydantic>=2.0\n")
+    assert len(check.problems()) == 1 and "does not read that form" in check.problems()[0]
