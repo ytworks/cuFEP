@@ -13,9 +13,10 @@ Everything except CI is executed and tested in the official image, as in
   `docker logs`, `docker ps`). No Python environment on the host (no conda, venv or
   `pip install`), and the project's Python is never run there.
 - Exactly three exceptions:
-  1. CI (`.github/workflows/`). The `unit` job builds the conda environment of
-     `docker/environment.yml` on the runner (stock OpenMM, no GPU, no plugin); the `harness` job
-     runs the standard-library checks of `scripts/` with the runner's Python.
+  1. CI (`.github/workflows/`). The `unit` job installs the packages of
+     `docker/conda-linux-64.lock` on the runner, those of the image (stock OpenMM, no GPU, no
+     plugin); the `harness` job runs the standard-library checks of `scripts/` with the runner's
+     Python.
   2. The SessionStart hook (`scripts/check_progress_size.py`, standard library only), which must
      also work in a session that has no Docker.
   3. ruff runs in its own official image, pinned in `scripts/lint.sh`, locally and in CI; it reads
@@ -25,9 +26,11 @@ Everything except CI is executed and tested in the official image, as in
 
 ## The image
 
-- One image (`docker/Dockerfile`): the conda environment of `docker/environment.yml` on NVIDIA's
-  CUDA base image, NVIDIA's cuPotential plugin from its release channel (pinned by version and
-  checksum), and cuFEP. It holds `pytest`, so the image that is tested is the image that is used.
+- One image (`docker/Dockerfile`): the conda packages of `docker/conda-linux-64.lock` (those of
+  `docker/environment.yml` and `docker/environment-rbfe.yml`, each with its checksum, so that a
+  rebuild changes none) on NVIDIA's CUDA base image, the cuPotential plugin built from source
+  (`ytworks/cuPotential` at a pinned commit, with NVIDIA's runtime from NVIDIA's release, pinned
+  by checksum), and cuFEP. It holds `pytest`, so the image that is tested is the image that is used.
 - `--build-arg WITH_CUPOTENTIAL=0` builds an image with stock OpenMM only, which contains no
   NVIDIA proprietary software.
 - The image holds NVIDIA's software under NVIDIA's licences (`/licenses` in the image,

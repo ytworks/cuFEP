@@ -299,7 +299,7 @@ and the correction for releasing it are the ABFE's.
    owner's decision of 2026-11-21: after 10 ns of free MD two runs of the A2A example had
    the ligand in two states and chose two restraints). The alchemical run starts where the
    pre-equilibration ends, in every case. If that backend cannot run the system (found before the run, as constraints
-   the integrator of the plugin cannot solve), stock OpenMM runs it and the log and the result say so; with
+   the integrator of the installed plugin cannot solve), stock OpenMM runs it and the log and the result say so; with
    `backend.fallback: none` it does not, and the leg stops with the reason. A run that fails on its backend is repeated at 2 fs on the same backend, never on stock OpenMM (the owner's decision of 2026-12-15). This MD and the MD from which a restraint is chosen run in the precision of
    the alchemical run (`backend.precision`), single too; where double is asked, the plugin,
    which does not have it, runs in mixed precision. Versions before 2026-11-21 ran them in
@@ -1709,8 +1709,16 @@ belong together:
   record that cannot be read is refused). A leg given more workers on a device where it keeps one,
   whose new one the MPS server refuses, stops and starts again the one it keeps. The leg says each of these in its log and its
   notes. `backend.fallback` decides only what runs a System
-  the plugin cannot run, found before the run (constraints its integrator cannot solve: those that need
-  CCMA, as the plugin and OpenMM sort them; it solves only SETTLE and SHAKE clusters). Earlier
+  the plugin cannot run, found before the run: constraints its integrator cannot solve. Those are the
+  constraints that need CCMA, as the plugin and OpenMM sort them, where the integrator of the installed
+  plugin solves only SETTLE and SHAKE clusters (NVIDIA's 0.3.5, which refuses such a System when its
+  Context is made). The plugin of the image gives all constraints of such a System to the CUDA solvers
+  of OpenMM and runs it. Which of the two the installed plugin is, it is asked itself, once, and only for
+  a System that has such constraints: the Context of four atoms chained by three constraints is made with
+  its integrator in a process of its own, on the GPU of the one who asks (that of the pre-equilibration,
+  of the leg, of a worker; the first GPU of the run where a leg is checked before it has one), never on a
+  GPU the run was not given (`integrator_solves_ccma` in
+  `src/cufep/backends/cupotential.py`); a plugin that could not be asked does not run the leg. Earlier
   versions repeated a failed leg on stock OpenMM and kept what the failed run left in
   `hrex_failed_cupotential/`, `hrex_failed_cupotential_2/`, ...
 - The number of MD steps of an iteration and the numbers of iterations of the equilibration

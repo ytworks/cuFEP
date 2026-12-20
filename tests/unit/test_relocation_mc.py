@@ -72,7 +72,13 @@ def test_the_stand_in_energy_is_the_reaction_field_energy_of_openmm(water_ligand
     Coulomb within a radius, minimum image) is what OpenMM gives for the same water in the same
     place: the energy of the system minus the energy with that water made silent. In a cubic and
     in a triclinic cell, for a water where it is and moved to another pose, at the cutoff and at
-    the radius of the scores."""
+    the radius of the scores.
+
+    What OpenMM gives is a difference of two totals, each rounded at its own size, and in the sheared cell, whose
+    waters overlap, the totals are 1e7 to 1e9 kJ/mol: the two energies are held to each other within 64 times the
+    rounding of a total, and within 1e-6 kJ/mol where that is less. With the box OpenMM 8.6.1 gives the fixture the
+    totals are 8.1e8 and the two differ by 1.3e-6 at most (7 times the rounding), with that of 8.4 1.5e7 and
+    1.5e-8."""
     system, pos, box, ligand = water_ligand_system
     box = box + SHEAR if cell == "triclinic" else box
     spec = water_spec(system, ligand)
@@ -88,12 +94,13 @@ def test_the_stand_in_energy_is_the_reaction_field_energy_of_openmm(water_ligand
             energy = StandIn(spec, x, box, 1.0, 1.0)
             energy.set_groups(len(x), spec.waters)
             for radius in (spec.cutoff_nm, SCORE_RADIUS_NM):
-                expected = reaction_field_energy(system, x, box, radius) \
-                    - reaction_field_energy(system, x, box, radius, silent=set(atoms.tolist()))
+                total = reaction_field_energy(system, x, box, radius)
+                expected = total - reaction_field_energy(system, x, box, radius, silent=set(atoms.tolist()))
+                rounding = max(1e-6, 64 * np.finfo(float).eps * abs(total))
                 skipped = energy.energies(x[atoms], q, sigma, epsilon, radius, skip=atoms).sum()
                 own = energy.energies(x[atoms], q, sigma, epsilon, radius, own=np.full(3, water)).sum()
-                assert skipped == pytest.approx(expected, rel=1e-9, abs=1e-6)
-                assert own == pytest.approx(expected, rel=1e-9, abs=1e-6)
+                assert skipped == pytest.approx(expected, rel=1e-9, abs=rounding)
+                assert own == pytest.approx(expected, rel=1e-9, abs=rounding)
 
 
 def test_the_stand_in_follows_the_alchemical_state_of_the_ligand(water_ligand_system):

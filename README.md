@@ -3,7 +3,7 @@
 [![CI](https://github.com/ytworks/cuFEP/actions/workflows/ci.yml/badge.svg)](https://github.com/ytworks/cuFEP/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 ![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)
-![OpenMM 8.4](https://img.shields.io/badge/OpenMM-8.4-blue.svg)
+![OpenMM 8.6](https://img.shields.io/badge/OpenMM-8.6-blue.svg)
 
 **English** | [日本語](README.ja.md)
 
@@ -99,7 +99,7 @@ from the protein (complex leg) and from water (solvent leg).
   [CUDA compatibility rules](https://docs.nvidia.com/deploy/cuda-compatibility/latest/forward-compatibility.html).
 - Disk space for the image and the runs.
 
-Everything else (OpenMM 8.4, the cuPotential plugin, OpenFF, AmberTools, pymbar, PDBFixer,
+Everything else (OpenMM 8.6, the cuPotential plugin, OpenFF, AmberTools, pymbar, PDBFixer,
 RDKit) is in the Docker image.
 
 ## Installation

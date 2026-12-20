@@ -437,9 +437,13 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     plan = planned_iterations(rcfg.sampling.time_per_iteration_ps, timestep_fs, rcfg.sampling.equilibration(leg),
                               rcfg.sampling.production(leg))
     # the samples of a leg stay on the backend they were made with; a leg without samples runs on the one this
-    # run chooses for its System (cufep.engine.leg.chosen_backend)
+    # run chooses for its System (cufep.engine.leg.chosen_backend). The leg has no GPU yet: what the plugin has to
+    # be asked about the System, it is asked on the first GPU of the run (review of 5ba5c8a: never on a GPU the run
+    # was not given)
+    gpus = rcfg.resources.gpus
     backend = (str(conditions.get("backend") or rcfg.backend.name) if n_stored else
-               _choose_backend(rcfg, built.hybrid.system, quiet)[0])
+               _choose_backend(rcfg, built.hybrid.system, quiet,
+                               int(gpus[0]) if isinstance(gpus, list) and gpus else None)[0])
     spec = hybrid_leg_spec(rcfg, built, gcmc, leg, f"{Path(edge_dir).name}/r{repeat}/{leg}",
                            [state.to_dict() for state in schedule.states], backend, timestep_fs,
                            plan.steps_per_iteration)

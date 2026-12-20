@@ -44,9 +44,9 @@ English and Japanese) are on the GitHub Wiki.
 
 | item | status |
 |---|---|
-| Unit tests (CPU) | 1562 passed, 0 failed (2026-12-16, PR #36 at 39d414d, image `cufep:dev`, `scripts/in_docker.sh python -m pytest` in nine groups of the test modules) |
-| GPU tests | 87 passed (7d9b4eb, one GPU, PR #30); not run on 773cb0f, nor for PR #32, which changes no file of `src/` |
-| CI | `unit` (CPU tests in the conda environment of `docker/environment.yml`); `harness` (PROGRESS.md budget, README pair, names of commercial products, ruff) |
+| Unit tests (CPU) | Draft PR #41 (OpenMM 8.6.1, the packages of the lock): 1605 passed in CI `unit` at eed5964, after the fixes of its two reviews (1603 at 8826709 before them; in the image the modules that run whole legs: 151 passed at 11036e0). On main: 1562 passed, 0 failed (2026-12-16, PR #36 at 39d414d, image `cufep:dev`, `scripts/in_docker.sh python -m pytest` in nine groups of the test modules) |
+| GPU tests | Draft PR #41, image `cufep:omm86-9a7fbe9`: 134 passed on two GPUs at 11036e0, none skipped (134 passed at 02bf258). On main: 87 passed (7d9b4eb, one GPU, PR #30); not run on 773cb0f, nor for PR #32, which changes no file of `src/` |
+| CI | `unit` (CPU tests on the packages of `docker/conda-linux-64.lock`, those of the image); `harness` (PROGRESS.md budget, README pair, names of commercial products, the lock against the environment files, ruff) |
 | TYK2 example (ejm_31, experiment -9.54 kcal/mol) | `config.yaml` sets 5 ns of production per window (PR #4; the default stays 10 ns). With `selection: auto` in the full TYK2 run: -9.84 ± 0.33 kcal/mol; one earlier calculation: -8.94 ± 0.77. With the default `interactions` and the MD for the restraint from the pose that was given, four calculations of the same YAML and seed (4 GPUs each, PR #6): -12.16 ± 0.32 (image of 720cdb1), -12.23 ± 0.64, -8.84 ± 0.91 and -8.33 ± 0.74 (image of 1b770da, the same code of the sampling); mean -10.39, standard deviation 2.09 kcal/mol. Complex leg 42.95, 42.91, 40.19, 39.34 (standard deviation 1.86); solvent leg 20.23, 20.13, 20.77, 20.44 (0.29); release of the restraint -10.55 to -10.57. The four chose the same six anchors (backbone of VAL 981, its hydrogen bond in 764 to 771 of 800 frames) with the same reference angles. Overlap criterion met in every leg (lowest 0.131); a window with fewer than 50 independent samples in five of the eight legs (fewest 6, a solvent leg). The 1 ns blocks of one complex leg range from 38.1 to 43.2 kcal/mol. The first version of the selection (MD for the restraint after 5 ns of free MD), four runs: -10.85, -11.99, -5.83, -9.77, standard deviation 2.7. In the full TYK2 run with the defaults of 2026-11-22 (e77a6c5, PR #8): -10.08 ± 0.37 (complex leg 40.43, solvent leg 19.79; 33 and 18 windows; lowest overlap 0.154 and 0.189; a window with fewer than 50 independent samples in the complex leg). In the full TYK2 run with three calculations and the defaults of 2026-12-17 (502b183 and the two images before it, the record of `benchmarks/results/`): -10.61 ± 0.69 (calculations -9.82, -11.01, -11.01); with the defaults until then (8465a80): -9.96 ± 0.33 (-10.31, -9.65, -9.92) |
 | Starts of the complex leg (plan `docs/plans/2026-11-21-als-initial-window-design.md`, PR #7) | A is the default since 2026-11-22 (the owner's choice), so its three runs are runs of the TYK2 example as it is now. TYK2 example, three starts of the complex leg, three calculations each with the same YAML and seed (image of 5e2cf33, 4 GPUs each; the overlap of a pair alone, threshold 0.30; solvent leg as the default), kcal/mol. A (30 windows, those of mode fixed): -9.36 ± 0.56, -9.63 ± 0.37, -9.33 ± 0.51; mean -9.44, standard deviation 0.17. B (30 windows, denser at vanish 0.7 to 0.9): -10.01 ± 0.34, -9.64 ± 0.52, -11.71 ± 0.53; -10.45, 1.11. C (59 windows placed as B): -11.43 ± 0.46, -6.41 ± 0.59, -7.64 ± 0.43; -8.50, 2.62. The four runs of the row above: -10.39, 2.09. Complex leg, standard deviation: 0.20, 1.23, 2.20 (1.86). Lowest overlap 0.141 to 0.153 (A), 0.128 to 0.129 (B), 0.081 to 0.085 (C); a window with fewer than 50 independent samples in the complex leg of 2, 1 and 1 of the three runs; 0 or 1 round trip in the complex leg of every run. Three runs give a standard deviation only roughly. Tables: the plan (`spikes/m19_window_runs.py`) |
 | A2A example (4e, experiment -12.07 kcal/mol) | in the full A2A run: -18.91 ± 0.52 kcal/mol (complex leg 44.68); one earlier calculation with the same settings: -11.95 ± 0.73 (complex leg 37.61). With the default `interactions` (one calculation, image of commit 0f3aa32, 4 GPUs, PR #6): -12.14 ± 0.49 kcal/mol (complex leg 38.71); lowest overlap 0.102 and 0.178; a window with fewer than 50 independent samples in the complex leg; restraint from the hydrogen bond with ALA 59 (773 of 800 frames), all four trajectories on the plugin. A second calculation (fce6929): -16.85 ± 0.64 kcal/mol (complex leg 43.04), with the restraint on ASN 253 where the first had it on ALA 59. Both started the MD for the restraint after 10 ns of free MD. From the pose that was given, held through those 10 ns (one calculation, 720cdb1, 4 GPUs): -15.47 ± 1.00 kcal/mol (complex leg 41.83 ± 0.99, solvent leg 16.57 ± 0.14, release -9.80); lowest overlap 0.163 and 0.170; fewest independent samples 15 (complex leg, a window of the vanish stage, below 50) and 280; restraint from the hydrogen bond with GLU 169 (795 of 800 frames), the first of 54 ranked candidates; the hydrogen bonds with ASN 253 of the input pose are in 648 and 462 frames, the one with ALA 59 in 234; ligand RMSD 0.81 A; all four trajectories on the plugin; the same command again computed nothing again. In the full A2A run with the defaults of 2026-11-22 (e77a6c5, PR #8): -13.50 ± 0.34 (complex leg 39.76, solvent leg 16.54; 30 and 17 windows; lowest overlap 0.169 and 0.178; fewest independent samples 5, complex leg; restraint from the stacking with PHE 168, 785 of 800 frames). In the full A2A run with three calculations and the defaults of 2026-12-17 (502b183 and the two images before it, the record of `benchmarks/results/`): -16.43 ± 0.15 (calculations -16.27, -16.47, -16.56); with the defaults until then (8465a80): -16.06 ± 0.57 (-15.49, -16.07, -16.63) |
@@ -107,10 +107,71 @@ Open items:
   a line 25 steps before). Controls of ejm_54 from the same inputs on 8 GPUs: v1 9 faults (one leg failed with 807,
   plan step 5b, now fixed), v2 none. Both full sets with image bb37263 (path staged v2, 5b): no fatal GPU error; TYK2
   RMSE 1.18 (record 1.29), A2A 4.18 (record 4.09); not in `benchmarks/results/`. Step 5c (counts): issue #40, not here.
-- The conda environment is not locked (`docker/environment.yml` pins OpenMM 8.4, CUDA 13.4,
-  ProLIF 2.2.3 and MDAnalysis 2.11 only); a rebuild of the image can change other packages.
+- Plan `docs/plans/2026-12-20-openmm-8.6-fork-plugin.md` (verification run, draft PR #41, not merged): OpenMM 8.6.1, the plugin built from `ytworks/cuPotential` (92c0a4f, runs constraints that need CCMA), the conda
+  packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides the merge and the records.
 
 ## Change Log
+
+### 2026-12-20 — [progress] 4b~4e, three calculations per image from the preparation (the owner's word after the second review)
+- What: ddG of the A2A edge 4b~4e, default settings, kcal/mol (experiment -2.12). Old image (bb37263): -3.78 ± 0.13,
+  -2.79 ± 0.29, -2.76 ± 0.23; mean -3.11, SD 0.58. New image (`cufep:omm86-9a7fbe9`): -3.10 ± 0.12, -2.81 ± 0.16,
+  -2.98 ± 0.16; mean -2.96, SD 0.15. Difference of the means +0.14; the criterion written before the runs, 2 standard
+  errors (0.69): inside. The first pair (0.67 for the plan's 0.6) stays outside as it was. All legs on cuPotential, no
+  NOT RELIABLE; one old calculation with fewer than 50 independent samples in a window of its complex leg (18).
+- Refs: plan (record of the repeats); PR #41; `runs/omm86_rbfe_a2a_{old,new}`, `runs/omm86_rbfe_a2a_4b4e_*`.
+
+### 2026-12-20 — [amendment] Second review of PR #41 (e68de0d): the refusal by its type; the GPU of a leg from its job
+- What: `check_system` raises `CcmaRefused` where the plugin answers that it does not solve constraints that need
+  CCMA; a plugin that could not be asked stays a `BackendError` (the fallback takes both, as before); the process that
+  asks tells the plugin's refusal by the whole sentence of NVIDIA's source. `LegRun.device0` is the first GPU the job
+  holds now: an absolute leg changes GPU after the MD for the restraint, and the question went to the one it began on.
+  The lock check reports every line of the dependencies and of the lock it does not read. `spikes/m75`: a question
+  that failed is a failure (exit status 1); the records of A4 and C3 hold none (old image: 14 of 14 refusals are the
+  refusal by its whole text; new image: 57 of 57 written).
+- Why: the second review (a failed question counted as the refusal of the old plugin, a GPU test that leaned on
+  nvidia-smi, quoted dependencies passed over) and an independent review of the first fixes (the stale GPU number).
+- Refs: plan (record of the second review); PR #41 (7df6270, 8cbfce8, 11036e0, 20b1a3a, 02ba723). Open as before: C3 (1 leg), 4b~4e.
+
+### 2026-12-20 — [amendment] Review of PR #41 (5ba5c8a): the plugin is asked on the GPU of the leg; A4 and C3 again
+- What: the question whether the plugin solves CCMA makes its Context on the GPU of the one who asks (it was a GPU
+  OpenMM chose); a GPU test that an image built with the plugin has it; the lock check fails on a version form it does
+  not read. A4 again, energy and forces in every state (165 states of 5 legs), old image against new: plugin identical,
+  stock within 2.0e-4 kT. C3 again, each backend against stock in double precision with Ewald 1e-6 (the levels of
+  `tests/gpu`, 0.1 and 0.3 kT): 11 CCMA legs within 0.019 (plugin) and 0.027 kT (stock); ejm_31~ejm_45 solvent outside
+  for both (0.89, 2.12 kT) in states 2.2e5 to 2.8e5 kT above the lowest; its configurations of states 7 and 8 within.
+- Why: the review: the question could go to a GPU the run was not given; A4 held energies of one state; C3 measured
+  the two backends against each other; the plan said more of 4b~4e and of a toy pre-equilibration than was measured.
+- Refs: plan (record of the review, the corrected records); PR #41 (3e55904, e204bab, 96d3197, a2a033d, 02bf258).
+
+### 2026-12-20 — [progress] OpenMM 8.6.1 and the plugin from the fork: the full calculations, old image against new
+- What (new `cufep:omm86-9a7fbe9`, old bb37263, the same code; kcal/mol): RBFE ddG old / new, one calculation each:
+  ejm_31~ejm_46 -1.32 ± 0.10 / -1.63 ± 0.09; ejm_31~ejm_45 (CCMA, new on the plugin) -0.40 ± 0.14 / -0.39 ± 0.18;
+  4b~4e -3.78 ± 0.13 / -3.10 ± 0.12; 4d~4f (CCMA) -2.75 ± 0.33 / -3.19 ± 0.24: by the plan's 0.6 three inside, 4b~4e
+  outside, cause not determined. ABFE, 3 x 5 ns, mean (SD of 3), old = record: ejm_31 -10.35 (0.92) / -10.68 (0.37),
+  4k -15.36 (1.45) / -14.19 (0.77): inside the plan's 2 standard errors (1.14, 1.90). Non-CCMA legs from one start and
+  seed: samples identical to the bit in 3/3, 3/3, 2/3 and 0/3 runs of four legs, and in 1/1 of two legs with the
+  plugin's choice of its convolution by timing switched off. Speeds were measured; none is written here.
+- Refs: plan `docs/plans/2026-12-20-openmm-8.6-fork-plugin.md` (records of 2026-12-20); PR #41; `runs/omm86_*`.
+
+### 2026-12-20 — [progress] OpenMM 8.6.1 and the plugin from the fork: the checks without long runs
+- What (image `cufep:omm86-wip`; old = image bb37263): the same System XML apart from the OpenMM version attribute for
+  182 of 182 recorded legs compared (`spikes/m74`; the checksum itself differs by that attribute, so samples of the old
+  image are not continued, as `docs/protocol.md` says); state energies and forces of 5 legs, old against new: plugin
+  identical, stock OpenMM within 1.7e-4 kT between windows; GPU tests 125 passed, 2 skipped (45ebec1), 5 new ones of a
+  CCMA hybrid passed; the 12 recorded CCMA legs on the plugin, 20 iterations each: no restart, finite, constraints
+  within 5.2e-7 (tolerance 1e-6); plugin against stock on them: energy 7.2e-5, forces 8.2e-4 (relative).
+- Refs: plan `docs/plans/2026-12-20-openmm-8.6-fork-plugin.md` (record of 2026-12-20); PR #41.
+
+### 2026-12-20 — [design] The image: OpenMM 8.6.1, the plugin built from ytworks/cuPotential, conda packages locked
+- What: `docker/Dockerfile` installs `docker/conda-linux-64.lock` (the packages of image bb37263 with OpenMM 8.6.1;
+  rocm-core and librocm-core came with it) and builds the plugin from `ytworks/cuPotential` at 92c0a4f (NVIDIA's
+  runtime v0.3.5, checksum pinned). `check_system` refuses constraints that need CCMA only where the installed plugin,
+  asked once in a process of its own (`integrator_solves_ccma`), does not solve them.
+- Why: the owner's order of 2026-12-19: the 12 legs of the RBFE records that run on stock OpenMM for CCMA on
+  cuPotential, OpenMM at its latest; the lock because a new solve moved about 100 packages (ambertools, rdkit ...).
+- Verified: the image builds; the plugin of the new image answers that it solves CCMA, that of bb37263 that it does
+  not; `cufep check-env` passed; 17 unit tests of the check. Not yet: the whole unit suite, GPU tests, the comparisons.
+- Refs: plan `docs/plans/2026-12-20-openmm-8.6-fork-plugin.md`; `docs/protocol.md` (if a worker fails).
 
 ### 2026-12-19 — [progress] Issue #37: both full benchmark sets on path staged v2, no fatal GPU error
 - What: `cufep benchmark run <set> --tier full`, image bb37263, the defaults, 3 repeats, 8 GPUs; every ligand has a
@@ -136,43 +197,3 @@ Open items:
   `spikes/m73`; dG -10.38 ± 1.07 kcal/mol (SD, 2 repeats; repeat 1 complex failed with 807). Step 5b: the Context of
   a leg waits for the MPS server as a worker does (`context_taken`). Results in `runs/i37_ctl_v1_ejm_54`.
 - Refs: plan `docs/plans/2026-12-17-plugin-fault.md`; PR #39; `docs/protocol.md` (if a worker fails).
-
-### 2026-12-17 — [amendment] The owner's review of 39076f5: one comparison of the REST2 scale, one reader of schedules
-- What: a schedule's REST2 scale is finite, at least 1 and on or off as in the run (`rest2_scale_differs`, every
-  reader); windows of a scale-1 file exactly 1. Checks before a run read schedules by one reader that names the file
-  and the remedy. `spikes/m73`, `m70` leave out repeats with precalculation failures only; m73 counts a record once.
-- Why: the owner's review of 39076f5 and an independent review. Verified: tests fail on 39076f5. Refs: PR #39.
-
-### 2026-12-17 — [amendment] The owner's review of 97bd6a7: windows a leg's System cannot take, the barrier corrected
-- What: refused before a run writes or `--reschedule` sets a leg aside: a window with a REST2 scale in a schedule of
-  scale 1 (REST2 off), and on the path of the first versions a window with a coefficient of its own for the angles or
-  dihedrals of the restraint or softened torsions. `docs/configuration.md` corrected: the barrier on the side the angle
-  was near is 12.7 to 92.4 kT (3 of the 9 near 180 degrees), not 16 to 89; below 10 kT in some windows only. `spikes/m73`
-  compares the clients of one GPU and joins a record to its own start (still 9 of 9); `spikes/m70` replays a leg
-  without samples; the retry line keeps the GPU error.
-- Why: the owner's review of 97bd6a7. Verified: a unit test per fix (fails on 97bd6a7). Refs: PR #39; the plan.
-
-### 2026-12-17 — [amendment] The owner's review of 2728474: the counts of the faults, the windows read safely
-- What: corrects the entry below ("8 of 9"): in all 9 fatal GPU errors of the run of ejm_54 the first worker to report
-  held the replica nearest a straight line, in a state with the dihedrals on and the angles off (`spikes/m73`, joined
-  by the start of the MPS daemon and the process). The failing replica and the sequence to 719 remain unconfirmed.
-  Windows checked for their arrays before they are read, a window's own REST2 scale kept; no release in a process
-  without a Context of its own; a worker in a window of the precalculation says so.
-- Why: the owner's review of 2728474. Verified: a unit test per fix (fails on 2728474). Refs: PR #39; the plan.
-
-### 2026-12-17 — [amendment] The owner's review of 1e5f569: the cause is a hypothesis; the release limited
-- What: corrects the entry "Path staged: the angles of the restraint come on with its dihedrals" below: the cause is
-  the leading hypothesis (in 8 of 9 errors the first worker to report held the replica nearest a straight line; MPS
-  names no source). The release only in job processes and for contexts made after their first Context; a schedule
-  on a path holds the path's states alone; every failed worker kept first; workers tell where an error reached them.
-- Why: the owner's review of 1e5f569 (3 P1, 6 P2).
-- Verified: a unit test per fix; GPU tests 125 passed (ab9db8e). Refs: PR #39; the plan.
-
-### 2026-12-17 — [design] Path staged: the angles of the restraint come on with its dihedrals
-- What: the restraint in three parts (distance, angles, dihedrals); on `staged` the angles take the column dihedral of
-  Table S1, the distance the column angle/bond (path version 2; legs of version 1 are not continued).
-- Why: the owner's decision (option A) after the run of ejm_54: every fatal GPU error came from a replica whose angle
-  was 2 to 23 degrees from a straight line in states 13-24 (dihedrals on, angles off); the plugin's kernel dies on a
-  coordinate that ran away (`spikes/m70`, `spikes/m72`).
-- Verified: whole unit suite 1581 passed, 0 failed (1e5f569); an independent review (1 finding, fixed). GPU: not run.
-- Refs: issue #37; PR #39; `docs/configuration.md` (alchemy.restraint_schedule), `docs/protocol.md` (Paths).

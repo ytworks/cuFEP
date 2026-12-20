@@ -28,6 +28,8 @@ jobs:
         run: python scripts/check_readme_pair.py
       - name: Names of commercial FEP products only for accuracy and sources
         run: python scripts/check_names.py
+      - name: The lock holds what the environment files ask for
+        run: python scripts/check_environment_lock.py
       - name: Lint (ruff, pinned in scripts/lint.sh)
         run: scripts/lint.sh
 
@@ -35,21 +37,22 @@ jobs:
     name: unit tests (CPU, stock OpenMM)
     runs-on: ubuntu-latest
     # the suite took 34 minutes on a4b5f4d; a run of 2026-11-30 on this runner was at 60 % of it when a limit of
-    # 45 minutes ended it
-    timeout-minutes: 60
-    env:
-      CONDA_OVERRIDE_CUDA: "13.4"
+    # 45 minutes ended it. Five runs of 2026-12-19 and 2026-12-20 took 38, 41, 45, 51 and 57 minutes
+    timeout-minutes: 90
     defaults:
       run:
         shell: micromamba-shell {0}
     steps:
       - uses: actions/checkout@v4
+      # The packages of the image, each as the lock names it (docker/conda-linux-64.lock: those of
+      # docker/environment.yml and docker/environment-rbfe.yml); nothing is resolved, so the tests run on what
+      # the image holds, without the plugin. A new solve of the environment files gave other versions of other
+      # packages (RDKit 2026.09 for 2026.03), and tests whose input RDKit makes failed for that alone.
       - uses: mamba-org/setup-micromamba@v2
         with:
-          environment-file: docker/environment.yml
+          environment-file: docker/conda-linux-64.lock
+          environment-name: cufep
           cache-environment: true
-      - name: Packages of relative binding free energies (as the image adds them)
-        run: micromamba install -y -n cufep -f docker/environment-rbfe.yml --freeze-installed
       - name: Install cuFEP
         run: pip install --no-deps -e .
       - name: Unit tests

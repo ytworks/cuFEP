@@ -11,6 +11,7 @@ restraint forces, stays on the stock CUDA kernels in the same System.
 from __future__ import annotations
 
 import math
+import re
 
 import numpy as np
 import openmm as mm
@@ -50,14 +51,15 @@ def _differs_relatively(value: float, reference: float) -> bool:
 
 
 def constraints_needing_ccma(system: mm.System) -> int:
-    """The number of constraints of ``system`` that the integrator of the plugin cannot solve.
+    """The number of constraints of ``system`` that are no SETTLE or SHAKE cluster and need CCMA.
 
-    The ``LangevinMiddleIntegrator`` of plugin 0.3.5 solves only SETTLE and SHAKE clusters and refuses,
+    The ``LangevinMiddleIntegrator`` of NVIDIA's plugin 0.3.5 solves only SETTLE and SHAKE clusters and refuses,
     when its Context is created, a System that leaves any constraint to CCMA ("does not support N
-    constraint(s) that require CCMA"; ``CudaLangevinMiddleKernel.cu``). This is its rule, step by step
+    constraint(s) that require CCMA"; ``CudaLangevinMiddleKernel.cu``); whether the installed plugin solves them
+    is asked of it (:func:`integrator_solves_ccma`). This is the rule of the plugin, step by step
     (``findConstraintClusters`` in ``plugins/openmm/cpp/platforms/cuda/src/integrator/ConstraintClusters.hpp``
-    of v0.3.5), which is the rule by which OpenMM's ``IntegrationUtilities`` (8.4) sorts constraints for
-    its CUDA and OpenCL platforms:
+    of v0.3.5, unchanged in ``ytworks/cuPotential`` at 92c0a4f), which is the rule by which OpenMM's
+    ``IntegrationUtilities`` (8.4) sorts constraints for its CUDA and OpenCL platforms:
 
     1. constraints between two massless atoms are dropped; every other one counts in the number of
        constraints of each of its atoms;
@@ -197,6 +199,117 @@ def _load():
     return nv
 
 
+class CcmaRefused(BackendError):
+    """The System has constraints that need CCMA and the installed plugin answered that its integrator does not
+    solve them (NVIDIA's 0.3.5): :meth:`CuPotentialBackend.check_system`. A question that got no answer is a
+    ``BackendError`` that is not this one, though its text names the same constraints (review of e68de0d: told
+    apart by a part of their text, a question that failed counted as the refusal of the old plugin)."""
+
+
+#: what the integrator of a plugin that solves only SETTLE and SHAKE clusters says, when its Context is made, of a
+#: System with a constraint that needs CCMA: the whole sentence of ``CudaLangevinMiddleKernel.cu`` of NVIDIA's v0.3.5.
+#: Only that sentence is the refusal: another failure that names such constraints is no answer (review of e68de0d,
+#: for the whole class: a refusal is not told by a part of a text that other errors share)
+CCMA_REFUSAL = re.compile(r"LangevinMiddleIntegrator does not support \d+ constraint\(s\) that require CCMA "
+                          r"\(only SETTLE and SHAKE constraints are implemented\)")
+#: where the answer of :func:`integrator_solves_ccma` is kept for the processes this one starts: "1" or "0"
+SOLVES_CCMA_ENV = "CUFEP_PLUGIN_SOLVES_CCMA"
+#: how the process that asks the plugin ends (:func:`_ccma_probe`): its Context was made / the integrator refused
+#: it for its constraints. Any other end is no answer.
+_PROBE_SOLVED, _PROBE_REFUSED = 0, 3
+#: (its one argument, if it has one: the number of the GPU its Context is made on)
+_PROBE = ("import sys; from cufep.backends.cupotential import _ccma_probe; "
+          "sys.exit(_ccma_probe(int(sys.argv[1]) if len(sys.argv) > 1 else None))")
+
+_SOLVES_CCMA: bool | None = None
+
+
+def _ccma_probe(device_index: int | None = None) -> int:
+    """(In a process of its own.) Make the Context of four atoms chained by three constraints, which are no SETTLE
+    or SHAKE cluster, with the integrator of the plugin: :data:`_PROBE_SOLVED`, or :data:`_PROBE_REFUSED` if the
+    integrator refused it for those constraints (:data:`CCMA_REFUSAL`). Every other failure is raised. The Context
+    is made on the GPU ``device_index``, the one of the caller (review of 5ba5c8a: without a number OpenMM chose
+    the GPU itself, which with ``resources.gpus: [1]`` can be GPU 0, the GPU of another job; a failure there, as
+    of its memory, sent a leg that GPU 1 can run to stock OpenMM). None leaves the choice to OpenMM."""
+    cutoff = 0.5
+    system = mm.System()
+    nonbonded = mm.NonbondedForce()
+    nonbonded.setNonbondedMethod(mm.NonbondedForce.PME)
+    nonbonded.setCutoffDistance(cutoff)
+    nonbonded.setEwaldErrorTolerance(REQUIRED_EWALD_TOLERANCE)
+    for _ in range(4):
+        system.addParticle(12.0)
+        nonbonded.addParticle(0.0, 0.3, 0.0)
+    for first in range(3):
+        system.addConstraint(first, first + 1, 0.15)
+    system.addForce(nonbonded)
+    edge = MIN_BOX_CUTOFF_RATIO * cutoff + 0.5
+    system.setDefaultPeriodicBoxVectors(mm.Vec3(edge, 0, 0), mm.Vec3(0, edge, 0), mm.Vec3(0, 0, edge))
+    if not constraints_needing_ccma(system):
+        raise BackendError("the System of the question has no constraint that needs CCMA")
+    backend = CuPotentialBackend(precision="mixed")
+    integrator = backend.make_integrator(300.0 * unit.kelvin, 1.0 / unit.picosecond, 2.0 * unit.femtoseconds, seed=1)
+    try:
+        backend.make_context(backend.converted(system), integrator, device_index)
+    except Exception as exc:  # noqa: BLE001 - only the refusal for the constraints is an answer
+        if CCMA_REFUSAL.search(str(exc)):
+            return _PROBE_REFUSED
+        raise
+    return _PROBE_SOLVED
+
+
+def _ask_the_plugin(device_index: int | None = None) -> bool:
+    """The answer of :func:`_ccma_probe` in a new process, whose Context is made on the GPU ``device_index``;
+    ``BackendError`` with what that process said if it gave none."""
+    import subprocess
+    import sys
+
+    command = [sys.executable, "-c", _PROBE] + ([] if device_index is None else [str(int(device_index))])
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=600.0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise BackendError(f"whether the integrator of the cuPotential plugin solves constraints that need CCMA "
+                           f"could not be asked of it: {exc}") from exc
+    if done.returncode == _PROBE_SOLVED:
+        return True
+    if done.returncode == _PROBE_REFUSED:
+        return False
+    said = " | ".join(line.strip() for line in (done.stderr or "").strip().splitlines()[-3:])
+    raise BackendError("whether the integrator of the cuPotential plugin solves constraints that need CCMA could not "
+                       f"be asked of it (the process that asks ended with {done.returncode}: {said})")
+
+
+def integrator_solves_ccma(log=None, device_index: int | None = None) -> bool:
+    """Whether the integrator of the installed plugin runs a System with constraints that need CCMA.
+
+    NVIDIA's plugin 0.3.5 refuses such a System when its Context is made. The plugin of the image, built from
+    ``ytworks/cuPotential``, gives all constraints of such a System to the CUDA solvers of OpenMM and keeps its own
+    SETTLE and SHAKE kernels for every other System. Both call themselves 0.3.5, so the plugin itself is asked: the
+    Context of a System with such constraints is made with its integrator (:func:`_ccma_probe`), in a process of
+    its own, so that the process that asks gets no CUDA context from the question, and on the GPU ``device_index``:
+    the GPU of the one who asks (that of the pre-equilibration, of the leg, of a worker), so that the question
+    touches no GPU the run was not given.
+
+    Asked once: the answer is kept in this process and, through :data:`SOLVES_CCMA_ENV`, in the processes it starts
+    (the workers of a leg). While the NVIDIA MPS server takes no new client the question is put again as the Context
+    of a leg is made again (:func:`cufep.sampling.hrex.context_taken`, told to ``log``). A question that got no
+    answer raises ``BackendError`` and is put again the next time."""
+    import os
+
+    global _SOLVES_CCMA
+    if _SOLVES_CCMA is None:
+        kept = os.environ.get(SOLVES_CCMA_ENV)
+        if kept in ("0", "1"):
+            _SOLVES_CCMA = kept == "1"
+        else:
+            from cufep.sampling.hrex import context_taken
+
+            _SOLVES_CCMA = bool(context_taken(lambda: _ask_the_plugin(device_index),
+                                              "the question whether the plugin solves CCMA", log))
+            os.environ[SOLVES_CCMA_ENV] = "1" if _SOLVES_CCMA else "0"
+    return _SOLVES_CCMA
+
+
 class CuPotentialBackend(Backend):
     name = "cupotential"
 
@@ -223,11 +336,14 @@ class CuPotentialBackend(Backend):
 
     # -- checks ----------------------------------------------------------------
     @staticmethod
-    def check_system(system: mm.System, integrator: str = "nv") -> None:
+    def check_system(system: mm.System, integrator: str = "nv", device_index: int | None = None) -> None:
         """Raise ``BackendError`` if the plugin cannot take this System: its nonbonded force and box, and, with the
-        integrator of the plugin (``integrator`` "nv", what a configuration runs), constraints that need CCMA, which
-        that integrator refuses when its Context is made. The stock integrator of the comparisons (``"stock"``)
-        solves them, so they are not checked for it (review of 8309f92)."""
+        integrator of the plugin (``integrator`` "nv", what a configuration runs), constraints that need CCMA where
+        that integrator refuses them when its Context is made (NVIDIA's 0.3.5; the installed plugin is asked, and
+        only for a System that has such constraints: :func:`integrator_solves_ccma`, on the GPU ``device_index``,
+        the one the Context of the System will be made on). The stock integrator of the comparisons (``"stock"``)
+        solves them, so they are not checked for it (review of 8309f92). The refusal for those constraints is a
+        :class:`CcmaRefused`; a plugin that could not be asked is the ``BackendError`` of the question."""
         nb = find_forces(system, mm.NonbondedForce)
         if len(nb) != 1:
             raise BackendError(f"expected exactly one NonbondedForce, found {len(nb)}")
@@ -245,15 +361,20 @@ class CuPotentialBackend(Backend):
             raise BackendError(
                 f"box edge {min(edges):.3f} nm is below {MIN_BOX_CUTOFF_RATIO:g} x cutoff ({cutoff:.3f} nm)")
         ccma = constraints_needing_ccma(system) if integrator == "nv" else 0
-        if ccma:
-            raise BackendError(
+        if ccma and not integrator_solves_ccma(device_index=device_index):
+            raise CcmaRefused(
                 f"the System has {ccma} constraint(s) that need CCMA, which the integrator of the plugin cannot "
                 "solve (it solves only SETTLE and SHAKE clusters)")
 
     # -- system / integrator / barostat ---------------------------------------------
-    def prepare_system(self, system: mm.System) -> mm.System:
+    def prepare_system(self, system: mm.System, device_index: int | None = None) -> mm.System:
+        self.check_system(system, self.integrator_kind, device_index)
+        return self.converted(system)
+
+    def converted(self, system: mm.System) -> mm.System:
+        """``system`` with its NonbondedForce replaced by that of the plugin, unchecked (:meth:`prepare_system`
+        checks it first)."""
         nv = _load()
-        self.check_system(system, self.integrator_kind)
         out = clone_system(system)
         (index, source), = find_forces(out, mm.NonbondedForce)
         if self.box_safety is None:

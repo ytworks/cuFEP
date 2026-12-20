@@ -95,7 +95,7 @@ def other_backend(monkeypatch):
             super().__init__(**kwargs)
             type(self).precisions.append(self.precision)
 
-        def check_system(self, system):
+        def check_system(self, system, integrator="nv", device_index=None):
             if type(self).refuse:
                 raise BackendError("this System is not for the plugin")
 

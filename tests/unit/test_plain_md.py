@@ -162,19 +162,25 @@ def test_the_backend_is_asked_about_the_box_the_md_starts_in_and_gets_the_system
 
     prepare = other_backend.prepare_system
 
-    def asked(self, checked):
+    def asked(self, checked, integrator="nv", device_index=None):
         seen.append(("asked", edge(checked)))
+        devices.append(device_index)
 
-    def given(self, to_run):
+    def given(self, to_run, device_index=None):
         seen.append(("given", edge(to_run)))
+        devices.append(device_index)
         threads.append(self.cpu_threads)
         return prepare(self, to_run)
 
+    devices = []
     monkeypatch.setattr(other_backend, "check_system", asked)
     monkeypatch.setattr(other_backend, "prepare_system", given)
     start = (positions, np.zeros_like(positions), started_in)
-    equilibrate.unrestrained_md(system, start, list(range(8)), settings(cpu_threads=3), 4.0, None, lambda line: None)
+    equilibrate.unrestrained_md(system, start, list(range(8)), settings(cpu_threads=3), 4.0, 1, lambda line: None)
     assert {kind for kind, _edge in seen} == {"asked", "given"}
+    # and it is asked on the GPU of the MD (review of 5ba5c8a: what the plugin has to be asked about a System was
+    # asked on a GPU OpenMM chose)
+    assert set(devices) == {1}
     assert {length for _kind, length in seen} == {round(float(started_in[0][0]), 6)}
     assert set(threads) == {3}
     assert edge(system) == round(float(np.asarray(box)[0][0]), 6)         # the System of the caller is as it was

@@ -1,12 +1,16 @@
-# Pinned runtime environment for cuFEP.
+# Runtime environment for cuFEP: what it needs, by name.
+# The image and the `unit` job of CI install docker/conda-linux-64.lock, the packages this
+# file and docker/environment-rbfe.yml were resolved to, so a rebuild changes none of them.
+# A change here needs the lock made again (scripts/check_environment_lock.py holds the two
+# to each other).
 # The cuPotential plugin (nv-openmm-plugin) is NOT on conda-forge; the Dockerfile
-# installs it from NVIDIA's release channel on top of this environment.
+# builds it from source on top of this environment.
 name: cufep
 channels:
   - conda-forge
 dependencies:
   - python=3.12
-  - openmm=8.4.*
+  - openmm=8.6.*
   - cuda-version=13.4
   # numerics / io
   - numpy
