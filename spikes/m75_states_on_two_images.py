@@ -225,6 +225,8 @@ def energies(tag: str, *options: str) -> int:
     files = [file for file in sorted((OUT / "legs").glob("*.pkl")) if only is None or file.stem in only]
     if only is not None and set(only) != {file.stem for file in files}:
         raise SystemExit(f"--legs {','.join(only)}: not all of them are kept in {OUT / 'legs'}")
+    if not files:
+        raise SystemExit(f"nothing is kept in {OUT / 'legs'}: there is nothing to measure")
     out.mkdir(parents=True, exist_ok=True)
     done = {"openmm": mm.version.full_version, "plugin_may_refuse": may_refuse, "kept": {}, "written": [],
             "refused": {}, "failed": {}}
@@ -330,9 +332,13 @@ def largest(values: np.ndarray) -> tuple[float, int]:
     return float(np.max(values)), int(np.argmax(values))
 
 
-def differences(one: Path, other: Path) -> dict:
-    """``one`` against ``other``: each largest difference with the state it is at."""
+def differences(one: Path, other: Path) -> dict | str:
+    """``one`` against ``other``: each largest difference with the state it is at; why they are not compared, if
+    one of them holds a value that is no finite number (a largest difference would hide it or be none itself)."""
     a, b = np.load(one), np.load(other)
+    for file, data in ((one, a), (other, b)):
+        if not all(bool(np.isfinite(data[key]).all()) for key in ("u", "energy", "forces")):
+            return f"FAILED: {file.parent.name}/{file.name} holds a value that is no finite number"
     windows = np.abs((a["u"] - a["u"][0]) - (b["u"] - b["u"][0]))
     # the added analysis: the states near the lowest of ``other``, each minus the lowest one (minus the first
     # state, a first state far above the lowest would put its own difference into every one of them)
@@ -353,6 +359,9 @@ def table(rows: list[tuple[str, dict | str]]) -> int:
     print(f"{'leg and backend':46s} {'u, kT':>9s} {'windows, kT (state)':>20s} {'energy, rel (state)':>20s} "
           f"{'forces, rel (state)':>20s}")
     missing = 0
+    if not rows:
+        print("nothing was measured: there is nothing to compare")
+        missing = 1
     for name, d in rows:
         if isinstance(d, str):
             print(f"{name:46s} not compared: {d}")
