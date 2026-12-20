@@ -108,9 +108,17 @@ Open items:
   plan step 5b, now fixed), v2 none. Both full sets with image bb37263 (path staged v2, 5b): no fatal GPU error; TYK2
   RMSE 1.18 (record 1.29), A2A 4.18 (record 4.09); not in `benchmarks/results/`. Step 5c (counts): issue #40, not here.
 - Plan `docs/plans/2026-12-20-openmm-8.6-fork-plugin.md` (verification run, draft PR #41, not merged): OpenMM 8.6.1, the plugin built from `ytworks/cuPotential` (92c0a4f, runs constraints that need CCMA), the conda
-  packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the RBFE edge 4b~4e between the images (0.67 for 0.6, cause not determined; by the owner's word of 2026-12-20 independent repeats from the preparation, three per image, are running). The owner decides the merge and the records.
+  packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides the merge and the records.
 
 ## Change Log
+
+### 2026-12-20 — [progress] 4b~4e, three calculations per image from the preparation (the owner's word after the second review)
+- What: ddG of the A2A edge 4b~4e, default settings, kcal/mol (experiment -2.12). Old image (bb37263): -3.78 ± 0.13,
+  -2.79 ± 0.29, -2.76 ± 0.23; mean -3.11, SD 0.58. New image (`cufep:omm86-9a7fbe9`): -3.10 ± 0.12, -2.81 ± 0.16,
+  -2.98 ± 0.16; mean -2.96, SD 0.15. Difference of the means +0.14; the criterion written before the runs, 2 standard
+  errors (0.69): inside. The first pair (0.67 for the plan's 0.6) stays outside as it was. All legs on cuPotential, no
+  NOT RELIABLE; one old calculation with fewer than 50 independent samples in a window of its complex leg (18).
+- Refs: plan (record of the repeats); PR #41; `runs/omm86_rbfe_a2a_{old,new}`, `runs/omm86_rbfe_a2a_4b4e_*`.
 
 ### 2026-12-20 — [amendment] Second review of PR #41 (e68de0d): the refusal by its type; the GPU of a leg from its job
 - What: `check_system` raises `CcmaRefused` where the plugin answers that it does not solve constraints that need
