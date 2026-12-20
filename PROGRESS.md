@@ -108,7 +108,7 @@ Open items:
   plan step 5b, now fixed), v2 none. Both full sets with image bb37263 (path staged v2, 5b): no fatal GPU error; TYK2
   RMSE 1.18 (record 1.29), A2A 4.18 (record 4.09); not in `benchmarks/results/`. Step 5c (counts): issue #40, not here.
 - Plan `docs/plans/2026-12-20-openmm-8.6-fork-plugin.md` (verification run, draft PR #41, not merged): OpenMM 8.6.1, the plugin built from `ytworks/cuPotential` (92c0a4f, runs constraints that need CCMA), the conda
-  packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the RBFE edge 4b~4e between the images (0.67 for 0.6, cause not determined; the review asks for independent repeats in both images, not run). The owner decides them, the merge and the records.
+  packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the RBFE edge 4b~4e between the images (0.67 for 0.6, cause not determined; by the owner's word of 2026-12-20 independent repeats from the preparation, three per image, are running). The owner decides the merge and the records.
 
 ## Change Log
 
