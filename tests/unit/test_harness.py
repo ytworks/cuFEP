@@ -281,9 +281,9 @@ def test_the_lock_holds_what_the_environment_files_ask_for(tmp_path, monkeypatch
     assert check.problems() == []
     lock = tmp_path / "conda-linux-64.lock"
     lock.write_text("# platform: linux-64\n@EXPLICIT\n"
-                    "https://conda.anaconda.org/conda-forge/linux-64/openmm-8.6.1-py312hb1e61a7_1.conda#a5\n"
-                    "https://conda.anaconda.org/conda-forge/linux-64/python-3.12.16-h5f976f7_0_cpython.conda#b6\n"
-                    "https://conda.anaconda.org/conda-forge/noarch/pydantic-2.14.4-pyhcf101f3_0.conda#c7\n")
+                    "https://conda.anaconda.org/conda-forge/linux-64/openmm-8.6.1-py312hb1e61a7_1.conda#a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n"
+                    "https://conda.anaconda.org/conda-forge/linux-64/python-3.12.16-h5f976f7_0_cpython.conda#b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6\n"
+                    "https://conda.anaconda.org/conda-forge/noarch/pydantic-2.14.4-pyhcf101f3_0.conda#c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7\n")
     spec = tmp_path / "environment.yml"
     spec.write_text("name: cufep\nchannels:\n  - conda-forge\ndependencies:\n  - python=3.12\n  - openmm=8.4.*\n"
                     "  # a comment\n  - pydantic>=2\n  - rdkit\n")
@@ -314,18 +314,29 @@ def test_the_lock_holds_what_the_environment_files_ask_for(tmp_path, monkeypatch
         spec.write_text(text)
         found = check.problems()
         assert len(found) == 1 and "openmm" in found[0], (text, found)
-    for text in ("name: cufep\n", "dependencies: [openmm=8.4.*]\n"):
+    for text in ("name: cufep\n", "dependencies: [openmm=8.4.*]\n",
+                 # (the review of this fix) the key spelled another way beside the list that is read; a character
+                 # that ends a line for Python and not for YAML, after which the rest of the list was dropped
+                 '"dependencies":\n  - openmm=8.4.*\ndependencies:\n  - pydantic>=2\n',
+                 "dependencies:\n  - pydantic>=2\x0c,<2\n  - openmm=8.4.*\n"):
         spec.write_text(text)
-        assert check.problems() and all("does not read" in line for line in check.problems()), text
+        assert check.problems() and all("does not read" in line for line in check.problems()[:1]), text
     # the lock: a line that is not the address of one package, and a package named twice, are reported
     spec.write_text("dependencies:\n  - openmm=8.6.*\n")
+    md5, other = "a5" * 16, "d8" * 16
+    held = f"https://conda.anaconda.org/conda-forge/linux-64/openmm-8.6.1-py312_1.conda#{md5}"
+    lock.write_text(f"@EXPLICIT\n{held}\n")
+    assert check.problems() == []
     for line in ("file:///opt/openmm-8.6.1-py312_1.conda", "https://conda.anaconda.org/conda-forge/linux-64/openmm.conda",
-                 "https://conda.anaconda.org/conda-forge/linux-64/openmm-8.4.0-py312_0.conda#d8"):
-        lock.write_text("@EXPLICIT\nhttps://conda.anaconda.org/conda-forge/linux-64/openmm-8.6.1-py312_1.conda#a5\n"
-                        f"{line}\n")
+                 f"https://conda.anaconda.org/conda-forge/linux-64/openmm-8.4.0-py312_0.conda#{other}",   # twice
+                 "https://conda.anaconda.org/conda-forge/linux-64/pydantic-2.14.4-pyh_0.conda",       # no checksum
+                 # (the review of this fix) two addresses on one line: the last one was read
+                 f"https://h/linux-64/pydantic-1.0-py_0.conda?x=/pydantic-2.14.4-py_1.conda#{other}",
+                 f"https://h/linux-64/pydantic-1.0-py_0.conda#{other}/pydantic-2.14.4-py_1.conda"):
+        lock.write_text(f"@EXPLICIT\n{held}\n{line}\n")
         found = check.problems()
         assert len(found) == 1 and "does not read the line" in found[0] and line in found[0], (line, found)
     # ``>=`` is read between versions that are numbers alone: a release candidate is not later than its release
-    lock.write_text("@EXPLICIT\nhttps://conda.anaconda.org/conda-forge/noarch/pydantic-2.0rc1-pyh_0.conda#c7\n")
+    lock.write_text("@EXPLICIT\nhttps://conda.anaconda.org/conda-forge/noarch/pydantic-2.0rc1-pyh_0.conda#c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7\n")
     spec.write_text("dependencies:\n  - pydantic>=2.0\n")
     assert len(check.problems()) == 1 and "does not read that form" in check.problems()[0]

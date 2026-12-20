@@ -24,14 +24,15 @@ FILES = (ROOT / "docker" / "environment.yml", ROOT / "docker" / "environment-rbf
 
 def locked(text: str) -> tuple[dict[str, str], list[str]]:
     """(name -> version of every package of an explicit lock (``.../NAME-VERSION-BUILD.conda#MD5``), what of the
-    lock this check does not read: a line that is no comment, not ``@EXPLICIT`` and no such address, and a package
-    the lock names twice)."""
+    lock this check does not read: a line that is no comment, not ``@EXPLICIT`` and no such address with its
+    checksum (the checksum is what keeps a rebuild from changing a package), and a package the lock names
+    twice). A line ends at a line feed and nowhere else."""
     out, unread = {}, []
-    for raw in text.splitlines():
-        line = raw.strip()
+    for raw in text.split("\n"):
+        line = raw.strip(" \t\r")
         if not line or line.startswith("#") or line == "@EXPLICIT":
             continue
-        found = re.fullmatch(r"https?://\S+/([^/\s#]+)\.(?:conda|tar\.bz2)(?:#\S*)?", line)
+        found = re.fullmatch(r"https?://[^\s?#]+/([^/\s?#]+)\.(?:conda|tar\.bz2)#[0-9a-f]{32}", line)
         parts = found.group(1).rsplit("-", 2) if found else []
         if len(parts) != 3 or parts[0] in out:
             unread.append(line)
@@ -51,15 +52,15 @@ def asked(text: str) -> tuple[list[tuple[str, str]], list[str]]:
     e68de0d: a line the pattern did not match, and the whole list under ``dependencies: # a comment``, dropped out
     of the check without a word)."""
     out, unread, inside, lists = [], [], False, 0
-    for raw in text.splitlines():
-        line = raw.split("#")[0].rstrip()
-        if not line.strip():
+    for raw in text.split("\n"):                                     # (a line ends at a line feed and nowhere else)
+        line = raw.split("#")[0].rstrip(" \t\r")
+        if not line.strip(" \t"):
             continue
-        if not (line[0].isspace() or line.startswith("-")):          # a key of the file ends the list before it
+        if line[0] not in " \t-":                                    # a key of the file ends the list before it
             inside = line == "dependencies:"
             lists += inside
-            if not inside and re.match(r"dependencies\b", line):
-                unread.append(raw.strip())                            # (dependencies on the line of the key)
+            if not inside and "dependencies" in line:
+                unread.append(raw.strip())               # (the key spelled another way, or with its list on its line)
             continue
         if not inside:
             continue
