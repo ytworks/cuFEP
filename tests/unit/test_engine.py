@@ -388,35 +388,51 @@ def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026
         unchanged = cfg.model_dump(mode="json")
         prep = load_prepared(lig_dir / "prep", "complex")
         atoms = list(prep["topology"].atoms())
-        # the anchors: the backbone of ALA in one of its two orders, the carbon of benzene nearest to H0 and two
-        # carbons along the ring from it, whichever choice has both anchor angles nearest to a right angle in the
-        # prepared pose. Benzene is not bound to the peptide: anchors near a straight line there (the first three
-        # carbons that came, on another machine) leave the rule of the flat angle in the frames of the
-        # pre-equilibration, whose MD is not the same to the bit on every machine (CI, 4285e73: theta_B 10.8 to
-        # 32.1 degrees). The free MD of that pre-equilibration is two steps for the same reason: in a picosecond
-        # of it benzene turned in its plane by tens of degrees (with OpenMM 8.6.1 on CI theta_B went from 17.6 to
-        # 118.7 degrees), and the rule was met or not by the course that MD took on the machine. Before the free
-        # MD the solute is held at the prepared pose.
+        # the anchors: the backbone of ALA in one of its two orders, a carbon of benzene and two carbons along the
+        # ring from it, whichever choice has both anchor angles nearest to a right angle in the prepared pose.
+        # Benzene is not bound to the peptide: anchors near a straight line there (the first three carbons that
+        # came, on another machine) leave the rule of the flat angle in the frames of the pre-equilibration, whose
+        # MD is not the same to the bit on every machine (CI, 4285e73: theta_B 10.8 to 32.1 degrees). The
+        # pre-equilibration of the complex is two steps of MD for the same reason: no NVT, no NPT, and the free MD
+        # as short as it can be. In a leg in water nothing holds the solute in any of the three, and in the 4 ps
+        # they took here benzene moved 1.9 to 5.0 A from the prepared pose and turned by tens of degrees (with
+        # OpenMM 8.6.1 on CI theta_B went from 118.7 to 17.6 and 18.7 degrees in two of three runs of this test).
+        # Where the anchors of the prepared pose are refused all the same, the test chooses others (below).
         at = np.asarray(prep["positions"], dtype=float)
         backbone = [next(a.index for a in atoms if a.residue.name == "ALA" and a.name == n) for n in ("N", "CA", "C")]
         carbons = [i for i in prep["ligand"] if atoms[i].element.symbol == "C"]
 
-        def angle(a: int, b: int, c: int) -> float:
-            u, v = at[a] - at[b], at[c] - at[b]
-            return float(np.degrees(np.arccos(np.dot(u, v) / (np.linalg.norm(u) * np.linalg.norm(v)))))
-
         def along_the_ring(i: int) -> list[int]:
             return sorted((j for j in carbons if j != i), key=lambda j: float(np.linalg.norm(at[j] - at[i])))[:2]
 
-        choices = []
-        for h0, h1, h2 in (backbone, backbone[::-1]):
-            g0 = min(carbons, key=lambda i: float(np.linalg.norm(at[i] - at[h0])))
-            for g1 in along_the_ring(g0):
-                g2 = next(i for i in along_the_ring(g1) if i != g0)
-                from_a_right_angle = max(abs(90.0 - angle(h1, h0, g0)), abs(90.0 - angle(h0, g0, g1)))
-                choices.append((from_a_right_angle, [h0, h1, h2], [g0, g1, g2]))
-        from_a_right_angle, host, guest = min(choices)
-        assert from_a_right_angle < 40.0, choices
+        def anchors(poses: np.ndarray, boxes: np.ndarray, within: float) -> tuple[float, list[int], list[int]]:
+            """Of the backbone in its two orders, each carbon of benzene and the two ways along the ring from it:
+            the anchors with the shortest distance between H0 and G0 among those whose theta_A and theta_B stay
+            ``within`` degrees of a right angle in all ``poses`` (distance and angles as the force of the
+            restraint measures them), and how far from a right angle they come."""
+            from cufep.alchemy.restraints import as_the_force_measures
+
+            def degrees(chain: np.ndarray, a: int, b: int, c: int) -> np.ndarray:
+                u, v = chain[:, a] - chain[:, b], chain[:, c] - chain[:, b]
+                cosine = (u * v).sum(axis=1) / (np.linalg.norm(u, axis=1) * np.linalg.norm(v, axis=1))
+                return np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0)))
+
+            choices = []
+            for h0, h1, h2 in (backbone, backbone[::-1]):
+                for g0 in carbons:
+                    for g1 in along_the_ring(g0):
+                        g2 = next(i for i in along_the_ring(g1) if i != g0)
+                        chain = as_the_force_measures(poses[:, [h2, h1, h0, g0, g1, g2]], boxes)
+                        worst = max(float(np.abs(90.0 - degrees(chain, 1, 2, 3)).max()),
+                                    float(np.abs(90.0 - degrees(chain, 2, 3, 4)).max()))
+                        apart = float(np.linalg.norm(chain[:, 3] - chain[:, 2], axis=1).max())
+                        choices.append((apart, worst, [h0, h1, h2], [g0, g1, g2]))
+            kept = [choice for choice in choices if choice[1] < within]
+            assert kept, sorted(choices, key=lambda choice: choice[1])[:3]
+            _apart, worst, host_atoms, guest_atoms = min(kept)
+            return worst, host_atoms, guest_atoms
+
+        _from_a_right_angle, host, guest = anchors(at[None], np.asarray(prep["box"], dtype=float)[None], 40.0)
         data = cfg.model_dump(mode="json")
         # the windows of this test are the three stages of the first path (the default path `staged` since
         # 2026-12-17 has no restrain stage, so its complex leg has one window fewer)
@@ -424,7 +440,7 @@ def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026
         data["restraints"] = {**data["restraints"], "selection": "manual", "host_atoms": host, "guest_atoms": guest}
         data["sampling"] = {**data["sampling"], "record_every_window": True, "pre_equilibration": {
             **data["sampling"]["pre_equilibration"],
-            "complex": {**data["sampling"]["pre_equilibration"]["complex"], "md_ns": 0.000008}}}
+            "complex": {"nvt_ns": 0.0, "npt_ns": 0.0, "md_ns": 0.000008}}}
         data["lambda_schedule"] = {
             **data["lambda_schedule"], "mode": "fixed", "start_configurations": "precalculation",
             "windows": {"complex": {"restrain": 2, "discharge": 2, "vanish": [0.0, 0.5, 0.8, 0.9, 1.0]}},
@@ -438,8 +454,24 @@ def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026
                           inline=True)
 
         result = run_leg_safe(complex_job(config))
-        assert "error" not in result, result
         leg_dir = lig_dir / "repeat_0" / "complex"
+        if "check_angle_not_flat" in str(result.get("error")):
+            # the pre-equilibration took benzene to where those anchors come near a straight line (the minimisation
+            # alone moves it 1.4 to 3.1 A here, another way on another machine or thread count): other anchors, as
+            # the refusal asks, chosen from the prepared pose and the frames of that pre-equilibration, which the
+            # leg uses again. The rule is met by the choice, whatever course the MD took.
+            with np.load(leg_dir / "equil.npz") as eq:
+                poses = np.full((2 + len(eq["frames"]), len(atoms), 3), np.nan)
+                poses[0], poses[1] = at, eq["positions"]
+                poses[2:, eq["frame_atoms"]] = eq["frames"]
+                boxes = np.concatenate([np.asarray(prep["box"], dtype=float)[None], eq["box"][None],
+                                        eq["frame_boxes"]])
+            # (the rule leaves 68 degrees from a right angle with the default force constant)
+            _from_a_right_angle, host, guest = anchors(poses, boxes, 55.0)
+            data["restraints"] = {**data["restraints"], "host_atoms": host, "guest_atoms": guest}
+            config = Config.model_validate(data)
+            result = run_leg_safe(complex_job(config))
+        assert "error" not in result, result
 
         # the three decoupled-side windows: 3 x 0.2 ps at the end, then 0.5 ps each (the others 0.2 + 0.5 ps)
         assert result["n_states"] == 7
