@@ -1266,6 +1266,21 @@ def test_a_leg_whose_constraints_need_ccma_stays_on_the_plugin_of_the_image(ccma
 
 
 @needs_plugin
+def test_the_question_to_the_plugin_is_put_on_the_gpu_it_is_given():
+    """Review of 5ba5c8a (P2): the process that asks the plugin whether it solves constraints that need CCMA made
+    its Context on a GPU OpenMM chose, which can be one the run was not given. It makes it on the GPU of the one who
+    asks: on GPU 0 the plugin of the image answers; a number that no GPU has gets no answer, where a question
+    without a number would have been answered on a GPU of OpenMM's choice."""
+    import cufep.backends.cupotential as cupotential
+    from cufep.backends.base import BackendError
+    from cufep.scheduler import visible_gpus
+
+    assert cupotential._ask_the_plugin(0) is True
+    with pytest.raises(BackendError, match="could not be asked"):
+        cupotential._ask_the_plugin(len(visible_gpus()))
+
+
+@needs_plugin
 def test_backends_agree_at_every_state_of_a_hybrid_with_constraints_that_need_ccma(ccma_hybrid_leg):
     hybrid, schedule, box = ccma_hybrid_leg
     assert_backends_give_the_energies_of_a_tight_ewald_sum(hybrid.system, schedule.states, hybrid.positions, box,

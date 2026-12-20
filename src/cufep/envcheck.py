@@ -46,7 +46,7 @@ def check_environment(device: int = 0, echo=print) -> bool:
         return True
     cupo = get_backend("cupotential")
     integ = cupo.make_integrator(T, 1 / u.picosecond, 2 * u.femtoseconds, seed=1)
-    ctx = cupo.make_context(cupo.prepare_system(system), integ, device)
+    ctx = cupo.make_context(cupo.prepare_system(system, device), integ, device)
     ctx.setPeriodicBoxVectors(*box)
     ctx.setPositions(pos)
     st = ctx.getState(getEnergy=True, getForces=True)

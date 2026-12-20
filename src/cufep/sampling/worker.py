@@ -431,7 +431,7 @@ class ReplicaWorker:
         self.worker_id = worker_id
         self._mm, self._u = mm, u
         self.backend = backend_of(spec)
-        system = self.backend.prepare_system(mm.XmlSerializer.deserialize(spec.system_xml))
+        system = self.backend.prepare_system(mm.XmlSerializer.deserialize(spec.system_xml), device)
         temperature = spec.temperature_K * u.kelvin
         self.start = int(start)
         seed = stream_seed(spec.seed, start, worker_id, INTEGRATOR_STREAM)

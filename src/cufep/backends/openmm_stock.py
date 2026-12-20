@@ -13,7 +13,7 @@ class StockBackend(Backend):
     def available(cls) -> tuple[bool, str]:
         return True, "stock OpenMM is always available"
 
-    def prepare_system(self, system: mm.System) -> mm.System:
+    def prepare_system(self, system: mm.System, device_index: int | None = None) -> mm.System:
         return clone_system(system)
 
     def make_integrator(self, temperature, friction, timestep, seed: int = 0) -> mm.Integrator:

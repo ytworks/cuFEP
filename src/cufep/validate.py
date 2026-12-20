@@ -164,7 +164,7 @@ def _compare(resolved, ligand, protein, lig_dir, device: int, echo) -> bool:
         built, schedule = validation_system(resolved, system, prep, box_nm, leg)
         alch = built.alch
         try:
-            CuPotentialBackend.check_system(alch.system)
+            CuPotentialBackend.check_system(alch.system, device_index=device)
         except Exception as exc:  # noqa: BLE001
             not_compared[leg] = f"cuPotential cannot run this system ({exc}); cuFEP would use stock OpenMM for this leg"
             echo(f"{leg}: NOT COMPARED: {not_compared[leg]}")
@@ -173,7 +173,7 @@ def _compare(resolved, ligand, protein, lig_dir, device: int, echo) -> bool:
         for name, backend in (("stock mixed", stock), ("stock double", get_backend("openmm", precision="double")),
                               ("cuPotential", get_backend("cupotential"))):
             integ = backend.make_integrator(T * u.kelvin, 1 / u.picosecond, min(4.0, dt_run) * u.femtoseconds, seed=2)
-            c = backend.make_context(backend.prepare_system(alch.system), integ, device)
+            c = backend.make_context(backend.prepare_system(alch.system, device), integ, device)
             contexts[name] = (c, integ, StateEnergyEvaluator(c, schedule.states, T, None))
         frames = []
         c, integ, _ = contexts["stock mixed"]

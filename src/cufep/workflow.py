@@ -4982,8 +4982,9 @@ def error_for_good(job: LegJob, ended: dict, why: str, log=print) -> dict:
     return err
 
 
-def _choose_backend(cfg: Config, system, log) -> tuple[str, list[str]]:
-    """Backend for a leg: the configured one if it can run this System, else the fallback."""
+def _choose_backend(cfg: Config, system, log, device: int | None = None) -> tuple[str, list[str]]:
+    """Backend for a leg: the configured one if it can run this System, else the fallback. ``device`` is the GPU of
+    the leg: what the plugin has to be asked about the System, it is asked there."""
     notes: list[str] = []
     name = cfg.backend.name
     if name == "cupotential":
@@ -4991,7 +4992,7 @@ def _choose_backend(cfg: Config, system, log) -> tuple[str, list[str]]:
         ok, why = CuPotentialBackend.available() if cfg.backend.platform == "CUDA" else (False, "platform is not CUDA")
         if ok:
             try:
-                CuPotentialBackend.check_system(system)
+                CuPotentialBackend.check_system(system, device_index=device)
             except Exception as exc:  # noqa: BLE001
                 ok, why = False, str(exc)
         if not ok:

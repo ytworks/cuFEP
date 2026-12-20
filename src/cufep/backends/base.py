@@ -282,8 +282,10 @@ class Backend(abc.ABC):
 
     # -- system / integrator / barostat --------------------------------------
     @abc.abstractmethod
-    def prepare_system(self, system: mm.System) -> mm.System:
-        """Return a copy of ``system`` converted for this backend (no barostat added)."""
+    def prepare_system(self, system: mm.System, device_index: int | None = None) -> mm.System:
+        """Return a copy of ``system`` converted for this backend (no barostat added). ``device_index`` is the GPU
+        the Context of the System will be made on: a backend that has to ask its plugin about the System asks it
+        there (:func:`cufep.backends.cupotential.integrator_solves_ccma`)."""
 
     @abc.abstractmethod
     def make_integrator(self, temperature, friction, timestep, seed: int = 0) -> mm.Integrator:

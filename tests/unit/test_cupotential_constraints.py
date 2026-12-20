@@ -64,14 +64,15 @@ CASES = {
 
 
 class _Plugin:
-    """The installed plugin as ``integrator_solves_ccma`` gives it: what it answers (an exception is raised), and how
-    often it was asked."""
+    """The installed plugin as ``integrator_solves_ccma`` gives it: what it answers (an exception is raised), how
+    often it was asked and on which GPU each time."""
 
     def __init__(self, solves) -> None:
-        self.solves, self.asked = solves, 0
+        self.solves, self.asked, self.devices = solves, 0, []
 
-    def __call__(self, log=None) -> bool:
+    def __call__(self, log=None, device_index=None) -> bool:
         self.asked += 1
+        self.devices.append(device_index)
         if isinstance(self.solves, Exception):
             raise self.solves
         return self.solves
@@ -112,7 +113,7 @@ def test_the_stock_integrator_of_the_comparisons_is_not_refused_for_constraints_
         CuPotentialBackend.check_system(chain, "nv")
     seen = []
 
-    def check(system, integrator="nv"):
+    def check(system, integrator="nv", device_index=None):
         seen.append(integrator)
         raise BackendError("checked")
 
@@ -225,7 +226,7 @@ def test_the_process_that_asks_tells_a_refusal_for_the_constraints_from_every_ot
     monkeypatch.setattr(CuPotentialBackend, "make_integrator", lambda self, *a, **k: mm.VerletIntegrator(0.002))
     monkeypatch.setattr(CuPotentialBackend, "make_context", refuse)
     assert cupotential._ccma_probe() == cupotential._PROBE_REFUSED and made == [3]
-    monkeypatch.setattr(CuPotentialBackend, "make_context", lambda self, system, integrator: object())
+    monkeypatch.setattr(CuPotentialBackend, "make_context", lambda self, system, integrator, device=None: object())
     assert cupotential._ccma_probe() == cupotential._PROBE_SOLVED
     monkeypatch.setattr(CuPotentialBackend, "make_context", fail)
     with pytest.raises(mm.OpenMMException, match="No compatible CUDA device"):
@@ -264,3 +265,56 @@ def test_the_question_waits_for_an_mps_server_that_takes_no_new_client(monkeypat
                       (cupotential._PROBE_REFUSED, ""))
     assert integrator_solves_ccma(told.append) is False
     assert len(commands) == 2 and waits == [hrex.START_WAIT_S] and "MPS server" in told[0]
+
+
+def test_the_plugin_is_asked_on_the_gpu_of_the_one_who_asks(monkeypatch, unasked, tmp_path):
+    """Review of 5ba5c8a (P2): the process that asks made its Context without a device number, so OpenMM chose the
+    GPU: with GPUs 0 and 1 visible and ``resources.gpus: [1]`` that can be GPU 0, the GPU of another job, and a
+    failure there (its memory) sent a leg that GPU 1 can run to stock OpenMM, or stopped it with
+    ``backend.fallback: none``. The number of the GPU of the one who asks goes with the question to the Context
+    of the process that asks: from the choice of the backend of a leg, and from a System a backend prepares."""
+    import sys
+    import types
+
+    from cufep.config.schema import Config
+    from cufep.engine.leg import chosen_backend
+    from cufep.workflow import _choose_backend
+
+    # the process that asks: its argument is the GPU of its Context
+    on = []
+    monkeypatch.setattr(CuPotentialBackend, "converted", lambda self, system: system)
+    monkeypatch.setattr(CuPotentialBackend, "make_integrator", lambda self, *a, **k: mm.VerletIntegrator(0.002))
+    monkeypatch.setattr(CuPotentialBackend, "make_context",
+                        lambda self, system, integrator, device_index=None: on.append(device_index))
+    monkeypatch.setattr(sys, "argv", ["-c", "1"])
+    with pytest.raises(SystemExit) as ended:
+        exec(cupotential._PROBE)
+    assert ended.value.code == cupotential._PROBE_SOLVED and on == [1]
+    monkeypatch.setattr(sys, "argv", ["-c"])
+    with pytest.raises(SystemExit):
+        exec(cupotential._PROBE)
+    assert on == [1, None]                                      # no number: the choice is OpenMM's, as it was
+
+    # the one who asks hands its GPU to that process
+    commands = asking(monkeypatch, (cupotential._PROBE_SOLVED, ""), (cupotential._PROBE_SOLVED, ""))
+    assert integrator_solves_ccma(device_index=1) is True
+    assert commands[0][-1] == "1" and "_ccma_probe" in commands[0][-2]
+    monkeypatch.setattr(cupotential, "_SOLVES_CCMA", None)
+    monkeypatch.delenv(SOLVES_CCMA_ENV)
+    assert integrator_solves_ccma() is True and "_ccma_probe" in commands[1][-1]
+
+    # the callers: the backend of a leg is chosen on the GPU of the leg, a System is prepared on that of its Context
+    answer = _Plugin(True)
+    monkeypatch.setattr(cupotential, "integrator_solves_ccma", answer)
+    monkeypatch.setattr(CuPotentialBackend, "available", staticmethod(lambda: (True, "")))
+    cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}})
+    chain = pme_system(*CHAIN)
+    assert _choose_backend(cfg, chain, lambda m: None, 1) == ("cupotential", [])
+    run = types.SimpleNamespace(cfg=cfg, log=lambda m: None, device0=1, notes=[], leg_dir=tmp_path)
+    assert chosen_backend(run, chain) == "cupotential"
+    monkeypatch.setattr(cupotential, "_load", lambda: object())
+    backend = CuPotentialBackend.__new__(CuPotentialBackend)
+    backend.integrator_kind, backend.box_safety = "nv", None
+    backend.prepare_system(chain, 1)
+    CuPotentialBackend.check_system(chain, device_index=1)
+    assert answer.devices == [1, 1, 1, 1]

@@ -117,7 +117,7 @@ def _context(system: mm.System, backend, settings: EquilibrationSettings, dt_fs:
              wall: bool = True):
     """A Context of ``backend`` for one part of the MD. ``seed`` is that of the integrator; the
     barostat takes ``barostat_seed``, or the next number."""
-    prepared = backend.prepare_system(system)
+    prepared = backend.prepare_system(system, device)
     temperature = settings.temperature_K * u.kelvin
     if barostat:
         pressure = settings.pressure_bar * u.bar
@@ -239,7 +239,7 @@ def unrestrained_md(system, start, frame_atoms, settings: EquilibrationSettings,
                                      precision=backend_precision(settings.md_backend, settings.precision),
                                      cpu_threads=settings.cpu_threads)
             if hasattr(md_backend, "check_system"):
-                md_backend.check_system(system)
+                md_backend.check_system(system, device_index=device)
         except Exception as exc:  # noqa: BLE001 - any reason the backend cannot run this system
             if settings.fallback == "none":
                 raise BackendError(f"the {settings.md_backend} backend cannot run the {what} ({str(exc)[:150]}) and "

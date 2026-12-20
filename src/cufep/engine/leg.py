@@ -89,7 +89,7 @@ def chosen_backend(run: LegRun, system) -> str:
     from cufep.sampling.storage import stored_backend
     from cufep.workflow import _choose_backend
 
-    backend_name, notes = _choose_backend(run.cfg, system, run.log)
+    backend_name, notes = _choose_backend(run.cfg, system, run.log, run.device0)
     run.notes += notes
     made_with = stored_backend(run.leg_dir / "hrex")
     if made_with is not None and made_with != backend_name:
@@ -135,7 +135,7 @@ def leg_context(spec, system, box, positions, velocities, device, seed: int, sta
 
     backend = backend_of(spec)
     integrator_seed, barostat_seed = leg_seeds(seed, start)
-    prepared = backend.prepare_system(system)
+    prepared = backend.prepare_system(system, device)
     T = spec.temperature_K * u.kelvin
     if spec.barostat == "membrane":
         prepared.addForce(backend.make_membrane_barostat(spec.pressure_bar * u.bar, T, spec.barostat_frequency,
