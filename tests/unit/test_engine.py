@@ -393,11 +393,14 @@ def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026
         # Benzene is not bound to the peptide: anchors near a straight line there (the first three carbons that
         # came, on another machine) leave the rule of the flat angle in the frames of the pre-equilibration, whose
         # MD is not the same to the bit on every machine (CI, 4285e73: theta_B 10.8 to 32.1 degrees). The
-        # pre-equilibration of the complex is two steps of MD for the same reason: no NVT, no NPT, and the free MD
-        # as short as it can be. In a leg in water nothing holds the solute in any of the three, and in the 4 ps
-        # they took here benzene moved 1.9 to 5.0 A from the prepared pose and turned by tens of degrees (with
-        # OpenMM 8.6.1 on CI theta_B went from 118.7 to 17.6 and 18.7 degrees in two of three runs of this test).
-        # Where the anchors of the prepared pose are refused all the same, the test chooses others (below).
+        # pre-equilibration of the complex is as short as its settings make it for the same reason: no NVT, no NPT,
+        # and two steps of free MD. What no setting shortens remains: the minimisation and the 5000 steps at 1 fs
+        # that always follow it (cufep.sampling.equilibrate; review of 5ba5c8a: this comment called the whole
+        # pre-equilibration two steps). In a leg in water nothing holds the solute in any part of it, and in the
+        # 4 ps of NVT, NPT and free MD it had here before, benzene moved 1.9 to 5.0 A from the prepared pose and
+        # turned by tens of degrees (with OpenMM 8.6.1 on CI theta_B went from 118.7 to 17.6 and 18.7 degrees in
+        # two of three runs of this test). Where the anchors of the prepared pose are refused all the same, the
+        # test chooses others (below).
         at = np.asarray(prep["positions"], dtype=float)
         backbone = [next(a.index for a in atoms if a.residue.name == "ALA" and a.name == n) for n in ("N", "CA", "C")]
         carbons = [i for i in prep["ligand"] if atoms[i].element.symbol == "C"]
@@ -456,10 +459,11 @@ def test_the_legs_of_an_abfe_ligand_take_the_window_settings_of_the_plan_of_2026
         result = run_leg_safe(complex_job(config))
         leg_dir = lig_dir / "repeat_0" / "complex"
         if "check_angle_not_flat" in str(result.get("error")):
-            # the pre-equilibration took benzene to where those anchors come near a straight line (the minimisation
-            # alone moves it 1.4 to 3.1 A here, another way on another machine or thread count): other anchors, as
-            # the refusal asks, chosen from the prepared pose and the frames of that pre-equilibration, which the
-            # leg uses again. The rule is met by the choice, whatever course the MD took.
+            # the pre-equilibration took benzene to where those anchors come near a straight line (at its end
+            # benzene is 1.4 to 3.1 A from the prepared pose here, another way on another machine or thread count;
+            # the minimisation and the 5000 steps after it were not measured apart): other anchors, as the refusal
+            # asks, chosen from the prepared pose and the frames of that pre-equilibration, which the leg uses
+            # again. The rule is met by the choice, whatever course the MD took.
             with np.load(leg_dir / "equil.npz") as eq:
                 poses = np.full((2 + len(eq["frames"]), len(atoms), 3), np.nan)
                 poses[0], poses[1] = at, eq["positions"]
