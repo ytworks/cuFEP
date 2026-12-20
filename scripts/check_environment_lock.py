@@ -4,7 +4,8 @@
 The image and the ``unit`` job of CI install ``docker/conda-linux-64.lock``, package by package; nothing is resolved.
 ``docker/environment.yml`` and ``docker/environment-rbfe.yml`` say what cuFEP needs, by name. This check fails if a
 package one of the two names is not in the lock, or is there in a version the file does not ask for: an
-environment file that was changed without the lock would change nothing of what runs.
+environment file that was changed without the lock would change nothing of what runs. A version asked for in a form
+this check does not read fails it too.
 
 Standard library only (the ``harness`` job of CI and the hosts run it without the conda environment).
 
@@ -50,19 +51,21 @@ def numbers(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in re.findall(r"\d+", version.split("+")[0]))
 
 
-def satisfies(version: str, wanted: str) -> bool:
+def satisfies(version: str, wanted: str) -> bool | None:
     """Whether ``version`` is one that ``wanted`` asks for: nothing, ``=X`` or ``=X.*`` (X and what follows it),
-    ``==X``, ``>=X``."""
+    ``==X``, ``>=X``, each with one version X. None for every other form (two comparisons, an upper limit, an
+    alternative), which this check does not read: it is reported, never passed (review of 5ba5c8a: of
+    ``>=8.4,<8.6`` the numbers 8, 4, 8, 6 were read, and 8.6.1 passed)."""
     if not wanted:
         return True
-    if wanted.startswith("=="):
-        return version == wanted[2:]
-    if wanted.startswith(">="):
-        return numbers(version) >= numbers(wanted[2:])
-    if wanted.startswith("="):
-        stem = wanted[1:].removesuffix(".*").removesuffix("*")
+    if found := re.fullmatch(r"==([0-9][0-9A-Za-z.]*)", wanted):
+        return version == found.group(1)
+    if found := re.fullmatch(r">=([0-9][0-9.]*)", wanted):
+        return numbers(version) >= numbers(found.group(1))
+    if found := re.fullmatch(r"=([0-9][0-9A-Za-z.]*?)(\.\*|\*)?", wanted):
+        stem = found.group(1)
         return version == stem or version.startswith(stem + ".")
-    return False                                             # a form this check does not read
+    return None
 
 
 def problems() -> list[str]:
@@ -73,7 +76,10 @@ def problems() -> list[str]:
             where = f"{file.relative_to(ROOT)}: {name}{wanted}"
             if name not in have:
                 out.append(f"{where} is not in {LOCK.relative_to(ROOT)}")
-            elif not satisfies(have[name], wanted):
+            elif (fits := satisfies(have[name], wanted)) is None:
+                out.append(f"{where}: this check does not read that form (it reads =X, =X.*, ==X and >=X), so it "
+                           f"cannot say whether {name} {have[name]} of {LOCK.relative_to(ROOT)} is asked for")
+            elif not fits:
                 out.append(f"{where}, but {LOCK.relative_to(ROOT)} has {name} {have[name]}")
     return out
 

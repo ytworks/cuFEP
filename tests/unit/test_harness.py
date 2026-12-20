@@ -293,3 +293,9 @@ def test_the_lock_holds_what_the_environment_files_ask_for(tmp_path, monkeypatch
     found = check.problems()
     assert len(found) == 2
     assert "openmm=8.4.*" in found[0] and "has openmm 8.6.1" in found[0] and "rdkit is not in" in found[1]
+    # review of 5ba5c8a (P3): a form the check does not read is reported. Of ``>=8.4,<8.6`` it read the numbers
+    # 8, 4, 8, 6, and the 8.6.1 of the lock, which that range leaves out, passed
+    spec.write_text("dependencies:\n  - openmm>=8.4,<8.6\n  - python=3.12|3.13\n  - pydantic>=2\n")
+    found = check.problems()
+    assert len(found) == 2 and all("does not read that form" in line for line in found)
+    assert "openmm>=8.4,<8.6" in found[0] and "python=3.12|3.13" in found[1]
