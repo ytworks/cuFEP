@@ -1,30 +1,44 @@
-"""The energies of every state of a recorded leg and the forces on its atoms, on both backends, in the image this
-runs in; then two images side by side (plan of 2026-12-20, checks A4 and C3).
+"""The energies of every state of a recorded leg and the forces on its atoms in every state, on both backends and on
+a high-precision reference, in the image this runs in; then two images side by side (plan of 2026-12-20, checks A4
+and C3, as the review of 5ba5c8a asked for them).
 
 Three steps, each a mode:
 
-``keep NAME=abfe:RUN:LIGAND:REPEAT:LEG | NAME=rbfe:RUN:EDGE:LEG ...``
+``keep NAME=abfe:RUN:LIGAND:REPEAT:LEG | NAME=rbfe:RUN:EDGE:LEG[@STATE,STATE...] ...``
     In the image the record was made with: the LegSpec of the leg as the run built it, held to the conditions its
     samples record (nothing is kept of a leg whose System this tree builds otherwise), with one configuration of its
-    checkpoint (replica 0: positions, box, the state it was in, its waters that interact). Written to
-    ``spikes/out/m75/legs/NAME.pkl``. The System is built once, here, and every image is given its XML.
+    checkpoint: positions, box, the state it was in, its waters that interact. Without ``@``: that of replica 0,
+    written to ``spikes/out/m75/legs/NAME.pkl``. With ``@7,8,9``: those of the replicas that were in the states
+    7, 8 and 9, written to ``NAME@7.pkl`` and so on. A name that is kept already is not written again. The System is
+    built once, here, and every image is given its XML.
 
 ``energies TAG [--device 0]``
-    In any image, one GPU: for each kept leg and each backend (stock OpenMM, cuPotential) the Context a worker of
-    the leg makes (``ReplicaWorker``: the System prepared by the backend, the barostat, the integrator), loaded with
-    the kept configuration in its state; the reduced potentials of every state (the evaluator of the worker), the
-    potential energy and the forces. Written to ``spikes/out/m75/TAG/NAME.BACKEND.npz``. A backend that refuses the
-    System (NVIDIA's plugin 0.3.5 and constraints that need CCMA) is said so and left out.
+    In any image, one GPU, into ``spikes/out/m75/TAG``, which must not hold anything yet (review of 5ba5c8a: a
+    measurement repeated under a tag whose Context was refused this time left the file of the time before, and the
+    comparisons took it). For each kept leg and each of stock OpenMM, cuPotential and the reference (stock OpenMM
+    in double precision with an Ewald tolerance of 1e-6, the reference of ``tests/gpu/test_gpu.py``): the Context a
+    worker of the leg makes (``ReplicaWorker``: the System prepared by the backend, the barostat, the integrator),
+    loaded with the kept configuration; the reduced potentials of every state (the evaluator of the worker); then,
+    for every state, the state set as the worker sets it before its MD (``set_state``) and the potential energy and
+    the forces taken at once (review of 5ba5c8a: they were taken once, after the evaluator, which leaves the
+    parameters of the Context where its last evaluation put them). Written to ``TAG/NAME.BACKEND.npz``;
+    ``TAG/done.json`` names what this run wrote, what was refused for constraints that need CCMA (NVIDIA's plugin
+    0.3.5) and what failed. A failure is the exit status 1.
 
-``compare TAG_A TAG_B`` and ``backends TAG``
-    The largest differences per leg: between two images on each backend, or between the two backends in one image.
-    Reduced potentials in kT (as they are, and between the windows: each minus that of the first state), the
-    potential energy and the forces relative. The script reports numbers; it decides nothing.
+``compare TAG_A TAG_B``, ``backends TAG`` and ``reference TAG [--states NAME]``
+    The largest differences per leg, only among what the runs of the tags wrote (``done.json``): between two images
+    on each backend; between the two backends in one image; of each backend against the reference. Reduced
+    potentials in kT (as they are, and between the windows: each minus that of the first state); the potential
+    energy and the forces relative, the largest over the states with its state. ``reference`` gives the differences
+    between the windows twice: over all states, and over the states within 50 kT of the lowest of the reference;
+    ``--states NAME`` lists every state of one kept configuration. A pair that cannot be compared, other than for
+    the known refusal, is the exit status 1. The script reports numbers; it decides nothing.
 
     scripts/in_docker.sh --image cufep:OLD python spikes/m75_states_on_two_images.py keep ...
     scripts/in_docker.sh --image cufep:OLD --gpus 1 python spikes/m75_states_on_two_images.py energies old
     scripts/in_docker.sh --image cufep:NEW --gpus 1 python spikes/m75_states_on_two_images.py energies new
     scripts/in_docker.sh python spikes/m75_states_on_two_images.py compare old new
+    scripts/in_docker.sh python spikes/m75_states_on_two_images.py reference new
 """
 from __future__ import annotations
 
@@ -39,6 +53,15 @@ import numpy as np
 
 OUT = Path(__file__).resolve().parent / "out" / "m75"
 BACKENDS = ("openmm", "cupotential")
+#: stock OpenMM in double precision with this Ewald tolerance: what tests/gpu/test_gpu.py holds each backend to
+#: (assert_backends_give_the_energies_of_a_tight_ewald_sum)
+REFERENCE = "reference"
+REFERENCE_EWALD_TOLERANCE = 1e-6
+#: how a System with constraints that need CCMA is refused: by cuFEP for a plugin that does not solve them
+#: (CuPotentialBackend.check_system), by NVIDIA's plugin 0.3.5 itself
+KNOWN_REFUSALS = ("that need CCMA", "require CCMA")
+#: the states of the added analysis of ``reference``: within this many kT of the lowest reduced potential
+NEAR_KT = 50.0
 
 
 def abfe_leg(run: Path, ligand: str, repeat: int, leg: str):
@@ -119,6 +142,7 @@ def keep(*legs: str) -> int:
     refused = 0
     for item in legs:
         name, _, where = item.partition("=")
+        where, _, at = where.partition("@")
         kind, *parts = where.split(":")
         if kind == "abfe":
             run, ligand, repeat, leg = parts
@@ -133,16 +157,43 @@ def keep(*legs: str) -> int:
             refused += 1
             print(f"{name}: NOT KEPT: the System built here is not the one of its samples: " + "; ".join(differing))
             continue
-        with np.load(leg_dir / "hrex" / "checkpoint.npz", allow_pickle=False) as checkpoint:
-            kept = {"spec": spec, "positions": np.array(checkpoint["positions"][0]),
-                    "box": np.array(checkpoint["boxes"][0]), "state": int(checkpoint["state_of_replica"][0]),
-                    "water_on": np.array(checkpoint["water_on"][0]) if "water_on" in checkpoint.files else None,
-                    "source": str(leg_dir), "recorded_backend": str(stored["backend"])}
-        (OUT / "legs" / f"{name}.pkl").write_bytes(pickle.dumps(kept))
         checksum = spec.conditions()["system_sha256"][:12]
-        print(f"{name}: kept ({spec.n_atoms} atoms, {spec.n_states} states, the configuration of replica 0 in state "
-              f"{kept['state']}, recorded on {kept['recorded_backend']}, System {checksum})")
+        with np.load(leg_dir / "hrex" / "checkpoint.npz", allow_pickle=False) as checkpoint:
+            state_of_replica = np.asarray(checkpoint["state_of_replica"])
+            if at:
+                picks = []
+                for state in (int(text) for text in at.split(",")):
+                    (replica,) = np.flatnonzero(state_of_replica == state)
+                    picks.append((f"{name}@{state}", int(replica)))
+            else:
+                picks = [(name, 0)]
+            for kept_name, replica in picks:
+                file = OUT / "legs" / f"{kept_name}.pkl"
+                if file.exists():
+                    refused += 1
+                    print(f"{kept_name}: NOT KEPT: {file} is there already")
+                    continue
+                kept = {"spec": spec, "positions": np.array(checkpoint["positions"][replica]),
+                        "box": np.array(checkpoint["boxes"][replica]), "state": int(state_of_replica[replica]),
+                        "water_on": (np.array(checkpoint["water_on"][replica]) if "water_on" in checkpoint.files
+                                     else None),
+                        "source": str(leg_dir), "recorded_backend": str(stored["backend"])}
+                file.write_bytes(pickle.dumps(kept))
+                print(f"{kept_name}: kept ({spec.n_atoms} atoms, {spec.n_states} states, the configuration of "
+                      f"replica {replica} in state {kept['state']}, recorded on {kept['recorded_backend']}, System "
+                      f"{checksum})")
     return 1 if refused else 0
+
+
+def reference_xml(system_xml: str) -> str:
+    """The System with the Ewald tolerance of the reference."""
+    import openmm as mm
+
+    system = mm.XmlSerializer.deserialize(system_xml)
+    for force in system.getForces():
+        if isinstance(force, mm.NonbondedForce):
+            force.setEwaldErrorTolerance(REFERENCE_EWALD_TOLERANCE)
+    return mm.XmlSerializer.serialize(system)
 
 
 def energies(tag: str, *options: str) -> int:
@@ -155,18 +206,28 @@ def energies(tag: str, *options: str) -> int:
 
     device = int(options[options.index("--device") + 1]) if "--device" in options else 0
     out = OUT / tag
+    if out.exists() and any(out.iterdir()):
+        raise SystemExit(f"{out} holds something already: a measurement is written under a tag of its own")
     out.mkdir(parents=True, exist_ok=True)
-    (out / "image.json").write_text(json.dumps({"openmm": mm.version.full_version}))
+    done = {"openmm": mm.version.full_version, "written": [], "refused": {}, "failed": {}}
     for file in sorted((OUT / "legs").glob("*.pkl")):
         kept = pickle.loads(file.read_bytes())
-        for backend in BACKENDS:
-            spec = dataclasses.replace(kept["spec"], backend=backend,
-                                       precision=backend_precision(backend, kept["spec"].precision))
+        for backend in (REFERENCE, *BACKENDS):
+            name = f"{file.stem}.{backend}.npz"
+            if backend == REFERENCE:
+                spec = dataclasses.replace(kept["spec"], backend="openmm", precision="double",
+                                           system_xml=reference_xml(kept["spec"].system_xml))
+            else:
+                spec = dataclasses.replace(kept["spec"], backend=backend,
+                                           precision=backend_precision(backend, kept["spec"].precision))
             arrays = SharedArrays(1, spec.n_atoms, spec.n_states, n_waters=spec.n_switched_waters)
             try:
                 worker = ReplicaWorker(spec, device, arrays)
             except Exception as exc:  # noqa: BLE001  a backend that refuses the System is said so
-                print(f"{file.stem} on {backend}: NO CONTEXT: {type(exc).__name__}: {str(exc)[:200]}", flush=True)
+                said = f"{type(exc).__name__}: {str(exc)[:300]}"
+                known = backend == "cupotential" and any(text in str(exc) for text in KNOWN_REFUSALS)
+                done["refused" if known else "failed"][name] = said
+                print(f"{file.stem} on {backend}: {'REFUSED' if known else 'FAILED'}: {said}", flush=True)
                 arrays.close()
                 continue
             ctx = worker.context
@@ -176,61 +237,161 @@ def energies(tag: str, *options: str) -> int:
             if worker.gcmc is not None:
                 worker.gcmc.set_on(kept["water_on"] > 0.5)
             reduced, volume = worker.evaluator.reduced_potentials()
-            state = ctx.getState(getEnergy=True, getForces=True)
             system = ctx.getSystem()
             atoms = [i for i in range(system.getNumParticles()) if not system.isVirtualSite(i)]
-            np.savez(out / f"{file.stem}.{backend}.npz", u=np.asarray(reduced), volume=float(volume),
-                     energy=state.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole),
-                     forces=state.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer)[atoms],
+            energy = np.empty(len(worker.states))
+            forces = np.empty((len(worker.states), len(atoms), 3))
+            for k, state in enumerate(worker.states):
+                set_state(ctx, state)                          # as the worker sets it before the MD of the state
+                at = ctx.getState(getEnergy=True, getForces=True)
+                energy[k] = at.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
+                forces[k] = at.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer)[atoms]
+            np.savez(out / name, u=np.asarray(reduced), volume=float(volume), energy=energy, forces=forces,
+                     state=int(kept["state"]),
                      integrator=type(worker.integrator).__module__ + "." + type(worker.integrator).__name__)
+            done["written"].append(name)
             print(f"{file.stem} on {backend}: {len(reduced)} states, u[{kept['state']}] = "
                   f"{float(reduced[kept['state']]):.4f} kT, integrator {type(worker.integrator).__module__}",
                   flush=True)
             worker.close()
             del worker, ctx
             arrays.close()
-    return 0
+    (out / "done.json").write_text(json.dumps(done, indent=1))
+    print(f"{tag}: {len(done['written'])} written, {len(done['refused'])} refused for constraints that need CCMA, "
+          f"{len(done['failed'])} failed")
+    return 1 if done["failed"] else 0
+
+
+def written(tag: str) -> dict:
+    """What the run of ``tag`` wrote (``done.json``); a tag without it is not compared."""
+    file = OUT / tag / "done.json"
+    if not file.exists():
+        raise SystemExit(f"{file} is not there: the measurement of {tag} did not end, or is of an earlier version "
+                         "of this script")
+    return json.loads(file.read_text())
+
+
+def measured(tag: str, done: dict, name: str) -> tuple[Path | None, str]:
+    """(the file, "") of what the run of ``tag`` wrote as ``name``, or (None, why it is not there)."""
+    if name in done["written"]:
+        return OUT / tag / name, ""
+    if name in done["refused"]:
+        return None, "refused for constraints that need CCMA"
+    return None, f"FAILED: {done['failed'].get(name, 'not measured')}"
+
+
+def largest(values: np.ndarray) -> tuple[float, int]:
+    return float(np.max(values)), int(np.argmax(values))
 
 
 def differences(one: Path, other: Path) -> dict:
+    """``one`` against ``other``: each largest difference with the state it is at."""
     a, b = np.load(one), np.load(other)
-    return {"u": float(np.max(np.abs(a["u"] - b["u"]))),
-            "windows": float(np.max(np.abs((a["u"] - a["u"][0]) - (b["u"] - b["u"][0])))),
-            "energy": float(abs(a["energy"] - b["energy"]) / abs(b["energy"])),
-            "forces": float(np.linalg.norm(a["forces"] - b["forces"]) / np.linalg.norm(b["forces"]))}
+    windows = np.abs((a["u"] - a["u"][0]) - (b["u"] - b["u"][0]))
+    near = (b["u"] - np.min(b["u"])) <= NEAR_KT
+    return {"u": largest(np.abs(a["u"] - b["u"])), "windows": largest(windows),
+            "windows_near": (float(np.max(windows[near])), int(np.flatnonzero(near)[np.argmax(windows[near])]),
+                             int(np.sum(near))),
+            "energy": largest(np.abs(a["energy"] - b["energy"]) / np.abs(b["energy"])),
+            "forces": largest(np.linalg.norm(a["forces"] - b["forces"], axis=(1, 2))
+                              / np.linalg.norm(b["forces"], axis=(1, 2))),
+            "states": len(b["u"])}
 
 
-def table(rows: list[tuple[str, dict | None]]) -> None:
-    print(f"{'leg and backend':44s} {'u, kT':>10s} {'windows, kT':>12s} {'energy, rel':>12s} {'forces, rel':>12s}")
+def table(rows: list[tuple[str, dict | str]]) -> int:
+    """Print the rows; returns how many could not be compared for another reason than the known refusal."""
+    print(f"{'leg and backend':46s} {'u, kT':>9s} {'windows, kT (state)':>20s} {'energy, rel (state)':>20s} "
+          f"{'forces, rel (state)':>20s}")
+    missing = 0
     for name, d in rows:
-        if d is None:
-            print(f"{name:44s} not compared (one side has no Context)")
+        if isinstance(d, str):
+            print(f"{name:46s} not compared: {d}")
+            missing += "FAILED" in d
         else:
-            print(f"{name:44s} {d['u']:10.2e} {d['windows']:12.2e} {d['energy']:12.2e} {d['forces']:12.2e}")
+            print(f"{name:46s} {d['u'][0]:9.2e} " + " ".join(f"{d[key][0]:15.2e} ({d[key][1]:2d})"
+                                                              for key in ("windows", "energy", "forces")))
+    return missing
+
+
+def pair(tag_a: str, done_a: dict, name_a: str, tag_b: str, done_b: dict, name_b: str) -> dict | str:
+    (one, why_a), (other, why_b) = measured(tag_a, done_a, name_a), measured(tag_b, done_b, name_b)
+    if one is None or other is None:
+        return "; ".join(f"{tag} {name}: {why}" for tag, name, why in ((tag_a, name_a, why_a), (tag_b, name_b, why_b))
+                         if why)
+    return differences(one, other)
 
 
 def compare(tag_a: str, tag_b: str) -> int:
+    done_a, done_b = written(tag_a), written(tag_b)
     rows = []
     for file in sorted((OUT / "legs").glob("*.pkl")):
-        for backend in BACKENDS:
-            one, other = (OUT / tag / f"{file.stem}.{backend}.npz" for tag in (tag_a, tag_b))
-            rows.append((f"{file.stem} {backend}", differences(one, other) if one.exists() and other.exists()
-                         else None))
-    print(f"{tag_a} against {tag_b}, the same backend")
-    table(rows)
-    return 0
+        for backend in (REFERENCE, *BACKENDS):
+            name = f"{file.stem}.{backend}.npz"
+            rows.append((f"{file.stem} {backend}", pair(tag_a, done_a, name, tag_b, done_b, name)))
+    print(f"{tag_a} (OpenMM {done_a['openmm']}) against {tag_b} (OpenMM {done_b['openmm']}), the same backend")
+    return 1 if table(rows) else 0
 
 
 def backends(tag: str) -> int:
+    done = written(tag)
+    rows = [(file.stem, pair(tag, done, f"{file.stem}.cupotential.npz", tag, done, f"{file.stem}.openmm.npz"))
+            for file in sorted((OUT / "legs").glob("*.pkl"))]
+    print(f"{tag}: cuPotential against stock OpenMM")
+    return 1 if table(rows) else 0
+
+
+def reference(tag: str, *options: str) -> int:
+    done = written(tag)
+    if "--states" in options:
+        return states_of(tag, done, options[options.index("--states") + 1])
     rows = []
     for file in sorted((OUT / "legs").glob("*.pkl")):
-        one, other = (OUT / tag / f"{file.stem}.{backend}.npz" for backend in ("cupotential", "openmm"))
-        rows.append((file.stem, differences(one, other) if one.exists() and other.exists() else None))
-    print(f"{tag}: cuPotential against stock OpenMM")
-    table(rows)
+        for backend in BACKENDS:
+            rows.append((f"{file.stem} {backend}", pair(tag, done, f"{file.stem}.{backend}.npz",
+                                                        tag, done, f"{file.stem}.{REFERENCE}.npz")))
+    print(f"{tag}: each backend against the reference (stock OpenMM, double precision, Ewald tolerance "
+          f"{REFERENCE_EWALD_TOLERANCE:g}), all states")
+    missing = table(rows)
+    print(f"\n{tag}: the same differences between the windows over the states within {NEAR_KT:g} kT of the lowest "
+          "reduced potential of the reference (an added analysis, no criterion of the plan)")
+    print(f"{'leg and backend':46s} {'windows, kT (state)':>20s} {'states':>12s}")
+    for name, d in rows:
+        if not isinstance(d, str):
+            value, state, count = d["windows_near"]
+            print(f"{name:46s} {value:15.2e} ({state:2d}) {count:5d} of {d['states']:2d}")
+    return 1 if missing else 0
+
+
+def states_of(tag: str, done: dict, leg: str) -> int:
+    """Every state of one kept configuration: how far the reduced potential of the reference is above its lowest,
+    and each backend against the reference there."""
+    ref_file, why = measured(tag, done, f"{leg}.{REFERENCE}.npz")
+    if ref_file is None:
+        raise SystemExit(f"{leg}: {why}")
+    ref = np.load(ref_file)
+    print(f"{tag} {leg}: the configuration of state {int(ref['state'])}; windows = (u - u[0]) minus that of the "
+          "reference")
+    print(f"{'state':>5s} {'u - min, kT':>12s} " + " ".join(
+        f"{backend + ': ' + what:>24s}" for backend in BACKENDS for what in ("windows, kT", "energy", "forces")))
+    loaded = {}
+    for backend in BACKENDS:
+        file, why = measured(tag, done, f"{leg}.{backend}.npz")
+        loaded[backend] = None if file is None else np.load(file)
+    for k in range(len(ref["u"])):
+        cells = []
+        for backend in BACKENDS:
+            got = loaded[backend]
+            if got is None:
+                cells += ["-"] * 3
+                continue
+            cells += [f"{(got['u'][k] - got['u'][0]) - (ref['u'][k] - ref['u'][0]):+.3e}",
+                      f"{abs(got['energy'][k] - ref['energy'][k]) / abs(ref['energy'][k]):.2e}",
+                      f"{np.linalg.norm(got['forces'][k] - ref['forces'][k]) / np.linalg.norm(ref['forces'][k]):.2e}"]
+        print(f"{k:5d} {ref['u'][k] - np.min(ref['u']):12.4e} " + " ".join(f"{cell:>24s}" for cell in cells))
     return 0
 
 
 if __name__ == "__main__":
     mode, *arguments = sys.argv[1:]
-    sys.exit({"keep": keep, "energies": energies, "compare": compare, "backends": backends}[mode](*arguments))
+    sys.exit({"keep": keep, "energies": energies, "compare": compare, "backends": backends,
+              "reference": reference}[mode](*arguments))
