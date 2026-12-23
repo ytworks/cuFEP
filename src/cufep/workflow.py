@@ -29,7 +29,7 @@ from typing import ClassVar
 import numpy as np
 
 from cufep import jsonio
-from cufep.config.schema import CommonConfig, Config, WindowsConfig
+from cufep.config.schema import CommonConfig, Config, GamdConfig, WindowsConfig
 from cufep.engine.jobs import Job
 from cufep.files import publish, publish_new, publish_npz, publish_text, publish_with
 
@@ -807,6 +807,7 @@ def window_record(cfg: Config, prep: dict, is_complex: bool) -> tuple[dict | Non
     if is_complex and cfg.sampling.record_every_window:
         site = site_spec(prep["topology"], prep["positions"], prep["ligand"], prep["protein"])
         record = {"pocket": site["pocket"], "water_nm": site["water_nm"], "protein_nm": site["protein_nm"],
+                  "chi1_nearest_ligand_nm": site["chi1_nearest_ligand_nm"],
                   "pocket_nm": site["pocket_nm"], "ligand_heavy_atoms": len(site["ligand"]),
                   "pocket_heavy_atoms": len(site["protein"]), "water_molecules": len(site["waters"])}
     if cfg.sampling.record_torsions:
@@ -887,10 +888,10 @@ def exchange_tracking_of(leg_dir: Path, samples: dict, first: int) -> dict | Non
     if not torsions or "system_atoms" not in torsions or "site" not in samples or "replica_states" in samples:
         return None
     columns = [i for i, name in enumerate(record["columns"]) if name.startswith(TORSION_COLUMN)]
-    site = np.asarray(samples["site"], dtype=float)
+    site = np.asarray(samples["site"])
     if not columns or site.ndim != 3 or site.shape[2] != len(record["columns"]):
         return None
-    production = site[first:][:, :, columns]
+    production = site[first:][:, :, columns].astype(float)
     preliminary, source = preliminary_torsion_angles(leg_dir, torsions["system_atoms"])
     coupled = production[:, 0, :]                          # the configurations of the coupled window
     angles = coupled if preliminary is None else np.concatenate([preliminary, coupled])
@@ -1126,6 +1127,7 @@ SETTINGS_ADDED = {"alchemy": ALCHEMY_SETTINGS_ADDED, "analysis": ANALYSIS_SETTIN
                                         "radius_margin_nm": 0.3, "ghost_waters": "auto",
                                         "excess_chemical_potential_kcal_per_mol": "auto",
                                         "standard_volume_nm3": "auto"},
+                               "gamd": GamdConfig().model_dump(mode="json"),
                                # (no record of the binding site in every lambda window)
                                "record_every_window": False,
                                # (no record of the torsions of the ligand in every lambda window)
@@ -1308,6 +1310,8 @@ def samples_settings(cfg: Config, leg: str | None = None) -> dict:
     settings = {"alchemy": alchemy_record(cfg, leg), "rest2": cfg.sampling.rest2.model_dump(mode="json"),
                 "time_per_iteration_ps": float(cfg.sampling.time_per_iteration_ps),
                 "tail": None if cfg.analysis.lrc == "none" else {"cutoff_nm": float(cfg.analysis.lrc_cutoff_nm)}}
+    if cfg.sampling.gamd.enabled:
+        settings["gamd"] = cfg.sampling.gamd.model_dump(mode="json")
     if leg == "complex" and cfg.sampling.relocation_mc.enabled:
         settings["relocation_mc"] = cfg.sampling.relocation_mc.model_dump(mode="json")
     if gcmc_in(cfg, leg):
@@ -1440,6 +1444,8 @@ def windows_settings(cfg: Config, leg: str | None = None) -> dict:
     (``receptor_reorganization.mode: confine_release``, the complex leg) the settings of its region
     are among them, and only then."""
     settings = {"alchemy": alchemy_record(cfg, leg), "rest2": cfg.sampling.rest2.model_dump(mode="json")}
+    if cfg.sampling.gamd.enabled:
+        settings["gamd"] = cfg.sampling.gamd.model_dump(mode="json")
     if receptor_confined(cfg, leg):
         settings["receptor_reorganization"] = receptor_region_settings(cfg)
     return settings
@@ -1476,9 +1482,19 @@ def has_starts_of(leg_dir: Path, schedule) -> bool:
     start_file = Path(leg_dir) / "start_configs.npz"
     if not start_file.exists():
         return False
+    made = start_record_of(start_file)
     with np.load(start_file) as start:
         n_configs = len(start["positions"]) if "positions" in start.files else 0
-    return starts_are_of(start_record_of(start_file), schedule) and n_configs == len(schedule.states)
+        if "gamd" in schedule.provenance:
+            from cufep.alchemy.gamd_schedule import start_digest
+
+            keys = ["positions", "boxes", "velocities"] + (["water_on"] if "water_on" in start.files else [])
+            if (not set(keys).issubset(start.files) or n_configs != len(schedule.states)
+                    or made.get("states") != [s.to_dict() for s in schedule.states]
+                    or made.get("gamd_start_sha256") != start_digest(schedule, (start[k] for k in keys))):
+                raise WorkflowError(f"{start_file} does not match the GaMD calibration of these windows. "
+                                    "Nothing was changed. Use --reschedule to make new windows")
+    return starts_are_of(made, schedule) and n_configs == len(schedule.states)
 
 
 def check_windows_settings(made: dict, settings: dict, where: Path, log=print) -> bool:
@@ -1520,7 +1536,8 @@ def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: 
 
     Returns a namespace: ``alch`` (:func:`cufep.alchemy.factory.make_alchemical_system`), ``xml``,
     ``tail`` (the record of the tail correction, None with ``analysis.lrc: none``), ``rest2_on``,
-    ``hot_atoms`` and ``hot_residues`` (the protein part of the REST2 region).
+    ``hot_atoms`` and ``hot_residues`` (the protein part of the REST2 region), and ``gamd``
+    (the regions and checksum of the dihedral boost force, or None).
     """
     from types import SimpleNamespace
 
@@ -1539,9 +1556,9 @@ def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: 
     # the path of the leg: on that of the first versions nothing below differs from what it always was
     leg_path = path_of(cfg, "complex" if is_complex else "solvent")
     ligand_axes = softened_axes_of(prep) if leg_path.softened else None
+    bonds = [(b[0].index, b[1].index) for b in prep["topology"].bonds()]
     alch = make_alchemical_system(system, prep["ligand"], cfg.alchemy.softcore_alpha, rest2=rest2_on,
-                                  rest2_atoms=hot_atoms,
-                                  bonds=[(b[0].index, b[1].index) for b in prep["topology"].bonds()],
+                                  rest2_atoms=hot_atoms, bonds=bonds,
                                   annihilate_electrostatics=cfg.alchemy.annihilate_electrostatics,
                                   softcore_b=cfg.alchemy.softcore_b,
                                   softened_axes=None if ligand_axes is None else
@@ -1557,6 +1574,21 @@ def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: 
         # lambda window of the complex leg (cufep.alchemy.receptor_restraint); it is in the group of the forces
         # that no lambda scales
         alch.system.addForce(receptor.create_force())
+    gamd = None
+    if cfg.sampling.gamd.enabled:
+        from cufep.alchemy.gamd import install_gamd
+        from cufep.config.schema import Rest2Config
+
+        pocket = []
+        if is_complex:
+            # Use the same whole-residue selection, independent of the disabled REST2 settings.
+            cutoff = cfg.sampling.gamd.pocket_cutoff_nm
+            selection = Rest2Config(region="pocket", pocket_cutoff_nm=cutoff)
+            pocket, _ = rest2_region(selection, prep["topology"], prep["positions"], prep["ligand"], prep["protein"])
+            if not pocket:
+                raise WorkflowError(f"sampling.gamd.pocket_cutoff_nm = {cutoff:g} selects no protein residues "
+                                    "for the GaMD boost of the complex leg")
+        gamd = install_gamd(alch.system, prep["ligand"], pocket, bonds, hybrid=False)
     xml = mm.XmlSerializer.serialize(alch.system)
     tail = None
     if cfg.analysis.lrc in ("reweight", "isotropic"):
@@ -1586,7 +1618,7 @@ def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: 
         except RelocationError as exc:
             raise WorkflowError(f"sampling.relocation_mc cannot be used with this system: {exc}") from exc
     return SimpleNamespace(alch=alch, xml=xml, tail=tail, rest2_on=rest2_on, hot_atoms=hot_atoms,
-                           hot_residues=hot_residues, relocation=relocation, gcmc=gcmc,
+                           hot_residues=hot_residues, relocation=relocation, gcmc=gcmc, gamd=gamd,
                            leg="complex" if is_complex else "solvent", path=leg_path, ligand_axes=ligand_axes)
 
 
@@ -1872,8 +1904,11 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
             # what the file holds per state, before anything reads it (the owner's review of 2728474); its reading too,
             # whose refusal names the file and what to do (review of 97bd6a7: a state with a coefficient above 1 was
             # refused by Schedule.load without either)
+            from cufep.alchemy.gamd_schedule import check_config
+
             schedule = Schedule.load(sched_file)
             schedule.check_arrays()
+            check_config(schedule, cfg.sampling.gamd)
         except ValueError as exc:
             raise WorkflowError(f"the lambda schedule {sched_file} cannot be used for the {leg} leg: {exc}. Nothing "
                                 "was changed; start the leg anew with --reschedule") from exc
@@ -5482,6 +5517,7 @@ def run_leg(job: LegJob) -> dict:
     # ---- 3. alchemical System ------------------------------------------------------------------
     built = alchemical_leg(cfg, system, prep, alchemical_box(eq, gcmc, leg_dir), restraint, is_complex, gcmc,
                            receptor=receptor)
+    run.gamd = built.gamd
     alch, alch_xml = built.alch, built.xml
     rest2 = cfg.sampling.rest2
     rest2_on, hot_atoms, hot_residues = built.rest2_on, built.hot_atoms, built.hot_residues
@@ -5555,6 +5591,8 @@ def run_leg(job: LegJob) -> dict:
 
         # ---- 4. lambda schedule ----------------------------------------------------------------
         ls = cfg.lambda_schedule
+        from cufep.alchemy.gamd_schedule import check_reuse
+
         found_in_leg = sched_file.exists()             # windows the leg had before this run
         given = None                                   # windows the leg is given by a file, if it has none
         if ls.file is not None and not found_in_leg:
@@ -5562,9 +5600,11 @@ def run_leg(job: LegJob) -> dict:
             if not src.exists():
                 raise WorkflowError(f"lambda_schedule.file is set but there is no schedule at {src}")
             given = given_schedule(src, job.leg, stages, rest2.scale if rest2_on else 1.0, leg_path=leg_path)
+            _check_external_gamd(given, cfg.sampling.gamd.enabled)
         stored = stored_windows(leg_dir, job.leg, stages, windows_settings(cfg, job.leg), log, leg_path=built.path)
         if stored is not None:
             schedule, configs, made = stored
+            check_reuse(run, schedule, timestep_fs)
             # windows without a record of their settings and without samples are sampled by this run
             # as they are: they get its record, which says that their origin is not known. With
             # samples the leg goes on in the states its samples were made in, under the settings
@@ -5670,6 +5710,7 @@ def run_leg(job: LegJob) -> dict:
                 elif sched_file.exists():
                     kept = _schedule_of_this_leg(sched_file, job.leg, stages, leg_path=leg_path)
                     check_scale(kept)
+                    check_reuse(run, kept, timestep_fs)
                     check_kept_windows(leg_dir, kept, production_conditions(kept), refuse_unrecorded=False)
                     # lambda_schedule.decoupled_end_start: refused before own_schedule writes the file again
                     # (review of 7d9b4eb: the refusal said nothing was written)
@@ -5748,6 +5789,10 @@ def run_leg(job: LegJob) -> dict:
                                 {"decoupled_end_start": dict(schedule.provenance["decoupled_end_start"])}),
                              "windows": "chosen by this precalculation"}
             del ctx, integ
+            if cfg.sampling.gamd.enabled and "gamd" not in schedule.provenance:
+                from cufep.engine.leg import calibrate_given
+
+                cfgs = calibrate_given(run, pool_spec, alch.system, schedule, cfgs)
             configs = publish_windows(leg_dir, schedule, cfgs, start_record(cfg, schedule, made_with, job.leg),
                                       leg=job.leg, ligand=job.ligand, repeat=job.repeat, seed=seed,
                                       backend=backend_name)
@@ -6002,8 +6047,22 @@ def check_given_schedule(cfg: Config, lig_dir: Path, leg: str, repeat: int, resc
     if not given.exists():
         raise WorkflowError(f"lambda_schedule.file is set but there is no schedule at {given}")
     leg_path = path_of(cfg, leg)
-    _schedule_of_this_leg(given, leg, list(leg_path.stages), leg_path)
+    schedule = _schedule_of_this_leg(given, leg, list(leg_path.stages), leg_path)
+    _check_external_gamd(schedule, cfg.sampling.gamd.enabled)
     check_given_schedule_scale(given, cfg.sampling.rest2.scale if cfg.sampling.rest2.scale > 1.0 else 1.0)
+
+
+def _check_external_gamd(schedule, enabled: bool) -> None:
+    from cufep.alchemy.gamd_schedule import progress
+
+    if "gamd" in schedule.provenance:
+        raise WorkflowError("lambda_schedule.file must give windows without a GaMD calibration. "
+                            "Each leg calibrates its own windows")
+    if enabled:
+        try:
+            progress(schedule)
+        except ValueError as exc:
+            raise WorkflowError(f"lambda_schedule.file cannot be used for GaMD: {exc}") from exc
 
 
 def given_schedule(src: Path, leg: str, stages: list[str], rest2_scale: float, leg_path=None):
@@ -6133,6 +6192,11 @@ def publish_windows(leg_dir: Path, schedule, cfgs: list, record: dict, **origin)
     # with grand canonical moves of water: which waters interact in each (cufep.sampling.gcmc)
     if cfgs and all(len(c) > 3 for c in cfgs):
         configs += (np.array([c[3] for c in cfgs], dtype=bool),)
+    if "gamd" in schedule.provenance:
+        from cufep.alchemy.gamd_schedule import start_digest
+
+        record = {**record, "states": [s.to_dict() for s in schedule.states],
+                  "gamd_start_sha256": start_digest(schedule, configs)}
     publish_npz(Path(leg_dir) / "start_configs.npz", positions=configs[0], boxes=configs[1], velocities=configs[2],
                 made_with=json.dumps(record), **({"water_on": configs[3]} if len(configs) > 3 else {}))
     schedule.save(Path(leg_dir) / "schedule.yaml", **origin)
@@ -6656,6 +6720,12 @@ def leg_result_from_samples(leg_dir: Path, analysis, run: dict, samples: dict | 
         # a leg that recorded the torsions of the ligand (sampling.record_torsions): what its replicas did with
         # them, as numbers (cufep.analysis.exchange_tracking); every other result has no such key
         result["exchange_tracking"] = tracking
+    if "site" in of["samples"] and (Path(leg_dir) / SITE_RECORD).exists():
+        from cufep.analysis.gamd import pocket_chi1
+
+        chi1 = pocket_chi1(of["samples"], of["first"], _read_json(Path(leg_dir) / SITE_RECORD) or {})
+        if chi1 is not None:
+            result["pocket_chi1"] = chi1
     drifted = restraint_drift_of(leg_dir, of["samples"], of["first"])
     if drifted is not None:
         # a complex leg with a restraint between groups (restraints.type: lddm): how far its six coordinates

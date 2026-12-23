@@ -45,15 +45,17 @@ def site_spec(topology, positions_nm, ligand_atoms, protein_atoms) -> dict:
     # the water of a prepared system is HOH (cufep.prep)
     waters = [a.index for a in atoms if a.residue.name == "HOH" and a.element is not None
               and a.element.symbol == "O"]
-    pocket = []
+    pocket, nearest = [], {}
     for residue in topology.residues():
         own = [a.index for a in residue.atoms() if a.index in protein and a.element is not None
                and a.element.symbol != "H"]
         if not own:
             continue
         apart = positions[own][:, None, :] - positions[heavy][None, :, :]
-        if float((apart * apart).sum(axis=2).min()) < POCKET_NM ** 2:
+        distance_squared = float((apart * apart).sum(axis=2).min())
+        if distance_squared < POCKET_NM ** 2:
             pocket.append(residue)
+            nearest[residue.index] = distance_squared ** 0.5
 
     def label(residue) -> str:
         return f"{residue.chain.id}:{residue.name}{residue.id}"
@@ -62,18 +64,19 @@ def site_spec(topology, positions_nm, ligand_atoms, protein_atoms) -> dict:
     ca = [(label(r), next(a.index for a in r.atoms() if a.name == "CA")) for r in pocket
           if any(a.name == "CA" for a in r.atoms())]
     pairs = [(ca[i][0], ca[j][0], ca[i][1], ca[j][1]) for i in range(len(ca)) for j in range(i + 1, len(ca))]
-    chi1 = []
+    chi1, distances = [], []
     for residue in pocket:
         named = {a.name: a.index for a in residue.atoms()}
         gamma = next((named[name] for name in GAMMA_ATOMS if name in named), None)
         if gamma is not None and all(name in named for name in ("N", "CA", "CB")):
             chi1.append((label(residue), [named["N"], named["CA"], named["CB"], gamma]))
+            distances.append(nearest[residue.index])
     columns = ["waters", "protein_atoms", *[f"ca_nm {a}-{b}" for a, b, _i, _j in pairs],
                *[f"chi1_rad {name}" for name, _atoms in chi1]]
     return {"ligand": heavy, "waters": waters, "protein": protein_heavy,
             "ca_pairs": [[i, j] for _a, _b, i, j in pairs], "chi1": [quad for _name, quad in chi1],
             "columns": columns, "water_nm": WATER_NM, "protein_nm": PROTEIN_NM, "pocket_nm": POCKET_NM,
-            "pocket": [label(r) for r in pocket]}
+            "pocket": [label(r) for r in pocket], "chi1_nearest_ligand_nm": distances}
 
 
 #: how a column of the record that is a torsion of the ligand begins

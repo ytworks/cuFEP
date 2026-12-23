@@ -36,6 +36,7 @@ class LegRun:
     log: object
     seed: int
     notes: list[str] = field(default_factory=list)
+    gamd: dict | None = None
     timing: dict = field(default_factory=lambda: {"phases": {}, "started": time.time()})
 
     @property
@@ -194,7 +195,13 @@ def adaptive_windows(run: LegRun, pool_spec, ctx, integ, stages, als, n_atoms: i
     first = None if decoupled_end is None else \
         first_iteration_states(stages, als.initial_windows, als.candidates, als.rest2_scale, als.path)
     made, moves = from_both_ends(run, pool_spec, ctx, integ, first, als, decoupled_end)
-    with window_workers(run, pool_spec, ctx, n_first, als.window_ps + als.equilibration_ps, n_atoms,
+    window_ps = als.window_ps + als.equilibration_ps
+    if run.cfg.sampling.gamd.enabled:
+        from cufep.sampling.gamd import settings
+
+        als.gamd = settings(run.cfg.sampling.gamd, timestep_fs, run.gamd)
+        window_ps += 1000 * run.cfg.sampling.gamd.calibration_ns
+    with window_workers(run, pool_spec, ctx, n_first, window_ps, n_atoms,
                         f"the precalculation of the lambda schedule ({n_first} lambda windows)", moves) as workers:
         return adaptive_schedule(ctx, integ, stages, T, timestep_fs, als, run.log, decoupled_end=made, **workers)
 
@@ -352,6 +359,43 @@ def starts_from(run: LegRun, start_spec, schedule, start: tuple, system, n_atoms
         done = [run_window(ctx, integ, task, mover, interval_steps) for task in tasks]
         del ctx, integ, mover
     return [d["config"] for d in done]
+
+
+def calibrate_given(run, pool_spec, system, schedule, configs):
+    """Use independent streams and a fresh Context whose water switches start in their initial state."""
+    from dataclasses import replace
+
+    spec = replace(pool_spec, seed=run.seed + 31)
+    positions, box, velocities = configs[0][:3]
+    ctx, integ = leg_context(spec, system, box, positions, velocities, run.device0, spec.seed,
+                             start=start_of_the_process(run.job), log=run.log)
+    return calibrate_windows(run, spec, ctx, integ, schedule, configs, system.getNumParticles())
+
+
+def calibrate_windows(run, pool_spec, ctx, integ, schedule, configs, n_atoms):
+    """Calibrate given windows independently, keeping both endpoints unchanged."""
+    from cufep.alchemy.gamd_schedule import freeze, progress, steps
+    from cufep.alchemy.schedule import run_tasks
+    from cufep.sampling.gamd import settings
+
+    config = run.cfg.sampling.gamd
+    spec = settings(config, pool_spec.timestep_fs, run.gamd)
+    if pool_spec.gcmc is not None:
+        configs = [(*c, pool_spec.gcmc.initial_on()) if len(c) == 3 else c for c in configs]
+    tasks = [{"state": state.to_dict(), "protocol": state.protocol, "config": start, "stages": [],
+              "temperature_K": pool_spec.temperature_K, "candidates": 2, "equilibration_steps": 0,
+              "n_samples": 0, "steps_per_sample": 1, "gamd": spec, "progress": x}
+             for state, start, x in zip(schedule.states, configs, progress(schedule), strict=True)]
+    with window_workers(run, pool_spec, ctx, len(tasks) - 2, 1000 * config.calibration_ns,
+                        n_atoms, "GaMD calibration") as workers:
+        interior = run_tasks(ctx, integ, tasks[1:-1], steps(spec), **workers)
+
+    def endpoint(i):
+        return {"calibrated_state": schedule.states[i], "statistics": None, "config": configs[i]}
+
+    results = [endpoint(0), *interior, endpoint(-1)]
+    freeze(schedule, spec, results)
+    return [r["config"] for r in results]
 
 
 def goes_on_from_its_samples(leg_dir: Path) -> bool:
@@ -685,6 +729,12 @@ def path_result(leg_dir: Path, analysis, run: dict, identity: dict, samples: dic
         begun = windows_start_of(leg_dir, key)
         if begun is not None:
             result[key] = begun
+    if "gamd_boost" in samples:
+        from cufep.analysis.gamd import boost_summary
+
+        result["gamd_boost"] = boost_summary(samples["gamd_boost"][first:])
     result["rest2"] = run.get("rest2")
+    if schedule is not None and "gamd" in schedule.provenance:
+        result["gamd"] = schedule.provenance["gamd"]
     return result, {"attrs": attrs, "temperature": temperature, "first": first, "samples": samples,
                     "conditions": conditions}

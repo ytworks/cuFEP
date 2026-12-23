@@ -666,6 +666,9 @@ def test_the_md_at_the_decoupled_end_runs_before_workers_are_taken_with_the_one_
     monkeypatch.setattr(schedule_module, "adaptive_schedule", capture("adaptive"))
     monkeypatch.setattr(leg_module, "granted_devices", granted)
     monkeypatch.setattr(hrex_module, "WindowPool", Pool)
+    from cufep.config.schema import GamdConfig
+
+    sampling = types.SimpleNamespace(time_per_iteration_ps=1.0, gamd=GamdConfig())
     spec = types.SimpleNamespace(temperature_K=300.0, timestep_fs=2.0, gcmc=None)
     stages = ["restrain", "discharge", "vanish"]
     als = AlsSettings(initial_windows={"restrain": 2, "discharge": 2, "vanish": 3})
@@ -678,7 +681,7 @@ def test_the_md_at_the_decoupled_end_runs_before_workers_are_taken_with_the_one_
     for (inline, devices), recoveries in itertools.product(((True, [0]), (False, [0, 1])), ([], ["a fault"])):
         job = types.SimpleNamespace(inline=inline, devices=devices, control=None, recoveries=recoveries)
         run = types.SimpleNamespace(job=job,
-                                    cfg=types.SimpleNamespace(sampling=types.SimpleNamespace(time_per_iteration_ps=1.0)),
+                                    cfg=types.SimpleNamespace(sampling=sampling),
                                     log=lambda line: None, leg_dir=pathlib.Path("leg"))
         for call in (lambda leg: leg_module.starts_as_a_precalculation(leg, spec, None, None, schedule, als, 10,
                                                                        decoupled_end=end),

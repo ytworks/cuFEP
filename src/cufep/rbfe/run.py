@@ -169,7 +169,11 @@ def check_windows_of_the_solvent_leg(rcfg: RbfeConfig, out_dir: Path, edges, onl
                                 f"{edge_name(a, b)}/repeat_{r} has them as a link or as files that cannot be looked at")
                 continue
             try:
+                from cufep.alchemy.gamd_schedule import check_config
+
                 schedule = _schedule_of_this_leg(solvent / "schedule.yaml", "solvent", STAGES)
+                if hasattr(getattr(rcfg, "sampling", None), "gamd"):
+                    check_config(schedule, rcfg.sampling.gamd)
             except Exception as exc:  # noqa: BLE001  (what it cannot be read as is said)
                 problems.append(f"{edge_name(a, b)}/repeat_{r}: {exc}")
                 continue

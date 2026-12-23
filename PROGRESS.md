@@ -33,8 +33,8 @@ OpenMM, on all GPUs of a machine, from two files.
 
 Snapshot date: 2026-12-23. Main 092d9ef includes the staged v2 restraint (#39) and OpenMM 8.6.1 (#41).
 Analysis version 10. The accuracy pages and benchmark records (#32) predate those changes.
-In progress: selective dihedral GaMD (docs/plans/2026-12-23-gamd-accuracy.md). Pilot only, no full sets
-until the owner reviews the results and explicitly authorises them.
+PR #42: selective dihedral GaMD is opt-in for both protocols (docs/plans/2026-12-23-gamd-accuracy.md).
+Pilot only. No full sets until the owner reviews the results and explicitly authorises them.
 
 | item | status |
 |---|---|
@@ -105,6 +105,14 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-23 — [progress] Freeze the boost of each intermediate window
+- What: calibrate on ordinary MD, include the target boost in adaptive placement, exchange and MBAR,
+  check calibration and start arrays on reuse, report boost and side-chain distributions. Review found
+  missing endpoint water masks with given windows. Preserve each mask and use fresh calibration streams.
+  Short solvent legs with deterministic CPU forces ran through extension (adaptive ABFE, fixed RBFE).
+  Synthetic two-configuration MBAR matched the endpoint truth and pymbar. Analysis version unchanged.
+- Refs: PR #42, docs/protocol.md, tests/unit/test_gamd_{sampling,runs,diagnostics}.py
 
 ### 2026-12-23 — [progress] OpenMM GaMD force and cross energies
 - What: local proper torsion energies at both torsion endpoints, the boost after interpolation

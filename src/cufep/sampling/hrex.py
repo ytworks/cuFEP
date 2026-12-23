@@ -1258,6 +1258,12 @@ class ReplicaExchangeSampler:
                 if self._records_what_replicas_sample():
                     followed = {"box": self.arrays.box[self.cur].copy(), "workers": self._workers_of_replicas(),
                                 "states_after": new}
+                boosts = [entry for res in results for entry in (res or {}).get("gamd_boost", ())]
+                if boosts:
+                    by_state = np.full((len(sampled_states), len(boosts[0][1])), np.nan)
+                    for state_index, values in boosts:
+                        by_state[state_index] = values
+                    followed["gamd_boost"] = by_state
                 row = self.storage.append(u, sampled_states, self.arrays.vol.copy(), swaps=swaps,
                                           relocations=relocations, gcmc=gcmc, flips=flips, site=site,
                                           restraint=restraint, **followed)
