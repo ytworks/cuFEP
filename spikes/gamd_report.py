@@ -264,12 +264,60 @@ def markdown(scope, groups):
     return "\n".join(lines)
 
 
-def plot(path, groups):
+def pilot_plot(groups, colours):
+    """One signed-error scale for both targets of a protocol. SD and SE have different meanings."""
     import matplotlib.pyplot as plt
 
+    labels = {"no_rest2": "No REST2", "rest2": "REST2", "gamd": "GaMD"}
+    fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.8), layout="constrained")
+    fig.get_layout_engine().set(wspace=0.1, w_pad=0.16, h_pad=0.13)
+    for ax, protocol in zip(axes, PILOT, strict=True):
+        spread, description = (("sd", "SD across 3 runs") if protocol == "abfe" else ("se", "SE of 1 run"))
+        ax.set_title(f"{protocol.upper()}   ·   error ± {description}", loc="left", weight="bold", pad=18)
+        ax.set_xlabel("Prediction − experiment (kcal/mol)", labelpad=9)
+        ax.axvline(0, color="#5a6975", lw=1.1)
+        ax.grid(axis="x", color="#e2e7eb", lw=0.8)
+        ax.set_axisbelow(True)
+        ax.spines[:].set_visible(False)
+        ax.tick_params(length=0, pad=6)
+        arms = ARMS[protocol]
+        ticks, names = [], []
+        for j, group in enumerate(g for g in groups if g["protocol"] == protocol):
+            start = j * (len(arms) + 1.4)
+            name, = group["expected"]
+            ax.text(0, start, group["target"].upper() + "   " + name.replace("~", " → "),
+                    transform=ax.get_yaxis_transform(), weight="bold", color="#243549", va="center",
+                    bbox={"facecolor": "white", "edgecolor": "none", "pad": 1})
+            for i, row in enumerate(group["rows"], 1):
+                y = start + i
+                ticks.append(y)
+                names.append(labels[row["arm"]])
+                if not row["complete"]:
+                    ax.text(0.03, y, "Incomplete", va="center", color="#77828b", transform=ax.get_yaxis_transform())
+                    continue
+                ax.errorbar(row["error"], y, xerr=row[spread], color=colours[row["arm"]],
+                            fmt="o", capsize=4, lw=2.1, ms=7)
+                ax.text(1.02, y, f'{row["error"]:+.2f}', transform=ax.get_yaxis_transform(),
+                        ha="left", va="center", weight="bold", color=colours[row["arm"]])
+        ax.set_yticks(ticks, names)
+        ax.set_ylim(max(ticks) + 0.65, -0.5)
+        if not ax.containers:
+            ax.set_xticks([])
+        ax.margins(x=0.08)
+    return fig
+
+
+def plot(path, groups, scope):
+    import matplotlib.pyplot as plt
+
+    colours = {"no_rest2": "#687381", "rest2": "#006fb4", "gamd": "#b54012"}
+    if scope == "pilot":
+        fig = pilot_plot(groups, colours)
+        publish(path, lambda tmp: fig.savefig(tmp, format="png", dpi=150))
+        plt.close(fig)
+        return
     height = 5 + 0.45 * max(len(g["expected"]) for g in groups)
     fig, axes = plt.subplots(2, 2, figsize=(12, height), layout="constrained")
-    colours = {"no_rest2": "#687381", "rest2": "#006fb4", "gamd": "#b54012"}
     for ax, g in zip(axes.flat, groups, strict=True):
         ax.axvline(0, color="#777777", lw=0.7)
         arms = ARMS[g["protocol"]]
@@ -303,7 +351,7 @@ def report(root, scope="pilot"):
     publish_text(root / f"{scope}.json", json.dumps(data, indent=2, allow_nan=False))
     publish_text(root / f"{scope}.csv", stream.getvalue())
     publish_text(root / f"{scope}.md", markdown(scope, groups))
-    plot(root / f"{scope}.png", groups)
+    plot(root / f"{scope}.png", groups, scope)
 
 
 if __name__ == "__main__":
