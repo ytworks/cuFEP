@@ -31,20 +31,14 @@ OpenMM, on all GPUs of a machine, from two files.
 
 ## Current Status
 
-Snapshot date: 2026-12-12. `main` (cca2f0f) holds the engine, the README and the harness (PRs #1 to #3), the
-benchmarks with the settings of the examples (#4, #8), the Boresch restraint from the protein-ligand interactions of
-unrestrained MD (#6), the complex leg started from 30 windows and read by the overlap of a pair alone (#7), the walk
-as the one start of the windows (#9), the bilayer water models and the water moves, off by default (#15),
-`cufep rbfe` on one engine of a leg (#17, #18), its benchmarks (#21) and its defaults since 2026-11-30 (#28: REST2
-on the perturbed atoms, terminal flip moves, separated dummy terms), the ABFE settings of issue #26, all off by
-default, with three calculations per ligand as the default (#30), and the benchmarks as configuration files per
-compound (#31; no GAFF). Analysis version 10. PR #32: `benchmarks/results/` holds the latest full runs with the
-present defaults (the row "Benchmarks"), and the accuracy pages (`docs/wiki/Accuracy*.md`: overview, ABFE, RBFE,
-English and Japanese) are on the GitHub Wiki.
+Snapshot date: 2026-12-23. Main 092d9ef includes the staged v2 restraint (#39) and OpenMM 8.6.1 (#41).
+Analysis version 10. The accuracy pages and benchmark records (#32) predate those changes.
+In progress: selective dihedral GaMD (docs/plans/2026-12-23-gamd-accuracy.md). Pilot only, no full sets
+until the owner reviews the results and explicitly authorises them.
 
 | item | status |
 |---|---|
-| Unit tests (CPU) | Draft PR #41 (OpenMM 8.6.1, the packages of the lock): 1605 passed in CI `unit` at eed5964, after the fixes of its two reviews (1603 at 8826709 before them; in the image the modules that run whole legs: 151 passed at 11036e0). On main: 1562 passed, 0 failed (2026-12-16, PR #36 at 39d414d, image `cufep:dev`, `scripts/in_docker.sh python -m pytest` in nine groups of the test modules) |
+| Unit tests (CPU) | PR #41 (OpenMM 8.6.1, the packages of the lock): 1605 passed in CI `unit` at eed5964, after the fixes of its two reviews (1603 at 8826709 before them; in the image the modules that run whole legs: 151 passed at 11036e0). On main: 1562 passed, 0 failed (2026-12-16, PR #36 at 39d414d, image `cufep:dev`, `scripts/in_docker.sh python -m pytest` in nine groups of the test modules) |
 | GPU tests | Draft PR #41, image `cufep:omm86-9a7fbe9`: 134 passed on two GPUs at 11036e0, none skipped (134 passed at 02bf258). On main: 87 passed (7d9b4eb, one GPU, PR #30); not run on 773cb0f, nor for PR #32, which changes no file of `src/` |
 | CI | `unit` (CPU tests on the packages of `docker/conda-linux-64.lock`, those of the image); `harness` (PROGRESS.md budget, README pair, names of commercial products, the lock against the environment files, ruff) |
 | TYK2 example (ejm_31, experiment -9.54 kcal/mol) | `config.yaml` sets 5 ns of production per window (PR #4; the default stays 10 ns). With `selection: auto` in the full TYK2 run: -9.84 ± 0.33 kcal/mol; one earlier calculation: -8.94 ± 0.77. With the default `interactions` and the MD for the restraint from the pose that was given, four calculations of the same YAML and seed (4 GPUs each, PR #6): -12.16 ± 0.32 (image of 720cdb1), -12.23 ± 0.64, -8.84 ± 0.91 and -8.33 ± 0.74 (image of 1b770da, the same code of the sampling); mean -10.39, standard deviation 2.09 kcal/mol. Complex leg 42.95, 42.91, 40.19, 39.34 (standard deviation 1.86); solvent leg 20.23, 20.13, 20.77, 20.44 (0.29); release of the restraint -10.55 to -10.57. The four chose the same six anchors (backbone of VAL 981, its hydrogen bond in 764 to 771 of 800 frames) with the same reference angles. Overlap criterion met in every leg (lowest 0.131); a window with fewer than 50 independent samples in five of the eight legs (fewest 6, a solvent leg). The 1 ns blocks of one complex leg range from 38.1 to 43.2 kcal/mol. The first version of the selection (MD for the restraint after 5 ns of free MD), four runs: -10.85, -11.99, -5.83, -9.77, standard deviation 2.7. In the full TYK2 run with the defaults of 2026-11-22 (e77a6c5, PR #8): -10.08 ± 0.37 (complex leg 40.43, solvent leg 19.79; 33 and 18 windows; lowest overlap 0.154 and 0.189; a window with fewer than 50 independent samples in the complex leg). In the full TYK2 run with three calculations and the defaults of 2026-12-17 (502b183 and the two images before it, the record of `benchmarks/results/`): -10.61 ± 0.69 (calculations -9.82, -11.01, -11.01); with the defaults until then (8465a80): -9.96 ± 0.33 (-10.31, -9.65, -9.92) |
@@ -107,10 +101,16 @@ Open items:
   a line 25 steps before). Controls of ejm_54 from the same inputs on 8 GPUs: v1 9 faults (one leg failed with 807,
   plan step 5b, now fixed), v2 none. Both full sets with image bb37263 (path staged v2, 5b): no fatal GPU error; TYK2
   RMSE 1.18 (record 1.29), A2A 4.18 (record 4.09); not in `benchmarks/results/`. Step 5c (counts): issue #40, not here.
-- Plan `docs/plans/2026-12-20-openmm-8.6-fork-plugin.md` (verification run, draft PR #41, not merged): OpenMM 8.6.1, the plugin built from `ytworks/cuPotential` (92c0a4f, runs constraints that need CCMA), the conda
-  packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides the merge and the records.
+- Plan `docs/plans/2026-12-20-openmm-8.6-fork-plugin.md` (PR #41 merged): OpenMM 8.6.1, the plugin built from `ytworks/cuPotential` (92c0a4f, runs constraints that need CCMA), the conda
+  packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-23 — [design] Selective dihedral GaMD for the two binding free energy protocols
+- What: compare the present REST2 defaults to GaMD and, for ABFE, also to REST2 off. Stop after
+  the 22 pilot calculations for the owner's review and explicit permission before any full set.
+- Why: test whether sampling local conformations reduces errors against experiment. Not run yet.
+- Refs: docs/plans/2026-12-23-gamd-accuracy.md, main 092d9ef (includes PR #41).
 
 ### 2026-12-20 — [progress] 4b~4e, three calculations per image from the preparation (the owner's word after the second review)
 - What: ddG of the A2A edge 4b~4e, default settings, kcal/mol (experiment -2.12). Old image (bb37263): -3.78 ± 0.13,
