@@ -1,0 +1,314 @@
+"""Compare existing GaMD pilot results. No simulations are launched.
+
+    scripts/in_docker.sh python spikes/gamd_report.py runs/gamd_<sha12>
+
+Each arm is ROOT/{abfe,rbfe}/{tyk2,a2a}/{no_rest2,rest2,gamd}. With --scope full, read the
+same layout for the approved full sets. The pilot is always scored separately from a full set.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import io
+import itertools
+import json
+from pathlib import Path
+
+import numpy as np
+import yaml
+from gamd_pilot import ARMS, PILOT, REPEATS
+
+from cufep.benchmarks.runner import data_root, read_reference
+from cufep.benchmarks.stats import metrics
+from cufep.files import publish, publish_text
+
+BOOTSTRAPS = 2000
+SEED = 0
+
+
+def reference(protocol, target, scope):
+    exp = {k: r["exp"] for k, r in read_reference(target).items()}
+    if protocol == "rbfe":
+        mapping = data_root() / "benchmarks" / "results" / f"{target}_rbfe" / "network.json"
+        exp = {f"{a}~{b}": exp[b] - exp[a] for a, b in json.loads(mapping.read_text())["edges"]}
+    case = PILOT[protocol][target]
+    return exp if scope == "full" else {case: exp[case]}
+
+
+def md_ns(directory, result, config):
+    """MD estimates for the benchmark defaults, in ns summed over all windows of this leg."""
+    production = result["n_states"] * result["production_ns"]
+    hrex = production * result["n_iterations_stored"] / result["analysis"]["n_iterations_used"]
+    boost = result.get("gamd")
+    calibration = boost["n_calibrated"] * boost["calibration_ps"] / 1000 if boost else 0
+    out = {"production": production, "hrex_including_production": hrex, "calibration": calibration}
+    schedule = directory / "schedule.yaml"
+    if not config or not schedule.is_file():
+        return out
+    # Both protocols in the pilot use adaptive placement, with a walk at the first iteration.
+    p = yaml.safe_load(schedule.read_text())["provenance"]
+    if p.get("start_configurations") != "walk" or "windows_simulated" not in p:
+        return out
+    start = 1 + sum(n - 1 for n in p["initial_windows"].values())
+    als = start * p["walk_ps"] + p["windows_simulated"] * (p["window_ps_integrated"] + p["equilibration_ps_integrated"])
+    pre = config["sampling"]["pre_equilibration"][directory.name]
+    # pre_equilibrate starts with 5,000 steps at 1 fs before the configured NVT.
+    setup = 0.005 + pre["nvt_ns"] + pre["npt_ns"]
+    if directory.name == "solvent":
+        setup += pre["md_ns"]
+    else:
+        if config["membrane"]["enabled"]:
+            # run_pre_equilibration doubles the NPT time for a newly built bilayer.
+            setup += pre["npt_ns"] + config["membrane"]["equilibration_ns"]
+        if "restraints" in config:
+            selection = config["restraints"]["interactions"]
+            setup += selection["trajectories"] * selection["length_ns"]
+    return {**out, "adaptive": als / 1000, "setup": setup, "total": setup + als / 1000 + hrex + calibration}
+
+
+def diagnostics(unit, repeat, leg, config):
+    from cufep.workflow import leg_state
+
+    directory = unit / f"repeat_{repeat}" / leg
+    status, result = leg_state(directory)
+    if status == "missing":
+        return None
+    if status == "failed":
+        return {"failure": result.get("error", "interrupted")}
+    analysis = result["analysis"]
+    fields = ("n_states", "production_ns", "md_ps", "backend", "timestep_fs", "gamd", "gamd_boost", "pocket_chi1",
+              "exchange_tracking", "terminal_flip", "gcmc", "notes")
+    return {**{k: result.get(k) for k in fields}, "md_ns": md_ns(directory, result, config),
+            **{k: analysis.get(k) for k in ("min_overlap", "min_overlap_used", "round_trips",
+                                             "swap_acceptance_neighbour")},
+            "fewest_independent_samples": result["quality"]["samples"].get("counted")}
+
+
+def predictions(directory, protocol, arm, exp):
+    """Only the summary can supply a prediction. Never infer one from leftover leg files."""
+    abfe = protocol == "abfe"
+    key, value = ("ligand", "dg_bind") if abfe else ("edge", "ddg")
+    summary = directory / "summary.json"
+    records, config = {}, {}
+    frozen = directory.parents[2] / "configs" / f"{protocol}_{directory.parent.name}_{arm}.yaml"
+    if (directory / "resolved_config.yaml").is_file():
+        config = yaml.safe_load((directory / "resolved_config.yaml").read_text())
+    if summary.is_file():
+        sampling = config["sampling"]
+        if frozen.is_file():
+            original = yaml.safe_load(frozen.read_text())
+            for section in ("sampling", "alchemy", "lambda_schedule", "dynamics", "forcefield", "membrane",
+                            "restraints", "thermodynamics"):
+                if original.get(section) != config.get(section):
+                    raise ValueError(f"{directory} differs from its pilot configuration in {section}")
+        if (sampling["rest2"]["scale"] != (1.5 if arm == "rest2" else 1.0)
+                or sampling.get("gamd", {}).get("enabled", False) != (arm == "gamd")
+                or sampling["repeats"] != REPEATS[protocol] or sampling["production_ns"] != 5.0):
+            raise ValueError(f"{directory} has the wrong sampling settings for {protocol}/{arm}")
+        data = json.loads(summary.read_text())
+        for row in data if abfe else data["edges"]:
+            name = row[key]
+            if name not in exp or name in records or (not abfe and name != f"{row['ligand_a']}~{row['ligand_b']}"):
+                raise ValueError(f"{directory} has an unexpected or duplicate {key} {name}")
+            records[name] = row
+    for name, truth in exp.items():
+        row = records.get(name, {})
+        expected = range(REPEATS[protocol])
+        ids = [r["repeat"] for r in row.get("repeats", [])]
+        if len(set(ids)) != len(ids) or any(r not in expected for r in ids):
+            raise ValueError(f"{directory} has unexpected or duplicate repeat IDs for {name}")
+        repeats = {r["repeat"]: r[value] for r in row.get("repeats", []) if r.get(value) is not None}
+        unit = directory / name if abfe else directory / "edges" / name
+        legs = {f"{r}/{leg}": diagnostics(unit, r, leg, config) for r in expected for leg in ("complex", "solvent")}
+        pred = row.get(value)
+        complete = pred is not None and len(repeats) == len(expected)
+        if frozen.is_file() or unit.exists():
+            complete = complete and all(d and d.get("production_ns") == 5 and bool(d["gamd"]) == (arm == "gamd")
+                                        for d in legs.values())
+        failure = row.get("failed_legs") or row.get("not_combined") or row.get("inconsistent_legs")
+        if not complete and not failure:
+            failure = row.get("repeats") if not abfe and row else "missing or incomplete result"
+        yield {"id": name, "arm": arm, "complete": complete, "n": len(repeats), "experiment": truth,
+               "prediction": pred, "error": None if pred is None else pred - truth,
+               "sd": row.get("dg_bind_std"), "se": row.get("dg_bind_error" if abfe else "se"),
+               "not_reliable": row.get("not_reliable", []), "few_samples": row.get("few_samples", []),
+               "failures": failure, "repeats": repeats, "legs": legs}
+
+
+def paired_scores(pred, exp):
+    """The same compound or directed edge is drawn for all arms. Differences are second minus first."""
+    scores = {arm: metrics(values, exp) for arm, values in pred.items()}
+    draws = {}
+    if len(exp) >= 4:  # same minimum size as cufep benchmark report
+        idx = np.random.default_rng(SEED).integers(0, len(exp), (BOOTSTRAPS, len(exp)))
+        for arm, values in pred.items():
+            draws[arm] = np.sqrt(np.mean((np.subtract(values, exp)[idx]) ** 2, axis=1))
+            scores[arm]["rmse_ci95"] = np.percentile(draws[arm], [2.5, 97.5]).tolist()
+    differences = {}
+    for a, b in itertools.combinations(pred, 2):
+        differences[f"{b} - {a}"] = {
+            "rmse": scores[b]["rmse"] - scores[a]["rmse"],
+            "rmse_ci95": np.percentile(draws[b] - draws[a], [2.5, 97.5]).tolist() if draws else None}
+    return scores, differences
+
+
+def network_scores(target, rows):
+    """Fit the same graph for both methods. An incomplete, disconnected graph has no dG comparison."""
+    import networkx as nx
+
+    from cufep.rbfe.network import Edge, cycle_closures, ligand_dg
+
+    exp = {name: r["exp"] for name, r in read_reference(target).items()}
+    graph = nx.Graph()
+    graph.add_nodes_from(exp)
+    edges = [Edge(*r["id"].split("~"), r["prediction"], r["se"]) for r in rows]
+    graph.add_edges_from((e.ligand_a, e.ligand_b) for e in edges)
+    result = {"cycles": cycle_closures(edges), "centred_dg": None}
+    if nx.is_connected(graph):
+        values = ligand_dg(list(exp), edges, exp)["values"]
+        result["centred_dg"] = metrics([values[name][0] for name in exp], list(exp.values()))
+    return result
+
+
+def compare(root, protocol, target, scope):
+    exp = reference(protocol, target, scope)
+    arms = ARMS[protocol]
+    rows = [row for arm in arms for row in predictions(root / protocol / target / arm, protocol, arm, exp)]
+    done = {arm: {r["id"]: r for r in rows if r["arm"] == arm and r["complete"]} for arm in arms}
+    common = [name for name in exp if all(name in done[arm] for arm in arms)]
+    pred = {arm: [done[arm][name]["prediction"] for name in common] for arm in arms}
+    scores, delta = {}, {}
+    if common and scope == "full":
+        scores, delta = paired_scores(pred, [exp[name] for name in common])
+        if protocol == "rbfe":
+            for arm in arms:
+                scores[arm]["network"] = network_scores(target, [done[arm][name] for name in common])
+    projected = {}
+    if scope == "pilot":
+        for row in rows:
+            totals = [(d or {}).get("md_ns", {}).get("total") for d in row["legs"].values()]
+            if row["complete"] and None not in totals:
+                projected[row["arm"]] = sum(totals) * len(reference(protocol, target, "full"))
+    return {"protocol": protocol, "target": target, "expected": list(exp), "common": common,
+            "projected_full_md_ns": projected,
+            "coverage": {a: len(done[a]) for a in arms}, "scores": scores, "differences": delta, "rows": rows}
+
+
+def number(x):
+    return "—" if x is None else f"{x:.3f}"
+
+
+def interval(values):
+    return "" if not values else f" [{number(values[0])}, {number(values[1])}]"
+
+
+def leg_table(rows):
+    lines = ["| Arm | Repeat/leg | Backend | Windows | HREX (ns) | Calibration (ns) | Min overlap | Min used | "
+             "Fewest samples | Min swap acceptance | Round trips |",
+             "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for row in rows:
+        for name, leg in row["legs"].items():
+            if leg is None or "failure" in leg:
+                continue
+            swaps = [x for x in leg["swap_acceptance_neighbour"] or [] if x is not None]
+            md = leg["md_ns"]
+            lines.append(f"| {row['arm']} | {name} | {leg['backend']} | {leg['n_states']} | "
+                         f"{number(md['hrex_including_production'])} | {number(md['calibration'])} | "
+                         f"{number(leg['min_overlap'])} | {number(leg['min_overlap_used'])} | "
+                         f"{number(leg['fewest_independent_samples'])} | {number(min(swaps, default=None))} | "
+                         f"{leg['round_trips']} |")
+    return lines + [""] if len(lines) > 2 else []
+
+
+def markdown(scope, groups):
+    lines = [f"# GaMD comparison ({scope})", "",
+             "Energies in kcal/mol. Errors are prediction minus experiment. ABFE uses the mean of three runs. "
+             "SD measures their spread. ABFE SE is the RMS of the individual run standard errors. "
+             "RBFE uses raw B − A edges with one calculation and its SE per edge. Incomplete rows are excluded from "
+             "paired scores. NOT RELIABLE results are included.", ""]
+    if scope == "full":
+        lines += ["Scores use the same complete IDs across all arms of a target. RMSE intervals use 2,000 paired "
+                  "bootstrap draws (seed 0, 95%). Edges share ligands. These descriptive intervals do not estimate "
+                  "run-to-run variation.", ""]
+    for group in groups:
+        lines += [f"## {group['protocol'].upper()} · {group['target'].upper()}", "",
+                  f"All arms completed {len(group['common'])} of {len(group['expected'])} cases.", "",
+                  "| ID | Arm | Runs | Exp | Prediction | Error | SD | SE | NOT RELIABLE | Few samples |",
+                  "|---|---|---:|---:|---:|---:|---:|---:|---|---|"]
+        for r in group["rows"]:
+            values = " | ".join(number(r[k]) for k in ("experiment", "prediction", "error", "sd", "se"))
+            runs = str(r["n"]) if r["complete"] else f"{r['n']} (incomplete)"
+            lines.append(f"| {r['id']} | {r['arm']} | {runs} | {values} | "
+                         f"{'yes' if r['not_reliable'] else ''} | {'yes' if r['few_samples'] else ''} |")
+        lines.append("")
+        if scope == "pilot":
+            lines.extend(leg_table(group["rows"]))
+            if projected := group["projected_full_md_ns"]:
+                lines += ["Estimated MD for the full set including the pilot, assuming the same window counts, "
+                          "setup, calibration and replica exchange per case. Retries are excluded.", ""]
+                lines.extend(f"- {arm} {ns:,.1f} ns" for arm, ns in projected.items())
+        for arm, s in group["scores"].items():
+            lines.append(f"- {arm} RMSE {number(s['rmse'])}{interval(s.get('rmse_ci95'))}, MAE {number(s['mue'])}, "
+                         f"mean signed error {number(s['mean_signed_error'])}, τ {number(s['kendall_tau'])}, "
+                         f"R² {number(s['pearson_r2'])}.")
+            if group["protocol"] == "abfe":
+                lines.append(f"  Centred ΔG RMSE {number(s['centred_rmse'])}.")
+            elif dg := s["network"]["centred_dg"]:
+                lines.append(f"  Network ΔG RMSE {number(dg['rmse'])}, τ {number(dg['kendall_tau'])}, "
+                             f"R² {number(dg['pearson_r2'])}.")
+            else:
+                lines.append("  The common edges do not connect all ligands.")
+        for label, d in group["differences"].items():
+            lines.append(f"- {label} ΔRMSE {number(d['rmse'])}{interval(d['rmse_ci95'])}.")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def plot(path, groups):
+    import matplotlib.pyplot as plt
+
+    height = 5 + 0.45 * max(len(g["expected"]) for g in groups)
+    fig, axes = plt.subplots(2, 2, figsize=(12, height), layout="constrained")
+    colours = {"no_rest2": "#687381", "rest2": "#006fb4", "gamd": "#b54012"}
+    for ax, g in zip(axes.flat, groups, strict=True):
+        ax.axvline(0, color="#777777", lw=0.7)
+        arms = ARMS[g["protocol"]]
+        for i, arm in enumerate(arms):
+            rows = [r for r in g["rows"] if r["arm"] == arm and r["complete"]]
+            y = [g["expected"].index(r["id"]) + 0.2 * (i - (len(arms) - 1) / 2) for r in rows]
+            ax.scatter([r["error"] for r in rows], y, color=colours[arm], label=arm)
+        ax.set_yticks(range(len(g["expected"])), g["expected"])
+        ax.set_title(f"{g['protocol'].upper()} · {g['target'].upper()}")
+        ax.set_xlabel("Prediction − experiment (kcal/mol)")
+        ax.margins(y=0.15)
+    fig.legend(*axes[0, 0].get_legend_handles_labels(), loc="outside lower center", ncols=3, frameon=False)
+    publish(path, lambda tmp: fig.savefig(tmp, format="png", dpi=150))
+    plt.close(fig)
+
+
+def report(root, scope="pilot"):
+    groups = [compare(root, protocol, target, scope) for protocol in PILOT for target in PILOT[protocol]]
+    origin = root / "origin.json"
+    data = {"scope": scope, "origin": json.loads(origin.read_text()) if origin.is_file() else None,
+            "units": "kcal/mol for predictions, errors and uncertainties", "groups": groups}
+    stream = io.StringIO()
+    columns = ("id", "arm", "complete", "n", "experiment", "prediction", "error", "sd", "se", "not_reliable",
+               "few_samples", "failures", "repeats")
+    writer = csv.DictWriter(stream, fieldnames=("protocol", "target", *columns))
+    writer.writeheader()
+    for g in groups:
+        for row in g["rows"]:
+            fields = {k: json.dumps(row[k]) if isinstance(row[k], (dict, list)) else row[k] for k in columns}
+            writer.writerow(dict(fields, protocol=g["protocol"], target=g["target"]))
+    publish_text(root / f"{scope}.json", json.dumps(data, indent=2, allow_nan=False))
+    publish_text(root / f"{scope}.csv", stream.getvalue())
+    publish_text(root / f"{scope}.md", markdown(scope, groups))
+    plot(root / f"{scope}.png", groups)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--scope", choices=["pilot", "full"], default="pilot", help="only read existing results")
+    args = parser.parse_args()
+    report(args.root, args.scope)

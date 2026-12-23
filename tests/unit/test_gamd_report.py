@@ -1,0 +1,107 @@
+"""The selection and the comparison of the GaMD pilot. No simulation is run."""
+import csv
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+
+@pytest.fixture
+def report(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "spikes"))
+    import gamd_report
+
+    return gamd_report
+
+
+def test_pilot_scopes_the_commands_and_each_input_file_to_the_same_single_case(report, tmp_path):
+    from gamd_pilot import jobs
+
+    from cufep.config.schema import Config
+    from cufep.rbfe.config import RbfeConfig
+
+    commands = list(jobs(tmp_path))
+    assert len({path for _, _, path, _ in commands}) == len(commands) == 10
+    assert sum(cfg["sampling"]["repeats"] for _, cfg, _, _ in commands) == 22
+    for case, data, path, command in commands:
+        protocol, target, _ = case.split("/")
+        name, = report.reference(protocol, target, "pilot")
+        assert data["system"]["ligand_names"] == name.split("~")
+        if protocol == "abfe":
+            assert command == ["cufep", "run", str(path), "--ligand", name]
+            assert Config.model_validate(data).sampling.record_torsions
+        else:
+            assert command == ["cufep", "rbfe", "run", str(path), "--edge", name]
+            assert RbfeConfig.model_validate(data).network.edges == [tuple(name.split("~"))]
+
+
+def write_arm(root, protocol, arm, data):
+    directory = root / protocol / "tyk2" / arm
+    directory.mkdir(parents=True)
+    cfg = {"sampling": {"production_ns": 5, "repeats": 3 if protocol == "abfe" else 1,
+                        "rest2": {"scale": 1.5 if arm == "rest2" else 1}, "gamd": {"enabled": arm == "gamd"}}}
+    (directory / "resolved_config.yaml").write_text(yaml.safe_dump(cfg))
+    (directory / "summary.json").write_text(json.dumps(data))
+
+
+def test_scores_match_ids_keep_flagged_predictions_and_resample_the_same_pairs(report, tmp_path):
+    # Opposite errors of varying sizes have equal RMSE on *every paired resample*, even with shuffled records.
+    exp = list(report.reference("abfe", "tyk2", "full").items())[:5]
+    for arm, sign in [("rest2", 1), ("gamd", -1), ("no_rest2", 2)]:
+        rows = []
+        for i, (name, value) in enumerate(exp):
+            n = 2 if i == 4 and arm == "gamd" else 3
+            pred = value + sign * i
+            rows.append({"ligand": name, "dg_bind": pred, "not_reliable": ["complex"] if i == 3 else [],
+                         "repeats": [{"repeat": r, "dg_bind": pred} for r in range(n)]})
+        write_arm(tmp_path, "abfe", arm, rows[::-1] if arm == "gamd" else rows)
+    result = report.compare(tmp_path, "abfe", "tyk2", "full")
+    assert result["coverage"] == {"gamd": 4, "rest2": 5, "no_rest2": 5}
+    assert result["common"] == [name for name, _ in exp[:4]]
+    assert result["scores"]["gamd"]["rmse"] == pytest.approx((14 / 4) ** 0.5)
+    assert result["differences"]["gamd - rest2"]["rmse_ci95"] == pytest.approx([0, 0])
+
+
+def test_pilot_report_uses_raw_directed_edges_and_shows_missing_arms(report, tmp_path):
+    name = "ejm_55~ejm_54"
+    edge = {"edge": name, "ligand_a": "ejm_55", "ligand_b": "ejm_54", "ddg": 1.25, "se": 0.2,
+            "repeats": [{"repeat": 0, "ddg": 1.25}]}
+    write_arm(tmp_path, "rbfe", "rest2", {"edges": [edge]})
+    report.report(tmp_path)
+    with (tmp_path / "pilot.csv").open() as f:
+        rest2, gamd = [row for row in csv.DictReader(f) if row["id"] == name]
+    assert float(rest2["error"]) == pytest.approx(1.25 - (-1.32))
+    assert gamd["complete"] == "False" and gamd["prediction"] == ""
+    group = json.loads((tmp_path / "pilot.json").read_text())["groups"][2]
+    assert not group["common"] and not group["scores"]
+    assert name in (tmp_path / "pilot.md").read_text()
+    assert (tmp_path / "pilot.png").read_bytes().startswith(b"\x89PNG")
+
+
+def test_interrupted_arm_keeps_diagnostics_and_counts_each_part_of_the_md_once(report, tmp_path):
+    from gamd_pilot import jobs
+
+    _, data, _, _ = next(j for j in jobs(tmp_path) if j[0] == "abfe/a2a/gamd")
+    run = tmp_path / "abfe" / "a2a" / "gamd"
+    path = run / "4k" / "repeat_0" / "complex"
+    path.mkdir(parents=True)
+    (run / "resolved_config.yaml").write_text(yaml.safe_dump(data))
+    result = {"production_ns": 5, "n_states": 5, "n_iterations_stored": 2400,
+              "analysis": {"n_iterations_used": 2000, "round_trips": 3}, "quality": {"samples": {"counted": 43}},
+              "gamd": {"calibration_ps": 1000, "n_calibrated": 3}}
+    provenance = {"start_configurations": "walk", "initial_windows": {"discharge": 2, "vanish": 2},
+                  "walk_ps": 10, "windows_simulated": 5, "window_ps_integrated": 100, "equilibration_ps_integrated": 50}
+    (path / "result.json").write_text(json.dumps(result))
+    (path / "schedule.yaml").write_text(yaml.safe_dump({"provenance": provenance}))
+    group = report.compare(tmp_path, "abfe", "a2a", "pilot")
+    assert not group["common"] and not group["projected_full_md_ns"]
+    row, = [r for r in group["rows"] if r["arm"] == "gamd"]
+    assert row["prediction"] is None
+    leg = row["legs"]["0/complex"]
+    assert leg["round_trips"] == 3
+    md = leg["md_ns"]
+    assert md["production"] == 25 and md["hrex_including_production"] == 30
+    assert md["setup"] == pytest.approx(0.005 + 0.25 + 2 * 0.5 + 10 + 4 * 3)
+    assert md["total"] == pytest.approx(md["setup"] + 30 + 3 + 0.78)
+    assert "30.000 | 3.000" in report.markdown("pilot", [group])

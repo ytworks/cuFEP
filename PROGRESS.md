@@ -106,6 +106,13 @@ Open items:
 
 ## Change Log
 
+### 2026-12-23 — [progress] Paired pilot runner and report for review
+- What: restrict the frozen-image runner to the two ABFE ligands and two directed RBFE edges,
+  with 22 calculations in total. Report paired errors, diagnostics, incomplete cases and MD estimates.
+  All 31 new CPU tests and 138 GPU tests passed (including the two water tests run on two GPUs).
+  The complete CPU suite is running. No pilot results yet. Full sets require explicit approval.
+- Refs: PR #42, spikes/gamd_pilot.sh, spikes/gamd_report.py, docs/plans/2026-12-23-gamd-accuracy.md
+
 ### 2026-12-23 — [progress] Freeze the boost of each intermediate window
 - What: calibrate on ordinary MD, include the target boost in adaptive placement, exchange and MBAR,
   check calibration and start arrays on reuse, report boost and side-chain distributions. Review found
