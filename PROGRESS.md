@@ -106,6 +106,13 @@ Open items:
 
 ## Change Log
 
+### 2026-12-23 — [progress] OpenMM GaMD force and cross energies
+- What: local proper torsion energies at both torsion endpoints, the boost after interpolation
+  and the same coefficients in the Context and both evaluators. Three CPU checks of forces,
+  energies and region selection and four CUDA checks including MD passed on the two backends.
+  Integration of the calibration into the lambda schedules follows. No accuracy results yet.
+- Refs: PR #42, docs/protocol.md, test_gamd_force.py, test_gamd_force_gpu.py
+
 ### 2026-12-23 — [progress] Configuration of selective dihedral GaMD
 - What: opt-in settings, preflight for conflicting sampling methods, placement and calibration,
   and the protocol of the intermediate windows. Defaults unchanged. 94 configuration tests passed

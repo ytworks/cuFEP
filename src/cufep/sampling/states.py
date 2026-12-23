@@ -39,7 +39,7 @@ per lambda_sterics. G3 is the energy of the proper torsions inside the hot regio
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from typing import ClassVar
 
 import numpy as np
@@ -63,7 +63,9 @@ from cufep.alchemy.factory import (
     SOFTCORE_GROUP,
     SOFTENED_GROUP,
 )
+from cufep.alchemy.gamd import boost_parameters, set_boost
 from cufep.engine.protocol import ABFE, canonical_stage, rest2_scale_along_leg
+from cufep.sampling import gamd
 
 R_GAS = 8.31446261815324e-3            # kJ/mol/K
 BAR_NM3_TO_KJ_MOL = 0.0602214076       # 1 bar nm^3 in kJ/mol
@@ -94,7 +96,10 @@ class AlchemicalState:
     #: switched them on with the distance)
     lambda_restraint_angles: float | None = None
 
+    gamd: gamd.Boost | None = None
+
     def __post_init__(self) -> None:
+        gamd.check_state(self)
         # one way of writing a state: a part with the coefficient of the distance is not named
         for name in ("lambda_restraint_dihedrals", "lambda_restraint_angles"):
             if getattr(self, name) is not None and getattr(self, name) == self.lambda_restraints:
@@ -133,12 +138,13 @@ class AlchemicalState:
         return {"lambda_restraints": self.lambda_restraints, "lambda_restraint_angles": self.restraint_angles,
                 "lambda_restraint_dihedrals": self.restraint_dihedrals,
                 "lambda_electrostatics": self.lambda_electrostatics, "lambda_sterics": self.lambda_sterics,
-                "lambda_torsions": self.lambda_torsions, "rest2_scale": self.rest2_scale}
+                "lambda_torsions": self.lambda_torsions, "rest2_scale": self.rest2_scale,
+                **(boost_parameters(self.gamd) if self.gamd else {})}
 
     def to_dict(self) -> dict:
         """The state as it is written. A coefficient that is not there is not written, so a state
         without it is written as before the coefficient existed."""
-        d = asdict(self)
+        d = gamd.state_dict(self)
         for name in ("lambda_restraint_dihedrals", "lambda_restraint_angles"):
             if d[name] is None:
                 del d[name]
@@ -206,6 +212,8 @@ def validate_states(states: list[AlchemicalState]) -> None:
         if s.rest2_scale < 1.0:
             raise ValueError(f"{s}: rest2_scale must be at least 1")
     for s in (states[0], states[-1]):
+        if s.gamd is not None:
+            raise ValueError("GaMD must be off in the first and last states")
         if abs(s.rest2_scale - 1.0) > 1e-9:
             raise ValueError("REST2 scaling must be off (rest2_scale 1) in the first and in the last state")
 
@@ -222,6 +230,8 @@ def set_state(context: mm.Context, state: AlchemicalState) -> None:
                              "System has no restraint built in parts")
     if getattr(state, "lambda_torsions", 1.0) != 1.0 and LAMBDA_TORSIONS not in known:
         raise ValueError("the state softens torsions of the ligand but the System was built without softened torsions")
+    if "gamd_ligand_k" in known or getattr(state, "gamd", None) is not None:
+        set_boost(context, state.gamd)
     for name, value in state.as_parameters().items():
         if name in known:
             context.setParameter(name, float(value))
@@ -413,6 +423,7 @@ class StateEnergyEvaluator:
             energy = energy + self._lr * distance + self._la * angles + self._lp * dihedrals
         elif self.has_restraint:
             energy = energy + self._lr * self.restraint_energy()
+        self.gamd_boost = gamd.add_bias(self.context, self.states, energy)
         volume = self.volume_nm3()
         if self.pressure_bar is not None:
             energy = energy + self.pressure_bar * volume * BAR_NM3_TO_KJ_MOL
@@ -438,7 +449,7 @@ class _Abfe:
 
     @staticmethod
     def state_from_dict(d: dict) -> AlchemicalState:
-        return AlchemicalState(**d)
+        return AlchemicalState(**gamd.state_args(d))
 
     @staticmethod
     def evaluator(context, states, temperature_K: float, pressure_bar: float | None) -> "StateEnergyEvaluator":

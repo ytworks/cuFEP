@@ -33,7 +33,7 @@ Lennard-Jones inside the ligand of a hot and a cold atom, G6, carries a: U(x) ga
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import ClassVar
 
 import numpy as np
@@ -59,7 +59,8 @@ from cufep.rbfe.hybrid import (
     LAMBDA_TORSIONS,
     STERIC_LAMBDAS,
 )
-from cufep.sampling.states import BAR_NM3_TO_KJ_MOL, R_GAS
+from cufep.sampling import gamd
+from cufep.sampling.states import BAR_NM3_TO_KJ_MOL, R_GAS, set_state
 
 _KJ = unit.kilojoule_per_mole
 #: the stage of a relative transformation
@@ -86,6 +87,10 @@ class HybridState:
     lambda_hybrid: float = 0.0
     #: REST2: effective temperature of the hot region relative to that of the run (as AlchemicalState)
     rest2_scale: float = 1.0
+    gamd: gamd.Boost | None = None
+
+    def __post_init__(self) -> None:
+        gamd.check_state(self)
 
     @property
     def rest2_energy_scale(self) -> float:
@@ -102,7 +107,7 @@ class HybridState:
         return out
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        return gamd.state_dict(self)
 
 
 def validate_hybrid_states(states: list[HybridState]) -> None:
@@ -116,6 +121,8 @@ def validate_hybrid_states(states: list[HybridState]) -> None:
         if s.rest2_scale < 1.0:
             raise ValueError(f"{s}: rest2_scale must be at least 1")
     for s in (states[0], states[-1]):
+        if s.gamd is not None:
+            raise ValueError("GaMD must be off in the first and last states")
         if abs(s.rest2_scale - 1.0) > 1e-9:
             raise ValueError("REST2 scaling must be off (rest2_scale 1) in the first and in the last state")
 
@@ -296,13 +303,12 @@ class HybridEnergyEvaluator:
         # rebuilt only with the standard nonbonded kernel (cufep.sampling.states)
         self.context.getState(getEnergy=True)
         energy = self.main_group() + self.softcore_group() + self.hybrid_groups() + self.rest2_group()
+        self.gamd_boost = gamd.add_bias(self.context, self.states, energy)
         volume = self.volume_nm3()
         if self.pressure_bar is not None:
             energy = energy + self.pressure_bar * volume * BAR_NM3_TO_KJ_MOL
         if restore is not None:
-            for name, value in restore.as_parameters().items():
-                if name in self.context.getParameters():
-                    self.context.setParameter(name, float(value))
+            set_state(self.context, restore)
         return self.beta * energy, volume
 
 
@@ -327,7 +333,7 @@ class _Hybrid:
 
     @staticmethod
     def state_from_dict(d: dict) -> HybridState:
-        return HybridState(**d)
+        return HybridState(**gamd.state_args(d))
 
     @staticmethod
     def evaluator(context, states, temperature_K: float, pressure_bar: float | None) -> "HybridEnergyEvaluator":
