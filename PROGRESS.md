@@ -106,6 +106,12 @@ Open items:
 
 ## Change Log
 
+### 2026-12-23 — [progress] Configuration of selective dihedral GaMD
+- What: opt-in settings, preflight for conflicting sampling methods, placement and calibration,
+  and the protocol of the intermediate windows. Defaults unchanged. 94 configuration tests passed
+  with stock OpenMM. Force and sampling integration in progress, no accuracy results yet.
+- Refs: PR #42, docs/configuration.md, docs/protocol.md, docs/rbfe.md
+
 ### 2026-12-23 — [design] Selective dihedral GaMD for the two binding free energy protocols
 - What: compare the present REST2 defaults to GaMD and, for ABFE, also to REST2 off. Stop after
   the 22 pilot calculations for the owner's review and explicit permission before any full set.

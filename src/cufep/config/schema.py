@@ -702,6 +702,42 @@ class Rest2Config(_Section):
     residues: list[str] = Field(default_factory=list)
 
 
+class GamdConfig(_Section):
+    """Selective dihedral GaMD of the intermediate windows (docs/protocol.md).
+
+    Each region in each window gets its own fixed boost from ordinary MD at that lambda.
+    The first 100 ps of that MD are discarded. The remaining complete 0.5 ps intervals
+    each give one torsion energy.
+    """
+
+    enabled: bool = False
+    sigma0_kcal_per_mol: float = Field(default=6.0, gt=0.0, allow_inf_nan=False)
+    calibration_ns: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
+    #: The protein region of the ABFE complex leg only. RBFE boosts the hybrid ligand alone.
+    pocket_cutoff_nm: float = Field(default=0.4, gt=0.0, allow_inf_nan=False)
+
+    def window_problems(self, leg: str, stages) -> list[str]:
+        """Only fully specified fixed windows need checking here."""
+        if self.enabled and any(isinstance(v, list) and (v[0] != 0 or v[-1] != 1 or not all(0 <= x <= 1 for x in v))
+                                for v in stages):
+            return [f"GaMD requires finite lambda values with exact endpoints 0 and 1 in the {leg} leg"]
+        return []
+
+    def calibration_steps(self, timestep_fs: float) -> tuple[int, int, int]:
+        """Steps to discard, number of samples and steps per sample, at the time step of the leg."""
+        from cufep.steps import md_steps
+
+        discard = md_steps(100.0, timestep_fs)
+        interval = md_steps(0.5, timestep_fs)
+        steps = md_steps(1000.0 * self.calibration_ns, timestep_fs)
+        samples = (steps - discard) // interval
+        if samples < 2:
+            raise ValueError(f"sampling.gamd.calibration_ns = {self.calibration_ns:g} at {timestep_fs:g} fs "
+                             "leaves fewer than two samples after discarding 100 ps and sampling every 0.5 ps. "
+                             "GaMD needs at least two to estimate the variance")
+        return discard, samples, interval
+
+
 class RelocationMcConfig(_Section):
     """Water relocation moves between a sphere around the ligand and the rest of the cell, in the
     complex leg: RelocationMC of Ding et al. (arXiv:2603.22274 v3). A whole water molecule is
@@ -753,6 +789,7 @@ class GcmcConfig(_Section):
 class SamplingConfig(_Section):
     pre_equilibration: PreEquilibrationConfig = Field(default_factory=PreEquilibrationConfig)
     rest2: Rest2Config = Field(default_factory=Rest2Config)
+    gamd: GamdConfig = Field(default_factory=GamdConfig)
     relocation_mc: RelocationMcConfig = Field(default_factory=RelocationMcConfig)
     gcmc: GcmcConfig = Field(default_factory=GcmcConfig)
     #: hrex = Hamiltonian replica exchange between the lambda windows; none = independent windows
@@ -1004,6 +1041,18 @@ def common_problems(cfg: "CommonConfig") -> list[str]:
     from cufep.steps import barostat_segment_problem
 
     problems = []
+    if cfg.sampling.gamd.enabled:
+        if cfg.sampling.rest2.scale != 1.0:
+            problems.append("sampling.gamd.enabled requires sampling.rest2.scale: 1 to switch REST2 off")
+        try:
+            discard, samples, interval = cfg.sampling.gamd.calibration_steps(cfg.dynamics.timestep_fs)
+        except ValueError as exc:
+            problems.append(str(exc))
+        else:
+            problem = barostat_segment_problem(discard + samples * interval, cfg.dynamics.barostat_frequency,
+                                               "sampling.gamd.calibration_ns (one window in a shared Context)")
+            if problem:
+                problems.append(problem)
     # every configuration that shares a Context must get moves of the barostat
     for what, steps in md_segments(cfg):
         problem = barostat_segment_problem(steps, cfg.dynamics.barostat_frequency, what)
@@ -1096,12 +1145,26 @@ def configuration_problems(cfg: "Config") -> list[str]:
             "restraints.selection: interactions, or membrane.complex_leg: bilayer")
     problems += gcmc_problems(cfg)
     problems += initial_window_problems(cfg)
+    if cfg.sampling.gamd.enabled:
+        for leg in ("complex", "solvent"):
+            if cfg.lambda_schedule.file is None and cfg.lambda_schedule.mode_of(leg) == "fixed":
+                stages = cfg.lambda_schedule.windows.for_leg(leg)
+                problems += cfg.sampling.gamd.window_problems(leg, stages.values())
+        if cfg.receptor_reorganization.mode != "off":
+            problems.append("sampling.gamd.enabled requires receptor_reorganization.mode: 'off'. "
+                            "GaMD is unavailable on the legs that confine the receptor")
+        if cfg.lambda_schedule.placed_legs():
+            problems.append("sampling.gamd.enabled cannot use lambda_schedule.mode: thermodynamic_length. "
+                            "Choose adaptive, fixed or reference_table for both legs")
     if cfg.sampling.boosted_end_replicas and cfg.sampling.exchange == "none":
         # independent windows: the boosted replicas would run and give nothing to any window (review of 110b246)
         problems.append(f"sampling.boosted_end_replicas: {cfg.sampling.boosted_end_replicas} replicas at each end "
                         "state reach the windows by replica exchange, which sampling.exchange: none switches off. "
                         "Use sampling.exchange: hrex, or boosted_end_replicas 0")
-    if cfg.sampling.boosted_end_replicas and cfg.sampling.rest2.scale <= 1.0:
+    if cfg.sampling.boosted_end_replicas and cfg.sampling.gamd.enabled:
+        problems.append("sampling.gamd.enabled requires sampling.boosted_end_replicas: 0. "
+                        "The extra replicas at the ends use REST2")
+    elif cfg.sampling.boosted_end_replicas and cfg.sampling.rest2.scale <= 1.0:
         # the replicas are boosted by the REST2 scaling of the hot region: without it they are the end states again
         problems.append(f"sampling.boosted_end_replicas: {cfg.sampling.boosted_end_replicas} replicas at each end "
                         "state boosted by REST2, which sampling.rest2.scale 1 switches off: they would be copies of "

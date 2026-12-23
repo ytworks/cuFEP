@@ -930,6 +930,64 @@ dispersion correction when an epsilon offset changes, the cuPotential plugin doe
 therefore differ by a constant per window in the scaled windows; the end states and the
 free energy are not affected, and a leg is sampled by one backend.
 
+## Selective dihedral GaMD
+
+[Gaussian accelerated molecular dynamics](https://doi.org/10.1021/acs.jctc.5b00436)
+(Miao, Feher and McCammon 2015, equations 1, 5–9 and 11, Appendix A) raises low potential
+energies with a harmonic boost. To enable the dihedral boost, set `sampling.gamd.enabled: true`
+and `sampling.rest2.scale: 1` together. This is an experimental sampling option.
+
+The [selective GaMD approach](https://doi.org/10.1021/acs.jctc.3c00619) allows a separate
+boost for each region. cuFEP uses these regions.
+
+- In ABFE, one region is the ligand in both legs. In the complex, a second region contains
+  the protein residues with a heavy atom within `sampling.gamd.pocket_cutoff_nm` of a ligand
+  heavy atom in the prepared structure.
+- In RBFE, one region covers the whole hybrid ligand in both legs.
+
+For each region V is the sum of its proper torsion energies in the state being evaluated.
+All four atoms must belong to the region and form a chain of three bonds. This includes
+the softened ABFE torsions and the lambda-dependent RBFE torsions with their current
+coefficients. Improper torsions, binding restraints, lipids and water contribute nothing to V.
+The original force field stays in place. An OpenMM `CustomCVForce` adds the boost and its
+forces. The ligand sum is linear in the torsion coefficient, so its values at 0 and 1 suffice
+to compute it in each window. The boost is nonlinear and is evaluated **after** interpolation.
+
+Each new intermediate window first runs ordinary MD at its own lambda without a boost.
+Of the default 1 ns (`sampling.gamd.calibration_ns`), cuFEP discards 100 ps and records V
+after every complete 0.5 ps interval. This gives 1,800 observations at 4 fs. These choices
+and the separate calibration per window are cuFEP's. The calibration adds MD to the run,
+outside equilibration and production. It contributes no samples to MBAR. For each region
+the lower threshold of GaMD (`iE = 1`) gives, in consistent energy units,
+
+```text
+E = max(V)
+k = min(1 / (E - min(V)), sigma0 / (SD(V) * (E - mean(V))))
+delta_V = k * max(E - V, 0)^2 / 2
+```
+
+`sigma0` defaults to 6 kcal/mol per region. The denominator requires a nonzero variance.
+An intermediate window needs at least two observations, nonzero proper torsion terms
+in each region and finite statistics. The extrema describe the calibration trajectory.
+The ordering guarantee of equation 5 applies only within that energy range. cuFEP
+keeps E and k fixed after calibration, including during equilibration, so every sample
+of a window belongs to one Hamiltonian.
+
+For a window in stage j (counted from zero) with stage lambda l on a leg of m stages,
+set x = (j + l) / m. In RBFE x is the morph lambda. As with REST2, x gives equal weight
+to each stage and can differ from the progress t of the ABFE reference table.
+cuFEP adds `(1 - abs(2*x - 1)) * sum(delta_V)` to the potential energy. This choice of
+weight and coupling to the alchemical path is cuFEP's, inspired by
+[replica exchange GaMD](https://pmc.ncbi.nlm.nih.gov/articles/PMC6747702/).
+It requires an interior window and gives zero boost at either end.
+
+The barostat and Monte Carlo moves use the potential of the current window. The overlap
+calculation, exchange and MBAR use the boost of each state evaluated on each configuration.
+MBAR therefore estimates the free energy between the original endpoints directly.
+There is no cumulant correction. A single stage can end in a biased state, so only the
+whole leg has the original endpoint interpretation. The dispersion correction of an ABFE
+leg and the release of the restraint are unchanged.
+
 ## Water relocation moves
 
 Water exchanges slowly between a buried binding site and the bulk. At the decoupled end of the

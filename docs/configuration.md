@@ -164,6 +164,11 @@ sampling:
     region: pocket                # pocket (also protein residues near the ligand) | ligand
     pocket_cutoff_nm: 0.4
     residues: []                  # protein residues added to the hot region, as in the input PDB: ["960", "A:981", "B:898A"]
+  gamd:
+    enabled: false                # selective dihedral GaMD in intermediate windows, requires rest2.scale: 1
+    sigma0_kcal_per_mol: 6.0      # upper limit used to calculate the boost of each region
+    calibration_ns: 1.0           # conventional MD per intermediate window, including the first 0.1 ns discarded
+    pocket_cutoff_nm: 0.4         # ABFE complex leg only, measured between heavy atoms of the ligand and protein
   relocation_mc:                  # water relocation moves in the complex leg (RelocationMC of Ding et al.)
     enabled: false
     interval_ps: 4.0              # one move is attempted for every interval of MD of a replica
@@ -377,6 +382,49 @@ record, the legs are compared by those alone, and the result of the ligand says 
 (`decoupled_end_compared`: `by` is `terms` or `bonds`, with the version of the record of every
 leg). A leg that softens torsions and has no record is named under `not_compared`.
 
+## Selecting GaMD
+
+For either protocol, keep the other settings of the run and set these two keys together.
+
+```yaml
+sampling:
+  rest2: {scale: 1}
+  gamd: {enabled: true}
+```
+
+The default `sampling.rest2.scale: 1.5` activates REST2. Setting the scale to 1 alone runs the
+same path without either enhancement. In all three cases `sampling.exchange` defaults to `hrex`.
+GaMD leaves the ABFE restraint schedule and torsion softening unchanged.
+
+GaMD needs at least one intermediate window per leg. Adaptive lambda scheduling starts with
+such a window and calibrates each new intermediate window it adds. For fixed windows the
+calibration runs at the given values. An ABFE schedule file must identify the stages and
+lambda values, with REST2 off and no prior calibration. The rows of `reference_table` can also
+be used. Fixed stages require exact endpoints 0 and 1. The complex of an RBFE that takes the
+solvent windows takes only their placement and calibrates its own Hamiltonians.
+`thermodynamic_length`, `sampling.boosted_end_replicas` above zero and
+`receptor_reorganization.mode: confine_release` are unavailable with GaMD.
+See [the protocol](protocol.md#selective-dihedral-gamd) for the energy, costs in ns and limits.
+
+The calibration and its per-window statistics are in `schedule.yaml` and the leg's `gamd`
+result. A leg keeps the same coefficients on extension. Reuse checks the configuration,
+target torsions, window IDs, coefficients and the saved positions, boxes, velocities and
+water masks. A change of calibration settings requires new windows (`--reschedule`).
+Only the start configurations and schedule together mark a completed precalculation.
+A run interrupted before publication repeats the precalculation.
+
+The recorded `gamd_boost` values (kJ/mol) are the boosts applied to the sampled
+configurations just before exchange. The result summarises their production distributions
+per window and region, including zeros at both ends. In an ABFE complex,
+`record_every_window` also gives `pocket_chi1` for the recorded side chains within 0.8 nm,
+with each residue's distance from the ligand in the prepared pose. For χ1 the torsion
+sectors have fixed centres at +60, 180 and −60 degrees and borders at 0, 120 and 240.
+Ligand torsion wells are inferred from their histograms.
+
+For a backend comparison, `cufep validate` uses a common diagnostic boost at each intermediate
+window. On the relaxed configuration, E = V + σ₀ and k = 1/(2σ₀), for a boost of σ₀/4 per
+region. This is a probe of backend agreement only. Production uses the calibration above.
+
 ## Basis of the recommended values
 
 | settings | recommended value | basis |
@@ -394,6 +442,10 @@ leg). A leg that softens torsions and has no record is named under `not_compared
 | the interactions (ProLIF) and the secondary structure of `restraints.selection: interactions` | ProLIF 2.2.3; DSSP of MDTraj | "ProLIF is used to characterize specific protein-ligand interactions." As in the source (`felis/external/prolif_tools.py`): the ten interactions HBDonor, HBAcceptor, Anionic, Cationic, XBAcceptor, XBDonor, CationPi, PiCation, EdgeToFace and FaceToFace, every occurrence, for the residues within 6.0 A, with ProLIF's own geometric parameters; an interaction belongs to the first ligand atom ProLIF names for it; the ligand with the chemistry of the SDF and RDKit's aromaticity. Differences, cuFEP's own: the ProLIF of the image is the unpatched release pinned in `docker/environment.yml` (the source patches 2.0.3 so that a charged atom bonded to one of the opposite charge is no ion; 2.2.3 has that in its own patterns, and no longer takes a backbone nitrogen for a hydrogen-bond acceptor); residues are told apart by their index in the topology (the source keys them by name and number, which two chains can share); the angles are measured with the ligand in the periodic image next to the protein, that of its nearest protein atom (the source measures them as the coordinates were written), and the distance method measures to the nearest image in any cell; the five secondary structures of the paper are counted by the DSSP of MDTraj (the source uses the DSSP of MDAnalysis, which tells helix, strand and loop apart only) |
 | reference values and force constants of a restraint from interactions | the centre of the fullest of 20 bins; `restraints.force_constants` | The paper says that the trajectory determines "the anchor atoms and their reference geometries" and not how. The source (`filter_mask_histogram_plot.py`, `find_ideal_geometry.py`, `main_boresch_restraints.py`): over the frames in which both anchor angles lie within 45 to 135 degrees, a histogram of 20 bins per coordinate (0 to 180 degrees for the angles, -180 to 180 for the dihedral angles, the range of the data for the distance) and the centre of its fullest bin, rounded to 0.1 degree and 0.001 nm. cuFEP's own: the anchors that are chosen also pass the two rules of OpenFE that every restraint of cuFEP passes (the row above), over the analysed frames and at the configuration the alchemical run starts from; a candidate that does not is passed over and the result says how many were. The force constants and the form of the restraint stay those of `restraints.force_constants` (10 kcal/mol/A^2, 80 kcal/mol/rad^2, harmonic in all six coordinates). The paper: "For the harmonic distance and angle terms, the force constants are 2 kcal/mol/A^2 and 80 kcal/mol/rad^2, respectively. For the cosine-based dihedral term, the force constant is 80 kcal/mol." The distance constant of the paper is set with `force_constants: custom` and `k_r_kcal_per_A2: 2` Where the source is silent, cuFEP's own: a candidate without one frame in which both anchor angles are in range has no reference values and is passed over for the next one, as a candidate that breaks one of OpenFE's two rules is; the configuration the alchemical run starts from is held to the rule of every frame (the flat angle) and must define the dihedral angles, and the rule of a trajectory (not on a line in every frame) is asked of the analysed frames. The force constants stay those of `restraints.force_constants` for this selection too, 10 kcal/mol/A^2 for the distance where the source uses 2 (the owner's decision of 2026-11-21, on these numbers from the free frames of four runs of the examples: the distance fluctuates by 0.18 to 0.23 A, against a width of 0.24 A of the restraint with 10 and 0.54 A with 2; turning on the restraint in the bound state costs 1.5 to 2.5 kcal/mol, of which the distance term is 0.12 to 0.21 with 10 and 0.03 to 0.06 with 2; the angles and dihedral angles, 80 in both, are the rest) |
 | distance of the ligand from its input pose | a number, no level | reported with the result of the complex leg (`ligand_rmsd_from_input_A`), as OpenFE reports the ligand RMSD without a limit. It is measured for every `restraints.selection` over the free MD that selection has (the second half of the frames of the pre-equilibration for `auto` and `manual`; for `interactions`, whose pre-equilibration holds the pose, the analysed frames of the four trajectories, of which at most 200 are taken, evenly spaced (800 analysed frames give 200; fewer than 200 are all taken), and all of those counted), superposed on the backbone atoms (N, CA, C) within `restraints.host_max_distance_nm` + 0.5 nm of the centre of the ligand's heavy atoms in the first frame (the binding site of the search of `selection: auto`), or on all C-alpha atoms if those are fewer than 12, so that setting changes this number under every selection. `restraints.pose_rmsd_warning_nm` of earlier versions (a warning above 0.3 nm, a level of cuFEP's own) is read with a notice if it holds 0.3 and refused otherwise |
+| `sampling.gamd.enabled` | false | Opt in to selective dihedral Gaussian accelerated molecular dynamics (GaMD). [Miao, Feher and McCammon 2015, Appendix A](https://doi.org/10.1021/acs.jctc.5b00436) gives the dihedral boost option (`igamd = 2`) and lower threshold (`iE = 1`). Applying it independently to these regions and scaling it along the alchemical path are cuFEP choices. |
+| `sampling.gamd.sigma0_kcal_per_mol` | 6 kcal/mol | The default for `sigma0D` in the same Appendix A. Equation 9 uses this value to limit the estimated width of the boost distribution in each region. It places no bound on individual boosts. |
+| `sampling.gamd.calibration_ns` | 1 ns | cuFEP's choice per intermediate window. Discard 100 ps and take an energy after every complete 0.5 ps interval, rounding times to MD steps. At least two observations are needed for a nonzero variance. The original paper uses 2 ns of initial MD for a single system and updates the statistics during equilibration. cuFEP freezes them before sampling the window. |
+| `sampling.gamd.pocket_cutoff_nm` | 0.4 nm | cuFEP's choice matching the radius of the default REST2 region in the ABFE complex. A protein residue joins the pocket if any of its heavy atoms is within that distance of a ligand heavy atom in the prepared structure. The pocket and ligand each have their own boost. |
 | `sampling.rest2.scale` | 1.5 (447 K at 298 K) | A torsion barrier E is crossed at a rate proportional to exp(-E / (kT x scale)). With 1.5 a barrier of 6 kcal/mol, which takes nanoseconds to cross at 298 K, is crossed about 30 times as often, while an amide bond (16 kcal/mol or more) stays 18 kT high. The scale must stay below the point where amide bonds isomerise: with 2.5 (745 K) the solvent legs of five TYK2 ligands ended with a cis amide in 6 to 15 of their 21 windows, none without REST2, and three of the five binding free energies moved 4-5 kcal/mol away from experiment (`spikes/m10_amide_isomers.py`). SOMD2's own default is 1.0 (off) |
 | `sampling.rest2.residues` | none | named as in the input PDB: residue number, with the chain of the input and the insertion code where needed (`"B:898A"`). The preparation gives every peptide segment a chain of its own (A, B, ... in order) and records which chain of the input it came from (`input_chains` in `prep/prep.json`); a number that two chains of the input have must be given with its chain. Prepared systems of an earlier version have no such record and are refused when residues are named |
 | `sampling.rest2.region` | pocket | the owner's choice (2026-11-20), for both examples too. The hot region of the complex leg holds the ligand and the protein residues with a heavy atom within `pocket_cutoff_nm` (0.4 nm, cuFEP's own choice) of a heavy atom of the ligand in the prepared structure; the default of SOMD2 is the ligand alone (`ligand`). One calculation of each example with it (ALS threshold 0.18, 5 ns of production per window) gave -8.94 ± 0.77 kcal/mol for TYK2 ejm_31 (experiment -9.54) and -11.95 ± 0.73 for A2A 4e (experiment -12.07); one run each, and runs of a complex leg differ among themselves by more than these errors (protocol.md, "REST2"): the full benchmark runs of commit 3b45bfe with the same settings gave -9.84 ± 0.33 and -18.91 ± 0.52, those of commit e77a6c5 with the defaults of 2026-11-22 (the restraint from interactions, the complex leg from 30 windows) -10.08 ± 0.37 and -13.50 ± 0.34 (`benchmarks/results/` in the tree of commit 773cb0f) |
