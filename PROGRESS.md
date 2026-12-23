@@ -34,7 +34,8 @@ OpenMM, on all GPUs of a machine, from two files.
 Snapshot date: 2026-12-24. Main 092d9ef includes the staged v2 restraint (#39) and OpenMM 8.6.1 (#41).
 Analysis version 10. The accuracy pages and benchmark records (#32) predate those changes.
 PR #42: selective dihedral GaMD is opt-in for both protocols (docs/plans/2026-12-23-gamd-accuracy.md).
-ABFE pilot complete, RBFE pilot running. No full sets until the owner reviews the results and explicitly authorises them.
+Pilot complete at 3c78d37 (22 calculations, 44 legs). No full sets until the owner reviews the results
+and explicitly authorises them. The last 361 calculations are neither running nor scheduled.
 
 | item | status |
 |---|---|
@@ -105,6 +106,15 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-24 — [progress] RBFE pilot complete, stopped for review
+- What: one 5 ns/window calculation per edge and method. ΔΔG ± SE in kcal/mol, REST2 then GaMD:
+  TYK2 ejm_55 → ejm_54 +1.026 ± 0.182 and +0.566 ± 0.119 (experiment −1.320).
+  A2A 4o → 4e −4.363 ± 0.086 and −4.294 ± 0.081 (experiment −0.717).
+  All 22 pilot estimates checked against the 44 legs. No missing estimates or NOT RELIABLE flags.
+  The remaining 361 calculations have not been launched or scheduled. Explicit approval required.
+- Refs: PR #42, image cufep:3c78d37f317e, runs/gamd_3c78d37f317e/pilot.json,
+  docs/plans/2026-12-23-gamd-accuracy.md (diagnostics, MD estimates and review)
 
 ### 2026-12-24 — [progress] ABFE pilot on the two compounds
 - What: 5 ns per window, three repeats each. Uncorrected mean errors ± repeat SD (kcal/mol) in
