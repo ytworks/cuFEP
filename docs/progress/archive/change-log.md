@@ -5,6 +5,40 @@ Frozen history: entries are inserted at the marker and never edited or deleted.
 
 <!-- ARCHIVE-INSERT-POINT -->
 
+### 2026-12-23 — [progress] Paired pilot runner and report for review
+- What: restrict the frozen-image runner to the two ABFE ligands and two directed RBFE edges,
+  with 22 calculations in total. Report paired errors, diagnostics, incomplete cases and MD estimates.
+  All 31 new CPU tests and 138 GPU tests passed (including the two water tests run on two GPUs).
+  The complete CPU suite is running. No pilot results yet. Full sets require explicit approval.
+- Refs: PR #42, spikes/gamd_pilot.sh, spikes/gamd_report.py, docs/plans/2026-12-23-gamd-accuracy.md
+
+### 2026-12-23 — [progress] Freeze the boost of each intermediate window
+- What: calibrate on ordinary MD, include the target boost in adaptive placement, exchange and MBAR,
+  check calibration and start arrays on reuse, report boost and side-chain distributions. Review found
+  missing endpoint water masks with given windows. Preserve each mask and use fresh calibration streams.
+  Short solvent legs with deterministic CPU forces ran through extension (adaptive ABFE, fixed RBFE).
+  Synthetic two-configuration MBAR matched the endpoint truth and pymbar. Analysis version unchanged.
+- Refs: PR #42, docs/protocol.md, tests/unit/test_gamd_{sampling,runs,diagnostics}.py
+
+### 2026-12-23 — [progress] OpenMM GaMD force and cross energies
+- What: local proper torsion energies at both torsion endpoints, the boost after interpolation
+  and the same coefficients in the Context and both evaluators. Three CPU checks of forces,
+  energies and region selection and four CUDA checks including MD passed on the two backends.
+  Integration of the calibration into the lambda schedules follows. No accuracy results yet.
+- Refs: PR #42, docs/protocol.md, test_gamd_force.py, test_gamd_force_gpu.py
+
+### 2026-12-23 — [progress] Configuration of selective dihedral GaMD
+- What: opt-in settings, preflight for conflicting sampling methods, placement and calibration,
+  and the protocol of the intermediate windows. Defaults unchanged. 94 configuration tests passed
+  with stock OpenMM. Force and sampling integration in progress, no accuracy results yet.
+- Refs: PR #42, docs/configuration.md, docs/protocol.md, docs/rbfe.md
+
+### 2026-12-23 — [design] Selective dihedral GaMD for the two binding free energy protocols
+- What: compare the present REST2 defaults to GaMD and, for ABFE, also to REST2 off. Stop after
+  the 22 pilot calculations for the owner's review and explicit permission before any full set.
+- Why: test whether sampling local conformations reduces errors against experiment. Not run yet.
+- Refs: docs/plans/2026-12-23-gamd-accuracy.md, main 092d9ef (includes PR #41).
+
 ### 2026-12-20 — [progress] 4b~4e, three calculations per image from the preparation (the owner's word after the second review)
 - What: ddG of the A2A edge 4b~4e, default settings, kcal/mol (experiment -2.12). Old image (bb37263): -3.78 ± 0.13,
   -2.79 ± 0.29, -2.76 ± 0.23; mean -3.11, SD 0.58. New image (`cufep:omm86-9a7fbe9`): -3.10 ± 0.12, -2.81 ± 0.16,
