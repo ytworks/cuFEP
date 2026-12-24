@@ -122,6 +122,33 @@ def test_full_report_imports_only_the_matching_pilot_rows_once(report, tmp_path)
         report.report(full, "full", pilot_root=pilot)
 
 
+def test_rbfe_only_reads_both_targets_and_leaves_combined_and_pilot_reports_alone(report, tmp_path):
+    pilot, full = tmp_path / "pilot", tmp_path / "full"
+    for root in (pilot, full):
+        # Even a broken ABFE input must not affect this report.
+        write_arm(root, "abfe", "rest2", [{"ligand": "invalid"}])
+        (root / "origin.json").write_text(json.dumps({"commit": "123", "image": "test"}))
+    (full / "full.csv").write_text("existing")
+    held, edges = split_edges(report.reference("rbfe", "tyk2", "full"))
+    for arm in ("rest2", "gamd"):
+        write_arm(pilot, "rbfe", arm, {"edges": [held]})
+        write_arm(full, "rbfe", arm, {"edges": edges})
+    with pytest.raises(ValueError, match="--scope full"):
+        report.report(full, protocol="rbfe")
+    report.report(full, "full", pilot_root=pilot, protocol="rbfe")
+    groups = json.loads((full / "rbfe.json").read_text())["groups"]
+    assert {(g["protocol"], g["target"]) for g in groups} == {("rbfe", "tyk2"), ("rbfe", "a2a")}
+    for filename, count in (("rbfe.csv", 2 * (22 + 21)), ("rbfe_dg.csv", 2 * 16)):
+        with (full / filename).open() as f:
+            rows = list(csv.DictReader(f))
+        assert len(rows) == count and all(r["protocol"] == "rbfe" for r in rows)
+    text = (full / "rbfe.md").read_text()
+    assert "ABFE" not in text and "GaMD - REST2" in text
+    assert (full / "rbfe.png").read_bytes().startswith(b"\x89PNG")
+    assert (full / "full.csv").read_text() == "existing" and not (full / "full.json").exists()
+    assert not (pilot / "rbfe.json").exists() and not (full / "pilot.json").exists()
+
+
 def test_full_arm_ligand_dg_includes_pilot_while_other_arm_is_pending(report, tmp_path):
     # A +1.6 kcal/mol offset on one ligand becomes +1.5 after matching the mean over 16 ligands.
     pilot, full = tmp_path / "pilot", tmp_path / "full"

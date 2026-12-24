@@ -2,10 +2,12 @@
 
     scripts/in_docker.sh python spikes/gamd_report.py runs/gamd_<sha12>
     scripts/in_docker.sh python spikes/gamd_report.py FULL --scope full --pilot-root PILOT
+    scripts/in_docker.sh python spikes/gamd_report.py FULL --scope full --protocol rbfe --pilot-root PILOT
 
 Both roots hold {abfe,rbfe}/{tyk2,a2a}/ARM. With --pilot-root the full runs must omit
 the pilot compounds. Only their approved arms are read from the original pilot runs.
 The full report also writes full_dg.csv with raw ABFE and mean-matched RBFE ligand estimates.
+With --protocol rbfe only the RBFE results are read and all output names start with rbfe.
 """
 from __future__ import annotations
 
@@ -28,6 +30,7 @@ from cufep.files import publish, publish_text
 BOOTSTRAPS = 2000
 SEED = 0
 DG_COLUMNS = ("id", "experiment", "prediction", "error", "se", "sd")
+ARM_LABELS = {"no_rest2": "No REST2", "rest2": "REST2", "gamd": "GaMD"}
 
 
 def reference(protocol, target, scope):
@@ -318,48 +321,58 @@ def leg_table(rows):
     return lines + [""] if len(lines) > 2 else []
 
 
-def dg_table(group):
+def dg_table(group, rbfe_only=False):
     lines = ["### Ligand ΔG by arm", ""]
+    arm_label = ARM_LABELS.get if rbfe_only else str
     for arm, result in group["dg"].items():
         if s := result["scores"]:
-            lines.append(f"- {arm} full-arm scores for {len(result['rows'])} ligands. "
+            lines.append(f"- {arm_label(arm)} full-arm scores for {len(result['rows'])} ligands. "
                          f"RMSE {number(s['rmse'])}, MAE {number(s['mue'])}, τ {number(s['kendall_tau'])}, "
                          f"Pearson R² {number(s['pearson_r2'])}.")
         else:
-            lines.append(f"- {arm} has no full-arm scores. {result['reason']}.")
+            lines.append(f"- {arm_label(arm)} has no full-arm scores. {result['reason']}.")
     rows = [(arm, row) for arm, result in group["dg"].items() for row in result["rows"]]
     if rows:
-        lines += ["", "| Ligand | Arm | Exp | Prediction | Error | SE | SD |", "|---|---|---:|---:|---:|---:|---:|"]
+        fields = ("experiment", "prediction", "error", "se") if rbfe_only else DG_COLUMNS[1:]
+        lines += ["", "| Ligand | Arm | Exp | Prediction | Error | SE |" + ("" if rbfe_only else " SD |"),
+                  "|---|---|" + "---:|" * len(fields)]
         for arm, row in rows:
-            values = " | ".join(number(row[k]) for k in DG_COLUMNS[1:])
-            lines.append(f"| {row['id']} | {arm} | {values} |")
+            values = " | ".join(number(row[k]) for k in fields)
+            lines.append(f"| {row['id']} | {arm_label(arm)} | {values} |")
     return lines + [""]
 
 
-def markdown(scope, groups):
-    lines = [f"# GaMD comparison ({scope})", "",
-             "Energies in kcal/mol. Errors are prediction minus experiment. ABFE uses the mean of three runs. "
-             "SD measures their spread. ABFE SE is the RMS of the individual run standard errors. "
+def markdown(scope, groups, *, rbfe_only=False):
+    arm_label = ARM_LABELS.get if rbfe_only else str
+    title = "# RBFE comparison (REST2 and GaMD)" if rbfe_only else f"# GaMD comparison ({scope})"
+    abfe = "" if rbfe_only else ("ABFE uses the mean of three runs. SD measures their spread. "
+                                 "ABFE SE is the RMS of the individual run standard errors. ")
+    lines = [title, "",
+             f"Energies in kcal/mol. Errors are prediction minus experiment. {abfe}"
              "RBFE uses raw B − A edges with one calculation and its SE per edge. Incomplete rows are excluded from "
              "paired scores. NOT RELIABLE results are included.", ""]
     if scope == "full":
-        lines += ["ABFE compares REST2 with no REST2. RBFE compares GaMD with REST2. "
+        comparison = "" if rbfe_only else "ABFE compares REST2 with no REST2. "
+        raw = "" if rbfe_only else "ABFE lists raw values for each complete ligand. "
+        lines += [f"{comparison}RBFE compares GaMD with REST2. "
                   "Paired scores use IDs complete in both arms of a target. RMSE intervals use 2,000 paired "
                   "bootstrap draws (seed 0, 95%). Edges share ligands. These descriptive intervals do not estimate "
                   "run-to-run variation.", "",
                   "Ligand ΔG scores use all cases in each arm independently, even while the other arm is pending. "
-                  "ABFE lists raw values for each complete ligand. RBFE requires all edges and shifts network "
+                  f"{raw}RBFE requires all edges and shifts network "
                   "estimates to match the experimental mean. Its SE measures uncertainty relative to the network mean.",
                   ""]
+    fields = ("experiment", "prediction", "error") + (("se",) if rbfe_only else ("sd", "se"))
+    spread = "" if rbfe_only else " SD |"
     for group in groups:
         lines += [f"## {group['protocol'].upper()} · {group['target'].upper()}", "",
                   f"All arms completed {len(group['common'])} of {len(group['expected'])} cases.", "",
-                  "| ID | Arm | Runs | Exp | Prediction | Error | SD | SE | NOT RELIABLE | Few samples |",
-                  "|---|---|---:|---:|---:|---:|---:|---:|---|---|"]
+                  f"| ID | Arm | Runs | Exp | Prediction | Error |{spread} SE | NOT RELIABLE | Few samples |",
+                  "|---|---|---:|" + "---:|" * len(fields) + "---|---|"]
         for r in group["rows"]:
-            values = " | ".join(number(r[k]) for k in ("experiment", "prediction", "error", "sd", "se"))
+            values = " | ".join(number(r[k]) for k in fields)
             runs = str(r["n"]) if r["complete"] else f"{r['n']} (incomplete)"
-            lines.append(f"| {r['id']} | {r['arm']} | {runs} | {values} | "
+            lines.append(f"| {r['id']} | {arm_label(r['arm'])} | {runs} | {values} | "
                          f"{'yes' if r['not_reliable'] else ''} | {'yes' if r['few_samples'] else ''} |")
         lines.append("")
         if scope == "full":
@@ -367,7 +380,7 @@ def markdown(scope, groups):
             if imported := {r["id"] for r in group["rows"] if r["source"] == "pilot"}:
                 lines.append(f"- The pilot covers {', '.join(sorted(imported))}.")
             for name, reasons in group["excluded"].items():
-                why = ", ".join(f"{arm} ({reason})" for arm, reason in reasons.items())
+                why = ", ".join(f"{arm_label(arm)} ({reason})" for arm, reason in reasons.items())
                 lines.append(f"- Paired scores exclude {name} due to incomplete results for {why}.")
         if scope == "pilot":
             lines.extend(leg_table(group["rows"]))
@@ -376,7 +389,8 @@ def markdown(scope, groups):
                           "setup, calibration and replica exchange per case. Retries are excluded.", ""]
                 lines.extend(f"- {arm} {ns:,.1f} ns" for arm, ns in projected.items())
         for arm, s in group["scores"].items():
-            lines.append(f"- {arm} RMSE {number(s['rmse'])}{interval(s.get('rmse_ci95'))}, MAE {number(s['mue'])}, "
+            lines.append(f"- {arm_label(arm)} RMSE {number(s['rmse'])}{interval(s.get('rmse_ci95'))}, "
+                         f"MAE {number(s['mue'])}, "
                          f"mean signed error {number(s['mean_signed_error'])}, τ {number(s['kendall_tau'])}, "
                          f"R² {number(s['pearson_r2'])}.")
             if group["protocol"] == "abfe":
@@ -389,10 +403,11 @@ def markdown(scope, groups):
             else:
                 lines.append("  The common edges do not connect all ligands.")
         for label, d in group["differences"].items():
-            lines.append(f"- {label} ΔRMSE {number(d['rmse'])}{interval(d['rmse_ci95'])}.")
+            comparison = " - ".join(arm_label(a) for a in label.split(" - "))
+            lines.append(f"- {comparison} ΔRMSE {number(d['rmse'])}{interval(d['rmse_ci95'])}.")
         lines.append("")
         if scope == "full":
-            lines.extend(dg_table(group))
+            lines.extend(dg_table(group, rbfe_only))
     return "\n".join(lines)
 
 
@@ -400,7 +415,6 @@ def pilot_plot(groups, colours):
     """One signed-error scale for both targets of a protocol. SD and SE have different meanings."""
     import matplotlib.pyplot as plt
 
-    labels = {"no_rest2": "No REST2", "rest2": "REST2", "gamd": "GaMD"}
     fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.8), layout="constrained")
     fig.get_layout_engine().set(wspace=0.1, w_pad=0.16, h_pad=0.13)
     for ax, protocol in zip(axes, PILOT, strict=True):
@@ -423,7 +437,7 @@ def pilot_plot(groups, colours):
             for i, row in enumerate(group["rows"], 1):
                 y = start + i
                 ticks.append(y)
-                names.append(labels[row["arm"]])
+                names.append(ARM_LABELS[row["arm"]])
                 if not row["complete"]:
                     ax.text(0.03, y, "Incomplete", va="center", color="#77828b", transform=ax.get_yaxis_transform())
                     continue
@@ -439,7 +453,7 @@ def pilot_plot(groups, colours):
     return fig
 
 
-def plot(path, groups, scope):
+def plot(path, groups, scope, *, rbfe_only=False):
     import matplotlib.pyplot as plt
 
     colours = {"no_rest2": "#687381", "rest2": "#006fb4", "gamd": "#b54012"}
@@ -448,17 +462,28 @@ def plot(path, groups, scope):
         publish(path, lambda tmp: fig.savefig(tmp, format="png", dpi=150))
         plt.close(fig)
         return
-    height = 5 + 0.45 * max(len(g["expected"]) for g in groups)
-    fig, axes = plt.subplots(2, 2, figsize=(12, height), layout="constrained")
+    if rbfe_only:
+        fig, axes = plt.subplots(1, 2, figsize=(13, 8.5), layout="constrained", sharex=True)
+    else:
+        height = 5 + 0.45 * max(len(g["expected"]) for g in groups)
+        fig, axes = plt.subplots(2, 2, figsize=(12, height), layout="constrained")
     for ax, g in zip(axes.flat, groups, strict=True):
-        ax.axvline(0, color="#777777", lw=0.7)
+        if rbfe_only:
+            ax.set_axisbelow(True)
+            ax.grid(axis="y", color="#e2e7eb", lw=0.6)
+            ax.axvline(0, ymax=0.94, color="#777777", lw=0.7, zorder=0)
+        else:
+            ax.axvline(0, color="#777777", lw=0.7)
         arms = list(g["coverage"])
+        spacing = 0.36 if rbfe_only else 0.2
         for i, arm in enumerate(arms):
             rows = [r for r in g["rows"] if r["arm"] == arm and r["paired"]]
-            y = [g["expected"].index(r["id"]) + 0.2 * (i - (len(arms) - 1) / 2) for r in rows]
-            ax.scatter([r["error"] for r in rows], y, color=colours[arm], label=arm)
-        ax.set_yticks(range(len(g["expected"])), g["expected"])
-        ax.set_title(f"{g['protocol'].upper()} · {g['target'].upper()} · {len(g['common'])} paired cases")
+            y = [g["expected"].index(r["id"]) + spacing * (i - (len(arms) - 1) / 2) for r in rows]
+            ax.scatter([r["error"] for r in rows], y, color=colours[arm], label=ARM_LABELS[arm] if rbfe_only else arm)
+        ticks = [name.replace("~", " → ") for name in g["expected"]] if rbfe_only else g["expected"]
+        ax.set_yticks(range(len(ticks)), ticks)
+        coverage = f"{len(g['common'])}/{len(ticks)} paired edges" if rbfe_only else f"{len(g['common'])} paired cases"
+        ax.set_title(f"{g['protocol'].upper()} · {g['target'].upper()} · {coverage}")
         ax.set_xlabel("Prediction − experiment (kcal/mol)")
         ax.legend(loc="upper center", ncols=2, frameon=False)
         ax.set_ylim(len(g["expected"]) - 0.3, -2.2)
@@ -466,7 +491,11 @@ def plot(path, groups, scope):
     plt.close(fig)
 
 
-def report(root, scope="pilot", pilot_root=None):
+def report(root, scope="pilot", pilot_root=None, *, protocol=None):
+    if protocol is not None and (protocol != "rbfe" or scope != "full"):
+        raise ValueError("--protocol rbfe requires --scope full")
+    prefix = protocol or scope
+    rbfe_only = protocol == "rbfe"
     origin = root / "origin.json"
     data = {"scope": scope, "origin": json.loads(origin.read_text()) if origin.is_file() else None,
             "units": "kcal/mol for predictions, errors and uncertainties"}
@@ -478,7 +507,10 @@ def report(root, scope="pilot", pilot_root=None):
             if not pilot.get(field) or pilot[field] != (data["origin"] or {}).get(field):
                 raise ValueError(f"Cannot combine results with missing or different {field}")
         data["pilot_origin"] = pilot
-    groups = [compare(root, protocol, target, scope, pilot_root) for protocol in PILOT for target in PILOT[protocol]]
+    if rbfe_only:
+        data["protocol"] = protocol
+    protocols = [protocol] if rbfe_only else PILOT
+    groups = [compare(root, p, target, scope, pilot_root) for p in protocols for target in PILOT[p]]
     data["groups"] = groups
     stream = io.StringIO()
     columns = ("id", "arm", "complete", "n", "experiment", "prediction", "error", "sd", "se", "not_reliable",
@@ -491,8 +523,8 @@ def report(root, scope="pilot", pilot_root=None):
         for row in g["rows"]:
             fields = {k: json.dumps(row[k]) if isinstance(row[k], (dict, list)) else row[k] for k in columns}
             writer.writerow(dict(fields, protocol=g["protocol"], target=g["target"]))
-    publish_text(root / f"{scope}.json", json.dumps(data, indent=2, allow_nan=False))
-    publish_text(root / f"{scope}.csv", stream.getvalue())
+    publish_text(root / f"{prefix}.json", json.dumps(data, indent=2, allow_nan=False))
+    publish_text(root / f"{prefix}.csv", stream.getvalue())
     if scope == "full":
         stream = io.StringIO()
         writer = csv.DictWriter(stream, fieldnames=("protocol", "target", "id", "arm", *DG_COLUMNS[1:]))
@@ -501,15 +533,16 @@ def report(root, scope="pilot", pilot_root=None):
             for arm, result in g["dg"].items():
                 for row in result["rows"]:
                     writer.writerow(dict(row, protocol=g["protocol"], target=g["target"], arm=arm))
-        publish_text(root / "full_dg.csv", stream.getvalue())
-    publish_text(root / f"{scope}.md", markdown(scope, groups))
-    plot(root / f"{scope}.png", groups, scope)
+        publish_text(root / f"{prefix}_dg.csv", stream.getvalue())
+    publish_text(root / f"{prefix}.md", markdown(scope, groups, rbfe_only=rbfe_only))
+    plot(root / f"{prefix}.png", groups, scope, rbfe_only=rbfe_only)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--scope", choices=["pilot", "full"], default="pilot", help="only read existing results")
+    parser.add_argument("--protocol", choices=["rbfe"], help="with --scope full, write only RBFE reports")
     parser.add_argument("--pilot-root", type=Path, help="with --scope full, read the omitted cases from this pilot")
     args = parser.parse_args()
-    report(args.root, args.scope, args.pilot_root)
+    report(args.root, args.scope, args.pilot_root, protocol=args.protocol)
