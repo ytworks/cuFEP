@@ -1,9 +1,10 @@
-"""Compare existing GaMD pilot results. No simulations are launched.
+"""Compare existing GaMD pilot or full results. No simulations are launched.
 
     scripts/in_docker.sh python spikes/gamd_report.py runs/gamd_<sha12>
+    scripts/in_docker.sh python spikes/gamd_report.py FULL --scope full --pilot-root PILOT
 
-Each arm is ROOT/{abfe,rbfe}/{tyk2,a2a}/{no_rest2,rest2,gamd}. With --scope full, read the
-same layout for the approved full sets. The pilot is always scored separately from a full set.
+Both roots hold {abfe,rbfe}/{tyk2,a2a}/ARM. With --pilot-root the full runs must omit
+the pilot compounds. Only their approved arms are read from the original pilot runs.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import csv
 import io
 import itertools
 import json
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -84,23 +86,30 @@ def diagnostics(unit, repeat, leg, config):
             "fewest_independent_samples": result["quality"]["samples"].get("counted")}
 
 
-def predictions(directory, protocol, arm, exp):
+def check_settings(config, original, directory):
+    for section in ("sampling", "alchemy", "lambda_schedule", "dynamics", "forcefield", "membrane",
+                    "restraints", "thermodynamics", "analysis", "mapping"):
+        if original.get(section) != config.get(section):
+            raise ValueError(f"{directory} differs from the comparison settings in {section}")
+
+
+def predictions(directory, protocol, arm, exp, *, full=False, pilot_config=None):
     """Only the summary can supply a prediction. Never infer one from leftover leg files."""
+    from cufep.workflow import units_not_run
+
     abfe = protocol == "abfe"
     key, value = ("ligand", "dg_bind") if abfe else ("edge", "ddg")
     summary = directory / "summary.json"
-    records, config = {}, {}
+    records, config, data = {}, {}, {}
     frozen = directory.parents[2] / "configs" / f"{protocol}_{directory.parent.name}_{arm}.yaml"
     if (directory / "resolved_config.yaml").is_file():
         config = yaml.safe_load((directory / "resolved_config.yaml").read_text())
     if summary.is_file():
         sampling = config["sampling"]
         if frozen.is_file():
-            original = yaml.safe_load(frozen.read_text())
-            for section in ("sampling", "alchemy", "lambda_schedule", "dynamics", "forcefield", "membrane",
-                            "restraints", "thermodynamics"):
-                if original.get(section) != config.get(section):
-                    raise ValueError(f"{directory} differs from its pilot configuration in {section}")
+            check_settings(config, yaml.safe_load(frozen.read_text()), directory)
+        if pilot_config is not None and pilot_config.is_file():
+            check_settings(config, yaml.safe_load(pilot_config.read_text()), directory)
         if (sampling["rest2"]["scale"] != (1.5 if arm == "rest2" else 1.0)
                 or sampling.get("gamd", {}).get("enabled", False) != (arm == "gamd")
                 or sampling["repeats"] != REPEATS[protocol] or sampling["production_ns"] != 5.0):
@@ -111,8 +120,12 @@ def predictions(directory, protocol, arm, exp):
             if name not in exp or name in records or (not abfe and name != f"{row['ligand_a']}~{row['ligand_b']}"):
                 raise ValueError(f"{directory} has an unexpected or duplicate {key} {name}")
             records[name] = row
+    not_run = units_not_run(directory, data) if full else {}
     for name, truth in exp.items():
         row = records.get(name, {})
+        stopped = (not_run.get(name) or row.get("not_run") or row.get("not_run_reason")) if full else None
+        if stopped:
+            row = {}
         expected = range(REPEATS[protocol])
         ids = [r["repeat"] for r in row.get("repeats", [])]
         if len(set(ids)) != len(ids) or any(r not in expected for r in ids):
@@ -125,14 +138,17 @@ def predictions(directory, protocol, arm, exp):
         if frozen.is_file() or unit.exists():
             complete = complete and all(d and d.get("production_ns") == 5 and bool(d["gamd"]) == (arm == "gamd")
                                         for d in legs.values())
-        failure = row.get("failed_legs") or row.get("not_combined") or row.get("inconsistent_legs")
+        failure = stopped or row.get("failed_legs") or row.get("not_combined") or row.get("inconsistent_legs")
         if not complete and not failure:
-            failure = row.get("repeats") if not abfe and row else "missing or incomplete result"
+            failure = (row.get("repeats") if not abfe else None) or "missing or incomplete result"
+        network = {}
+        if full and not abfe:
+            network = {"conditions": row.get("conditions"), "inconsistent_edges": data.get("inconsistent_edges") or []}
         yield {"id": name, "arm": arm, "complete": complete, "n": len(repeats), "experiment": truth,
                "prediction": pred, "error": None if pred is None else pred - truth,
                "sd": row.get("dg_bind_std"), "se": row.get("dg_bind_error" if abfe else "se"),
                "not_reliable": row.get("not_reliable", []), "few_samples": row.get("few_samples", []),
-               "failures": failure, "repeats": repeats, "legs": legs}
+               "failures": failure, "repeats": repeats, "legs": legs, **network}
 
 
 def paired_scores(pred, exp):
@@ -152,11 +168,33 @@ def paired_scores(pred, exp):
     return scores, differences
 
 
-def network_scores(target, rows):
+def network_scores(target, rows, root, pilot_root):
     """Fit the same graph for both methods. An incomplete, disconnected graph has no dG comparison."""
     import networkx as nx
 
     from cufep.rbfe.network import Edge, cycle_closures, ligand_dg
+    from cufep.rbfe.run import network_differences
+
+    issues = list(dict.fromkeys(message for r in rows for message in r["inconsistent_edges"]))
+    # The ordinary network check reads prep/prep.json under a single root. Give it a temporary
+    # view of the paired edges from both roots, including the pilot's molecule digests.
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / "edges"
+        folder.mkdir()
+        records = []
+        for r in rows:
+            name = r["id"]
+            source = pilot_root if r["source"] == "pilot" else root
+            directory = source / "rbfe" / target / r["arm"] / "edges" / name
+            (folder / name).symlink_to(directory.resolve(), target_is_directory=True)
+            a, b = name.split("~")
+            records.append({"edge": name, "ligand_a": a, "ligand_b": b, "ddg": r["prediction"],
+                            "conditions": r["conditions"]})
+            if r["se"] is None or r["se"] <= 0:
+                issues.append(f"{name} has no positive standard error")
+        issues.extend(network_differences(tmp, records))
+    if issues:
+        return {"cycles": [], "centred_dg": None, "reason": ". ".join(dict.fromkeys(issues))}
 
     exp = {name: r["exp"] for name, r in read_reference(target).items()}
     graph = nx.Graph()
@@ -170,10 +208,33 @@ def network_scores(target, rows):
     return result
 
 
-def compare(root, protocol, target, scope):
+def compare(root, protocol, target, scope, pilot_root=None):
     exp = reference(protocol, target, scope)
     arms = ARMS[protocol]
-    rows = [row for arm in arms for row in predictions(root / protocol / target / arm, protocol, arm, exp)]
+    if scope == "full":
+        from gamd_full import FULL_ARMS
+
+        arms = FULL_ARMS[protocol]
+    sources = [(root, exp)]
+    if pilot_root is not None:
+        if scope != "full":
+            raise ValueError("--pilot-root requires --scope full")
+        case = PILOT[protocol][target]
+        # The disjoint expected sets also reject a duplicate pilot result in the full directory.
+        sources = [(root, {k: v for k, v in exp.items() if k != case}), (pilot_root, {case: exp[case]})]
+    rows = []
+    for arm in arms:
+        by_id = {}
+        for source, expected in sources:
+            directory = source / protocol / target / arm
+            pilot_config = None
+            if pilot_root and source != pilot_root:
+                pilot_config = pilot_root / protocol / target / arm / "resolved_config.yaml"
+            for row in predictions(directory, protocol, arm, expected, full=scope == "full", pilot_config=pilot_config):
+                if scope == "full":
+                    row["source"] = "pilot" if source == pilot_root else "full"
+                by_id[row["id"]] = row
+        rows.extend(by_id[name] for name in exp)
     done = {arm: {r["id"]: r for r in rows if r["arm"] == arm and r["complete"]} for arm in arms}
     common = [name for name in exp if all(name in done[arm] for arm in arms)]
     pred = {arm: [done[arm][name]["prediction"] for name in common] for arm in arms}
@@ -182,14 +243,21 @@ def compare(root, protocol, target, scope):
         scores, delta = paired_scores(pred, [exp[name] for name in common])
         if protocol == "rbfe":
             for arm in arms:
-                scores[arm]["network"] = network_scores(target, [done[arm][name] for name in common])
-    projected = {}
+                scores[arm]["network"] = network_scores(target, [done[arm][name] for name in common], root, pilot_root)
+    projected, details = {}, {}
     if scope == "pilot":
         for row in rows:
             totals = [(d or {}).get("md_ns", {}).get("total") for d in row["legs"].values()]
             if row["complete"] and None not in totals:
                 projected[row["arm"]] = sum(totals) * len(reference(protocol, target, "full"))
-    return {"protocol": protocol, "target": target, "expected": list(exp), "common": common,
+    else:
+        excluded = {}
+        for row in rows:
+            row["paired"] = row["id"] in common
+            if not row["complete"]:
+                excluded.setdefault(row["id"], {})[row["arm"]] = row["failures"]
+        details["excluded"] = excluded
+    return {"protocol": protocol, "target": target, "expected": list(exp), "common": common, **details,
             "projected_full_md_ns": projected,
             "coverage": {a: len(done[a]) for a in arms}, "scores": scores, "differences": delta, "rows": rows}
 
@@ -227,7 +295,8 @@ def markdown(scope, groups):
              "RBFE uses raw B − A edges with one calculation and its SE per edge. Incomplete rows are excluded from "
              "paired scores. NOT RELIABLE results are included.", ""]
     if scope == "full":
-        lines += ["Scores use the same complete IDs across all arms of a target. RMSE intervals use 2,000 paired "
+        lines += ["ABFE compares REST2 with no REST2. RBFE compares GaMD with REST2. "
+                  "Scores use the same complete IDs across both arms of a target. RMSE intervals use 2,000 paired "
                   "bootstrap draws (seed 0, 95%). Edges share ligands. These descriptive intervals do not estimate "
                   "run-to-run variation.", ""]
     for group in groups:
@@ -241,6 +310,12 @@ def markdown(scope, groups):
             lines.append(f"| {r['id']} | {r['arm']} | {runs} | {values} | "
                          f"{'yes' if r['not_reliable'] else ''} | {'yes' if r['few_samples'] else ''} |")
         lines.append("")
+        if scope == "full":
+            if imported := {r["id"] for r in group["rows"] if r["source"] == "pilot"}:
+                lines.append(f"- The pilot covers {', '.join(sorted(imported))}.")
+            for name, reasons in group["excluded"].items():
+                why = ", ".join(f"{arm} ({reason})" for arm, reason in reasons.items())
+                lines.append(f"- Paired scores exclude {name} due to incomplete results for {why}.")
         if scope == "pilot":
             lines.extend(leg_table(group["rows"]))
             if projected := group["projected_full_md_ns"]:
@@ -256,6 +331,8 @@ def markdown(scope, groups):
             elif dg := s["network"]["centred_dg"]:
                 lines.append(f"  Network ΔG RMSE {number(dg['rmse'])}, τ {number(dg['kendall_tau'])}, "
                              f"R² {number(dg['pearson_r2'])}.")
+            elif reason := s["network"].get("reason"):
+                lines.append(f"  No network estimate. {reason}.")
             else:
                 lines.append("  The common edges do not connect all ligands.")
         for label, d in group["differences"].items():
@@ -320,28 +397,39 @@ def plot(path, groups, scope):
     fig, axes = plt.subplots(2, 2, figsize=(12, height), layout="constrained")
     for ax, g in zip(axes.flat, groups, strict=True):
         ax.axvline(0, color="#777777", lw=0.7)
-        arms = ARMS[g["protocol"]]
+        arms = list(g["coverage"])
         for i, arm in enumerate(arms):
-            rows = [r for r in g["rows"] if r["arm"] == arm and r["complete"]]
+            rows = [r for r in g["rows"] if r["arm"] == arm and r["paired"]]
             y = [g["expected"].index(r["id"]) + 0.2 * (i - (len(arms) - 1) / 2) for r in rows]
             ax.scatter([r["error"] for r in rows], y, color=colours[arm], label=arm)
         ax.set_yticks(range(len(g["expected"])), g["expected"])
-        ax.set_title(f"{g['protocol'].upper()} · {g['target'].upper()}")
+        ax.set_title(f"{g['protocol'].upper()} · {g['target'].upper()} · {len(g['common'])} paired cases")
         ax.set_xlabel("Prediction − experiment (kcal/mol)")
-        ax.margins(y=0.15)
-    fig.legend(*axes[0, 0].get_legend_handles_labels(), loc="outside lower center", ncols=3, frameon=False)
+        ax.legend(loc="upper center", ncols=2, frameon=False)
+        ax.set_ylim(len(g["expected"]) - 0.3, -2.2)
     publish(path, lambda tmp: fig.savefig(tmp, format="png", dpi=150))
     plt.close(fig)
 
 
-def report(root, scope="pilot"):
-    groups = [compare(root, protocol, target, scope) for protocol in PILOT for target in PILOT[protocol]]
+def report(root, scope="pilot", pilot_root=None):
     origin = root / "origin.json"
     data = {"scope": scope, "origin": json.loads(origin.read_text()) if origin.is_file() else None,
-            "units": "kcal/mol for predictions, errors and uncertainties", "groups": groups}
+            "units": "kcal/mol for predictions, errors and uncertainties"}
+    if pilot_root is not None:
+        if scope != "full" or pilot_root.resolve() == root.resolve():
+            raise ValueError("--pilot-root needs --scope full and separate pilot and full directories")
+        pilot = json.loads((pilot_root / "origin.json").read_text())
+        for field in ("commit", "image"):
+            if not pilot.get(field) or pilot[field] != (data["origin"] or {}).get(field):
+                raise ValueError(f"Cannot combine results with missing or different {field}")
+        data["pilot_origin"] = pilot
+    groups = [compare(root, protocol, target, scope, pilot_root) for protocol in PILOT for target in PILOT[protocol]]
+    data["groups"] = groups
     stream = io.StringIO()
     columns = ("id", "arm", "complete", "n", "experiment", "prediction", "error", "sd", "se", "not_reliable",
                "few_samples", "failures", "repeats")
+    if scope == "full":
+        columns += ("source", "paired")
     writer = csv.DictWriter(stream, fieldnames=("protocol", "target", *columns))
     writer.writeheader()
     for g in groups:
@@ -358,5 +446,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--scope", choices=["pilot", "full"], default="pilot", help="only read existing results")
+    parser.add_argument("--pilot-root", type=Path, help="with --scope full, read the omitted cases from this pilot")
     args = parser.parse_args()
-    report(args.root, args.scope)
+    report(args.root, args.scope, args.pilot_root)

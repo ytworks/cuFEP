@@ -1,4 +1,4 @@
-"""The selection and the comparison of the GaMD pilot. No simulation is run."""
+"""The GaMD pilot and the two full comparisons. No simulation is run."""
 import csv
 import json
 from pathlib import Path
@@ -45,22 +45,106 @@ def write_arm(root, protocol, arm, data):
     (directory / "summary.json").write_text(json.dumps(data))
 
 
+def split_edges(exp):
+    edges = [{"edge": name, "ligand_a": name.split("~")[0], "ligand_b": name.split("~")[1],
+              "ddg": y, "se": 0.2, "conditions": {"temperature_K": 298.15},
+              "repeats": [{"repeat": 0, "ddg": y}]} for name, y in exp.items()]
+    held, = [e for e in edges if e["edge"] == "ejm_55~ejm_54"]
+    return held, [e for e in edges if e is not held]
+
+
 def test_scores_match_ids_keep_flagged_predictions_and_resample_the_same_pairs(report, tmp_path):
     # Opposite errors of varying sizes have equal RMSE on *every paired resample*, even with shuffled records.
     exp = list(report.reference("abfe", "tyk2", "full").items())[:5]
-    for arm, sign in [("rest2", 1), ("gamd", -1), ("no_rest2", 2)]:
+    for arm, sign in [("rest2", 1), ("no_rest2", -1)]:
         rows = []
         for i, (name, value) in enumerate(exp):
-            n = 2 if i == 4 and arm == "gamd" else 3
+            n = 2 if i == 4 and arm == "no_rest2" else 3
             pred = value + sign * i
             rows.append({"ligand": name, "dg_bind": pred, "not_reliable": ["complex"] if i == 3 else [],
                          "repeats": [{"repeat": r, "dg_bind": pred} for r in range(n)]})
-        write_arm(tmp_path, "abfe", arm, rows[::-1] if arm == "gamd" else rows)
+        write_arm(tmp_path, "abfe", arm, rows[::-1] if arm == "no_rest2" else rows)
     result = report.compare(tmp_path, "abfe", "tyk2", "full")
-    assert result["coverage"] == {"gamd": 4, "rest2": 5, "no_rest2": 5}
+    assert result["coverage"] == {"rest2": 5, "no_rest2": 4}
     assert result["common"] == [name for name, _ in exp[:4]]
-    assert result["scores"]["gamd"]["rmse"] == pytest.approx((14 / 4) ** 0.5)
-    assert result["differences"]["gamd - rest2"]["rmse_ci95"] == pytest.approx([0, 0])
+    assert result["scores"]["no_rest2"]["rmse"] == pytest.approx((14 / 4) ** 0.5)
+    assert result["differences"]["rest2 - no_rest2"]["rmse_ci95"] == pytest.approx([0, 0])
+
+
+def test_full_report_imports_only_the_matching_pilot_rows_once(report, tmp_path):
+    pilot, full = tmp_path / "pilot", tmp_path / "full"
+    origin = {"commit": "123", "image": "sha256:test"}
+    for root, start in ((pilot, 1), (full, 0)):
+        root.mkdir()
+        (root / "origin.json").write_text(json.dumps(dict(origin, host_gpus=list(range(start, 8)))))
+    for arm in ("no_rest2", "rest2"):
+        for root, name in ((pilot, "ejm_49"), (full, "jmc_23")):
+            write_arm(root, "abfe", arm, [{"ligand": name, "dg_bind": -8,
+                                           "repeats": [{"repeat": i, "dg_bind": -8} for i in range(3)]}])
+    # A prior result for an interrupted unit must not reappear in the paired scores.
+    (full / "abfe/tyk2/rest2/not_run.json").write_text(json.dumps({"units": {"jmc_23": "stopped"}}))
+    write_arm(pilot, "abfe", "gamd", [{"ligand": "excluded from full"}])
+    exp = report.reference("rbfe", "tyk2", "full")
+    held, edges = split_edges(exp)
+    for arm in ("rest2", "gamd"):
+        write_arm(pilot, "rbfe", arm, {"edges": [held]})
+        write_arm(full, "rbfe", arm, {"edges": edges})
+    report.report(full, "full", pilot_root=pilot)
+    result = json.loads((full / "full.json").read_text())
+    groups = {g["protocol"]: g for g in result["groups"] if g["target"] == "tyk2"}
+    assert groups["abfe"]["common"] == ["ejm_49"]
+    assert groups["abfe"]["excluded"]["jmc_23"] == {"rest2": "stopped"}
+    assert groups["rbfe"]["common"] == list(exp)
+    assert groups["rbfe"]["scores"]["gamd"]["network"]["centred_dg"]["rmse"] == pytest.approx(0)
+    assert groups["rbfe"]["differences"]["gamd - rest2"]["rmse_ci95"] == [0, 0]
+    rows = list(csv.DictReader((full / "full.csv").open()))
+    assert len(rows) == 2 * (16 + 17 + 22 + 21)
+    assert all(row["arm"] != "gamd" for row in rows if row["protocol"] == "abfe")
+    assert sum(row["source"] == "pilot" for row in rows) == 8
+    assert "stopped" in (full / "full.md").read_text() and (full / "full.png").is_file()
+    assert not (pilot / "full.json").exists()
+    # The held-out directed edge cannot also be in the remainder.
+    (full / "rbfe/tyk2/gamd/summary.json").write_text(json.dumps({"edges": [*edges, held]}))
+    with pytest.raises(ValueError, match="ejm_55~ejm_54"):
+        report.report(full, "full", pilot_root=pilot)
+    (pilot / "origin.json").write_text(json.dumps(dict(origin, image="other")))
+    with pytest.raises(ValueError, match="image"):
+        report.report(full, "full", pilot_root=pilot)
+
+
+@pytest.mark.parametrize("problem", ["inconsistent_edges", "temperature", "zero_se"])
+def test_incompatible_network_keeps_the_raw_edge_comparison(report, tmp_path, problem):
+    pilot, full = tmp_path / "pilot", tmp_path / "full"
+    exp = report.reference("rbfe", "tyk2", "full")
+    held, edges = split_edges(exp)
+    summary = {"edges": edges}
+    if problem == "inconsistent_edges":
+        summary["inconsistent_edges"] = ["different protein input"]
+    elif problem == "temperature":
+        held["conditions"]["temperature_K"] = 310
+    else:
+        held["se"] = 0
+    for arm in ("rest2", "gamd"):
+        write_arm(pilot, "rbfe", arm, {"edges": [held]})
+        write_arm(full, "rbfe", arm, summary)
+    group = report.compare(full, "rbfe", "tyk2", "full", pilot)
+    assert len(group["scores"]) == 2
+    for score in group["scores"].values():
+        assert score["rmse"] == 0 and score["n"] == len(exp)
+        assert score["network"]["centred_dg"] is None
+        assert not score["network"]["cycles"] and score["network"]["reason"]
+
+
+def test_pilot_and_remaining_edges_must_identify_the_same_molecule(report, tmp_path):
+    rows = []
+    for source, edge in [("pilot", "ejm_55~ejm_54"), ("full", "ejm_42~ejm_54")]:
+        prep = tmp_path / source / "rbfe/tyk2/rest2/edges" / edge / "prep"
+        prep.mkdir(parents=True)
+        (prep / "prep.json").write_text(json.dumps({"made_from": {"ligand_b": f"digest-{source}"}}))
+        rows.append({"id": edge, "arm": "rest2", "prediction": 1, "se": 0.2, "source": source,
+                     "inconsistent_edges": [], "conditions": {}})
+    network = report.network_scores("tyk2", rows, tmp_path / "full", tmp_path / "pilot")
+    assert "ligand ejm_54" in network["reason"]
 
 
 def test_pilot_report_uses_raw_directed_edges_and_shows_missing_arms(report, tmp_path):
