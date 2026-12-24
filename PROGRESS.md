@@ -37,6 +37,7 @@ PR #42: selective dihedral GaMD is opt-in for both protocols (docs/plans/2026-12
 The owner approved the two-arm comparisons after the pilot. RBFE first (REST2 vs GaMD), then
 ABFE (REST2 off vs REST2). Running on eight GPUs using the pilot image at 3c78d37.
 The revised design includes 16 pilot calculations and 268 new ones. No ABFE GaMD in the full sets.
+TYK2 RBFE REST2 complete (22/22), GaMD running. See the per-ligand and per-edge tables in the plan.
 
 | item | status |
 |---|---|
@@ -107,6 +108,14 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-24 — [progress] TYK2 RBFE REST2 results against experiment
+- What: 22/22 directed edges, one calculation of 5 ns/window, including the pilot. ΔΔG RMSE
+  0.746 [0.472, 1.050] kcal/mol. For 16 ligands with the mean fixed to the experimental mean,
+  ΔG RMSE 0.581 [0.383, 0.708] (95% bootstrap intervals). One NOT RELIABLE complex leg,
+  ejm_31 → ejm_48, included. No comparison with the running GaMD set yet.
+- Refs: PR #42, docs/plans/2026-12-23-gamd-accuracy.md, image cufep:3c78d37f317e,
+  runs/gamd_full_3c78d37f317e/ and runs/gamd_3c78d37f317e/
 
 ### 2026-12-24 — [amendment] Two arms per protocol, RBFE first
 - What: the owner authorised the full comparisons on eight GPUs. Started TYK2 RBFE with REST2.

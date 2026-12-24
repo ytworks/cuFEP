@@ -79,8 +79,9 @@ def test_full_report_imports_only_the_matching_pilot_rows_once(report, tmp_path)
         (root / "origin.json").write_text(json.dumps(dict(origin, host_gpus=list(range(start, 8)))))
     for arm in ("no_rest2", "rest2"):
         for root, name in ((pilot, "ejm_49"), (full, "jmc_23")):
-            write_arm(root, "abfe", arm, [{"ligand": name, "dg_bind": -8,
-                                           "repeats": [{"repeat": i, "dg_bind": -8} for i in range(3)]}])
+            write_arm(root, "abfe", arm, [{"ligand": name, "dg_bind": -8, "dg_bind_std": 1.0,
+                                           "dg_bind_error": 0.2,
+                                           "repeats": [{"repeat": i, "dg_bind": -9 + i} for i in range(3)]}])
     # A prior result for an interrupted unit must not reappear in the paired scores.
     (full / "abfe/tyk2/rest2/not_run.json").write_text(json.dumps({"units": {"jmc_23": "stopped"}}))
     write_arm(pilot, "abfe", "gamd", [{"ligand": "excluded from full"}])
@@ -96,11 +97,20 @@ def test_full_report_imports_only_the_matching_pilot_rows_once(report, tmp_path)
     assert groups["abfe"]["excluded"]["jmc_23"] == {"rest2": "stopped"}
     assert groups["rbfe"]["common"] == list(exp)
     assert groups["rbfe"]["scores"]["gamd"]["network"]["centred_dg"]["rmse"] == pytest.approx(0)
+    assert groups["rbfe"]["dg"]["gamd"]["scores"] == groups["rbfe"]["scores"]["gamd"]["network"]["centred_dg"]
     assert groups["rbfe"]["differences"]["gamd - rest2"]["rmse_ci95"] == [0, 0]
     rows = list(csv.DictReader((full / "full.csv").open()))
     assert len(rows) == 2 * (16 + 17 + 22 + 21)
     assert all(row["arm"] != "gamd" for row in rows if row["protocol"] == "abfe")
     assert sum(row["source"] == "pilot" for row in rows) == 8
+    with (full / "full_dg.csv").open() as f:
+        dg = list(csv.DictReader(f))
+    assert list(dg[0]) == ["protocol", "target", "id", "arm", "experiment", "prediction", "error", "se", "sd"]
+    assert all(r["sd"] == "" for r in dg if r["protocol"] == "rbfe")
+    assert all((r["se"], r["sd"]) == ("0.2", "1.0") for r in dg if r["protocol"] == "abfe")
+    assert len([r for r in dg if r["protocol"] == "rbfe"]) == 2 * 16
+    assert [(r["id"], r["prediction"]) for r in dg if r["protocol"] == "abfe" and r["arm"] == "rest2"] == [
+        ("ejm_49", "-8")]
     assert "stopped" in (full / "full.md").read_text() and (full / "full.png").is_file()
     assert not (pilot / "full.json").exists()
     # The held-out directed edge cannot also be in the remainder.
@@ -110,6 +120,33 @@ def test_full_report_imports_only_the_matching_pilot_rows_once(report, tmp_path)
     (pilot / "origin.json").write_text(json.dumps(dict(origin, image="other")))
     with pytest.raises(ValueError, match="image"):
         report.report(full, "full", pilot_root=pilot)
+
+
+def test_full_arm_ligand_dg_includes_pilot_while_other_arm_is_pending(report, tmp_path):
+    # A +1.6 kcal/mol offset on one ligand becomes +1.5 after matching the mean over 16 ligands.
+    pilot, full = tmp_path / "pilot", tmp_path / "full"
+    exp = report.reference("rbfe", "tyk2", "full")
+    offset = {"ejm_55": 1.6}
+    for name in exp:
+        a, b = name.split("~")
+        exp[name] += offset.get(b, 0) - offset.get(a, 0)
+    held, edges = split_edges(exp)
+    write_arm(pilot, "rbfe", "rest2", {"edges": [held]})
+    for arm in ("rest2", "gamd"):
+        write_arm(full, "rbfe", arm, {"edges": edges})
+    result = report.compare(full, "rbfe", "tyk2", "full", pilot)
+    # Common edges still connect every ligand. Only REST2 has the entire network.
+    assert result["scores"]["gamd"]["network"]["centred_dg"] is not None
+    assert not result["dg"]["gamd"]["rows"] and result["dg"]["gamd"]["scores"] is None
+    dg = result["dg"]["rest2"]
+    assert dg["scores"]["rmse"] == pytest.approx(0.15 ** 0.5)
+    assert dg["scores"]["mue"] == pytest.approx(3.0 / 16)
+    assert len(dg["rows"]) == 16
+    for row in dg["rows"]:
+        assert row["se"] > 0
+        assert row["error"] == pytest.approx(offset.get(row["id"], 0) - 0.1)
+        assert row["prediction"] == pytest.approx(row["experiment"] + row["error"])
+    assert "ejm_55 | rest2 | -9.210 | -7.710 | 1.500" in report.markdown("full", [result])
 
 
 @pytest.mark.parametrize("problem", ["inconsistent_edges", "temperature", "zero_se"])
@@ -129,6 +166,7 @@ def test_incompatible_network_keeps_the_raw_edge_comparison(report, tmp_path, pr
         write_arm(full, "rbfe", arm, summary)
     group = report.compare(full, "rbfe", "tyk2", "full", pilot)
     assert len(group["scores"]) == 2
+    assert all(not dg["rows"] and dg["reason"] for dg in group["dg"].values())
     for score in group["scores"].values():
         assert score["rmse"] == 0 and score["n"] == len(exp)
         assert score["network"]["centred_dg"] is None
@@ -159,6 +197,7 @@ def test_pilot_report_uses_raw_directed_edges_and_shows_missing_arms(report, tmp
     assert gamd["complete"] == "False" and gamd["prediction"] == ""
     group = json.loads((tmp_path / "pilot.json").read_text())["groups"][2]
     assert not group["common"] and not group["scores"]
+    assert "dg" not in group and not (tmp_path / "pilot_dg.csv").exists()
     assert name in (tmp_path / "pilot.md").read_text()
     assert (tmp_path / "pilot.png").read_bytes().startswith(b"\x89PNG")
 

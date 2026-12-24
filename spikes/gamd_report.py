@@ -5,6 +5,7 @@
 
 Both roots hold {abfe,rbfe}/{tyk2,a2a}/ARM. With --pilot-root the full runs must omit
 the pilot compounds. Only their approved arms are read from the original pilot runs.
+The full report also writes full_dg.csv with raw ABFE and mean-matched RBFE ligand estimates.
 """
 from __future__ import annotations
 
@@ -26,6 +27,7 @@ from cufep.files import publish, publish_text
 
 BOOTSTRAPS = 2000
 SEED = 0
+DG_COLUMNS = ("id", "experiment", "prediction", "error", "se", "sd")
 
 
 def reference(protocol, target, scope):
@@ -168,8 +170,8 @@ def paired_scores(pred, exp):
     return scores, differences
 
 
-def network_scores(target, rows, root, pilot_root):
-    """Fit the same graph for both methods. An incomplete, disconnected graph has no dG comparison."""
+def network_scores(target, rows, root, pilot_root, *, include_ligands=False):
+    """Fit the selected edges after checking the joint network across both source directories."""
     import networkx as nx
 
     from cufep.rbfe.network import Edge, cycle_closures, ligand_dg
@@ -177,7 +179,7 @@ def network_scores(target, rows, root, pilot_root):
 
     issues = list(dict.fromkeys(message for r in rows for message in r["inconsistent_edges"]))
     # The ordinary network check reads prep/prep.json under a single root. Give it a temporary
-    # view of the paired edges from both roots, including the pilot's molecule digests.
+    # view of the selected edges from both roots, including the pilot's molecule digests.
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp) / "edges"
         folder.mkdir()
@@ -205,7 +207,26 @@ def network_scores(target, rows, root, pilot_root):
     if nx.is_connected(graph):
         values = ligand_dg(list(exp), edges, exp)["values"]
         result["centred_dg"] = metrics([values[name][0] for name in exp], list(exp.values()))
+        if include_ligands:
+            result["ligands"] = [{"id": name, "experiment": exp[name], "prediction": dg,
+                                  "error": dg - exp[name], "se": se, "sd": None} for name, (dg, se) in values.items()]
     return result
+
+
+def arm_dg(protocol, expected, done, network):
+    """Absolute estimates are available per ligand. A relative estimate requires every edge."""
+    abfe = protocol == "abfe"
+    rows = [{k: r[k] for k in DG_COLUMNS} for r in done.values()] if abfe else []
+    out = {"reference": "raw ABFE" if abfe else "mean of the experimental values", "rows": rows, "scores": None}
+    if len(done) < len(expected):
+        out["reason"] = f"{len(done)} of {len(expected)} {'ligands' if abfe else 'edges'} complete"
+    elif abfe:
+        out["scores"] = metrics([r["prediction"] for r in rows], [r["experiment"] for r in rows])
+    elif network["centred_dg"] is None:
+        out["reason"] = network.get("reason", "The edges do not connect all ligands")
+    else:
+        out.update(rows=network["ligands"], scores=network["centred_dg"])
+    return out
 
 
 def compare(root, protocol, target, scope, pilot_root=None):
@@ -241,9 +262,6 @@ def compare(root, protocol, target, scope, pilot_root=None):
     scores, delta = {}, {}
     if common and scope == "full":
         scores, delta = paired_scores(pred, [exp[name] for name in common])
-        if protocol == "rbfe":
-            for arm in arms:
-                scores[arm]["network"] = network_scores(target, [done[arm][name] for name in common], root, pilot_root)
     projected, details = {}, {}
     if scope == "pilot":
         for row in rows:
@@ -257,6 +275,18 @@ def compare(root, protocol, target, scope, pilot_root=None):
             if not row["complete"]:
                 excluded.setdefault(row["id"], {})[row["arm"]] = row["failures"]
         details["excluded"] = excluded
+        details["dg"] = {}
+        for arm, completed in done.items():
+            network = None
+            if protocol == "rbfe" and len(completed) == len(exp):
+                network = network_scores(target, list(completed.values()), root, pilot_root, include_ligands=True)
+            if protocol == "rbfe" and common:
+                if len(common) == len(exp):
+                    scores[arm]["network"] = {k: v for k, v in network.items() if k != "ligands"}
+                else:
+                    paired = [completed[name] for name in common]
+                    scores[arm]["network"] = network_scores(target, paired, root, pilot_root)
+            details["dg"][arm] = arm_dg(protocol, exp, completed, network)
     return {"protocol": protocol, "target": target, "expected": list(exp), "common": common, **details,
             "projected_full_md_ns": projected,
             "coverage": {a: len(done[a]) for a in arms}, "scores": scores, "differences": delta, "rows": rows}
@@ -288,6 +318,24 @@ def leg_table(rows):
     return lines + [""] if len(lines) > 2 else []
 
 
+def dg_table(group):
+    lines = ["### Ligand ΔG by arm", ""]
+    for arm, result in group["dg"].items():
+        if s := result["scores"]:
+            lines.append(f"- {arm} full-arm scores for {len(result['rows'])} ligands. "
+                         f"RMSE {number(s['rmse'])}, MAE {number(s['mue'])}, τ {number(s['kendall_tau'])}, "
+                         f"Pearson R² {number(s['pearson_r2'])}.")
+        else:
+            lines.append(f"- {arm} has no full-arm scores. {result['reason']}.")
+    rows = [(arm, row) for arm, result in group["dg"].items() for row in result["rows"]]
+    if rows:
+        lines += ["", "| Ligand | Arm | Exp | Prediction | Error | SE | SD |", "|---|---|---:|---:|---:|---:|---:|"]
+        for arm, row in rows:
+            values = " | ".join(number(row[k]) for k in DG_COLUMNS[1:])
+            lines.append(f"| {row['id']} | {arm} | {values} |")
+    return lines + [""]
+
+
 def markdown(scope, groups):
     lines = [f"# GaMD comparison ({scope})", "",
              "Energies in kcal/mol. Errors are prediction minus experiment. ABFE uses the mean of three runs. "
@@ -296,9 +344,13 @@ def markdown(scope, groups):
              "paired scores. NOT RELIABLE results are included.", ""]
     if scope == "full":
         lines += ["ABFE compares REST2 with no REST2. RBFE compares GaMD with REST2. "
-                  "Scores use the same complete IDs across both arms of a target. RMSE intervals use 2,000 paired "
+                  "Paired scores use IDs complete in both arms of a target. RMSE intervals use 2,000 paired "
                   "bootstrap draws (seed 0, 95%). Edges share ligands. These descriptive intervals do not estimate "
-                  "run-to-run variation.", ""]
+                  "run-to-run variation.", "",
+                  "Ligand ΔG scores use all cases in each arm independently, even while the other arm is pending. "
+                  "ABFE lists raw values for each complete ligand. RBFE requires all edges and shifts network "
+                  "estimates to match the experimental mean. Its SE measures uncertainty relative to the network mean.",
+                  ""]
     for group in groups:
         lines += [f"## {group['protocol'].upper()} · {group['target'].upper()}", "",
                   f"All arms completed {len(group['common'])} of {len(group['expected'])} cases.", "",
@@ -311,6 +363,7 @@ def markdown(scope, groups):
                          f"{'yes' if r['not_reliable'] else ''} | {'yes' if r['few_samples'] else ''} |")
         lines.append("")
         if scope == "full":
+            lines += ["### Paired scores", ""]
             if imported := {r["id"] for r in group["rows"] if r["source"] == "pilot"}:
                 lines.append(f"- The pilot covers {', '.join(sorted(imported))}.")
             for name, reasons in group["excluded"].items():
@@ -338,6 +391,8 @@ def markdown(scope, groups):
         for label, d in group["differences"].items():
             lines.append(f"- {label} ΔRMSE {number(d['rmse'])}{interval(d['rmse_ci95'])}.")
         lines.append("")
+        if scope == "full":
+            lines.extend(dg_table(group))
     return "\n".join(lines)
 
 
@@ -438,6 +493,15 @@ def report(root, scope="pilot", pilot_root=None):
             writer.writerow(dict(fields, protocol=g["protocol"], target=g["target"]))
     publish_text(root / f"{scope}.json", json.dumps(data, indent=2, allow_nan=False))
     publish_text(root / f"{scope}.csv", stream.getvalue())
+    if scope == "full":
+        stream = io.StringIO()
+        writer = csv.DictWriter(stream, fieldnames=("protocol", "target", "id", "arm", *DG_COLUMNS[1:]))
+        writer.writeheader()
+        for g in groups:
+            for arm, result in g["dg"].items():
+                for row in result["rows"]:
+                    writer.writerow(dict(row, protocol=g["protocol"], target=g["target"], arm=arm))
+        publish_text(root / "full_dg.csv", stream.getvalue())
     publish_text(root / f"{scope}.md", markdown(scope, groups))
     plot(root / f"{scope}.png", groups, scope)
 
