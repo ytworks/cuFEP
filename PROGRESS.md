@@ -31,12 +31,11 @@ OpenMM, on all GPUs of a machine, from two files.
 
 ## Current Status
 
-Snapshot date: 2026-12-24. Main 092d9ef includes the staged v2 restraint (#39) and OpenMM 8.6.1 (#41).
+Snapshot date: 2026-12-25. Main 092d9ef includes the staged v2 restraint (#39) and OpenMM 8.6.1 (#41).
 Analysis version 10. The accuracy pages and benchmark records (#32) predate those changes.
 PR #42: selective dihedral GaMD is opt-in for both protocols (docs/plans/2026-12-23-gamd-accuracy.md).
-The owner approved the two-arm comparisons after the pilot. RBFE first (REST2 vs GaMD), then
-ABFE (REST2 off vs REST2). Running on eight GPUs using the pilot image at 3c78d37.
-The revised design includes 16 pilot calculations and 268 new ones. No ABFE GaMD in the full sets.
+Only RBFE (REST2 vs GaMD) is in scope now. The owner paused ABFE before its full comparison.
+Use the four RBFE pilot calculations plus 82 new ones on eight GPUs using the pilot image at 3c78d37.
 TYK2 RBFE complete (22/22 edges per arm), A2A RBFE running. Per-ligand and per-edge tables in the plan.
 
 | item | status |
@@ -108,6 +107,13 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-25 — [amendment] Stop after RBFE
+- What: complete the 86 RBFE calculations including the four pilot cases. A stop marker at the first
+  ABFE configuration prevents the running launcher from submitting any ABFE command. Tested the
+  four-command boundary with a stand-in for the benchmark subprocess. Check each RBFE arm separately.
+- Why: the owner requested a pause after RBFE. No new ABFE until the owner resumes it.
+- Refs: PR #42, docs/plans/2026-12-23-gamd-accuracy.md, spikes/gamd_full.py
 
 ### 2026-12-24 — [progress] TYK2 RBFE comparison complete
 - What: REST2 and GaMD on the same 22 edges, 5 ns/window. ΔΔG RMSE 0.746 and 0.839 kcal/mol.

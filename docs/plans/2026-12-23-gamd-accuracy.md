@@ -2,7 +2,19 @@
 Status: In progress
 Refs: main 092d9ef、docs/protocol.md、docs/configuration.md、docs/rbfe.md
 
-## 承認後の全件比較（2026-12-24）
+## 現在の実行範囲（2026-12-25）
+
+**オーナーの指示で RBFE 終了時に停止する。** 対象は TYK2 22 辺と A2A 21 辺の REST2 と GaMD。
+先行 4 計算を含めて計 86 計算。ABFE の追加 186 計算は保留し、再開の指示があるまで実行しない。
+ABFE のパイロット結果と既定値はそのまま残す。
+
+- 実行開始後に範囲が変わったため、全件比較用の `configs/abfe_tyk2_no_rest2.yaml` に停止の印
+  `stop_after_rbfe: true` を置いた。既存の設定を上書きしないランチャーが、初回の ABFE 設定作成時に
+  非ゼロで停止する。RBFE の成否は各条件の終了コード・出力で確認する。
+  同じランチャーを使い、シミュレーションを呼ばないテストで RBFE 4 条件のみが呼ばれることを確認した。
+- 以下は承認当初の計画。実行範囲はこの節の記述を優先する。
+
+## 承認当初の全件比較（2026-12-24）
 
 オーナーはパイロットをレビューするために一度停止した後、次の範囲で全件比較を承認した。
 **RBFE を優先し、ABFE の GaMD は全件比較に含めない。** 以下のパイロット時点の案と異なる部分は、
@@ -19,10 +31,10 @@ Refs: main 092d9ef、docs/protocol.md、docs/configuration.md、docs/rbfe.md
 - ホスト GPU 0〜7 を使用。先行 16 計算は GPU 1〜7。従来と同じ計算イメージ
   `cufep:3c78d37f317e`、seed、1 窓 5 ns、各条件で RBFE は 1 辺 1 回、ABFE は 1 化合物 3 回。
   パイロットの ABFE GaMD 6 計算は元の記録にのみ残す。
-- `bash spikes/gamd_full.sh` で対象と件数を表示する。実行時のみ `--run` を付ける。
+- `bash spikes/gamd_full.sh` で対象と件数を表示する。`--run` 単独では ABFE も含むため、現在は使わない。
   `runs/gamd_3c78d37f317e/` の `origin.json` と `configs/` に照合し、
   登録済みの向きの辺と化合物から先行分を除外する。結果は `runs/gamd_full_3c78d37f317e/` に別途保存。
-  途中で止まった条件は `--only rbfe/tyk2/rest2` などで指定して、その条件の保存点から続行できる。
+  途中で止まった条件は `--run --only rbfe/tyk2/rest2` などで指定して、その条件の保存点から続行できる。
 - 先行分と同じ窓数を仮定した総 MD の概算は 125.65 µs。追加分は RBFE 10.76 µs、ABFE 107.44 µs。
   結果の比較は標的別に下記の主指標を使用し、両条件で同じ化合物・辺を揃えて行う。
 
