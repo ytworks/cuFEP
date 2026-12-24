@@ -34,8 +34,9 @@ OpenMM, on all GPUs of a machine, from two files.
 Snapshot date: 2026-12-24. Main 092d9ef includes the staged v2 restraint (#39) and OpenMM 8.6.1 (#41).
 Analysis version 10. The accuracy pages and benchmark records (#32) predate those changes.
 PR #42: selective dihedral GaMD is opt-in for both protocols (docs/plans/2026-12-23-gamd-accuracy.md).
-Pilot complete at 3c78d37 (22 calculations, 44 legs). No full sets until the owner reviews the results
-and explicitly authorises them. The last 361 calculations are neither running nor scheduled.
+The owner approved the two-arm comparisons after the pilot. RBFE first (REST2 vs GaMD), then
+ABFE (REST2 off vs REST2). Running on eight GPUs using the pilot image at 3c78d37.
+The revised design includes 16 pilot calculations and 268 new ones. No ABFE GaMD in the full sets.
 
 | item | status |
 |---|---|
@@ -106,6 +107,15 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-24 — [amendment] Two arms per protocol, RBFE first
+- What: the owner authorised the full comparisons on eight GPUs. Started TYK2 RBFE with REST2.
+  Run 82 new RBFE calculations before 186 ABFE calculations, at 5 ns/window. Use the 16 matching
+  pilot results once, with the same image and settings. The original pilot record stays intact.
+- Why: the owner requested REST2 off vs current REST2 only for ABFE and current REST2 vs GaMD
+  for RBFE, with priority for RBFE. The earlier 361 outstanding calculations no longer apply.
+- Refs: PR #42, spikes/gamd_full.sh, docs/plans/2026-12-23-gamd-accuracy.md,
+  runs/gamd_full_3c78d37f317e/
 
 ### 2026-12-24 — [progress] RBFE pilot complete, stopped for review
 - What: one 5 ns/window calculation per edge and method. ΔΔG ± SE in kcal/mol, REST2 then GaMD:
