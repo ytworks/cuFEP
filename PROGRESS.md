@@ -35,7 +35,7 @@ Snapshot date: 2026-12-25. Main fff3759 includes the staged v2 restraint (#39), 
 Analysis version 10. The accuracy pages and benchmark records (#32) predate those changes.
 REST2 stays the default. PR #42 compared REST2 and GaMD on TYK2 (22 edges) and A2A (21).
 Full ABFE is paused. A saved GaMD calibration requires its original start configurations.
-In progress: docs/plans/2026-12-25-rbfe-initial-windows.md, RBFE only. Use the 43 REST2 results
+In progress (#43): docs/plans/2026-12-25-rbfe-initial-windows.md, RBFE only. Use the 43 REST2 results
 from #42 for nine initial windows and run 12 and 16 on eight GPUs at 5 ns/window.
 
 | item | status |
@@ -107,6 +107,13 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-25 — [progress] REST2 window comparison started
+- What: checked the 43 historical estimates against 86 legs. Started TYK2 at 12 initial windows
+  on devices 0–7. Run the same devices for both targets and both new counts. No new results yet.
+  The runner checks each batch. The report pairs directed edges and reconstructs ligand estimates
+  only for complete networks. All 21 focused CPU tests passed in the stock image.
+- Refs: PR #43, docs/plans/2026-12-25-rbfe-initial-windows.md, runs/rbfe_initial_3c78d37f317e/
 
 ### 2026-12-25 — [design] RBFE accuracy by initial window count
 - What: compare nine (reuse), twelve and sixteen initial adaptive windows with REST2. The owner

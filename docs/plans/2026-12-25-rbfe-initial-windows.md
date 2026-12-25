@@ -1,6 +1,6 @@
 # RBFE で適応スケジュールの初期窓数を比較する
 Status: In progress
-Refs: PR #42, docs/plans/2026-12-23-gamd-accuracy.md, docs/configuration.md
+Refs: PR #43, PR #42, docs/plans/2026-12-23-gamd-accuracy.md, docs/configuration.md
 
 ## Context
 
@@ -46,3 +46,25 @@ TYK2 の 22 辺、A2A の 21 辺に対し、現行 REST2 の初期 9 窓の結�
 172 脚。追加窓なしの本計算は 12 窓で 5.160 µs、16 窓で 6.880 µs。
 追加分を含む実績を別途集計する。既存の 9 窓では 86 脚中 81 脚が 9 窓、5 脚が 10 窓で、
 本計算は合計 3.895 µs。標的別 ΔΔG RMSE は TYK2 0.746、A2A 1.572 kcal/mol。
+
+### 実行と出力
+
+`bash spikes/rbfe_windows.sh` でイメージ、9 窓の設定と原データを照合し、実行対象を
+列挙する。`--run` を加えると計算する。先行分と残りは同じ標的、同じ初期窓数の
+ディレクトリに保存する。再開時は既存の設定とスケジュールを確認し、結果のある辺を
+再投入しない。設定や両脚から復元した値が一致しないときは停止する。
+
+先行 8 件の完了時に `pilot`、以降は各バッチ完了時に `full` の集計を更新する。
+それぞれ JSON、Markdown、辺別 CSV、脚別 `_legs.csv`、PNG を出力する。
+`full_dg.csv` に平均を揃えたリガンド別 ΔG を記録する。全件の集計だけを再生成する例を示す。
+
+```bash
+scripts/in_docker.sh python spikes/rbfe_window_report.py --scope full
+scripts/in_docker.sh python spikes/rbfe_window_plot.py runs/rbfe_initial_3c78d37f317e/full.json
+```
+
+### 2026-12-25 の確認
+
+9 窓の 43 辺の集計を各脚の記録から照合した。最初の TYK2 12 窓の 2 辺では
+GPU の自動選択が 0〜7 であることを確認した。以降は起動時の他の負荷に左右されないように
+同じ 8 台を設定ファイルで明示する。解析条件、窓配置の規則、並列化の方法は変更しない。
