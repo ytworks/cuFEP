@@ -274,6 +274,14 @@ hot atoms carries s, a pair of a hot and a cold atom sqrt(s), a pair of two cold
 carries s if its four atoms are hot; the first and the last window are not scaled. If the rule finds every atom of
 the ligand, the System is that of `region: ligand`.
 
+To use [selective dihedral GaMD](protocol.md#selective-dihedral-gamd), set `sampling.rest2.scale: 1`
+and `sampling.gamd.enabled: true`. Each leg boosts the proper torsions of the entire hybrid ligand as
+one region. The energy includes the terms specific to A and B with their coefficients at that lambda,
+including terms that turn off at a dummy end. Neither the REST2 region nor the ABFE pocket cutoff selects
+atoms here. The two ends have zero boost. Each leg therefore needs at least three windows, including
+the initial placement of an adaptive schedule. Even if the complex takes the solvent leg's windows,
+the two legs calibrate the boost separately. The default water and terminal flip moves remain enabled.
+
 Grand canonical moves of water (`sampling.gcmc`, on by default in the complex leg; the owner's decision of
 2026-11-28): the moves of the ABFE (`docs/protocol.md`, `src/cufep/sampling/gcmc.py`), water inserted into and
 deleted from a sphere around the heavy atoms of the hybrid ligand (those of A and of B, so that the sphere is one
@@ -293,7 +301,7 @@ ghosts), and says that `sampling.gcmc.enabled: false` continues it as it was mad
 Terminal flip moves (`sampling.terminal_flip`, on by default since 2026-11-30 by the owner's decision;
 `src/cufep/sampling/terminal_flip.py`): a terminal
 aromatic group of the hybrid ligand is turned by half a turn about the bond that joins it to the rest of the
-ligand, and the move is accepted with the potential energy of the replica's state (lambda and REST2 as set), so
+ligand, and the move is accepted with the potential energy of the replica's state (including REST2 or GaMD), so
 each window keeps its distribution. A ring whose two orientations differ (a substituent in one ortho or meta
 position, a ring atom of another element) is rarely turned by MD in a pocket; the move proposes the other
 orientation directly. The method is terminal flip Monte Carlo as SOMD2 implements it (OpenBioSim/somd2,
@@ -485,6 +493,11 @@ sampling:
     region: perturbed             # perturbed (the atoms of the ligand the transformation changes) | ligand | pocket
     pocket_cutoff_nm: 0.4
     residues: []
+  gamd:
+    enabled: false                # requires rest2.scale: 1
+    sigma0_kcal_per_mol: 6.0
+    calibration_ns: 1.0
+    pocket_cutoff_nm: 0.4         # used only by the ABFE complex leg
   gcmc:
     enabled: true
     interval_ps: 4.0
@@ -523,5 +536,6 @@ output:
 | `sampling.terminal_flip.enabled`, `interval_ps` | true; 2.5 ps | the owner's decision of 2026-11-30 (plan of 2026-11-28, issue #27): over the 21 A2A edges, 13 of which have a group the moves turn, the root mean square difference from experiment was 1.66 kcal/mol without the moves and 1.56 with them, one calculation each (two calculations with the moves on an edge that ends in an asymmetric ring differed by 0.5 to 0.6); one attempt per replica and iteration of the default length, as SOMD2 attempts one move per cycle of its replica exchange |
 | `sampling.terminal_flip.opposite_substituent_stays` | true | the owner's decision of 2026-11-30; cuFEP's own second move ("Sampling" above), for rings whose substituent opposite the pivot has a hydrogen off the axis: with it the complex leg of 4o -> 4e accepted 31 moves where it had accepted none, and moved by +0.42 kcal/mol (kT ln 2 is 0.41) |
 | `sampling.rest2` | 1.5 in the middle of a leg (the ABFE's); the region `perturbed` | REST2 (Wang, Friesner and Berne 2011) for relative binding free energies: Wang, Berne and Friesner, PNAS 2012, 109, 1937; the scale is that of the ABFE (`docs/configuration.md`). The region `perturbed` (the atoms of the ligand that the transformation changes; the rule is cuFEP's own, "Sampling" above, with what was measured) is the owner's decision of 2026-11-30; `pocket`, the default of the ABFE, was that of a relative run until then, and the benchmark records of commit 957a9cf (in the tree of commit 773cb0f) are of it; those in `benchmarks/results/` are of `perturbed` |
+| `sampling.gamd` | off | The [settings and basis of the ABFE](configuration.md#selecting-gamd). cuFEP chooses the whole hybrid ligand for both legs so the same region covers the two end states of the transformation. |
 | `analysis.lrc` | none | OpenFE's `use_dispersion_correction: False` for the hybrid |
 | the constant of the dG (no setting) | the mean of the experimental values, else the mean of the network | the dG of the public benchmark (Ross et al. 2023) and of the OpenFE benchmark (Baumann et al. 2026) are referenced to the mean of the experimental values; cinnabar gives estimates of mean 0 |

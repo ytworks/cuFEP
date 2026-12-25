@@ -48,6 +48,26 @@ def validation_system(cfg, system, prep: dict, box_nm, leg: str):
     return built, schedule
 
 
+def gamd_probe(context, states: list, sigma0_kcal_per_mol: float) -> list:
+    """Backend comparison only. Use the same nonzero probe on every backend.
+
+    At the relaxed structure set E - V = sigma0, so the unweighted boost
+    is sigma0/4 and the force from this region is halved. No statistics
+    or production coefficients are estimated by the validation command.
+    """
+    from dataclasses import replace
+
+    from cufep.alchemy.gamd import basis_values, region_energies
+
+    basis = basis_values(context)
+    gap = 4.184 * sigma0_kcal_per_mol
+    result = list(states)
+    for i in range(1, len(states) - 1):
+        values = region_energies(basis, states[i])
+        result[i] = replace(states[i], gamd=tuple((float(v + gap), 0.5 / gap) for v in values))
+    return result
+
+
 def between_state_differences(reference_rows, rows, own_states) -> dict:
     """How far the reduced potentials ``rows`` (configuration x state) of a backend are from
     ``reference_rows`` in what matters for the free energy: the differences between the states, each
@@ -170,18 +190,24 @@ def _compare(resolved, ligand, protein, lig_dir, device: int, echo) -> bool:
             echo(f"{leg}: NOT COMPARED: {not_compared[leg]}")
             continue
         contexts = {}
+        states = schedule.states
         for name, backend in (("stock mixed", stock), ("stock double", get_backend("openmm", precision="double")),
                               ("cuPotential", get_backend("cupotential"))):
             integ = backend.make_integrator(T * u.kelvin, 1 / u.picosecond, min(4.0, dt_run) * u.femtoseconds, seed=2)
             c = backend.make_context(backend.prepare_system(alch.system, device), integ, device)
-            contexts[name] = (c, integ, StateEnergyEvaluator(c, schedule.states, T, None))
+            if resolved.sampling.gamd.enabled and not contexts:
+                c.setPeriodicBoxVectors(*box0)
+                c.setPositions(pos0)
+                states = gamd_probe(c, states, resolved.sampling.gamd.sigma0_kcal_per_mol)
+                echo(f"{leg}: GaMD backend probe at the relaxed structure (no production calibration)")
+            contexts[name] = (c, integ, StateEnergyEvaluator(c, states, T, None))
         frames = []
         c, integ, _ = contexts["stock mixed"]
         c.setPeriodicBoxVectors(*box0)
         c.setPositions(pos0)
         c.setVelocitiesToTemperature(T * u.kelvin, 3)
         from cufep.sampling.states import set_state
-        for state in (schedule.states[0], schedule.states[len(schedule.states) // 2], schedule.states[-1]):
+        for state in (states[0], states[len(states) // 2], states[-1]):
             set_state(c, state)
             integ.step(1500)
             for _ in range(3):
@@ -194,7 +220,7 @@ def _compare(resolved, ligand, protein, lig_dir, device: int, echo) -> bool:
                 c.setPeriodicBoxVectors(*b)
                 c.setPositions(p)
                 rows[name].append(ev.reduced_potentials()[0])
-        own = [schedule.states.index(f[0]) for f in frames]
+        own = [states.index(f[0]) for f in frames]
         compared = {name: between_state_differences(rows["stock double"], rows[name], own)
                     for name in ("stock mixed", "cuPotential")}
         # compared if every backend has a pair to compare; the numbers below are no verdict

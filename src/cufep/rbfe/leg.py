@@ -133,6 +133,8 @@ class HybridLeg:
     #: cufep.sampling.terminal_flip; None: none)
     edge_dir: Path | None = None
     flip: object | None = None
+    #: the regions and checksum of the dihedral boost force, when enabled
+    gamd: dict | None = None
 
 
 def build_leg(rcfg, edge_dir: Path, leg: str, log=None) -> HybridLeg:
@@ -160,6 +162,12 @@ def build_leg(rcfg, edge_dir: Path, leg: str, log=None) -> HybridLeg:
                                 rest2_region="perturbed" if rest2.region == "perturbed" else "ligand")
     unique_b = sorted(j for j in b["ligand"] if j not in set(end["core_map"].values()))
     topology = hybrid_topology(a["topology"], b["topology"], unique_b)
+    gamd = None
+    if rcfg.sampling.gamd.enabled:
+        from cufep.alchemy.gamd import install_gamd
+
+        # Only the hybrid bond graph includes all links of both ligands to the core.
+        gamd = install_gamd(hybrid.system, hybrid.ligand_atoms, (), hybrid.bonds, hybrid=True)
     xml = mm.XmlSerializer.serialize(hybrid.system)
     prep = {"input_chains": info.get("input_chains"), "system_xml": xml, "topology": topology,
             "positions": hybrid.positions, "box": a["box"], "ligand": list(hybrid.ligand_atoms),
@@ -168,7 +176,7 @@ def build_leg(rcfg, edge_dir: Path, leg: str, log=None) -> HybridLeg:
     built = HybridLeg(hybrid=hybrid, xml=xml, prep=prep, hot_atoms=hot_atoms, hot_residues=hot_residues,
                      barostat=leg_info["barostat"], membrane_info=leg_info.get("membrane_info") or {}, info=info,
                      ligand_a=[int(i) for i in a["ligand"]], ligand_b=[int(j) for j in b["ligand"]],
-                     edge_dir=Path(edge_dir))
+                     edge_dir=Path(edge_dir), gamd=gamd)
     built.flip = hybrid_flip_spec(rcfg, Path(edge_dir), built, leg, log or (lambda _line: None))
     return built
 
@@ -287,6 +295,8 @@ def hybrid_settings(rcfg, leg: str | None = None, edge_dir: Path | None = None) 
     settings = {"rbfe": {"alchemy": alchemy,
                          "mapping": rcfg.mapping.model_dump(mode="json")},
                 "sampling.rest2": rcfg.sampling.rest2.model_dump(mode="json")}
+    if rcfg.sampling.gamd.enabled:
+        settings["sampling.gamd"] = rcfg.sampling.gamd.model_dump(mode="json")
     if gcmc_in(rcfg, leg):
         settings["gcmc"] = gcmc_record(rcfg)
     flips = flip_settings(rcfg, edge_dir, leg)
@@ -387,7 +397,13 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
         return                 # no windows yet (samples without their windows: check_samples_have_their_windows)
     quiet = lambda _message: None                                    # noqa: E731  the leg logs it when it runs
     settings = hybrid_settings(rcfg, leg, edge_dir)
+    from cufep.alchemy.gamd_schedule import check_config
+
     schedule = _schedule_of_this_leg(sched_file, leg, STAGES)
+    try:
+        check_config(schedule, rcfg.sampling.gamd)
+    except ValueError as exc:
+        raise WorkflowError(f"{sched_file}: {exc}. Nothing was changed. Use --reschedule") from exc
     rest2_scale = rcfg.sampling.rest2.scale if rcfg.sampling.rest2.scale > 1.0 else 1.0
     from cufep.alchemy.schedule import rest2_scale_differs, scale_named
 
@@ -396,6 +412,8 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
                             f"{scale_named(schedule.rest2_scale)} but sampling.rest2.scale is "
                             f"{scale_named(rcfg.sampling.rest2.scale)}. Nothing was changed. Use the same value, or "
                             "start the leg anew with --reschedule.")
+    if "gamd" in schedule.provenance:
+        has_starts_of(leg_dir, schedule)
     if start_file.exists():
         made = start_record_of(start_file)
         if starts_are_of(made, schedule):                  # start configurations of other windows are made again
@@ -602,6 +620,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
     leg_dir, log, seed = run.leg_dir, run.log, run.seed
     edge_dir = Path(job.edge_dir)
     built = build_leg(rcfg, edge_dir, job.leg, log)
+    run.gamd = built.gamd
     gcmc = hybrid_gcmc(rcfg, built, job.leg, log)          # with the moves: the ghosts of the start switched off
     hybrid, prep, barostat = built.hybrid, built.prep, built.barostat
     n_atoms = hybrid.system.getNumParticles()
@@ -698,11 +717,15 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                                 f"{scale_named(rest2.scale)}")
 
     def run_with(backend: str):
+        from cufep.alchemy.gamd_schedule import check_reuse, without_calibration
+        from cufep.engine.leg import calibrate_given
+
         ls = rcfg.lambda_schedule
         # ---- 3. lambda windows ---------------------------------------------------------------
         stored = stored_windows(leg_dir, job.leg, STAGES, settings, log)
         if stored is not None:
             schedule, configs, _made = stored
+            check_reuse(run, schedule, timestep_fs)
             log(f"lambda schedule ({schedule.mode}): the {len(schedule.states)} windows this leg already has")
         else:
             t0 = time.perf_counter()
@@ -714,6 +737,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                 # leg stops the run here, before anything of the leg is written
                 schedule = _schedule_of_this_leg(leg_dir / "schedule.yaml", job.leg, STAGES)
                 check_scale(schedule)
+                check_reuse(run, schedule, timestep_fs)
                 production = spec_of([st.to_dict() for st in schedule.states], backend, seed=seed + 17,
                                      frame_atoms=frame_atoms, frame_ligand=frame_ligand, frame_ca=frame_ca)
                 check_kept_windows(leg_dir, schedule, production.conditions())
@@ -749,9 +773,13 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                        **({"walk_ps": float(als.walk_ps)} if als.start_configurations == "walk" else {}),
                        "windows": "chosen by this precalculation"}
             else:
-                schedule = _schedule_from_solvent(rcfg, edge_dir, job.repeat, log, job.control)
+                placement = _schedule_from_solvent(rcfg, edge_dir, job.repeat, log, job.control)
+                schedule = without_calibration(placement)
                 cfgs, made = starts_of_given_windows(schedule, backend)
                 how = {**made, "windows": "those of the solvent leg"}
+            if rcfg.sampling.gamd.enabled and "gamd" not in schedule.provenance:
+                pool_spec = spec_of(ends, backend, seed=seed + 31)
+                cfgs = calibrate_given(run, pool_spec, hybrid.system, schedule, cfgs)
             record = {**how, "settings": settings, "states": [s.to_dict() for s in schedule.states]}
             configs = publish_windows(leg_dir, schedule, cfgs, record, leg=job.leg, edge=job.edge,
                                       repeat=job.repeat, seed=seed, backend=backend)
@@ -973,6 +1001,9 @@ def md_of_leg(leg_dir: Path, schedule, samples: dict) -> dict:
         if made.get("windows") == "those this leg had" or "start_configurations_made_again" in made:
             return None
         ps = 0.0
+        if "gamd" in schedule.provenance:
+            boost = schedule.provenance["gamd"]
+            ps += boost["n_calibrated"] * boost["calibration_ps"]
         if made.get("windows") == "chosen by this precalculation":
             p = schedule.provenance
             first = sum(int(v) for v in p["initial_windows"].values()) - (len(p["initial_windows"]) - 1)

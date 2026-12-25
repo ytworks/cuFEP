@@ -550,6 +550,10 @@ class ReplicaWorker:
             arrays.box[nxt, replica] = new_box
             arrays.u[replica] = reduced
             arrays.vol[replica] = volume
+            # The configuration after all MC moves, in the state that sampled it (before exchange).
+            boosts = getattr(self.evaluator, "gamd_boost", None)
+            if boosts is not None:
+                out.setdefault("gamd_boost", []).append((int(state_index), boosts[state_index].tolist()))
             off = None
             if self.gcmc is not None:
                 on = self.gcmc.on

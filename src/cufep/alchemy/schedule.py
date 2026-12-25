@@ -73,6 +73,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 
+from cufep.alchemy import gamd_schedule
 from cufep.alchemy.candidates import initial_indices, initial_window_indices
 from cufep.engine.protocol import (
     ABFE,
@@ -172,6 +173,7 @@ class Schedule:
             raise ValueError(f"the state IDs ({', '.join(map(str, ids))}) are not {n} different whole numbers, one "
                              "for every state")
         self.state_ids = [int(i) for i in ids]
+        gamd_schedule.validate(self)
 
     @property
     def t(self) -> list[float] | None:
@@ -627,6 +629,7 @@ class AlsSettings:
     #: versions (None): the windows of the precalculation and the candidates whose energies are recorded are
     #: states of that path
     path: dict | None = None
+    gamd: dict | None = None
 
 
 def state_at(stage: str, lam: float, stages=None, rest2_scale: float = 1.0, path: dict | None = None):
@@ -755,13 +758,26 @@ def run_window(context, integrator, task: dict, mover=None, interval_steps: int 
             if mover is not None and done % int(interval_steps) == 0:
                 mover.attempt(state)
 
+    extra = {}
+    if task.get("gamd"):
+        from cufep.alchemy.gamd import basis_values
+        from cufep.sampling.gamd import calibrate
+
+        x = task["progress"]
+        stats = None
+        if 0 < x < 1:
+            state, stats = calibrate(context, state, md, task["gamd"], x)
+            set_state(context, state)
+        extra = {"statistics": stats, "calibrated_state": state, "basis": []}
     md(task["equilibration_steps"])
     energies = {name: np.empty((int(task["n_samples"]), len(grid))) for name in task["stages"]}
     for i in range(int(task["n_samples"])):
         md(task["steps_per_sample"])
+        if extra:
+            extra["basis"].append(basis_values(context))
         for name in task["stages"]:
             energies[name][i] = evaluators[name].reduced_potentials(restore=state)[0]
-    return {"energies": energies, "config": _snapshot(context, mover)}
+    return {"energies": energies, "config": _snapshot(context, mover), **extra}
 
 
 def walk_starts(context, integrator, states: list, walk_steps: int, start, mover=None) -> list:
@@ -780,7 +796,10 @@ def walk_starts(context, integrator, states: list, walk_steps: int, start, mover
 
 def _task_steps(task: dict) -> int:
     """The MD steps of one window task of :func:`run_window`."""
-    return int(task["equilibration_steps"]) + int(task["n_samples"]) * int(task["steps_per_sample"])
+    steps = int(task["equilibration_steps"]) + int(task["n_samples"]) * int(task["steps_per_sample"])
+    if task.get("gamd") and 0 < task["progress"] < 1:
+        steps += gamd_schedule.steps(task["gamd"])
+    return steps
 
 
 def run_tasks(context, integrator, tasks: list[dict], whole: int, pool=None, mover=None,
@@ -1038,6 +1057,7 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
                 "temperature_K": temperature_K, "equilibration_steps": equilibration_steps, "n_samples": n_samples,
                 "steps_per_sample": steps_per_sample, "leg_stages": list(stages), "rest2_scale": s.rest2_scale,
                 "path": s.path,
+                **({"gamd": s.gamd, "progress": path(nd) / len(stages)} if s.gamd else {}),
                 "protocol": protocol_of_stages(stages)}
 
     def nearest(nd: tuple[int, int]):
@@ -1112,7 +1132,11 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
         for k, name in enumerate(stages):
             if status[k] != "running":
                 continue
-            energies = [runs[node(k, i)]["energies"][name] for i in windows[k]]
+            members = [runs[node(k, i)] for i in windows[k]]
+            if s.gamd:
+                energies = gamd_schedule.cross_energies(name, windows[k], members, 1 / (R_GAS * temperature_K))
+            else:
+                energies = [run["energies"][name] for run in members]
             # the element of the matrix of the windows of the stage is always recorded (from the
             # samples of the precalculation; the analysis of the production checks the matrix of all
             # windows of the leg from its own samples); the rule reads it, or each pair alone
@@ -1180,6 +1204,8 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
                                      "initial_lambda": {n: [round(i / top, 6) for i in first[k]]
                                                         for k, n in enumerate(stages)},
                                      "windows_simulated": len(runs), "iterations": records})
+    if s.gamd:
+        gamd_schedule.freeze(schedule, s.gamd, [runs[nd] for nd in final], len(runs) - 2)
     configs = [runs[nd]["config"] for nd in final]
     log(f"lambda schedule: {len(schedule.states)} windows ("
         + ", ".join(f"{name} {len(windows[k])}" for k, name in enumerate(stages))
