@@ -1474,13 +1474,24 @@ def starts_are_of(made: dict, schedule) -> bool:
     return made.get("states") is None or made["states"] == [state.to_dict() for state in schedule.states]
 
 
+def _starts_exist(start_file: Path, schedule) -> bool:
+    if start_file.exists():
+        return True
+    # publish_windows writes the starts first. Regenerating only them would put a new
+    # set of configurations under the old calibration and give it a valid checksum.
+    if "gamd" in schedule.provenance:
+        raise WorkflowError(f"{start_file} is missing for the saved GaMD calibration. "
+                            "Restore the original file or use --reschedule to make new windows")
+    return False
+
+
 def has_starts_of(leg_dir: Path, schedule) -> bool:
     """Whether a leg has the start configurations of the lambda windows of ``schedule``: the file is there, its
     record does not name other windows (:func:`starts_are_of`) and it holds one configuration per window. A leg
-    that does not has them made again for the windows it has (:func:`stored_windows`). The one rule of the run
+    without them remakes them unless they belong to a frozen GaMD calibration. The one rule of the run
     of a leg, of the cell a leg has run in (:func:`fixed_cell_of`) and of the checks before a run."""
     start_file = Path(leg_dir) / "start_configs.npz"
-    if not start_file.exists():
+    if not _starts_exist(start_file, schedule):
         return False
     made = start_record_of(start_file)
     with np.load(start_file) as start:
@@ -6160,11 +6171,13 @@ def stored_windows(leg_dir: Path, leg: str, stages: list[str], settings: dict, l
     leg does not have both files, or has start configurations that are not those of its windows
     (other states, or another number of them): they are made again for the windows the leg has.
     Raises WorkflowError if the files were made with another System
-    (:func:`check_windows_settings`)."""
+    (:func:`check_windows_settings`) or a GaMD calibration lacks its matching starts."""
     sched_file, start_file = Path(leg_dir) / "schedule.yaml", Path(leg_dir) / "start_configs.npz"
-    if not (sched_file.exists() and start_file.exists()):
+    if not sched_file.exists():
         return None
     schedule = _schedule_of_this_leg(sched_file, leg, stages, leg_path)
+    if not _starts_exist(start_file, schedule):
+        return None
     made = start_record_of(start_file)
     with np.load(start_file) as start:
         configs = (start["positions"], start["boxes"], start["velocities"],

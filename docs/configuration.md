@@ -411,7 +411,10 @@ result. A leg keeps the same coefficients on extension. Reuse checks the configu
 target torsions, window IDs, coefficients and the saved positions, boxes, velocities and
 water masks. A change of calibration settings requires new windows (`--reschedule`).
 Only the start configurations and schedule together mark a completed precalculation.
-A run interrupted before publication repeats the precalculation.
+A run interrupted before the schedule is saved repeats the precalculation. If a saved GaMD
+schedule has lost its `start_configs.npz`, restore the original file or use `--reschedule`
+to generate both the calibration and the starts again. A leg without GaMD can still recreate
+missing starts for its existing windows.
 
 The recorded `gamd_boost` values (kJ/mol) are the boosts applied to the sampled
 configurations just before exchange. The result summarises their production distributions

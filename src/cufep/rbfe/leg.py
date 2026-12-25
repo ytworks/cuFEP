@@ -412,9 +412,9 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
                             f"{scale_named(schedule.rest2_scale)} but sampling.rest2.scale is "
                             f"{scale_named(rcfg.sampling.rest2.scale)}. Nothing was changed. Use the same value, or "
                             "start the leg anew with --reschedule.")
+    if "gamd" in schedule.provenance:
+        has_starts_of(leg_dir, schedule)
     if start_file.exists():
-        if "gamd" in schedule.provenance:
-            has_starts_of(leg_dir, schedule)
         made = start_record_of(start_file)
         if starts_are_of(made, schedule):                  # start configurations of other windows are made again
             # (the windows and their start configurations are made without terminal flip moves: their record

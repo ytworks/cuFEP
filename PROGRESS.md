@@ -37,6 +37,8 @@ PR #42: selective dihedral GaMD is opt-in for both protocols (docs/plans/2026-12
 Only RBFE (REST2 vs GaMD) is in scope now. The owner paused ABFE before its full comparison.
 RBFE complete for both arms (TYK2 22/22, A2A 21/21). Four pilot calculations plus 82 new ones
 on eight GPUs using the pilot image at 3c78d37. Stopped before any new ABFE calculation.
+Reusing a calibrated GaMD schedule requires its original start configurations. The default
+without GaMD still allows missing starts to be made again.
 
 | item | status |
 |---|---|
@@ -107,6 +109,15 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-25 — [amendment] Keep a GaMD calibration with its original starts
+- What: refuse a saved GaMD schedule without start_configs.npz at preflight and at reuse.
+  Both three-window cases (absolute and relative) failed the regression test before the fix.
+  All 86 GaMD legs of the comparison matched their saved calibration and starts. No new runs.
+- Why: a review found that new starts could receive a new checksum under the old calibration.
+  With GaMD off, main 092d9ef and the PR gave identical reduced energies and restored parameters
+  across nine states in each of three OpenMM Reference cases. GPU equivalence was not tested.
+- Refs: PR #42, docs/configuration.md, tests/unit/test_gamd_sampling.py
 
 ### 2026-12-25 — [progress] RBFE complete and stopped before ABFE
 - What: all 86 predictions checked against 172 legs, 5 ns/window, one calculation per edge per arm.

@@ -61,6 +61,41 @@ def test_each_window_discards_before_calibration_then_freezes_its_weighted_boost
         schedule.save(file)
 
 
+@pytest.mark.parametrize("relative", [False, True])
+def test_missing_starts_cannot_be_replaced_under_a_saved_calibration(tmp_path, relative):
+    from cufep.config.schema import Config
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.leg import check_leg_reuse as check_edge
+    from cufep.workflow import WorkflowError, check_leg_reuse, publish_windows, stored_windows
+
+    leg = tmp_path / "repeat_0" / "solvent"
+    leg.mkdir(parents=True)
+    spec = _spec()
+    counts = {"morph": 2} if relative else {"discharge": 1, "vanish": 1}
+    schedule = fixed_schedule(list(counts), counts)
+    runs = [{"calibrated_state": s, "statistics": None} for s in schedule.states]
+    runs[1] = {"calibrated_state": replace(schedule.states[1], gamd=((2.0, 0.5),)),
+               "statistics": [{"min": 0.0, "max": 2.0, "mean": 1.0, "sd": 1.0}]}
+    freeze(schedule, spec, runs)
+    start = (np.zeros((1, 3)), np.eye(3), np.zeros((1, 3)))
+    publish_windows(leg, schedule, [start] * 3, {}, leg="solvent", repeat=0)
+    saved = (leg / "schedule.yaml").read_bytes()
+    (leg / "start_configs.npz").unlink()
+    sampling = {"rest2": {"scale": 1}, "gamd": spec["config"]}
+    with pytest.raises(WorkflowError, match=r"start_configs\.npz.*--reschedule"):
+        if relative:
+            cfg = RbfeConfig.model_validate({"system": {"protein": "p.pdb", "ligands": "l.sdf"},
+                                             "sampling": {**sampling, "terminal_flip": {"enabled": False}}})
+            check_edge(cfg, tmp_path, "solvent", 0)
+        else:
+            cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+                                         "alchemy": {"torsion_softening": "off"}, "sampling": sampling})
+            check_leg_reuse(cfg, tmp_path, "solvent", 0, {}, 5.0)
+    with pytest.raises(WorkflowError, match=r"start_configs\.npz.*--reschedule"):
+        stored_windows(leg, "solvent", list(counts), {})
+    assert (leg / "schedule.yaml").read_bytes() == saved and not (leg / "start_configs.npz").exists()
+
+
 @pytest.mark.parametrize("bad", [np.nan, np.inf, 0.0])
 def test_calibration_cannot_silently_disable_a_region(bad):
     with pytest.raises(ValueError, match="variance"):
