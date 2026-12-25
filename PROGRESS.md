@@ -31,12 +31,13 @@ OpenMM, on all GPUs of a machine, from two files.
 
 ## Current Status
 
-Snapshot date: 2026-12-25. Main fff3759 includes the staged v2 restraint (#39), OpenMM 8.6.1 (#41) and opt-in GaMD (#42).
+Snapshot date: 2026-12-26. Main fff3759 includes the staged v2 restraint (#39), OpenMM 8.6.1 (#41) and opt-in GaMD (#42).
 Analysis version 10. The accuracy pages and benchmark records (#32) predate those changes.
 REST2 stays the default. PR #42 compared REST2 and GaMD on TYK2 (22 edges) and A2A (21).
 Full ABFE is paused. A saved GaMD calibration requires its original start configurations.
 In progress (#43): docs/plans/2026-12-25-rbfe-initial-windows.md, RBFE only. Use the 43 REST2 results
-from #42 for nine initial windows and run 12 and 16 on eight GPUs at 5 ns/window.
+from #42 for nine initial windows. The eight new pilot results at 12 and 16 are checked.
+The remaining 78 calculations on eight GPUs at 5 ns/window are in progress.
 
 | item | status |
 |---|---|
@@ -107,6 +108,13 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-26 — [progress] Four directed RBFE edges at all three counts
+- What: checked all 16 new legs at 5 ns/window. A2A 4o → 4e ΔΔG was −4.603 ± 0.079 (12)
+  and −4.091 ± 0.056 (16) kcal/mol vs −0.717 experimental. One run each, errors are SE.
+  The first two results were preserved at the transition to explicit GPU selection.
+  All 78 remaining calculations were authorised and the first batch has started. CI passed.
+- Refs: PR #43, docs/plans/2026-12-25-rbfe-initial-windows.md, runs/rbfe_initial_3c78d37f317e/pilot.json
 
 ### 2026-12-25 — [progress] REST2 window comparison started
 - What: checked the 43 historical estimates against 86 legs. Started TYK2 at 12 initial windows
