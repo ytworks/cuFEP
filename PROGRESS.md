@@ -31,18 +31,16 @@ OpenMM, on all GPUs of a machine, from two files.
 
 ## Current Status
 
-Snapshot date: 2026-12-25. Main 092d9ef includes the staged v2 restraint (#39) and OpenMM 8.6.1 (#41).
+Snapshot date: 2026-12-25. Main fff3759 includes the staged v2 restraint (#39), OpenMM 8.6.1 (#41) and opt-in GaMD (#42).
 Analysis version 10. The accuracy pages and benchmark records (#32) predate those changes.
-PR #42: selective dihedral GaMD is opt-in for both protocols (docs/plans/2026-12-23-gamd-accuracy.md).
-Only RBFE (REST2 vs GaMD) is in scope now. The owner paused ABFE before its full comparison.
-RBFE complete for both arms (TYK2 22/22, A2A 21/21). Four pilot calculations plus 82 new ones
-on eight GPUs using the pilot image at 3c78d37. Stopped before any new ABFE calculation.
-Reusing a calibrated GaMD schedule requires its original start configurations. The default
-without GaMD still allows missing starts to be made again.
+REST2 stays the default. PR #42 compared REST2 and GaMD on TYK2 (22 edges) and A2A (21).
+Full ABFE is paused. A saved GaMD calibration requires its original start configurations.
+In progress: docs/plans/2026-12-25-rbfe-initial-windows.md, RBFE only. Use the 43 REST2 results
+from #42 for nine initial windows and run 12 and 16 on eight GPUs at 5 ns/window.
 
 | item | status |
 |---|---|
-| Unit tests (CPU) | PR #42 at 3c78d37: 1,636 passed in the official image in groups of test modules. CI `unit` and `harness` passed. On main, PR #41: 1,605 passed in CI at eed5964 (OpenMM 8.6.1). |
+| Unit tests (CPU) | PR #42 at 11e8d7c: 1,646 passed in CI. |
 | GPU tests | PR #42: 138 passed in the official image (136 in groups on single GPUs and 2 on two GPUs). PR #41: 134 passed on two GPUs at 11036e0. |
 | CI | `unit` (CPU tests on the packages of `docker/conda-linux-64.lock`, those of the image); `harness` (PROGRESS.md budget, README pair, names of commercial products, the lock against the environment files, ruff) |
 | TYK2 example (ejm_31, experiment -9.54 kcal/mol) | `config.yaml` sets 5 ns of production per window (PR #4; the default stays 10 ns). With `selection: auto` in the full TYK2 run: -9.84 ± 0.33 kcal/mol; one earlier calculation: -8.94 ± 0.77. With the default `interactions` and the MD for the restraint from the pose that was given, four calculations of the same YAML and seed (4 GPUs each, PR #6): -12.16 ± 0.32 (image of 720cdb1), -12.23 ± 0.64, -8.84 ± 0.91 and -8.33 ± 0.74 (image of 1b770da, the same code of the sampling); mean -10.39, standard deviation 2.09 kcal/mol. Complex leg 42.95, 42.91, 40.19, 39.34 (standard deviation 1.86); solvent leg 20.23, 20.13, 20.77, 20.44 (0.29); release of the restraint -10.55 to -10.57. The four chose the same six anchors (backbone of VAL 981, its hydrogen bond in 764 to 771 of 800 frames) with the same reference angles. Overlap criterion met in every leg (lowest 0.131); a window with fewer than 50 independent samples in five of the eight legs (fewest 6, a solvent leg). The 1 ns blocks of one complex leg range from 38.1 to 43.2 kcal/mol. The first version of the selection (MD for the restraint after 5 ns of free MD), four runs: -10.85, -11.99, -5.83, -9.77, standard deviation 2.7. In the full TYK2 run with the defaults of 2026-11-22 (e77a6c5, PR #8): -10.08 ± 0.37 (complex leg 40.43, solvent leg 19.79; 33 and 18 windows; lowest overlap 0.154 and 0.189; a window with fewer than 50 independent samples in the complex leg). In the full TYK2 run with three calculations and the defaults of 2026-12-17 (502b183 and the two images before it, the record of `benchmarks/results/`): -10.61 ± 0.69 (calculations -9.82, -11.01, -11.01); with the defaults until then (8465a80): -9.96 ± 0.33 (-10.31, -9.65, -9.92) |
@@ -109,6 +107,13 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-25 — [design] RBFE accuracy by initial window count
+- What: compare nine (reuse), twelve and sixteen initial adaptive windows with REST2. The owner
+  approved all 86 new calculations on eight GPUs, with output checks after the first eight.
+  Keep the two historical seven-GPU results in the main analysis and check sensitivity to them.
+- Why: measure the change in accuracy at the same 5 ns per window. No defaults change.
+- Refs: docs/plans/2026-12-25-rbfe-initial-windows.md, PR #42
 
 ### 2026-12-25 — [amendment] Keep a GaMD calibration with its original starts
 - What: refuse a saved GaMD schedule without start_configs.npz at preflight and at reuse.
