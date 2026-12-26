@@ -229,28 +229,52 @@ def dispatch(case, record, rows):
         raise ValueError(f"{case}: incomplete batch, inspect {cfg.output.dir}")
 
 
-def run_phase(root, case, record, phase):
+def verify_legs(out, case, record, rows):
+    """Require actual published leg settings to match the queue, even after a recovery."""
+    from rest2_gamd_report import leg_record
+
+    cfg = MODELS[case.split("/")[0]].model_validate(record["resolved"])
+    units = out / "edges" if case.startswith("rbfe/") else out
+    for item in rows:
+        leg_record(units / item["name"], item, cfg)
+
+
+def run_phase(root, case, record, phase, resume=False):
     out = root / case
     if out.resolve() != out or any(p.is_symlink() for p in out.rglob("*")):
         raise ValueError(f"{out}: link in output")
     for stage in ("requested", "resolved"):
         same(str(out), record[stage]["output"]["dir"], f"{case}.{stage}.output")
     rows = jobs(case, record, phase)
-    if phase == "pilot":
+    queue = out / f"{phase}.json"
+    done = out / f"{phase}.done"
+    if resume:
+        if done.exists() or (phase == "pilot" and (out / "remaining.json").exists()):
+            raise ValueError(f"{out}: cannot resume a completed phase")
+        same(rows, json.loads(queue.read_text()), str(queue))
+        if (out / "resolved_config.yaml").exists():
+            same(record["resolved"], yaml.safe_load((out / "resolved_config.yaml").read_text()), str(out))
+    elif phase == "pilot":
         out.mkdir(parents=True, exist_ok=False)
     else:
-        if (out / f"{phase}.json").exists():
+        if queue.exists():
             raise ValueError(f"{out}: {phase} already started")
         same(record["resolved"], yaml.safe_load((out / "resolved_config.yaml").read_text()), str(out))
-        done = (out / "pilot.done").read_text()
-        same(done, hashlib.sha256((out / "summary.json").read_bytes()).hexdigest(), str(out / "summary.json"))
+        digest = (out / "pilot.done").read_text()
+        same(digest, hashlib.sha256((out / "summary.json").read_bytes()).hexdigest(), str(out / "summary.json"))
         units = out / "edges" if case.startswith("rbfe/") else out
         if any((units / row["name"]).exists() for row in rows):
             raise ValueError(f"{out}: refusing to reuse a previous calculation")
-    if not publish_new(out / f"{phase}.json", json.dumps(rows, indent=2)):
+    if phase == "remaining":
+        same(jobs(case, record, "pilot"), json.loads((out / "pilot.json").read_text()), str(out / "pilot.json"))
+        if not (out / "pilot.done").is_file():
+            raise ValueError(f"{out}: pilot incomplete")
+        verify_legs(out, case, record, jobs(case, record, "pilot"))
+    if not resume and not publish_new(queue, json.dumps(rows, indent=2)):
         raise ValueError(f"{out}: {phase} already started")
     dispatch(case, record, rows)
-    if not publish_new(out / f"{phase}.done", hashlib.sha256((out / "summary.json").read_bytes()).hexdigest()):
+    verify_legs(out, case, record, rows)
+    if not publish_new(done, hashlib.sha256((out / "summary.json").read_bytes()).hexdigest()):
         raise ValueError(f"{out}: duplicate completion")
 
 
@@ -264,7 +288,10 @@ def main():
     parser.add_argument("--phase", choices=("pilot", "remaining", "full"), default="full")
     parser.add_argument("--image", help="frozen image ID (required with --run)")
     parser.add_argument("--run", action="store_true")
+    parser.add_argument("--resume", action="store_true", help="continue one interrupted combined phase")
     args = parser.parse_args()
+    if args.resume and (not args.run or not args.only or args.phase == "full"):
+        parser.error("--resume needs --run, --only and an explicit pilot or remaining phase")
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", args.id):
         parser.error("use a new alphanumeric ID")
     root = Path.cwd() / "runs" / f"rest2_gamd_{args.id}"
@@ -297,7 +324,7 @@ def main():
               "openmm": openmm.version.short_version,
               "cupotential": Path("/licenses/cuPotential-COMMIT").read_text().strip()}
     if not root.exists():
-        if args.phase == "remaining":
+        if args.phase == "remaining" or args.resume:
             parser.error("no pilot for this ID")
         root.mkdir(parents=True)
         if not publish_new(root / "origin.json", json.dumps(origin, indent=2)):
@@ -306,7 +333,7 @@ def main():
         same(origin, json.loads((root / "origin.json").read_text()), str(root / "origin.json"))
     for phase in (("pilot", "remaining") if args.phase == "full" else [args.phase]):
         for case in selected:
-            run_phase(root, case, combined[case], phase)
+            run_phase(root, case, combined[case], phase, resume=args.resume)
 
 
 if __name__ == "__main__":

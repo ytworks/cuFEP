@@ -147,6 +147,7 @@ def test_remaining_batch_reuses_the_pilot_once_and_refuses_mismatches(runner, tm
         (out / "resolved_config.yaml").write_text(yaml.safe_dump(record["resolved"]))
 
     monkeypatch.setattr(runner, "dispatch", dispatch)
+    monkeypatch.setattr(runner, "verify_legs", lambda *_: None)
     runner.run_phase(tmp_path, case, record, "pilot")
     with pytest.raises(FileExistsError):
         runner.run_phase(tmp_path, case, record, "pilot")
@@ -167,3 +168,39 @@ def test_remaining_batch_reuses_the_pilot_once_and_refuses_mismatches(runner, tm
     link.symlink_to(out, target_is_directory=True)
     with pytest.raises(ValueError, match="link"):
         runner.run_phase(link, case, record, "pilot")
+
+
+def test_combined_restart_must_match_the_queue_and_pilot_recovery_stops_later_jobs(runner, tmp_path, monkeypatch):
+    case = "rbfe/tyk2"
+    record = runner.snapshot(tmp_path, True)[case]
+    out = tmp_path / case
+    calls = []
+
+    def start(_case, _record, batch):
+        calls.append(batch)
+        (out / "summary.json").write_text("{}")
+        (out / "resolved_config.yaml").write_text(yaml.safe_dump(record["resolved"]))
+
+    def recovered(*_):
+        raise ValueError("backend changed")
+
+    monkeypatch.setattr(runner, "dispatch", start)
+    monkeypatch.setattr(runner, "verify_legs", recovered)
+    with pytest.raises(ValueError, match="backend changed"):
+        runner.run_phase(tmp_path, case, record, "pilot")
+    queue = out / "pilot.json"
+    assert not (out / "pilot.done").exists()
+    queue.write_text("[]")
+    with pytest.raises(ValueError, match="pilot.json"):
+        runner.run_phase(tmp_path, case, record, "pilot", resume=True)
+    assert len(calls) == 1
+    queue.write_text(json.dumps(calls[0]))
+    monkeypatch.setattr(runner, "verify_legs", lambda *_: None)
+    runner.run_phase(tmp_path, case, record, "pilot", resume=True)
+    assert calls[0] == calls[1]
+    with pytest.raises(ValueError, match="completed"):
+        runner.run_phase(tmp_path, case, record, "pilot", resume=True)
+    monkeypatch.setattr(runner, "verify_legs", recovered)
+    with pytest.raises(ValueError, match="backend changed"):
+        runner.run_phase(tmp_path, case, record, "remaining")
+    assert len(calls) == 2 and not (out / "remaining.json").exists()
