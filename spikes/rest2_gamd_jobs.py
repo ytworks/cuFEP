@@ -257,6 +257,8 @@ def run_phase(root, case, record, phase):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--main-source", type=Path, required=True)
+    parser.add_argument("--history", type=Path, default=Path("runs/rbfe_initial_3c78d37f317e"),
+                        help="read-only copy of the w12 metadata and saved predictions")
     parser.add_argument("--id", required=True)
     parser.add_argument("--only", choices=CASES)
     parser.add_argument("--phase", choices=("pilot", "remaining", "full"), default="full")
@@ -272,6 +274,12 @@ def main():
     reference = main_snapshot(args.main_source, root)
     ordinary, combined = snapshot(root), snapshot(root, True)
     audit(reference, ordinary, combined)
+    from rest2_gamd_reference import saved
+
+    history = {case: saved(case.split("/")[1], args.history, reference[case])
+               for case in CASES if case.startswith("rbfe/")}
+    for case, record in history.items():
+        print(f"{case} w12: {record['rmse']}, comparison holds: {record['problems']}", file=sys.stderr)
     selected = [args.only] if args.only else CASES
     queue = [dict(case=case, **row) for case in selected for row in jobs(case, combined[case], args.phase)]
     print(json.dumps(dict(main=MAIN, changes=["sampling.gamd.enabled"], legs=len(queue), jobs=queue)), flush=True)
@@ -282,8 +290,12 @@ def main():
         parser.error("use the frozen image and pass its ID")
     if any(not combined[k]["resolved"]["resources"]["gpus"] for k in selected):
         parser.error("no GPU available")
+    import openmm
+
     origin = {"main": MAIN, "image": args.image, "harness": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-              "inputs": INPUTS, "M": reference, "A": ordinary, "B": combined}
+              "inputs": INPUTS, "M": reference, "A": ordinary, "B": combined, "history": history,
+              "openmm": openmm.version.short_version,
+              "cupotential": Path("/licenses/cuPotential-COMMIT").read_text().strip()}
     if not root.exists():
         if args.phase == "remaining":
             parser.error("no pilot for this ID")
