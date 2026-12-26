@@ -1,4 +1,6 @@
 """A saved combined leg must keep the same windows, calibration, starts and checkpoint."""
+import json
+import shutil
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -6,14 +8,14 @@ import numpy as np
 import pytest
 
 from cufep.alchemy.gamd import REST2_BASIS
-from cufep.alchemy.gamd_schedule import freeze, replica_identity, without_calibration
+from cufep.alchemy.gamd_schedule import check_job, freeze, replica_identity, without_calibration
 from cufep.alchemy.schedule import Schedule, fixed_schedule
 from cufep.config.schema import Config, GamdConfig
 from cufep.sampling.gamd import settings
 from cufep.sampling.hrex import ReplicaExchangeSampler
 from cufep.sampling.storage import ConditionsError, check_gamd_restart
 from cufep.sampling.worker import LegSpec
-from cufep.workflow import WorkflowError, has_starts_of, publish_windows
+from cufep.workflow import WorkflowError, has_starts_of, leg_seed, publish_windows
 
 
 def frozen_leg(directory, hybrid, other_start=False):
@@ -35,12 +37,53 @@ def frozen_leg(directory, hybrid, other_start=False):
         elif other_start:
             start[2][0, 0] += 1.0
         configs.append(start)
-    arrays = publish_windows(directory, schedule, configs, {}, leg="complex" if hybrid else "solvent")
+    origin = {"edge": "a~b", "leg": "complex"} if hybrid else {"ligand": "lig", "leg": "solvent"}
+    seed = leg_seed(SimpleNamespace(sampling=SimpleNamespace(seed=20261118)), 0, origin["leg"])
+    arrays = publish_windows(directory, schedule, configs, {}, repeat=0, seed=seed, **origin)
     saved = Schedule.load(directory / "schedule.yaml")
     leg = LegSpec(name="combined", protocol=saved.protocol, system_xml="synthetic", n_atoms=4,
                   states=[s.to_dict() for s in saved.states], gcmc=SimpleNamespace(waters=[0, 1]) if hybrid else None,
                   **replica_identity(saved))
     return saved, leg, arrays
+
+
+@pytest.mark.parametrize("hybrid", [True, False])
+def test_a_whole_calibrated_leg_cannot_be_moved_to_another_repeat(tmp_path, hybrid):
+    from cufep import workflow
+    from cufep.engine.leg import path_result
+    from cufep.rbfe import leg as relative
+    from cufep.rbfe.config import RbfeConfig
+
+    sampling = {"repeats": 2, "gamd": {"enabled": True}}
+    if hybrid:
+        unit, leg = tmp_path / "a~b", "complex"
+        cfg = RbfeConfig.model_validate({"system": {"protein": "p.pdb", "ligands": "l.sdf"},
+                                         "sampling": {**sampling, "terminal_flip": {"enabled": False}}})
+    else:
+        unit, leg = tmp_path / "lig", "solvent"
+        cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+                                     "alchemy": {"torsion_softening": "off"}, "sampling": sampling,
+                                     "analysis": {"lrc": "none"}})
+    original, foreign = (unit / f"repeat_{r}" / leg for r in range(2))
+    original.parent.mkdir(parents=True)
+    schedule, spec, starts = frozen_leg(original, hybrid)
+    with ReplicaExchangeSampler(spec, original / "hrex", inline=True) as sampler:
+        sampler.initialize(*starts)
+        sampler.storage.set_plan(0, 1)
+        sampler.storage.append(np.eye(3), np.arange(3), np.ones(3))
+        sampler.iteration = 1
+        sampler.checkpoint()
+    check_job(schedule, original, cfg)
+    shutil.copytree(original, foreign)
+    made = workflow.equil_made_with(cfg, leg, False, leg_seed(cfg, 1, leg))
+    np.savez(foreign / "equil.npz", made_with=json.dumps(made), timestep_fs=4.0)
+    with pytest.raises(WorkflowError, match="GaMD.*different job"):
+        if hybrid:
+            relative.check_leg_reuse(cfg, unit, leg, 1)
+        else:
+            workflow.check_leg_reuse(cfg, unit, leg, 1, {}, 10.0)
+    with pytest.raises(WorkflowError, match="GaMD.*different job"):
+        path_result(foreign, cfg, {"leg": leg, "repeat": 1}, {})
 
 
 @pytest.mark.parametrize("hybrid", [False, True])

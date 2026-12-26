@@ -414,11 +414,12 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
         return                 # no windows yet (samples without their windows: check_samples_have_their_windows)
     quiet = lambda _message: None                                    # noqa: E731  the leg logs it when it runs
     settings = hybrid_settings(rcfg, leg, edge_dir)
-    from cufep.alchemy.gamd_schedule import check_calibration, check_config, replica_identity
+    from cufep.alchemy.gamd_schedule import check_calibration, check_config, check_job, replica_identity
 
     schedule = _schedule_of_this_leg(sched_file, leg, STAGES)
     try:
         check_config(schedule, rcfg.sampling.gamd)
+        check_job(schedule, leg_dir, rcfg)
     except ValueError as exc:
         raise WorkflowError(f"{sched_file}: {exc}. Nothing was changed. Use --reschedule") from exc
     rest2_scale = rcfg.sampling.rest2.scale if rcfg.sampling.rest2.scale > 1.0 else 1.0
@@ -536,6 +537,7 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
     not run in this run (:meth:`cufep.workflow.JobControl.leg_of_this_run`), and this leg ends at once. On the CPU the
     legs run one after the other, the solvent leg of the repeat before this one: windows that are not there after
     UNREADABLE_LOOKS looks will not come, and this leg ends (review of 97b74b9: it waited for ever)."""
+    from cufep.alchemy.gamd_schedule import check_job
     from cufep.alchemy.schedule import Schedule
     from cufep.workflow import leg_state, link_on_the_way
 
@@ -588,6 +590,7 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
             if _windows_there(solvent):
                 schedule = Schedule.load(solvent / "schedule.yaml")
                 check_rest2_windows(schedule, solvent / "schedule.yaml")
+                check_job(schedule, solvent, rcfg)
                 schedule.notes.append("the windows of the solvent leg (lambda_schedule.adaptive.legs: solvent)")
                 return schedule
             if alone:

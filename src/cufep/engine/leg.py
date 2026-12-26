@@ -626,7 +626,7 @@ def path_result(leg_dir: Path, analysis, run: dict, identity: dict, samples: dic
     function for a leg that has just been sampled, a result made again by an analysis of a run directory, and a
     result made again because the method or the settings of the analysis have changed.
     """
-    from cufep.alchemy.gamd_schedule import replica_identity
+    from cufep.alchemy.gamd_schedule import check_job, replica_identity
     from cufep.alchemy.schedule import Schedule
     from cufep.analysis.mbar import NoCorrection, analyze_leg
     from cufep.analysis.structure import structural_analysis
@@ -667,6 +667,7 @@ def path_result(leg_dir: Path, analysis, run: dict, identity: dict, samples: dic
     try:
         frozen = replica_identity(schedule)
         if frozen:
+            check_job(schedule, leg_dir, run=run)
             frozen["states"] = [state.to_dict() for state in schedule.states]
         check_gamd_samples(attrs, frozen)
     except (ConditionsError, ValueError) as exc:

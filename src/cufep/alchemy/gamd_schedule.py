@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 
@@ -99,6 +100,53 @@ def validate(schedule) -> None:
             raise ValueError(f"GaMD calibration differs from state ID {i}")
 
 
+def bind_job(schedule, origin: dict) -> None:
+    """Include the job in the checksum shared by calibration, starts, samples and checkpoint."""
+    key = "edge" if schedule.protocol == HYBRID else "ligand"
+    job = {name: origin[name] for name in (key, "leg", "repeat", "seed")}
+    record = dict(schedule.provenance["gamd"])
+    record.pop("sha256")
+    if "job" in record and record["job"] != job:
+        raise ValueError("cannot publish a REST2 + GaMD calibration under another job")
+    record["job"] = job
+    schedule.provenance["gamd"] = {**record, "sha256": _digest(record)}
+
+
+def check_job(schedule, leg_dir: Path, cfg=None, run: dict | None = None) -> None:
+    """Reject substitution of an entire, internally consistent leg across repeats or compounds."""
+    from cufep.workflow import WorkflowError, leg_files, leg_seed, safe_name
+
+    if "gamd" not in schedule.provenance or schedule.rest2_scale == 1:
+        return
+    # The directory names the job even before it has a result, and when analysing an archive.
+    leg_dir = Path(leg_dir).absolute()
+    directory = leg_dir.parent if leg_dir.name.startswith("previous_") else leg_dir
+    unit = "edge" if schedule.protocol == HYBRID else "ligand"
+    job = schedule.provenance["gamd"].get("job")
+    if not isinstance(job, dict):
+        raise WorkflowError(f"{leg_dir}: no job recorded for the REST2 + GaMD calibration")
+    name, repeat, seed = job.get(unit), job.get("repeat"), job.get("seed")
+    expected = {k: v for k, v in (run or {}).items() if k in job and v is not None}
+    if cfg is None:
+        # A separate analysis takes no sampling settings from the user's analysis config.
+        if directory != leg_dir and expected.get("leg") == leg_dir.name:
+            expected.clear()  # run_record_of inferred the name of the archive, not of the leg
+        equil = leg_files(leg_dir)["equil.npz"]
+        if equil is not None:
+            with np.load(equil) as eq:
+                if "made_with" in eq.files:
+                    expected["seed"] = json.loads(str(eq["made_with"])).get("seed")
+        if unit == "ligand" and isinstance(name, str) and expected.get(unit) == safe_name(name):
+            expected[unit] = name  # run_record_of can have only the directory name
+    if (not isinstance(name, str) or (name if unit == "edge" else safe_name(name)) != directory.parent.parent.name
+            or not isinstance(repeat, int) or directory.parent.name != f"repeat_{repeat}"
+            or job.get("leg") != directory.name or not isinstance(seed, int)
+            or (cfg is not None and seed != leg_seed(cfg, repeat, directory.name))
+            or any(value != job[key] for key, value in expected.items())):
+        raise WorkflowError(f"{leg_dir}: the REST2 + GaMD calibration belongs to a different job "
+                            f"({unit}, leg, repeat or seed). Use --reschedule to make new windows")
+
+
 def start_digest(schedule, configs) -> str:
     """Ordered coordinates, boxes, velocities and any water masks for this calibration."""
     digest = hashlib.sha256(schedule.provenance["gamd"]["sha256"].encode())
@@ -126,6 +174,8 @@ def check_config(schedule, config) -> None:
 
 def check_reuse(run, schedule, timestep_fs: float) -> None:
     """Before reusing a leg's windows, even when it has no production samples yet."""
+    if run.cfg.sampling.gamd.enabled and schedule.rest2_scale > 1:
+        check_job(schedule, run.leg_dir, run.cfg, run.job.identity())
     check_calibration(run.cfg.sampling.gamd, run.gamd, schedule, timestep_fs)
 
 

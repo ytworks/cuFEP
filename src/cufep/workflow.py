@@ -1931,11 +1931,12 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
             # what the file holds per state, before anything reads it (the owner's review of 2728474); its reading too,
             # whose refusal names the file and what to do (review of 97bd6a7: a state with a coefficient above 1 was
             # refused by Schedule.load without either)
-            from cufep.alchemy.gamd_schedule import check_config
+            from cufep.alchemy.gamd_schedule import check_config, check_job
 
             schedule = Schedule.load(sched_file)
             schedule.check_arrays()
             check_config(schedule, cfg.sampling.gamd)
+            check_job(schedule, leg_dir, cfg, {"ligand": prep_info.get("ligand")})
         except ValueError as exc:
             raise WorkflowError(f"the lambda schedule {sched_file} cannot be used for the {leg} leg: {exc}. Nothing "
                                 "was changed; start the leg anew with --reschedule") from exc
@@ -6230,8 +6231,10 @@ def publish_windows(leg_dir: Path, schedule, cfgs: list, record: dict, **origin)
     if cfgs and all(len(c) > 3 for c in cfgs):
         configs += (np.array([c[3] for c in cfgs], dtype=bool),)
     if "gamd" in schedule.provenance:
-        from cufep.alchemy.gamd_schedule import start_digest
+        from cufep.alchemy.gamd_schedule import bind_job, start_digest
 
+        if schedule.rest2_scale > 1:
+            bind_job(schedule, origin)
         record = {**record, "states": [s.to_dict() for s in schedule.states],
                   "gamd_start_sha256": start_digest(schedule, configs)}
         if schedule.rest2_scale > 1:
