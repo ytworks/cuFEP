@@ -4,7 +4,8 @@
 [概要](https://github.com/ytworks/cuFEP/wiki/Accuracy-ja) ·
 [ABFE](https://github.com/ytworks/cuFEP/wiki/Accuracy-ABFE-ja)
 
-相対結合自由エネルギー (`cufep rbfe`)、各セットの LOMAP ネットワーク上で、既定の設定で lambda window あたり 5 ns の
+相対結合自由エネルギー (`cufep rbfe`) は各セットの LOMAP ネットワーク上で、計算当時の既定値で
+求めました。各 leg の初期窓数は 9、lambda window あたり 5 ns の
 production、edge ごとに 1 回の計算: TYK2 はコミット 172ef9f、A2A はコミット 773cb0f。化合物の dG はネットワークから求めた
 もので、標準誤差を付けています (kcal/mol)。括弧内は 95 % ブートストラップ区間です。
 

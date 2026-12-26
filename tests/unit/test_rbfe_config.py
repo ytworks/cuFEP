@@ -36,9 +36,9 @@ def test_documented_defaults_are_the_defaults_of_the_code(repo):
     ({"network": {"edges": [["a", "a"]]}}, "to itself"),
     ({"network": {"edges": [["a", "b"], ["b", "a"]]}}, "twice"),
     ({"analysis": {"lrc": "reweight"}}, "lrc"),
-    # review of PR #17: nine windows to start with and at most two
+    # A start must fit both the cap and the candidate grid, including when the start is implicit.
     ({"lambda_schedule": {"adaptive": {"max_windows": 2}}}, "max_windows"),
-    ({"lambda_schedule": {"adaptive": {"initial_windows": 12, "candidates": 11}}}, "initial_windows"),
+    ({"lambda_schedule": {"adaptive": {"candidates": 11}}}, "12 windows do not fit on 11 candidates"),
     # the perturbed region of REST2 heats atoms of the ligand only; it is the default
     ({"sampling": {"rest2": {"region": "perturbed", "residues": ["B:960"]}}}, "heats atoms of the ligand only"),
     ({"sampling": {"rest2": {"residues": ["B:960"]}}}, "heats atoms of the ligand only"),
@@ -46,6 +46,12 @@ def test_documented_defaults_are_the_defaults_of_the_code(repo):
 def test_settings_a_relative_run_cannot_take_are_refused_when_read(more, message):
     with pytest.raises(ValueError, match=message):
         RbfeConfig.model_validate(_minimal(**more))
+
+
+def test_explicit_previous_start_still_fits_a_smaller_grid():
+    adaptive = {"candidates": 11, "max_windows": 9, "initial_windows": 9}
+    cfg = RbfeConfig.model_validate(_minimal(lambda_schedule={"adaptive": adaptive}))
+    assert cfg.lambda_schedule.adaptive.initial_windows == 9
 
 
 def test_the_complex_leg_is_pre_equilibrated_with_the_solute_held_and_no_free_md():

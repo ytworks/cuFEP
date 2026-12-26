@@ -1,7 +1,7 @@
 # Recorded benchmark results
 
-The latest run of each full set with the defaults of cuFEP, by absolute and by relative calculations, recorded as it
-came out: no ligand was left out and no number was adjusted. In the absolute records, legs that had no result, and
+These full absolute and relative runs used the defaults at the recorded commits. All ligands and their original
+values are included. In the absolute records, legs that had no result, and
 one that had a result on the other backend, were run again so that every leg of them is on the plugin (below); in
 the relative records both legs of six edges are on stock OpenMM, which the report names (below). The figures and the comparison with experiment,
 FEP+, OpenFE and another ABFE method are in the wiki:
@@ -64,9 +64,9 @@ FEP+, OpenFE and another ABFE method are in the wiki:
 ## Relative binding free energies
 
 `cufep benchmark run <set> --tier full --protocol rbfe`: every compound of the set on the LOMAP network of
-`cufep rbfe`, one calculation per edge, with the defaults of a relative run (REST2 on the atoms the transformation
+`cufep rbfe`, one calculation per edge, with the defaults at the recorded commits (REST2 on the atoms the transformation
 changes, `sampling.rest2.region: perturbed`; terminal flip moves; the bonded terms of dummies at junctions separated,
-`alchemy.dummy_bonded_terms: separated`; adaptive lambda scheduling of each leg; grand canonical moves of water in the
+`alchemy.dummy_bonded_terms: separated`; adaptive lambda scheduling from 9 windows per leg, grand canonical moves of water in the
 complex leg). The report compares the run with experiment, FEP+ (Ross et al. 2023) and OpenFE (IndustryBenchmarks2024,
 TYK2 only); the uncertainty of an OpenFE edge is the published one, the standard deviation propagated from the three
 repeats of its complex and of its solvent leg.

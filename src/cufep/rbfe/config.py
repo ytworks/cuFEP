@@ -102,14 +102,16 @@ class HybridAlchemyConfig(_Section):
 
 
 class HybridAdaptiveConfig(_Section):
-    """Adaptive lambda scheduling as Midgley et al. (J. Chem. Inf. Model. 2025, 65, 512) set it for relative
-    transformations: a precalculation of the ligand in solution decides the windows of both legs."""
+    """Adaptive lambda scheduling for relative transformations (Midgley et al. 2025).
+
+    By default each leg starts from 12 windows and adapts independently (docs/rbfe.md).
+    """
 
     overlap_threshold: float = Field(default=0.04, gt=0.0, lt=0.5)
     overlap_matrix: Literal["stage", "pair"] = "stage"
     candidates: int = Field(default=101, ge=3)
     #: the windows of the first iteration: a number of evenly spaced windows or the lambda values
-    initial_windows: int | list[float] = 9
+    initial_windows: int | list[float] = 12
     #: MD per new window of the precalculation, recorded (one value, or one per leg): the paper's 50 ps in the
     #: solvent leg; in the complex leg those of the ABFE (500 ps after 500 ps of equilibration), because the pocket
     #: takes hundreds of picoseconds to adapt to a changed ligand (docs/protocol.md, "What was measured on TYK2")

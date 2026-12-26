@@ -24,7 +24,7 @@ on every compound of the set and the LOMAP network of `cufep rbfe` (TYK2 22 edge
 and one calculation per edge; its report compares the dG and the ddG with experiment, FEP+ (the published map,
 `edge_predictions_*_out.csv`) and OpenFE (TYK2 only).
 
-The latest run of each full set is recorded in `results/` (`results/README.md`); the accuracy pages of the wiki
+The full runs recorded in `results/` used the defaults at the commits listed in `results/README.md`. The accuracy pages of the wiki
 (`docs/wiki/Accuracy*.md`) are made from those records.
 
 `*/inputs/` holds unmodified files from the Schrödinger

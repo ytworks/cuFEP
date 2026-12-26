@@ -4,7 +4,8 @@
 [Overview](https://github.com/ytworks/cuFEP/wiki/Accuracy) ·
 [ABFE](https://github.com/ytworks/cuFEP/wiki/Accuracy-ABFE)
 
-Relative binding free energies (`cufep rbfe`) on the LOMAP network of each set, the default settings with 5 ns of
+Relative binding free energies (`cufep rbfe`) on the LOMAP network of each set used the defaults at the
+recorded commits, with 9 initial windows per leg and 5 ns of
 production per lambda window, one calculation per edge: TYK2 commit 172ef9f, A2A commit 773cb0f. dG of the compounds
 from the network; SE is the standard error (kcal/mol). 95 % bootstrap intervals in brackets.
 

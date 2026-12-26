@@ -243,7 +243,10 @@ windows; `lambda_schedule.adaptive` holds its parameters. The rule is described 
 `schedule.yaml` in the leg directory; copying them into `lambda_schedule.windows` reproduces
 the schedule in fixed mode.
 
-The precalculation starts from `lambda_schedule.adaptive.initial_windows`. Each stage is given
+For [RBFE](rbfe.md#lambda-windows), `lambda_schedule.adaptive.initial_windows` defaults to 12
+on the single morph stage. Set it to 9 to use the previous starting count.
+
+For ABFE the precalculation starts from `lambda_schedule.adaptive.initial_windows`. Each stage is given
 either as a number of evenly spaced windows or as its lambda values, an increasing list from
 0.0 to 1.0. The values need not be evenly spaced, and each must be one of the `candidates`
 (a multiple of 0.01 with 101 candidates). The schedule never has fewer windows than this
