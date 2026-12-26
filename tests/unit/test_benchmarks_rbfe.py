@@ -46,6 +46,42 @@ def test_a_relative_benchmark_runs_with_the_settings_of_its_example_on_every_com
     assert experiment(name) == {compound: ref["exp"] for compound, ref in read_reference(name).items()}
 
 
+@pytest.mark.parametrize("limit, start", [(False, 12), (True, 10)])
+def test_benchmark_start_is_resolved_after_overrides_and_saved_for_every_edge(tmp_path, limit, start):
+    import yaml
+
+    from cufep import cli
+
+    out = tmp_path / "set"
+    args = ["benchmark", "configs", "tyk2", "--protocol", "rbfe", "--tier", "smoke", "-o", str(out)]
+    if limit:
+        settings = tmp_path / "settings.yaml"
+        settings.write_text("lambda_schedule: {adaptive: {max_windows: 10, candidates: 11}}\n"
+                            "sampling: {production_ns: '5.0'}\n")
+        args.extend(["--settings", str(settings)])
+    written = CliRunner().invoke(cli.main, args)
+    assert written.exit_code == 0, written.output
+    for name in ("set", "ejm_31~ejm_46"):
+        cfg = yaml.safe_load((out / "configs" / f"{name}.yaml").read_text())
+        assert cfg["lambda_schedule"]["adaptive"]["initial_windows"] == start
+        if limit:
+            assert cfg["sampling"]["production_ns"] == "5.0"
+
+
+def test_benchmark_preserves_an_explicit_example_start_and_recomputes_an_implicit_one(tmp_path, monkeypatch):
+    from cufep.benchmarks.configs import set_configuration
+
+    example = tmp_path / "example.yaml"
+    monkeypatch.setattr(relative, "example_path", lambda name: example)
+    inputs = "system: {protein: p.pdb, ligands: l.sdf}\n"
+    example.write_text(inputs + "lambda_schedule: {adaptive: {max_windows: 9}}\n")
+    cfg = set_configuration("tyk2", "rbfe", "full", tmp_path, {"lambda_schedule": {"adaptive": {"max_windows": 20}}})
+    assert cfg["lambda_schedule"]["adaptive"]["initial_windows"] == 12
+    example.write_text(inputs + "lambda_schedule: {adaptive: {initial_windows: 12}}\n")
+    with pytest.raises(ValueError, match="max_windows"):
+        set_configuration("tyk2", "rbfe", "full", tmp_path, {"lambda_schedule": {"adaptive": {"max_windows": 9}}})
+
+
 def test_the_smoke_tier_runs_the_first_edge_of_the_example_and_never_lengthens_a_setting(tmp_path, monkeypatch):
     smoke = benchmark_rbfe_config("tyk2", "smoke", tmp_path / "s")
     assert smoke.network.edges == [("ejm_31", "ejm_46")] and smoke.system.ligand_names == ["ejm_31", "ejm_46"]

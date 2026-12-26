@@ -141,7 +141,7 @@ def check_windows_of_the_solvent_leg(rcfg: RbfeConfig, out_dir: Path, edges, onl
     started again in a new process, is started by no run of complex legs alone (review of 8913d6d: the complex leg
     was set aside first, and then ended, or waited 89 looks for a start that never came)."""
     from cufep.alchemy.schedule import rest2_scale_differs, scale_named
-    from cufep.rbfe.leg import STAGES
+    from cufep.rbfe.leg import STAGES, check_rest2_windows
     from cufep.workflow import _kind_of, _schedule_of_this_leg, leg_state, link_on_the_way
 
     s = rcfg.lambda_schedule
@@ -172,6 +172,7 @@ def check_windows_of_the_solvent_leg(rcfg: RbfeConfig, out_dir: Path, edges, onl
                 from cufep.alchemy.gamd_schedule import check_config
 
                 schedule = _schedule_of_this_leg(solvent / "schedule.yaml", "solvent", STAGES)
+                check_rest2_windows(schedule, solvent / "schedule.yaml")
                 if hasattr(getattr(rcfg, "sampling", None), "gamd"):
                     check_config(schedule, rcfg.sampling.gamd)
             except Exception as exc:  # noqa: BLE001  (what it cannot be read as is said)
@@ -190,6 +191,7 @@ def check_legs_have_their_windows(out_dir: Path, edges, repeats: int, only_legs)
     has the schedule of their windows (:func:`cufep.engine.leg.check_samples_have_their_windows`), so that a leg is
     not refused after its result was set aside (fifth review of PR #18, the class of the ABFE's)."""
     from cufep.engine.leg import check_samples_have_their_windows
+    from cufep.rbfe.leg import check_rest2_windows
     from cufep.workflow import read_schedule
 
     for a, b in edges:
@@ -199,7 +201,11 @@ def check_legs_have_their_windows(out_dir: Path, edges, repeats: int, only_legs)
                     continue
                 leg_dir = out_dir / "edges" / edge_name(a, b) / f"repeat_{r}" / leg
                 sched = leg_dir / "schedule.yaml"
-                states = [state.to_dict() for state in read_schedule(sched, leg).states] if sched.exists() else None
+                states = None
+                if sched.exists():
+                    schedule = read_schedule(sched, leg)
+                    check_rest2_windows(schedule, sched)
+                    states = [state.to_dict() for state in schedule.states]
                 check_samples_have_their_windows(leg_dir, states)
 
 

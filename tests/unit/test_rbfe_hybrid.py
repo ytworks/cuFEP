@@ -427,6 +427,17 @@ def test_the_perturbed_region_does_not_depend_on_the_order_a_ligand_lists_the_at
         assert energies[1] == pytest.approx(energies[0], abs=1e-6)
 
 
+def test_rest2_refuses_an_empty_perturbed_region(edge):
+    from cufep.alchemy.factory import AlchemyError
+
+    system, pos, ligand, *_ = edge
+    same = (system, pos, ligand, system, pos, ligand, {i: i for i in ligand}, edge[-1])
+    with pytest.raises(AlchemyError, match="REST2.*no atoms"):
+        _hybrid(same, rest2=True, rest2_region="perturbed")
+    assert set(_hybrid(same, rest2=True, rest2_region="ligand").rest2_ligand_atoms) == set(ligand)
+    assert not _hybrid(same, rest2=False, rest2_region="perturbed").rest2
+
+
 def test_the_perturbed_region_has_no_atoms_of_the_environment(edge):
     from cufep.alchemy.factory import AlchemyError
 

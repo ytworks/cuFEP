@@ -127,12 +127,13 @@ def set_configuration(name: str, protocol: str, tier: str, out_dir, settings: di
         data = absolute_input_paths(data, input_paths(protocol), Path.cwd())
         Config.model_validate(data)
         return data
-    from cufep.benchmarks.relative import benchmark_rbfe_config
+    from cufep.benchmarks.relative import benchmark_rbfe_data
     from cufep.rbfe.config import RbfeConfig
 
-    data = merged(benchmark_rbfe_config(name, tier, out_dir).model_dump(mode="json"), settings)
+    data = merged(benchmark_rbfe_data(name, tier, out_dir), settings)
     data = absolute_input_paths(data, input_paths(protocol), Path.cwd())
-    RbfeConfig.model_validate(data)
+    config = RbfeConfig.model_validate(data)
+    data["lambda_schedule"]["adaptive"].setdefault("initial_windows", config.lambda_schedule.adaptive.initial_windows)
     return data
 
 

@@ -199,16 +199,41 @@ explicitly, without cutoff, as the ABFE computes them (`docs/protocol.md`, "Inte
 
 ### Lambda windows
 
-Adaptive lambda scheduling by the rule of Midgley et al. (J. Chem. Inf. Model. 2025, 65, 512), which is about
-relative transformations: a precalculation starts from 9 evenly spaced windows of 101 candidates and adds a
-window where neighbouring windows overlap by 0.04 or less (the rule of `docs/protocol.md`, "Adaptive lambda
-scheduling"). Each leg has its own (`lambda_schedule.adaptive.legs: each`): 50 ps in each new window in the
+Omit `lambda_schedule` to start both the complex and solvent legs with 12 adaptive windows.
+Rounding 12 evenly spaced points to the nearest of 101 candidates gives the initial λ values
+`[0, 0.09, 0.18, 0.27, 0.36, 0.45, 0.55, 0.64, 0.73, 0.82, 0.91, 1]`.
+The largest initial REST2 scale is 1.45 with the default peak setting of 1.5.
+The precalculation adds a window where neighbouring windows overlap by 0.04 or less, following
+Midgley et al. (J. Chem. Inf. Model. 2025, 65, 512). The final number and positions of the
+windows depend on the overlap in each leg.
+
+Leave `lambda_schedule.adaptive.initial_windows` unset to use 12 windows, limited by the
+candidate grid and the cap on the total count. For example, `candidates: 11` gives 11 initial
+windows. Adding `max_windows: 10` gives 10. The count is resolved after applying the benchmark
+settings and is written to the set and edge configurations.
+
+An explicit count or list of λ values must fit both limits. To start with 9 as in the paper and
+the previous default, set `lambda_schedule.adaptive.initial_windows: 9`.
+
+Each leg has its own precalculation (`lambda_schedule.adaptive.legs: each`): 50 ps in each new window in the
 solvent leg (the paper's), 500 ps after 500 ps in the complex leg (the values of the ABFE), the windows of an
 iteration at the same time on the GPUs of the leg. The paper decides the windows of both legs from the ligand
 in solution (`legs: solvent`); in the TYK2 example that left a pair of windows of a complex leg at an overlap of
-0.013. `mode: fixed` uses the windows of `windows` (11 evenly spaced, OpenFE's
-number; a number or the lambda values, for both legs or `{complex: ..., solvent: ...}`). Windows that a leg does
-not choose itself all start from the end of its pre-equilibration, minimised
+0.013.
+
+With `lambda_schedule.mode: fixed` alone, both legs use 12 evenly spaced windows at λ = i/11
+for i = 0 through 11. Fixed windows do not round to the adaptive candidate grid. To choose
+your own, set `lambda_schedule.windows` to a count or list of λ values for both legs, or give
+each leg its own with `{complex: ..., solvent: ...}`.
+
+Both modes require at least one intermediate window in each leg when REST2 or GaMD is enabled.
+With REST2 the scale must exceed 1 in at least one intermediate window. Both endpoints always
+have scale 1. On the default adaptive grid all ten intermediate windows have a scale above 1.
+The fixed grid reaches about 1.4545 at λ = 5/11 and 6/11. On resume, cuFEP checks the actual
+scales of the saved windows, including windows taken from the solvent leg. It reuses valid
+windows. Use `--reschedule` to replace a schedule and start the leg again.
+
+Windows that a leg does not choose itself all start from the end of its pre-equilibration, minimised
 in their own state (OpenFE minimises every replica, 5000 steps) and 10 ps of MD in it, all at the same time on
 the GPUs of the leg; the equilibration of the replica exchange then relaxes them further. (At lambda 0 the atoms
 unique to B do not interact, so water can move where they are; a window in which they interact must not start
@@ -272,7 +297,8 @@ of a leg gives the number of hot atoms, the hot core atoms and the largest diffe
 (`rest2` in `result.json`). The scaling is that of the other regions (Wang, Friesner and Berne 2011): a pair of two
 hot atoms carries s, a pair of a hot and a cold atom sqrt(s), a pair of two cold atoms 1, and a proper torsion
 carries s if its four atoms are hot; the first and the last window are not scaled. If the rule finds every atom of
-the ligand, the System is that of `region: ligand`.
+the ligand, the System is that of `region: ligand`. If it finds no atoms with REST2 enabled,
+the leg stops before sampling. Set `sampling.rest2.region: ligand` to heat the entire ligand.
 
 To use [selective dihedral GaMD](protocol.md#selective-dihedral-gamd), set `sampling.rest2.scale: 1`
 and `sampling.gamd.enabled: true`. Each leg boosts the proper torsions of the entire hybrid ligand as
@@ -466,13 +492,13 @@ alchemy:
   dummy_bonded_terms: separated   # separated (the terms of Fleck, Wieder and Boresch 2021) | all (every term kept)
 lambda_schedule:
   mode: adaptive
-  windows: 11
+  windows: 12
   start_configurations: pre_equilibration
   adaptive:
     overlap_threshold: 0.04
     overlap_matrix: stage
     candidates: 101
-    initial_windows: 9
+    initial_windows: 12
     window_ps:
       complex: 500.0
       solvent: 50.0
@@ -525,17 +551,18 @@ output:
 | `alchemy.softcore_alpha` | 0.85 | Gapsys et al. 2012; OpenFE's `softcore_alpha` |
 | `alchemy.dummy_bonded_terms` | separated | the owner's decision of 2026-11-30 (plan of 2026-11-28, issue #27): the terms of Fleck, Wieder and Boresch 2021 (three nonredundant terms per dummy), with the dihedral that anchors a dummy of a dual or triple junction counted from an atom on its bridge, which is cuFEP's own ("Hybrid topology" above, with what was measured); `all` keeps every bonded term of a dummy, as OpenFE's hybrid topology does, and was the default until then |
 | `network.*` | LOMAP, score 0.4, every ligand in a cycle, paths of at most 6 edges | lomap2's defaults of `generate_lomap_network`, with which the OpenFE benchmark (Baumann et al. 2026) planned its networks |
-| `lambda_schedule.adaptive.*` | 9 windows, 0.04, 101 candidates, the matrix of the stage | Midgley et al. 2025: the values and the rule of the paper, which is about relative transformations |
+| `lambda_schedule.adaptive.initial_windows` | 12 windows | The owner's choice on 2026-12-26 after [comparing initial window counts](plans/2026-12-25-rbfe-initial-windows.md) at 5 ns per window. Both targets had lower ΔG and ΔΔG RMSE at 12 than at 9. The paired 95% intervals for the changes included zero. |
+| `lambda_schedule.adaptive.overlap_threshold`, `candidates`, `overlap_matrix` | 0.04, 101 candidates, the matrix of the stage | Midgley et al. 2025 |
 | `lambda_schedule.adaptive.legs` | each | the owner's choice of 2026-11-25: the paper's (`solvent`, the windows of the ligand in solution for both legs) left a pair of windows of the ejm_31 -> ejm_49 complex leg of TYK2 at an overlap of 0.013 (where a precalculation of the solvent leg of another run had added a window); each leg its own precalculation, as the ABFE |
 | `lambda_schedule.adaptive.window_ps`, `equilibration_ps` | solvent 50 ps and 0; complex 500 ps after 500 ps | the solvent leg: the paper's; the complex leg: the values of the ABFE, measured on TYK2 (`docs/protocol.md`, "What was measured on TYK2") |
-| `lambda_schedule.windows` | 11 | OpenFE's relative protocol (`lambda_windows`) |
+| `lambda_schedule.windows` | 12 windows | The owner's choice on 2026-12-26 to use the same default count in fixed mode. The accuracy comparison used adaptive schedules. |
 | `lambda_schedule.start_configurations` | pre_equilibration | windows a leg does not choose start from the end of its pre-equilibration, minimised in their own state, as OpenFE minimises every replica; `precalculation` (the start of the windows of the first iteration of adaptive lambda scheduling, Midgley et al. 2025, for given windows) is cuFEP's own, for comparisons of given windows with chosen ones |
 | `sampling.production_ns`, `equilibration_ns` | 5 ns, 1 ns per window | OpenFE's relative protocol |
 | `sampling.repeats` | 1 | the owner's decision of 2026-12-05: the absolute calculation runs three by default, a relative one one calculation per edge |
 | `sampling.gcmc.enabled` | true (the complex leg) | the owner's decision of 2026-11-28; the moves and their other settings are those of the ABFE, with their basis (`docs/configuration.md`), where they are off by default |
 | `sampling.terminal_flip.enabled`, `interval_ps` | true; 2.5 ps | the owner's decision of 2026-11-30 (plan of 2026-11-28, issue #27): over the 21 A2A edges, 13 of which have a group the moves turn, the root mean square difference from experiment was 1.66 kcal/mol without the moves and 1.56 with them, one calculation each (two calculations with the moves on an edge that ends in an asymmetric ring differed by 0.5 to 0.6); one attempt per replica and iteration of the default length, as SOMD2 attempts one move per cycle of its replica exchange |
 | `sampling.terminal_flip.opposite_substituent_stays` | true | the owner's decision of 2026-11-30; cuFEP's own second move ("Sampling" above), for rings whose substituent opposite the pivot has a hydrogen off the axis: with it the complex leg of 4o -> 4e accepted 31 moves where it had accepted none, and moved by +0.42 kcal/mol (kT ln 2 is 0.41) |
-| `sampling.rest2` | 1.5 in the middle of a leg (the ABFE's); the region `perturbed` | REST2 (Wang, Friesner and Berne 2011) for relative binding free energies: Wang, Berne and Friesner, PNAS 2012, 109, 1937; the scale is that of the ABFE (`docs/configuration.md`). The region `perturbed` (the atoms of the ligand that the transformation changes; the rule is cuFEP's own, "Sampling" above, with what was measured) is the owner's decision of 2026-11-30; `pocket`, the default of the ABFE, was that of a relative run until then, and the benchmark records of commit 957a9cf (in the tree of commit 773cb0f) are of it; those in `benchmarks/results/` are of `perturbed` |
+| `sampling.rest2` | 1.5 at λ = 0.5 (1.45 on the default initial grid), region `perturbed` | REST2 (Wang, Friesner and Berne 2011) for relative binding free energies: Wang, Berne and Friesner, PNAS 2012, 109, 1937; the scale is that of the ABFE (`docs/configuration.md`). The region `perturbed` (the atoms of the ligand that the transformation changes; the rule is cuFEP's own, "Sampling" above, with what was measured) is the owner's decision of 2026-11-30; `pocket`, the default of the ABFE, was that of a relative run until then, and the benchmark records of commit 957a9cf (in the tree of commit 773cb0f) are of it; those in `benchmarks/results/` are of `perturbed` |
 | `sampling.gamd` | off | The [settings and basis of the ABFE](configuration.md#selecting-gamd). cuFEP chooses the whole hybrid ligand for both legs so the same region covers the two end states of the transformation. |
 | `analysis.lrc` | none | OpenFE's `use_dispersion_correction: False` for the hybrid |
 | the constant of the dG (no setting) | the mean of the experimental values, else the mean of the network | the dG of the public benchmark (Ross et al. 2023) and of the OpenFE benchmark (Baumann et al. 2026) are referenced to the mean of the experimental values; cinnabar gives estimates of mean 0 |
