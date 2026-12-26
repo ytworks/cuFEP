@@ -167,7 +167,8 @@ def build_leg(rcfg, edge_dir: Path, leg: str, log=None) -> HybridLeg:
         from cufep.alchemy.gamd import install_gamd
 
         # Only the hybrid bond graph includes all links of both ligands to the core.
-        gamd = install_gamd(hybrid.system, hybrid.ligand_atoms, (), hybrid.bonds, hybrid=True)
+        heated = set(hybrid.rest2_ligand_atoms).union(hybrid.rest2_atoms) if rest2_on else None
+        gamd = install_gamd(hybrid.system, hybrid.ligand_atoms, (), hybrid.bonds, hybrid=True, hot_atoms=heated)
     xml = mm.XmlSerializer.serialize(hybrid.system)
     prep = {"input_chains": info.get("input_chains"), "system_xml": xml, "topology": topology,
             "positions": hybrid.positions, "box": a["box"], "ligand": list(hybrid.ligand_atoms),
@@ -413,7 +414,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
         return                 # no windows yet (samples without their windows: check_samples_have_their_windows)
     quiet = lambda _message: None                                    # noqa: E731  the leg logs it when it runs
     settings = hybrid_settings(rcfg, leg, edge_dir)
-    from cufep.alchemy.gamd_schedule import check_config
+    from cufep.alchemy.gamd_schedule import check_calibration, check_config, replica_identity
 
     schedule = _schedule_of_this_leg(sched_file, leg, STAGES)
     try:
@@ -438,7 +439,10 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
             # holds the settings without them)
             check_windows_settings(made, hybrid_settings(rcfg, leg), start_file, quiet)
     n_stored, conditions = stored_conditions(hrex)
-    if n_stored == 0:
+    identity = replica_identity(schedule)
+    if not n_stored and identity:
+        conditions = start_conditions(leg_dir)
+    elif n_stored == 0:
         # no samples. A leg stopped at the checkpoint of the start of its replica exchange, whose start
         # configurations are made again, holds the conditions recorded with that checkpoint against those of this
         # run (check_kept_windows in run_hybrid_leg), as it does those of samples: they are compared here too
@@ -448,10 +452,10 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
         if not (hrex / "checkpoint.npz").exists() or has_starts_of(leg_dir, schedule):
             return
         conditions = start_conditions(leg_dir)
-    if conditions is None:
+    if conditions is None and not identity:
         raise WorkflowError(f"the samples in {hrex} do not record their conditions; nothing was changed")
     # the settings first: no System has to be built to compare them
-    if isinstance(conditions.get("settings"), dict):
+    if isinstance((conditions or {}).get("settings"), dict):
         differing = settings_differences(conditions["settings"], settings)
         if differing:
             raise other_conditions(n_stored, hrex, differing)
@@ -460,7 +464,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     if equil_file.exists():
         with np.load(equil_file) as eq:
             timestep_fs = float(eq["timestep_fs"])
-    elif n_stored:
+    elif n_stored or identity:
         raise WorkflowError(f"{hrex} holds samples of this leg but {equil_file}, which they started from, is not "
                             "there. Nothing was changed; run the calculation in a new output.dir")
     else:
@@ -469,6 +473,12 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
         timestep_fs = kept_time_step(rcfg, leg_dir)
     built = build_leg(rcfg, Path(edge_dir), leg)
     gcmc = hybrid_gcmc(rcfg, built, leg, quiet)
+    if identity:
+        check_calibration(rcfg.sampling.gamd, built.gamd, schedule, timestep_fs)
+        if not n_stored and not (hrex / "checkpoint.npz").exists():
+            return
+        if not conditions:
+            raise WorkflowError(f"{hrex} does not record the REST2 + GaMD conditions")
     plan = planned_iterations(rcfg.sampling.time_per_iteration_ps, timestep_fs, rcfg.sampling.equilibration(leg),
                               rcfg.sampling.production(leg))
     # the samples of a leg stay on the backend they were made with; a leg without samples runs on the one this
@@ -481,7 +491,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
                                int(gpus[0]) if isinstance(gpus, list) and gpus else None)[0])
     spec = hybrid_leg_spec(rcfg, built, gcmc, leg, f"{Path(edge_dir).name}/r{repeat}/{leg}",
                            [state.to_dict() for state in schedule.states], backend, timestep_fs,
-                           plan.steps_per_iteration)
+                           plan.steps_per_iteration, **identity)
     check_kept_windows(leg_dir, schedule, spec.conditions())
 
 
@@ -736,7 +746,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         check_rest2_windows(schedule, job.leg)
 
     def run_with(backend: str):
-        from cufep.alchemy.gamd_schedule import check_reuse, without_calibration
+        from cufep.alchemy.gamd_schedule import check_reuse, replica_identity, without_calibration
         from cufep.engine.leg import calibrate_given
 
         ls = rcfg.lambda_schedule
@@ -809,7 +819,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                 f" ({how['windows']})")
         # ---- 4. replica exchange ----------------------------------------------------------------
         spec = spec_of([s.to_dict() for s in schedule.states], backend, seed=seed + 17, frame_atoms=frame_atoms,
-                       frame_ligand=frame_ligand, frame_ca=frame_ca)
+                       frame_ligand=frame_ligand, frame_ca=frame_ca, **replica_identity(schedule))
         return sample_leg(spec, leg_dir / "hrex", job, configs, n_equil, n_equil + n_prod, rcfg, log, run.timing,
                           run.timed, ckpt_stride), schedule
 

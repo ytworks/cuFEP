@@ -40,6 +40,10 @@ def _check_run_and_restart(job, preflight, monkeypatch):
     n = len(schedule.states)
     assert n >= 3
     assert schedule.states[0].gamd is schedule.states[-1].gamd is None
+    assert schedule.rest2_scale == job.config["sampling"]["rest2"]["scale"]
+    if schedule.rest2_scale > 1:
+        assert all(s.rest2_scale > 1 for s in schedule.states[1:-1])
+        assert calibration["settings"]["system"]["basis"] == "rest2-v1"
     for i, state in enumerate(schedule.states[1:-1], 1):
         (threshold, k), = state.gamd
         stats, = calibration["windows"][i]["statistics"]
@@ -79,7 +83,8 @@ def _check_run_and_restart(job, preflight, monkeypatch):
     assert path.read_bytes() == saved and result_file.read_bytes() == saved_result
 
 
-def test_abfe_adaptive_solvent_leg(tmp_path, prepared_ligand, monkeypatch):
+@pytest.mark.parametrize("scale", [1, 1.5])
+def test_abfe_adaptive_solvent_leg(tmp_path, prepared_ligand, monkeypatch, scale):
     from cufep.workflow import check_leg_reuse
 
     lig = tmp_path / "ether"
@@ -88,7 +93,7 @@ def test_abfe_adaptive_solvent_leg(tmp_path, prepared_ligand, monkeypatch):
     cfg = Config.model_validate({
         "system": {"protein": "p.pdb", "ligand": "l.sdf"},
         "backend": {"name": "openmm", "platform": "CPU"},
-        "sampling": {"rest2": {"scale": 1}, "gamd": {"enabled": True},
+        "sampling": {"rest2": {"scale": scale}, "gamd": {"enabled": True},
                      "pre_equilibration": {"solvent": {"nvt_ns": 0.002, "npt_ns": 0.002, "md_ns": 0.004}},
                      "time_per_iteration_ps": 0.25, "checkpoint_interval_ps": 1.0,
                      "equilibration_ns": 0.001, "production_ns": 0.003},
@@ -108,7 +113,8 @@ def test_abfe_adaptive_solvent_leg(tmp_path, prepared_ligand, monkeypatch):
 
 
 @pytest.mark.needs("kartograf", "lomap", "cinnabar")
-def test_rbfe_fixed_solvent_leg(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scale", [1, 1.5])
+def test_rbfe_fixed_solvent_leg(tmp_path, monkeypatch, scale):
     from cufep.rbfe import leg
     from cufep.rbfe.config import RbfeConfig
     from cufep.rbfe.prep import prepare_edge
@@ -118,7 +124,7 @@ def test_rbfe_fixed_solvent_leg(tmp_path, monkeypatch):
     out = tmp_path / "run"
     a, b = test_rbfe_run._ligands(tmp_path, out)
     cfg = test_rbfe_run._config(tmp_path, out, "fixed", windows=5)
-    cfg.sampling.rest2.scale = 1.0
+    cfg.sampling.rest2.scale = scale
     cfg.sampling.gamd.enabled = True
     edge = out / "edges" / "toluene~phenol"
     prepare_edge(cfg, a, b, test_rbfe_run._protein(), edge, "cube", print)

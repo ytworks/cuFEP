@@ -90,6 +90,8 @@ class LegSpec:
     #: (:meth:`cufep.alchemy.schedule.Schedule.stage_state_ids`), or None. A record for the analysis, not a
     #: condition of the samples
     stage_state_ids: dict | None = None
+    #: The digest includes the calibration, its torsion basis and the ordered starting configurations.
+    gamd_start_sha256: str | None = None
 
     def __post_init__(self) -> None:
         self.check_segment(self.steps_per_iteration, "the MD of one replica in one iteration")
@@ -154,6 +156,8 @@ class LegSpec:
                 # is continued only in the states its samples name (samples written before the IDs existed name
                 # none and are held to the lambda states alone, cufep.sampling.storage.conditions_differences)
                 **({"state_ids": [int(i) for i in self.state_ids]} if self.state_ids is not None else {}),
+                **({"gamd_start_sha256": self.gamd_start_sha256, "n_switched_waters": self.n_switched_waters}
+                   if self.gamd_start_sha256 is not None else {}),
                 **({"parent_state_ids": [None if p is None else int(p) for p in self.parent_state_ids]}
                    if self.parent_state_ids is not None and any(p is not None for p in self.parent_state_ids)
                    else {}),
@@ -448,6 +452,8 @@ class ReplicaWorker:
                                                        spec.timestep_fs * u.femtoseconds, seed=seed)
         self.context = self.backend.make_context(system, self.integrator, device)
         self.states = spec.lambda_states()
+        self.restore_after_evaluation = any(getattr(s, "gamd", None) and s.rest2_scale > 1
+                                            for s in self.states)
         pressure_for_u = spec.pressure_bar if spec.barostat != "none" else None
         self.evaluator = make_state_evaluator(self.context, self.states, spec.temperature_K, pressure_for_u)
         self.temperature = temperature
@@ -541,7 +547,8 @@ class ReplicaWorker:
             st = self.context.getState(getPositions=True, getVelocities=True)
             pos = st.getPositions(asNumpy=True).value_in_unit(u.nanometer)
             new_box = st.getPeriodicBoxVectors(asNumpy=True).value_in_unit(u.nanometer)
-            reduced, volume = self.evaluator.reduced_potentials()
+            restore = state if self.restore_after_evaluation else None
+            reduced, volume = self.evaluator.reduced_potentials(restore=restore)
             if not (np.isfinite(reduced[state_index]) and np.all(np.isfinite(pos[:1]))):
                 raise FloatingPointError(f"replica {replica} (state {state_index}) became non-finite "
                                          f"at iteration {iteration}")

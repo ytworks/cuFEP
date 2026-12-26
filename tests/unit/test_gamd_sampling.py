@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import yaml
 
-from cufep.alchemy.gamd_schedule import cross_energies, freeze, without_calibration
+from cufep.alchemy.gamd_schedule import cross_energies, freeze, progress, without_calibration
 from cufep.alchemy.schedule import Schedule, fixed_schedule
 from cufep.config.schema import GamdConfig
 from cufep.rbfe.states import HybridState
@@ -102,7 +102,8 @@ def test_calibration_cannot_silently_disable_a_region(bad):
         weighted_boost([{"min": 0.0, "max": 2.0, "mean": 1.0, "sd": bad}], _spec(), 0.5)
 
 
-def test_new_windows_evaluate_old_frames_and_mbar_recovers_the_unbiased_endpoints():
+@pytest.mark.parametrize("beta", [1.0, 0.5])
+def test_new_windows_evaluate_old_frames_and_mbar_recovers_the_unbiased_endpoints(beta):
     """Two configurations, energies in kT. Draw exactly the rounded Boltzmann counts.
 
     The energy at x=0 is [0, 2] and at x=1 it is [1, 0], so the endpoint
@@ -117,6 +118,11 @@ def test_new_windows_evaluate_old_frames_and_mbar_recovers_the_unbiased_endpoint
     states[1] = replace(states[1], gamd=((4.0, 0.4),))
     base = np.array([[0, 0.5, 1], [2, 1, 0]])
     basis = np.array([[0.0, 2.0], [7.0, 3.0]])
+    if beta == 0.5:
+        # V = 1 and 5 in energy units, from cold and hot terms at s = 2/3.
+        # Double k to keep the reduced potentials, hence the answer, identical.
+        states[1] = HybridState(0.5, 1.5, ((4.0, 0.8),))
+        basis = np.array([[0, 1, 1.5, 0], [3, 3, 0, 6]])
     exact = base.copy()
     exact[0, 1] += 0.2 * 3 ** 2          # V = 1 here, V = 5 > E at the other point
     n = 20000
@@ -127,11 +133,11 @@ def test_new_windows_evaluate_old_frames_and_mbar_recovers_the_unbiased_endpoint
         runs.append({"calibrated_state": state, "basis": basis[ix.astype(int)],
                      "energies": {"morph": base[ix.astype(int)]}})
     ends = [runs[0], runs[2]]
-    before = cross_energies("morph", [0, 2], ends, 1.0)
-    u = np.stack(cross_energies("morph", [0, 1, 2], runs, 1.0), axis=1)
+    before = cross_energies("morph", [0, 2], ends, beta)
+    u = np.stack(cross_energies("morph", [0, 1, 2], runs, beta), axis=1)
     assert np.array_equal(u[0], np.tile(exact[0], (3, 1)))
     assert np.array_equal(u[-1], np.tile(exact[1], (3, 1)))
-    assert np.array_equal(before, cross_energies("morph", [0, 2], ends, 1.0))
+    assert np.array_equal(before, cross_energies("morph", [0, 2], ends, beta))
     indices = np.tile(np.arange(3), (n, 1))
     f, _, _ = solve_mbar(u, indices)
     # Rounding each population changes its probability by at most 0.5/n.
@@ -139,6 +145,27 @@ def test_new_windows_evaluate_old_frames_and_mbar_recovers_the_unbiased_endpoint
     np.testing.assert_allclose(f, truth - truth[0], atol=2 / n)
     direct = pymbar.MBAR(*assemble(u, indices), solver_protocol="robust").compute_free_energy_differences()
     np.testing.assert_allclose(f, direct["Delta_f"][0], atol=1e-8)
+
+
+def test_rest2_calibration_uses_window_scale_and_not_reference_table_progress(monkeypatch):
+    from cufep.alchemy.paths import LegPath
+    from cufep.sampling import gamd
+
+    path = LegPath("complex", "staged", "rotatable")
+    counts = {"discharge": 2, "vanish": 2}
+    schedule = fixed_schedule(list(counts), counts, rest2_scale=1.5, path=path)
+    assert progress(schedule) == [0, 0.25, 0.5, 0.75, 1]
+    state = schedule.states[2]
+    assert state == path.state("discharge", 1, 1.5) == path.state("vanish", 0, 1.5)
+    assert state.lambda_torsions == pytest.approx(1 - 20 / 63)
+    stream = iter(([1, 1, v, v] for v in (3, 6, 3, 6)))
+    monkeypatch.setattr(gamd, "basis_values", lambda ctx: next(stream))
+    calibrated, stats = calibrate(None, state, lambda steps: None, _spec(), 0.5)
+    assert stats[0] == pytest.approx(dict(min=3, max=5, mean=4, sd=1))
+    assert calibrated.gamd[0] == pytest.approx((5, 0.5))
+    schedule.states[2] = replace(state, rest2_scale=1.25)
+    with pytest.raises(ValueError, match="REST2 scale"):
+        progress(schedule)
 
 
 def test_given_windows_keep_the_ghosts_of_each_configuration(tmp_path, monkeypatch):

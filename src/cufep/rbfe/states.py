@@ -299,6 +299,13 @@ class HybridEnergyEvaluator:
 
     def reduced_potentials(self, restore: HybridState | None = None) -> tuple[np.ndarray, float]:
         """Return ``(u_k, volume)``; ``restore`` re-applies a state afterwards."""
+        try:
+            return self._evaluate()
+        finally:
+            if restore is not None:
+                set_state(self.context, restore)
+
+    def _evaluate(self) -> tuple[np.ndarray, float]:
         # one evaluation of all groups first: the interaction-group lists of the CustomNonbondedForce are
         # rebuilt only with the standard nonbonded kernel (cufep.sampling.states)
         self.context.getState(getEnergy=True)
@@ -307,8 +314,6 @@ class HybridEnergyEvaluator:
         volume = self.volume_nm3()
         if self.pressure_bar is not None:
             energy = energy + self.pressure_bar * volume * BAR_NM3_TO_KJ_MOL
-        if restore is not None:
-            set_state(self.context, restore)
         return self.beta * energy, volume
 
 

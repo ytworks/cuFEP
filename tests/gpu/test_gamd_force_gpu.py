@@ -20,22 +20,26 @@ CUDA = any(mm.Platform.getPlatform(i).getName() == "CUDA" for i in range(mm.Plat
 needs_plugin = pytest.mark.skipif(not CuPotentialBackend.available()[0], reason="cuPotential not available")
 
 
-@pytest.fixture(scope="module", params=["abfe", "rbfe"])
+@pytest.fixture(scope="module", params=["abfe", "rbfe", "abfe-rest2", "rbfe-rest2"])
 def gamd_leg(request):
-    if request.param == "abfe":
+    rest2 = request.param.endswith("-rest2")
+    if request.param.startswith("abfe"):
         peptides = build_dipeptides_in_water(box_nm=3.2)
-        case = path_check_case(peptides, False, "different", "impropers")
+        case = path_check_case(peptides, rest2, "different", "impropers")
         system, states, pos, box = (case[key] for key in ("system", "states", "positions", "box"))
-        install_gamd(system, case["ligand"], peptides[-1], bonded_pairs(system), hybrid=False)
+        hot = case["ligand"] + peptides[-1][:12] if rest2 else None
+        install_gamd(system, case["ligand"], peptides[-1], bonded_pairs(system), hybrid=False, hot_atoms=hot)
     else:
         from cufep.rbfe.hybrid import make_hybrid_system
         from cufep.rbfe.states import HybridState
 
         *edge, box = build_hybrid_edge(box_nm=3.2)
-        hybrid = make_hybrid_system(*edge, dummy_bonded_terms="separated")
+        hybrid = make_hybrid_system(*edge, dummy_bonded_terms="separated", rest2=rest2,
+                                    rest2_region="perturbed" if rest2 else "ligand")
         system, pos = hybrid.system, hybrid.positions
-        states = [HybridState(x) for x in (0.0, 0.2, 0.5, 0.7, 1.0)]
-        install_gamd(system, hybrid.ligand_atoms, (), hybrid.bonds, hybrid=True)
+        states = [HybridState(x, 1 + min(x, 1 - x) if rest2 else 1.0) for x in (0.0, 0.2, 0.5, 0.7, 1.0)]
+        install_gamd(system, hybrid.ligand_atoms, (), hybrid.bonds, hybrid=True,
+                     hot_atoms=hybrid.rest2_ligand_atoms if rest2 else None)
     reference = reference_context(system, pos, box)
     basis = basis_values(reference)
     fixed = []

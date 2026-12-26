@@ -165,7 +165,7 @@ sampling:
     pocket_cutoff_nm: 0.4
     residues: []                  # protein residues added to the hot region, as in the input PDB: ["960", "A:981", "B:898A"]
   gamd:
-    enabled: false                # selective dihedral GaMD in intermediate windows, requires rest2.scale: 1
+    enabled: false                # selective dihedral GaMD in intermediate windows
     sigma0_kcal_per_mol: 6.0      # upper limit used to calculate the boost of each region
     calibration_ns: 1.0           # conventional MD per intermediate window, including the first 0.1 ns discarded
     pocket_cutoff_nm: 0.4         # ABFE complex leg only, measured between heavy atoms of the ligand and protein
@@ -390,22 +390,17 @@ leg). A leg that softens torsions and has no record is named under `not_compared
 
 ## Selecting GaMD
 
-For either protocol, keep the other settings of the run and set these two keys together.
-
-```yaml
-sampling:
-  rest2: {scale: 1}
-  gamd: {enabled: true}
-```
-
-The default `sampling.rest2.scale: 1.5` activates REST2. Setting the scale to 1 alone runs the
-same path without either enhancement. In all three cases `sampling.exchange` defaults to `hrex`.
-GaMD leaves the ABFE restraint schedule and torsion softening unchanged.
+Set `sampling.gamd.enabled: true` to add selective dihedral GaMD to either protocol.
+The default `sampling.rest2.scale: 1.5` keeps REST2 active. Set the scale to 1 to use
+GaMD alone. With GaMD off (the default), scale 1 disables both enhancements.
+The default exchange is `hrex` in all cases. GaMD leaves the ABFE restraint schedule,
+torsion softening and the REST2 region unchanged.
 
 GaMD needs at least one intermediate window per leg. Adaptive lambda scheduling starts with
 such a window and calibrates each new intermediate window it adds. For fixed windows the
 calibration runs at the given values. An ABFE schedule file must identify the stages and
-lambda values, with REST2 off and no prior calibration. The rows of `reference_table` can also
+lambda values, with no prior calibration. With both methods active the scale of each
+window must follow the REST2 schedule along the leg. The rows of `reference_table` can also
 be used. Fixed stages require exact endpoints 0 and 1. The complex of an RBFE that takes the
 solvent windows takes only their placement and calibrates its own Hamiltonians.
 `thermodynamic_length`, `sampling.boosted_end_replicas` above zero and
@@ -416,6 +411,8 @@ The calibration and its per-window statistics are in `schedule.yaml` and the leg
 result. A leg keeps the same coefficients on extension. Reuse checks the configuration,
 target torsions, window IDs, coefficients and the saved positions, boxes, velocities and
 water masks. A change of calibration settings requires new windows (`--reschedule`).
+With both methods active, the checkpoint and samples must match the frozen calibration
+and its starts, including when the checkpoint precedes the first sample.
 Only the start configurations and schedule together mark a completed precalculation.
 A run interrupted before the schedule is saved repeats the precalculation. If a saved GaMD
 schedule has lost its `start_configs.npz`, restore the original file or use `--reschedule`

@@ -1419,10 +1419,12 @@ def replica_state_ids(cfg: Config, leg: str, schedule) -> dict:
     (:func:`replica_state_table`), and ``stage_state_ids``, the stages of the path by the IDs of their first and
     last window (:meth:`cufep.alchemy.schedule.Schedule.stage_state_ids`). The one record for the run of a leg and
     for the conditions it is held to before a run; the analysis reads it from the samples."""
+    from cufep.alchemy.gamd_schedule import replica_identity
+
     table = replica_state_table(cfg, leg, schedule)
     return {"state_ids": [row["state_id"] for row in table],
             "parent_state_ids": [row["parent_state_id"] for row in table],
-            "stage_state_ids": schedule.stage_state_ids()}
+            "stage_state_ids": schedule.stage_state_ids(), **replica_identity(schedule)}
 
 
 def with_boosted_starts(cfg: Config, leg: str, schedule, configs: tuple) -> tuple:
@@ -1502,6 +1504,8 @@ def has_starts_of(leg_dir: Path, schedule) -> bool:
             keys = ["positions", "boxes", "velocities"] + (["water_on"] if "water_on" in start.files else [])
             if (not set(keys).issubset(start.files) or n_configs != len(schedule.states)
                     or made.get("states") != [s.to_dict() for s in schedule.states]
+                    or (schedule.rest2_scale > 1
+                        and made.get("gamd_start_sha256") != schedule.provenance.get("gamd_start_sha256"))
                     or made.get("gamd_start_sha256") != start_digest(schedule, (start[k] for k in keys))):
                 raise WorkflowError(f"{start_file} does not match the GaMD calibration of these windows. "
                                     "Nothing was changed. Use --reschedule to make new windows")
@@ -1592,14 +1596,15 @@ def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: 
 
         pocket = []
         if is_complex:
-            # Use the same whole-residue selection, independent of the disabled REST2 settings.
+            # GaMD selects whole residues independently of which ones REST2 heats.
             cutoff = cfg.sampling.gamd.pocket_cutoff_nm
             selection = Rest2Config(region="pocket", pocket_cutoff_nm=cutoff)
             pocket, _ = rest2_region(selection, prep["topology"], prep["positions"], prep["ligand"], prep["protein"])
             if not pocket:
                 raise WorkflowError(f"sampling.gamd.pocket_cutoff_nm = {cutoff:g} selects no protein residues "
                                     "for the GaMD boost of the complex leg")
-        gamd = install_gamd(alch.system, prep["ligand"], pocket, bonds, hybrid=False)
+        heated = set(prep["ligand"]).union(hot_atoms) if rest2_on else None
+        gamd = install_gamd(alch.system, prep["ligand"], pocket, bonds, hybrid=False, hot_atoms=heated)
     xml = mm.XmlSerializer.serialize(alch.system)
     tail = None
     if cfg.analysis.lrc in ("reweight", "isotropic"):
@@ -1680,7 +1685,8 @@ def leg_spec(cfg: Config, built, states: list[dict], barostat: str, timestep_fs:
 def conditions_of_this_run(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info: dict, backend_name: str,
                            n_stored: int) -> dict:
     """The conditions under which this run would sample a leg that has files, made from those
-    files as :func:`run_leg` makes them, without a GPU and without writing anything.
+    files as :func:`run_leg` makes them, without writing anything. Only a REST2 + GaMD checkpoint
+    without samples can require checking backend availability on a GPU.
 
     For samples that record their conditions and not the settings behind them (one version of
     cuFEP wrote such): nothing but the checksum of the System says what soft-core, restraint or
@@ -1715,6 +1721,16 @@ def conditions_of_this_run(cfg: Config, lig_dir: Path, leg: str, repeat: int, pr
         cfg, system, prep, alchemical_box(eq, gcmc, leg_dir), restraint, is_complex, gcmc
     )
     schedule = Schedule.load(leg_dir / "schedule.yaml")
+    if cfg.sampling.gamd.enabled and cfg.sampling.rest2.scale > 1:
+        from cufep.alchemy.gamd_schedule import check_calibration
+
+        check_calibration(cfg.sampling.gamd, built.gamd, schedule, float(eq["timestep_fs"]))
+        if not n_stored and (leg_dir / "hrex" / "checkpoint.npz").exists():
+            # As in chosen_backend only samples pin a backend. Check the backend the run will
+            # choose for this System, on the first GPU of the run, before replacing any record.
+            gpus = cfg.resources.gpus
+            device = int(gpus[0]) if isinstance(gpus, list) and gpus else None
+            backend_name, _ = _choose_backend(cfg, built.alch.system, lambda _line: None, device)
     barostat = prep_info["complex_barostat"] if is_complex else "isotropic"
     return leg_spec(cfg, built, replica_states(cfg, leg, schedule), barostat, float(eq["timestep_fs"]), backend_name,
                     0, **replica_state_ids(cfg, leg, schedule)).conditions()
@@ -1937,6 +1953,14 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
                 check_windows_settings(made, windows_settings(cfg, leg), start_file, quiet)
         has_starts = has_starts_of(leg_dir, schedule)
     n_stored, conditions = stored_conditions(leg_dir / "hrex")
+    if cfg.sampling.gamd.enabled and cfg.sampling.rest2.scale > 1 and sched_file.exists():
+        from cufep.sampling.storage import check_gamd_restart
+
+        # A checkpoint with zero rows still names an exact calibrated start. Check it before
+        # the general rule below, which may adopt a new set of conditions for an empty leg.
+        current = conditions_of_this_run(cfg, lig_dir, leg, repeat, prep_info,
+                                         (conditions or {}).get("backend") or cfg.backend.name, n_stored)
+        check_gamd_restart(leg_dir / "hrex", current)
     if n_stored == 0:
         # a checkpoint of the start without samples. Where the start configurations of the windows are made
         # again the leg holds the conditions recorded with that checkpoint against those of this run
@@ -6210,6 +6234,8 @@ def publish_windows(leg_dir: Path, schedule, cfgs: list, record: dict, **origin)
 
         record = {**record, "states": [s.to_dict() for s in schedule.states],
                   "gamd_start_sha256": start_digest(schedule, configs)}
+        if schedule.rest2_scale > 1:
+            schedule.provenance["gamd_start_sha256"] = record["gamd_start_sha256"]
     publish_npz(Path(leg_dir) / "start_configs.npz", positions=configs[0], boxes=configs[1], velocities=configs[2],
                 made_with=json.dumps(record), **({"water_on": configs[3]} if len(configs) > 3 else {}))
     schedule.save(Path(leg_dir) / "schedule.yaml", **origin)

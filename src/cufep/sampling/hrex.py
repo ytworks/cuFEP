@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 
 from cufep.backends.base import GIVEN_UP, MPS_NOT_READY, refused_by_the_mps_server  # noqa: F401  (MPS_NOT_READY too)
-from cufep.sampling.storage import LegStorage, StorageError
+from cufep.sampling.storage import LegStorage, StorageError, check_gamd_restart
 from cufep.sampling.worker import LegSpec, ReplicaWorker, SharedArrays, worker_main
 
 
@@ -704,11 +704,13 @@ class ReplicaExchangeSampler:
         self.cur = 0
         self.state_of_replica = np.arange(self.k)
         self.iteration = 0
+        conditions = spec.conditions()
+        check_gamd_restart(storage_dir, conditions)
         self.storage = LegStorage(storage_dir, self.k, self.k, len(spec.frame_atoms))
         try:
             # before anything is written: samples are continued only under the conditions they
             # were made under
-            self.conditions_of_storage = self.storage.check_conditions(spec.conditions())
+            self.conditions_of_storage = self.storage.check_conditions(conditions)
         except Exception:
             self.storage.close()
             raise
@@ -993,6 +995,8 @@ class ReplicaExchangeSampler:
         ckpt = self.storage.read_checkpoint()
         if ckpt is None:
             return False
+        if (ckpt.get("extra") or {}).get("gamd_start_sha256") != self.spec.gamd_start_sha256:
+            raise SamplerError("the checkpoint belongs to a different REST2 + GaMD calibration or start")
         if ckpt["positions"].shape != self.arrays.pos[0].shape:
             raise SamplerError("the checkpoint does not match this leg (different size or number of states)")
         self.arrays.pos[self.cur] = ckpt["positions"]
@@ -1043,9 +1047,12 @@ class ReplicaExchangeSampler:
         checkpoint and the samples up to it are kept, and running the leg again resumes from there
         on the same backend. ``must`` (the start and the end of a run) is kept for the callers.
         """
+        extra = {"start": self.start_number, "rows": self.storage.n_iterations}
+        if self.spec.gamd_start_sha256 is not None:
+            extra["gamd_start_sha256"] = self.spec.gamd_start_sha256
         self.storage.write_checkpoint(
             self.arrays.pos[self.cur], self.arrays.vel[self.cur], self.arrays.box[self.cur], self.state_of_replica,
-            self.iteration, extra={"start": self.start_number, "rows": self.storage.n_iterations},
+            self.iteration, extra=extra,
             water_on=None if self.spec.gcmc is None else self.arrays.won[self.cur] > 0.5)
         self.last_checkpoint = int(self.iteration)
         return True

@@ -190,6 +190,7 @@ def check_legs_have_their_windows(out_dir: Path, edges, repeats: int, only_legs)
     """Before a run moves or writes anything: every leg it runs that has samples (or the checkpoint of their start)
     has the schedule of their windows (:func:`cufep.engine.leg.check_samples_have_their_windows`), so that a leg is
     not refused after its result was set aside (fifth review of PR #18, the class of the ABFE's)."""
+    from cufep.alchemy.gamd_schedule import replica_identity
     from cufep.engine.leg import check_samples_have_their_windows
     from cufep.rbfe.leg import check_rest2_windows
     from cufep.workflow import read_schedule
@@ -202,11 +203,13 @@ def check_legs_have_their_windows(out_dir: Path, edges, repeats: int, only_legs)
                 leg_dir = out_dir / "edges" / edge_name(a, b) / f"repeat_{r}" / leg
                 sched = leg_dir / "schedule.yaml"
                 states = None
+                identity = None
                 if sched.exists():
                     schedule = read_schedule(sched, leg)
                     check_rest2_windows(schedule, sched)
                     states = [state.to_dict() for state in schedule.states]
-                check_samples_have_their_windows(leg_dir, states)
+                    identity = replica_identity(schedule) or None
+                check_samples_have_their_windows(leg_dir, states, identity)
 
 
 def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict, only_legs) -> None:

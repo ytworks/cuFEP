@@ -24,12 +24,13 @@ def _check_regions(built, ligand, pocket=None):
     assert hashlib.sha256(mm.XmlSerializer.serialize(force).encode()).hexdigest() == built.gamd["sha256"]
 
 
-def test_abfe_pocket_uses_the_gamd_cutoff_only_in_the_complex(dipeptides_in_water):
+@pytest.mark.parametrize("scale", [1, 1.5])
+def test_abfe_pocket_uses_the_gamd_cutoff_only_in_the_complex(dipeptides_in_water, scale):
     system, top, pos, box, ligand, protein = dipeptides_in_water
     prep = {"topology": top, "positions": pos, "ligand": ligand, "protein": protein}
     cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
                                  "alchemy": {"torsion_softening": "off"},
-                                 "sampling": {"rest2": {"scale": 1, "region": "ligand"},
+                                 "sampling": {"rest2": {"scale": scale, "region": "ligand"},
                                               "gamd": {"enabled": True, "pocket_cutoff_nm": 5}}})
 
     def build(complex_leg):
@@ -46,7 +47,8 @@ def test_abfe_pocket_uses_the_gamd_cutoff_only_in_the_complex(dipeptides_in_wate
 
 
 @pytest.mark.needs("openff.toolkit", "rdkit", "openmmforcefields")
-def test_rbfe_keeps_the_whole_hybrid_boost_when_waters_are_switched_off(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scale", [1, 1.5])
+def test_rbfe_keeps_the_whole_hybrid_boost_when_waters_are_switched_off(tmp_path, monkeypatch, scale):
     from cufep.rbfe import prep
     from cufep.rbfe.leg import build_leg, hybrid_gcmc
 
@@ -57,7 +59,7 @@ def test_rbfe_keeps_the_whole_hybrid_boost_when_waters_are_switched_off(tmp_path
             "core_map": core, "info": {"legs": {leg: {"barostat": "isotropic"} for leg in ("complex", "solvent")}}}
     monkeypatch.setattr(prep, "load_end_states", lambda *_: ends)
     cfg = RbfeConfig.model_validate({"system": {"protein": "p.pdb", "ligands": "l.sdf"},
-                                     "sampling": {"rest2": {"scale": 1}, "gamd": {"enabled": True},
+                                     "sampling": {"rest2": {"scale": scale}, "gamd": {"enabled": True},
                                                   "terminal_flip": {"enabled": False}, "gcmc": {"ghost_waters": 4}}})
     for leg in ("complex", "solvent"):
         built = build_leg(cfg, tmp_path, leg)

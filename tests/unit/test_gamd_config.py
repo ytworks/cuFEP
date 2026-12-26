@@ -30,9 +30,20 @@ def test_gamd_needs_two_complete_sampling_intervals_at_the_actual_timestep(relat
         model.model_validate(data)
 
 
+@pytest.mark.parametrize("relative", [False, True])
+def test_enabling_gamd_preserves_every_other_setting(relative):
+    model = RbfeConfig if relative else Config
+    data = _input(relative, sampling={})
+    expected = model.model_validate(data).model_dump()
+    assert expected["sampling"]["rest2"]["scale"] > 1 and not expected["sampling"]["gamd"]["enabled"]
+    data["sampling"]["gamd"] = {"enabled": True}
+    expected["sampling"]["gamd"]["enabled"] = True
+    assert model.model_validate(data).model_dump() == expected
+
+
 @pytest.mark.parametrize("relative, changes, message", [
-    (False, {"sampling": {"gamd": {"enabled": True}}}, "sampling.rest2.scale"),
-    (True, {"sampling": {"gamd": {"enabled": True}}}, "sampling.rest2.scale"),
+    (False, {"sampling": {"gamd": {"enabled": True}, "rest2": {"scale": float("inf")}}}, "sampling.rest2.scale"),
+    (True, {"sampling": {"gamd": {"enabled": True}, "rest2": {"scale": float("inf")}}}, "sampling.rest2.scale"),
     (False, {"alchemy": {"restraint_schedule": "sequential"},
              "sampling": {"gamd": {"enabled": True}, "rest2": {"scale": 1}, "boosted_end_replicas": 1}},
      "boosted_end_replicas"),

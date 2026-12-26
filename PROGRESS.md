@@ -110,6 +110,13 @@ Open items:
 
 ## Change Log
 
+### 2026-12-26 — [progress] Evaluate each combined state on its own REST2 torsions
+- What: split heated and unscaled proper terms at both torsion endpoints, calibrate at the active
+  scale and bind the combined samples and checkpoint to the calibration and starting arrays.
+  The four new combined CUDA tests passed on stock OpenMM and cuPotential. The CPU checks of
+  both leg drivers, calibration, cross energies, MBAR and restart passed in the stock image.
+- Refs: PR #44, docs/protocol.md (Selective dihedral GaMD).
+
 ### 2026-12-26 — [design] Combine REST2 with selective dihedral GaMD
 - What: keep the defaults. Compare the opt-in combination with stored predictions and scores only.
   Both full staged v2 ABFE sets ran at 5 ns per window. Their scores cannot stand in for 10 ns.

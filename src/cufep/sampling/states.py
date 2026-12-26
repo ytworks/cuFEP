@@ -408,6 +408,13 @@ class StateEnergyEvaluator:
 
     def reduced_potentials(self, restore: AlchemicalState | None = None) -> tuple[np.ndarray, float]:
         """Return ``(u_k, volume)``; ``restore`` re-applies a state afterwards."""
+        try:
+            return self._evaluate()
+        finally:
+            if restore is not None:
+                set_state(self.context, restore)
+
+    def _evaluate(self) -> tuple[np.ndarray, float]:
         if self.has_sterics:
             # OpenMM rebuilds the neighbour list of an interaction-group CustomNonbondedForce (the
             # soft-core force) only in a computation that also runs the standard nonbonded kernel.
@@ -427,8 +434,6 @@ class StateEnergyEvaluator:
         volume = self.volume_nm3()
         if self.pressure_bar is not None:
             energy = energy + self.pressure_bar * volume * BAR_NM3_TO_KJ_MOL
-        if restore is not None:
-            set_state(self.context, restore)
         return self.beta * energy, volume
 
 

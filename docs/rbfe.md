@@ -300,11 +300,13 @@ carries s if its four atoms are hot; the first and the last window are not scale
 the ligand, the System is that of `region: ligand`. If it finds no atoms with REST2 enabled,
 the leg stops before sampling. Set `sampling.rest2.region: ligand` to heat the entire ligand.
 
-To use [selective dihedral GaMD](protocol.md#selective-dihedral-gamd), set `sampling.rest2.scale: 1`
-and `sampling.gamd.enabled: true`. Each leg boosts the proper torsions of the entire hybrid ligand as
+To add [selective dihedral GaMD](protocol.md#selective-dihedral-gamd) to REST2, set
+`sampling.gamd.enabled: true`. For GaMD alone, also set `sampling.rest2.scale: 1`.
+Each leg boosts the proper torsions of the entire hybrid ligand as
 one region. The energy includes the terms specific to A and B with their coefficients at that lambda,
-including terms that turn off at a dummy end. Neither the REST2 region nor the ABFE pocket cutoff selects
-atoms here. The two ends have zero boost. Each leg therefore needs at least three windows, including
+including terms that turn off at a dummy end. Only terms with all four atoms in the REST2
+region carry its energy scale. Both heated and unheated proper terms enter the same boost.
+The two ends have zero boost. Each leg therefore needs at least three windows, including
 the initial placement of an adaptive schedule. Even if the complex takes the solvent leg's windows,
 the two legs calibrate the boost separately. The default water and terminal flip moves remain enabled.
 

@@ -7,7 +7,8 @@ from dataclasses import replace
 
 import numpy as np
 
-from cufep.engine.protocol import ABFE, HYBRID
+from cufep.alchemy.gamd import REST2_BASIS
+from cufep.engine.protocol import ABFE, HYBRID, rest2_scale_along_leg
 from cufep.sampling.gamd import bias, settings, weighted_boost
 
 
@@ -22,8 +23,15 @@ def progress(schedule) -> list[float]:
         raise ValueError("GaMD morph lambdas differ from the hybrid states")
     if schedule.protocol == ABFE and schedule.t is None:
         raise ValueError("GaMD needs stage lambdas that locate the states on the path")
-    if schedule.rest2_scale != 1 or any(state.rest2_scale != 1 for state in schedule.states):
-        raise ValueError("GaMD needs REST2 off in every window")
+    if schedule.rest2_scale > 1:
+        # Schedule.t checks the alchemical coefficients only. A calibration also belongs
+        # to one particular REST2 scale, including at the shared boundary of two stages.
+        for state, k, lam in zip(schedule.states, schedule.stage_of_state, schedule.stage_lambda, strict=True):
+            expected = rest2_scale_along_leg(schedule.stages, schedule.stages[k], lam, schedule.rest2_scale)
+            if state.rest2_scale != expected:
+                raise ValueError("GaMD window REST2 scale differs from the scale along the leg")
+        if not any(state.rest2_scale > 1 for state in schedule.states[1:-1]):
+            raise ValueError("GaMD with REST2 needs a heated intermediate window")
     return x
 
 
@@ -80,6 +88,8 @@ def validate(schedule) -> None:
     if _digest(record) != digest:
         raise ValueError("damaged GaMD calibration record")
     spec = record["settings"]
+    if (schedule.rest2_scale > 1) != (spec["system"].get("basis") == REST2_BASIS):
+        raise ValueError("the GaMD calibration uses a different REST2 torsion basis")
     for state, i, x, window in zip(schedule.states, schedule.state_ids, progress(schedule),
                                    record["windows"], strict=True):
         stats = window["statistics"]
@@ -98,6 +108,16 @@ def start_digest(schedule, configs) -> str:
     return digest.hexdigest()
 
 
+def replica_identity(schedule) -> dict:
+    """Only a combined leg binds its HREX records to the ordered starts and frozen calibration."""
+    if "gamd" not in getattr(schedule, "provenance", {}) or schedule.rest2_scale == 1:
+        return {}
+    digest = schedule.provenance.get("gamd_start_sha256")
+    if not digest:
+        raise ValueError("the REST2 + GaMD schedule has no record of its start configurations")
+    return {"state_ids": list(schedule.state_ids), "gamd_start_sha256": digest}
+
+
 def check_config(schedule, config) -> None:
     stored = schedule.provenance.get("gamd", {}).get("settings", {}).get("config")
     if stored != (config.model_dump() if config.enabled else None):
@@ -106,11 +126,15 @@ def check_config(schedule, config) -> None:
 
 def check_reuse(run, schedule, timestep_fs: float) -> None:
     """Before reusing a leg's windows, even when it has no production samples yet."""
+    check_calibration(run.cfg.sampling.gamd, run.gamd, schedule, timestep_fs)
+
+
+def check_calibration(config, manifest, schedule, timestep_fs: float) -> None:
+    """The same check before a run and when its worker takes up the schedule."""
     from cufep.workflow import WorkflowError
 
-    config = run.cfg.sampling.gamd
     stored = schedule.provenance.get("gamd", {}).get("settings")
-    if stored != (settings(config, timestep_fs, run.gamd) if config.enabled else None):
+    if stored != (settings(config, timestep_fs, manifest) if config.enabled else None):
         raise WorkflowError("GaMD calibration, settings or torsion regions differ from the leg's windows. "
                             "Use --reschedule to make new windows")
 
@@ -120,4 +144,4 @@ def without_calibration(schedule):
     if "gamd" not in schedule.provenance:
         return schedule
     return replace(schedule, states=[replace(s, gamd=None) for s in schedule.states],
-                   provenance={k: v for k, v in schedule.provenance.items() if k != "gamd"})
+                   provenance={k: v for k, v in schedule.provenance.items() if k not in ("gamd", "gamd_start_sha256")})

@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from numbers import Integral
 from pathlib import Path
 from typing import NamedTuple
+from zipfile import BadZipFile
 
 import h5py
 import numpy as np
@@ -407,6 +408,62 @@ def _read_once(directory: str | Path, names: tuple[str, ...]) -> dict:
     return out
 
 
+def check_gamd_samples(attrs: dict, expected: dict) -> None:
+    """The state indices in u and states must refer to the same frozen windows as the schedule."""
+    stored = attrs.get("conditions") if isinstance(attrs.get("conditions"), dict) else {}
+    digest = expected.get("gamd_start_sha256")
+    if digest is None and "gamd_start_sha256" not in stored:
+        return
+    if (not digest or digest != stored.get("gamd_start_sha256")
+            or any(not expected.get(key) or expected[key] != stored.get(key) or expected[key] != attrs.get(key)
+                   for key in ("states", "state_ids"))):
+        raise ConditionsError("REST2 + GaMD samples differ from the frozen calibration, start or state IDs")
+
+
+def check_gamd_restart(directory: str | Path, conditions: dict) -> None:
+    """Check before opening a writer, including a checkpoint taken before the first sample.
+
+    Combined legs have no legacy records. A missing key cannot be filled from the current settings.
+    """
+    if "gamd_start_sha256" not in conditions:
+        return
+    path = Path(directory) / "checkpoint.npz"
+    rows, attrs = stored_attributes(directory)
+    if not rows and not path.exists():
+        return
+    check_gamd_samples(attrs, conditions)
+    if not _same(attrs["conditions"], conditions):
+        raise ConditionsError(f"REST2 + GaMD conditions differ from those in {directory}")
+    if not path.exists():
+        raise ConditionsError(f"Missing REST2 + GaMD checkpoint {path}")
+    n = len(conditions["state_ids"])
+    xyz = (n, conditions["n_atoms"], 3)
+    shapes = {"positions": xyz, "velocities": xyz, "boxes": (n, 3, 3)}
+    waters = conditions["n_switched_waters"]
+    try:
+        with np.load(path, allow_pickle=False) as checkpoint:
+            extra = json.loads(str(checkpoint["extra"]))
+            iteration = checkpoint["iteration"]
+            assignment = checkpoint["state_of_replica"]
+            mask = checkpoint["water_on"] if "water_on" in checkpoint.files else None
+            # A workflow leg records every iteration. The low-level sampler can also run
+            # unrecorded warm-up iterations. In either case never truncate to an invalid row.
+            if (not isinstance(extra, dict) or extra.get("gamd_start_sha256") != conditions["gamd_start_sha256"]
+                    or any(not isinstance(extra.get(key), int) or isinstance(extra[key], bool) or extra[key] < 0
+                           for key in ("start", "rows"))
+                    or extra["rows"] > rows
+                    or iteration.shape != () or iteration.dtype.kind not in "iu" or iteration < extra["rows"]
+                    or ("n_planned_iterations" in attrs and iteration != extra["rows"])
+                    or assignment.shape != (n,) or assignment.dtype.kind not in "iu"
+                    or not np.array_equal(np.sort(assignment), np.arange(n))
+                    or (mask is not None) != bool(waters)
+                    or (mask is not None and (mask.shape != (n, waters) or mask.dtype != bool))
+                    or any(checkpoint[key].shape != shape for key, shape in shapes.items())):
+                raise ConditionsError(f"{path} does not match this REST2 + GaMD run")
+    except (OSError, KeyError, TypeError, ValueError, EOFError, BadZipFile) as exc:
+        raise ConditionsError(f"invalid REST2 + GaMD checkpoint {path}: {exc}") from exc
+
+
 def stored_conditions(directory: str | Path) -> tuple[int, dict | None]:
     """(number of iterations, conditions) of the samples in ``directory``, read without changing
     anything; (0, None) if there are no samples, (n, None) if their conditions are not recorded."""
@@ -768,6 +825,8 @@ class LegStorage:
         samples are read and analysed; they are not continued (:meth:`refuse_unrecorded`).
         """
         if self.n_iterations == 0:
+            if self.ckpt_path.exists() and "gamd_start_sha256" in (self.attributes().get("conditions") or {}):
+                check_gamd_samples(self.attributes(), conditions)
             self._set_attrs({"conditions": conditions})
             return "new"
         stored = self.attributes().get("conditions")

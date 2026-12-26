@@ -523,12 +523,19 @@ def check_kept_windows(leg_dir: Path, schedule, conditions: dict, refuse_unrecor
     after the files would have been written (reviews of PR #18). Raises WorkflowError or ConditionsError; returns
     for a leg that does not go on from samples. Samples that do not record their conditions (an earlier version of
     the ABFE) are refused with ``refuse_unrecorded``, else left to the checks of their own."""
-    from cufep.sampling.storage import _same, conditions_differences, other_conditions, stored_layout
+    from cufep.sampling.storage import (
+        _same,
+        check_gamd_restart,
+        conditions_differences,
+        other_conditions,
+        stored_layout,
+    )
     from cufep.workflow import WorkflowError
 
     if not goes_on_from_its_samples(leg_dir):
         return
     hrex = Path(leg_dir) / "hrex"
+    check_gamd_restart(hrex, conditions)
     parts, attrs = stored_layout(hrex)
     stored = attrs.get("conditions")
     if not isinstance(stored, dict):
@@ -619,10 +626,11 @@ def path_result(leg_dir: Path, analysis, run: dict, identity: dict, samples: dic
     function for a leg that has just been sampled, a result made again by an analysis of a run directory, and a
     result made again because the method or the settings of the analysis have changed.
     """
+    from cufep.alchemy.gamd_schedule import replica_identity
     from cufep.alchemy.schedule import Schedule
     from cufep.analysis.mbar import NoCorrection, analyze_leg
     from cufep.analysis.structure import structural_analysis
-    from cufep.sampling.storage import equilibration_boundary, read_samples
+    from cufep.sampling.storage import ConditionsError, check_gamd_samples, equilibration_boundary, read_samples
     from cufep.workflow import (
         _ANALYSIS_NOTES,
         WorkflowError,
@@ -656,6 +664,13 @@ def path_result(leg_dir: Path, analysis, run: dict, identity: dict, samples: dic
         raise WorkflowError(f"the samples in {leg_dir} cannot be analysed with these settings: {'; '.join(problems)}")
     if schedule is None and (leg_dir / "schedule.yaml").exists():
         schedule = Schedule.load(leg_dir / "schedule.yaml")
+    try:
+        frozen = replica_identity(schedule)
+        if frozen:
+            frozen["states"] = [state.to_dict() for state in schedule.states]
+        check_gamd_samples(attrs, frozen)
+    except (ConditionsError, ValueError) as exc:
+        raise WorkflowError(f"the samples in {leg_dir}: {exc}") from exc
     # the production that is analysed: from the end of the equilibration of the run, or with
     # analysis.detect_equilibration from where the detection puts it; the free energy and the
     # numbers of the structure are of the same iterations

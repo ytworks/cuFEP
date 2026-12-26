@@ -10,7 +10,7 @@ from dataclasses import asdict, replace
 
 import numpy as np
 
-from cufep.alchemy.gamd import basis_values, boost_parameters, region_energies
+from cufep.alchemy.gamd import basis_values, boost_parameters, n_regions, region_energies
 
 Boost = tuple[tuple[float, float], ...]
 
@@ -18,8 +18,8 @@ Boost = tuple[tuple[float, float], ...]
 def check_state(state) -> None:
     if state.gamd is not None:
         boost_parameters(state.gamd)
-        if state.rest2_scale != 1.0 or any(k <= 0 for _, k in state.gamd):
-            raise ValueError("GaMD needs positive k and REST2 off")
+        if not math.isfinite(state.rest2_scale) or state.rest2_scale < 1.0 or any(k <= 0 for _, k in state.gamd):
+            raise ValueError("GaMD needs positive k and a finite REST2 scale of at least 1")
 
 
 def state_dict(state) -> dict:
@@ -61,7 +61,7 @@ def add_bias(context, states, energy) -> np.ndarray | None:
     if not any(s.gamd is not None for s in states):
         return None
     basis = basis_values(context)
-    boosts = np.zeros((len(states), len(basis) - 1))
+    boosts = np.zeros((len(states), n_regions(basis)))
     for i, state in enumerate(states):
         if state.gamd is not None:
             boosts[i] = region_bias(basis, state)
@@ -93,7 +93,9 @@ def weighted_boost(stats: list[dict], spec: dict, progress: float) -> Boost:
 
 
 def calibrate(context, state, md, spec: dict, progress: float) -> tuple:
-    """Ordinary MD at this λ. No calibration frame goes into the overlap or the estimate."""
+    """MD at this λ and REST2 scale. Only the GaMD boost is off during calibration."""
+    if state.gamd is not None or not 0 < progress < 1:
+        raise ValueError("calibrate an intermediate window without a GaMD boost")
     md(spec["discard_steps"])
     frames = []
     for _ in range(spec["n_samples"]):

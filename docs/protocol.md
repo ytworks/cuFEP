@@ -934,8 +934,9 @@ free energy are not affected, and a leg is sampled by one backend.
 
 [Gaussian accelerated molecular dynamics](https://doi.org/10.1021/acs.jctc.5b00436)
 (Miao, Feher and McCammon 2015, equations 1, 5–9 and 11, Appendix A) raises low potential
-energies with a harmonic boost. To enable the dihedral boost, set `sampling.gamd.enabled: true`
-and `sampling.rest2.scale: 1` together. This is an experimental sampling option.
+energies with a harmonic boost. Set `sampling.gamd.enabled: true` to add the dihedral
+boost to REST2. To use the boost alone also set `sampling.rest2.scale: 1`.
+This is an experimental sampling option.
 
 The [selective GaMD approach](https://doi.org/10.1021/acs.jctc.3c00619) allows a separate
 boost for each region. cuFEP uses these regions.
@@ -950,10 +951,25 @@ All four atoms must belong to the region and form a chain of three bonds. This i
 the softened ABFE torsions and the lambda-dependent RBFE torsions with their current
 coefficients. Improper torsions, binding restraints, lipids and water contribute nothing to V.
 The original force field stays in place. An OpenMM `CustomCVForce` adds the boost and its
-forces. The ligand sum is linear in the torsion coefficient, so its values at 0 and 1 suffice
-to compute it in each window. The boost is nonlinear and is evaluated **after** interpolation.
+forces. With REST2, cuFEP splits each region's proper terms into unscaled (C) and
+heated (H) sums. At a given configuration each sum is evaluated at the two ends of
+the torsion coefficient z before applying the REST2 energy scale s. In RBFE z is
+the morph lambda. In ABFE z is the coefficient of the softened torsions, 1 − t.
+Fixed terms contribute the same energy to both ends.
 
-Each new intermediate window first runs ordinary MD at its own lambda without a boost.
+```text
+V = (1 - z) (C0 + s H0) + z (C1 + s H1)
+s = 1 / rest2_scale
+```
+
+The selective boost acts on this sum **after** interpolation and scaling in the target
+state. Thus the softened hot terms carry z times s. The choice to combine the two
+methods this way is cuFEP's. Each configuration supplies the same four basis values
+per region for all target states. Without REST2 the two ligand values and the optional
+constant pocket value suffice.
+
+Each new intermediate window first runs MD at its own lambda and REST2 scale with
+only the GaMD boost turned off. Both regions of a complex share this trajectory.
 Of the default 1 ns (`sampling.gamd.calibration_ns`), cuFEP discards 100 ps and records V
 after every complete 0.5 ps interval. This gives 1,800 observations at 4 fs. These choices
 and the separate calibration per window are cuFEP's. The calibration adds MD to the run,

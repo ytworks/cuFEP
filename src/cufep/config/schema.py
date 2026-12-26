@@ -14,6 +14,7 @@ results.
 from __future__ import annotations
 
 import copy
+import math
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -705,7 +706,7 @@ class Rest2Config(_Section):
 class GamdConfig(_Section):
     """Selective dihedral GaMD of the intermediate windows (docs/protocol.md).
 
-    Each region in each window gets its own fixed boost from ordinary MD at that lambda.
+    Each region gets its own fixed boost from MD at that window's lambda and REST2 scale.
     The first 100 ps of that MD are discarded. The remaining complete 0.5 ps intervals
     each give one torsion energy.
     """
@@ -1042,8 +1043,8 @@ def common_problems(cfg: "CommonConfig") -> list[str]:
 
     problems = []
     if cfg.sampling.gamd.enabled:
-        if cfg.sampling.rest2.scale != 1.0:
-            problems.append("sampling.gamd.enabled requires sampling.rest2.scale: 1 to switch REST2 off")
+        if not math.isfinite(cfg.sampling.rest2.scale):
+            problems.append("sampling.rest2.scale must be finite for GaMD calibration")
         try:
             discard, samples, interval = cfg.sampling.gamd.calibration_steps(cfg.dynamics.timestep_fs)
         except ValueError as exc:
