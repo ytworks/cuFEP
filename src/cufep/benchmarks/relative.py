@@ -37,13 +37,24 @@ def example_path(name: str) -> Path:
 
 def benchmark_rbfe_config(name: str, tier: str, out_dir: str | Path | None = None):
     """The configuration of a relative benchmark run (:class:`cufep.rbfe.config.RbfeConfig`)."""
-    from cufep.rbfe.config import RbfeConfig, load_rbfe_config
+    from cufep.rbfe.config import RbfeConfig
+
+    return RbfeConfig.model_validate(benchmark_rbfe_data(name, tier, out_dir))
+
+
+def benchmark_rbfe_data(name: str, tier: str, out_dir: str | Path | None) -> dict:
+    """Example and tier settings before any overrides of the adaptive limits."""
+    from cufep.rbfe.config import load_rbfe_config
 
     if tier not in TIERS:
         raise KeyError(f"unknown tier '{tier}' of a relative benchmark (available: {', '.join(TIERS)})")
     entry, root = _entry(name), data_root()
     example = load_rbfe_config(example_path(name))
     data = example.model_dump(mode="json")
+    # A settings file may change the grid or cap. Only a start specified by the example
+    # should survive that change, even when it equals the default.
+    if "initial_windows" not in example.lambda_schedule.adaptive.model_fields_set:
+        del data["lambda_schedule"]["adaptive"]["initial_windows"]
     data["system"].update(protein=str(root / entry["protein"]), ligands=str(root / entry["ligands"]),
                           experiment=None)
     data["output"]["dir"] = str(out_dir or Path("runs") / f"benchmark_rbfe_{name}_{tier}")
@@ -57,7 +68,7 @@ def benchmark_rbfe_config(name: str, tier: str, out_dir: str | Path | None = Non
     else:
         data["system"]["ligand_names"] = None
         data["network"]["edges"] = None
-    return RbfeConfig.model_validate(data)
+    return data
 
 
 def experiment(name: str) -> dict[str, float]:

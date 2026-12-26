@@ -31,24 +31,24 @@ OpenMM, on all GPUs of a machine, from two files.
 
 ## Current Status
 
-Snapshot date: 2026-12-25. Main 092d9ef includes the staged v2 restraint (#39) and OpenMM 8.6.1 (#41).
+Snapshot date: 2026-12-26. Main fff3759 includes the staged v2 restraint (#39), OpenMM 8.6.1 (#41) and opt-in GaMD (#42).
 Analysis version 10. The accuracy pages and benchmark records (#32) predate those changes.
-PR #42: selective dihedral GaMD is opt-in for both protocols (docs/plans/2026-12-23-gamd-accuracy.md).
-Only RBFE (REST2 vs GaMD) is in scope now. The owner paused ABFE before its full comparison.
-RBFE complete for both arms (TYK2 22/22, A2A 21/21). Four pilot calculations plus 82 new ones
-on eight GPUs using the pilot image at 3c78d37. Stopped before any new ABFE calculation.
-Reusing a calibrated GaMD schedule requires its original start configurations. The default
-without GaMD still allows missing starts to be made again.
+REST2 stays the default. PR #42 compared REST2 and GaMD on TYK2 (22 edges) and A2A (21).
+Full ABFE is paused. A saved GaMD calibration requires its original start configurations.
+PR #43: each new RBFE leg defaults to 12 initial adaptive windows or 12 fixed windows.
+The comparison stopped on request after 67 new calculations. TYK2 is complete. A2A is complete
+at 9 and 12 windows, with only two pilot edges at 16. No GPU jobs remain from this comparison.
+Plan: docs/plans/2026-12-25-rbfe-initial-windows.md.
 
 | item | status |
 |---|---|
-| Unit tests (CPU) | PR #42 at 3c78d37: 1,636 passed in the official image in groups of test modules. CI `unit` and `harness` passed. On main, PR #41: 1,605 passed in CI at eed5964 (OpenMM 8.6.1). |
+| Unit tests (CPU) | PR #42 at 11e8d7c: 1,646 passed in CI. |
 | GPU tests | PR #42: 138 passed in the official image (136 in groups on single GPUs and 2 on two GPUs). PR #41: 134 passed on two GPUs at 11036e0. |
 | CI | `unit` (CPU tests on the packages of `docker/conda-linux-64.lock`, those of the image); `harness` (PROGRESS.md budget, README pair, names of commercial products, the lock against the environment files, ruff) |
 | TYK2 example (ejm_31, experiment -9.54 kcal/mol) | `config.yaml` sets 5 ns of production per window (PR #4; the default stays 10 ns). With `selection: auto` in the full TYK2 run: -9.84 ± 0.33 kcal/mol; one earlier calculation: -8.94 ± 0.77. With the default `interactions` and the MD for the restraint from the pose that was given, four calculations of the same YAML and seed (4 GPUs each, PR #6): -12.16 ± 0.32 (image of 720cdb1), -12.23 ± 0.64, -8.84 ± 0.91 and -8.33 ± 0.74 (image of 1b770da, the same code of the sampling); mean -10.39, standard deviation 2.09 kcal/mol. Complex leg 42.95, 42.91, 40.19, 39.34 (standard deviation 1.86); solvent leg 20.23, 20.13, 20.77, 20.44 (0.29); release of the restraint -10.55 to -10.57. The four chose the same six anchors (backbone of VAL 981, its hydrogen bond in 764 to 771 of 800 frames) with the same reference angles. Overlap criterion met in every leg (lowest 0.131); a window with fewer than 50 independent samples in five of the eight legs (fewest 6, a solvent leg). The 1 ns blocks of one complex leg range from 38.1 to 43.2 kcal/mol. The first version of the selection (MD for the restraint after 5 ns of free MD), four runs: -10.85, -11.99, -5.83, -9.77, standard deviation 2.7. In the full TYK2 run with the defaults of 2026-11-22 (e77a6c5, PR #8): -10.08 ± 0.37 (complex leg 40.43, solvent leg 19.79; 33 and 18 windows; lowest overlap 0.154 and 0.189; a window with fewer than 50 independent samples in the complex leg). In the full TYK2 run with three calculations and the defaults of 2026-12-17 (502b183 and the two images before it, the record of `benchmarks/results/`): -10.61 ± 0.69 (calculations -9.82, -11.01, -11.01); with the defaults until then (8465a80): -9.96 ± 0.33 (-10.31, -9.65, -9.92) |
 | Starts of the complex leg (plan `docs/plans/2026-11-21-als-initial-window-design.md`, PR #7) | A is the default since 2026-11-22 (the owner's choice), so its three runs are runs of the TYK2 example as it is now. TYK2 example, three starts of the complex leg, three calculations each with the same YAML and seed (image of 5e2cf33, 4 GPUs each; the overlap of a pair alone, threshold 0.30; solvent leg as the default), kcal/mol. A (30 windows, those of mode fixed): -9.36 ± 0.56, -9.63 ± 0.37, -9.33 ± 0.51; mean -9.44, standard deviation 0.17. B (30 windows, denser at vanish 0.7 to 0.9): -10.01 ± 0.34, -9.64 ± 0.52, -11.71 ± 0.53; -10.45, 1.11. C (59 windows placed as B): -11.43 ± 0.46, -6.41 ± 0.59, -7.64 ± 0.43; -8.50, 2.62. The four runs of the row above: -10.39, 2.09. Complex leg, standard deviation: 0.20, 1.23, 2.20 (1.86). Lowest overlap 0.141 to 0.153 (A), 0.128 to 0.129 (B), 0.081 to 0.085 (C); a window with fewer than 50 independent samples in the complex leg of 2, 1 and 1 of the three runs; 0 or 1 round trip in the complex leg of every run. Three runs give a standard deviation only roughly. Tables: the plan (`spikes/m19_window_runs.py`) |
 | A2A example (4e, experiment -12.07 kcal/mol) | in the full A2A run: -18.91 ± 0.52 kcal/mol (complex leg 44.68); one earlier calculation with the same settings: -11.95 ± 0.73 (complex leg 37.61). With the default `interactions` (one calculation, image of commit 0f3aa32, 4 GPUs, PR #6): -12.14 ± 0.49 kcal/mol (complex leg 38.71); lowest overlap 0.102 and 0.178; a window with fewer than 50 independent samples in the complex leg; restraint from the hydrogen bond with ALA 59 (773 of 800 frames), all four trajectories on the plugin. A second calculation (fce6929): -16.85 ± 0.64 kcal/mol (complex leg 43.04), with the restraint on ASN 253 where the first had it on ALA 59. Both started the MD for the restraint after 10 ns of free MD. From the pose that was given, held through those 10 ns (one calculation, 720cdb1, 4 GPUs): -15.47 ± 1.00 kcal/mol (complex leg 41.83 ± 0.99, solvent leg 16.57 ± 0.14, release -9.80); lowest overlap 0.163 and 0.170; fewest independent samples 15 (complex leg, a window of the vanish stage, below 50) and 280; restraint from the hydrogen bond with GLU 169 (795 of 800 frames), the first of 54 ranked candidates; the hydrogen bonds with ASN 253 of the input pose are in 648 and 462 frames, the one with ALA 59 in 234; ligand RMSD 0.81 A; all four trajectories on the plugin; the same command again computed nothing again. In the full A2A run with the defaults of 2026-11-22 (e77a6c5, PR #8): -13.50 ± 0.34 (complex leg 39.76, solvent leg 16.54; 30 and 17 windows; lowest overlap 0.169 and 0.178; fewest independent samples 5, complex leg; restraint from the stacking with PHE 168, 785 of 800 frames). In the full A2A run with three calculations and the defaults of 2026-12-17 (502b183 and the two images before it, the record of `benchmarks/results/`): -16.43 ± 0.15 (calculations -16.27, -16.47, -16.56); with the defaults until then (8465a80): -16.06 ± 0.57 (-15.49, -16.07, -16.63) |
-| Benchmarks | The records of `benchmarks/results/` (PR #32) are the latest full runs with the present defaults, eight GPUs, the plugin as the backend; the wiki pages `Accuracy`, `Accuracy-ABFE` and `Accuracy-RBFE` (English and Japanese, on the GitHub Wiki) give the figures, every ligand and edge, and the comparisons. Each method centred on the compounds of a set, RMSE and Kendall tau (kcal/mol; 95 % bootstrap intervals over compounds). ABFE, the images of e9fc5fe, b5f706b and 502b183 (the last put the sets together) with the defaults of 2026-12-17, three calculations of 5 ns per ligand, their mean: TYK2 16/16 0.89 [0.33, 1.21], 0.62 [0.29, 0.91] (mean signed error -0.93); A2A 17/17 1.53 [0.86, 1.93], 0.35 [-0.03, 0.66] (-3.79); no result NOT RELIABLE; the standard deviation of three calculations has the median 0.83 (TYK2) and 0.64 (A2A); by the definitions of the Felis paper R^2 0.52 and 0.27, offset 0.93 and 3.79 (Felis, 5 ns x 3: RMSE 0.82 and 1.16, tau 0.68 and 0.65, offset 0.04 and 2.74). RBFE, one calculation per edge with the defaults since 2026-11-30: TYK2 (image 172ef9f, 22 edges, 16 compounds) dG 0.59 [0.41, 0.70], 0.68, R^2 0.80, edge RMSE 0.69 (OpenFE 0.59, 0.68, edge RMSE 0.61; on the 11 edges of the published map 0.81, FEP+ 0.58), both legs of 5 edges on stock OpenMM; A2A (image 773cb0f, 21 edges, 17 compounds) 1.58 [0.77, 2.03], 0.62, R^2 0.53, edge RMSE 1.48 (on the 10 edges of the map 1.96, FEP+ 1.42), 4d~4f on stock OpenMM, 4a~4o a window of 49 independent samples; no leg NOT RELIABLE. FEP+ TYK2 0.47, 0.81; A2A 1.08, 0.59. The records before are in the tree of 773cb0f: ABFE e77a6c5, one calculation per ligand (TYK2 1.25, 0.47; A2A 2.68, 0.34); RBFE 957a9cf with the former defaults (TYK2 0.72, 0.65, edge RMSE 0.89; A2A 1.51, 0.69, edge RMSE 1.66) |
+| Benchmarks | The records of `benchmarks/results/` (PR #32) used the defaults at the recorded commits, eight GPUs and the plugin backend. The wiki pages `Accuracy`, `Accuracy-ABFE` and `Accuracy-RBFE` (English and Japanese, on the GitHub Wiki) give the figures, every ligand and edge, and the comparisons. Each method centred on the compounds of a set, RMSE and Kendall tau (kcal/mol; 95 % bootstrap intervals over compounds). ABFE, the images of e9fc5fe, b5f706b and 502b183 (the last put the sets together) with the defaults of 2026-12-17, three calculations of 5 ns per ligand, their mean: TYK2 16/16 0.89 [0.33, 1.21], 0.62 [0.29, 0.91] (mean signed error -0.93); A2A 17/17 1.53 [0.86, 1.93], 0.35 [-0.03, 0.66] (-3.79); no result NOT RELIABLE; the standard deviation of three calculations has the median 0.83 (TYK2) and 0.64 (A2A); by the definitions of the Felis paper R^2 0.52 and 0.27, offset 0.93 and 3.79 (Felis, 5 ns x 3: RMSE 0.82 and 1.16, tau 0.68 and 0.65, offset 0.04 and 2.74). RBFE, one calculation per edge with 9 initial windows per leg: TYK2 (image 172ef9f, 22 edges, 16 compounds) dG 0.59 [0.41, 0.70], 0.68, R^2 0.80, edge RMSE 0.69 (OpenFE 0.59, 0.68, edge RMSE 0.61; on the 11 edges of the published map 0.81, FEP+ 0.58), both legs of 5 edges on stock OpenMM; A2A (image 773cb0f, 21 edges, 17 compounds) 1.58 [0.77, 2.03], 0.62, R^2 0.53, edge RMSE 1.48 (on the 10 edges of the map 1.96, FEP+ 1.42), 4d~4f on stock OpenMM, 4a~4o a window of 49 independent samples; no leg NOT RELIABLE. FEP+ TYK2 0.47, 0.81; A2A 1.08, 0.59. The records before are in the tree of 773cb0f: ABFE e77a6c5, one calculation per ligand (TYK2 1.25, 0.47; A2A 2.68, 0.34); RBFE 957a9cf with the former defaults (TYK2 0.72, 0.65, edge RMSE 0.89; A2A 1.51, 0.69, edge RMSE 1.66) |
 | Accuracy cross-check against OpenFE | stopped (plan of 2026-11-18, step 11) |
 | Official image | built locally from `docker/Dockerfile`; not published |
 | Development harness | PR #2; ruff 0.17.5 with the rules of fmeta (`scripts/lint.sh`) by PR #3 |
@@ -110,77 +110,47 @@ Open items:
 
 ## Change Log
 
-### 2026-12-25 — [amendment] Keep a GaMD calibration with its original starts
-- What: refuse a saved GaMD schedule without start_configs.npz at preflight and at reuse.
-  Both three-window cases (absolute and relative) failed the regression test before the fix.
-  All 86 GaMD legs of the comparison matched their saved calibration and starts. No new runs.
-- Why: a review found that new starts could receive a new checksum under the old calibration.
-  With GaMD off, main 092d9ef and the PR gave identical reduced energies and restored parameters
-  across nine states in each of three OpenMM Reference cases. GPU equivalence was not tested.
-- Refs: PR #42, docs/configuration.md, tests/unit/test_gamd_sampling.py
+### 2026-12-26 — [amendment] Resolve RBFE lambda defaults for both legs after overrides
+- What: use 12 windows in both modes. An implicit adaptive start respects the candidate count
+  and maximum. Benchmark files record the count. REST2 requires a heated window and a nonempty region.
+- Why: an omitted start failed with smaller grids, and fixed mode still produced 11 windows.
+  Endpoints alone leave REST2 inactive. New default lambda values and scales matched all 86 legs
+  of the adaptive 12-window runs. Fixed grids tested on CPU only. ABFE and REST2 defaults unchanged.
+- Refs: PR #43, docs/rbfe.md, docs/configuration.md, docs/plans/2026-12-25-rbfe-initial-windows.md
 
-### 2026-12-25 — [progress] RBFE complete and stopped before ABFE
-- What: all 86 predictions checked against 172 legs, 5 ns/window, one calculation per edge per arm.
-  A2A ΔΔG RMSE on 21 edges was 1.572 for REST2 and 1.439 for GaMD in kcal/mol. Paired difference
-  −0.133 [−0.248, −0.001] (95% bootstrap). Three complex legs below 50 independent samples retained.
-  Checked 33 ligand estimates per arm and 21 shared edges against published FEP+ predictions.
-  All four RBFE commands exited 0. The launch guard stopped the driver (exit 1) before ABFE.
-- Refs: PR #42, docs/plans/2026-12-23-gamd-accuracy.md, image cufep:3c78d37f317e,
-  runs/gamd_full_3c78d37f317e/rbfe.json, rbfe.csv and rbfe_dg.csv
+### 2026-12-26 — [amendment] Stop the comparison and start adaptive RBFE from 12 windows
+- What: retained 67 completed calculations. A2A at 16 stopped during 4a → 4q, leaving 19 edges
+  incomplete. At 5 ns/window, one run, A2A ΔG RMSE over 17 ligands was 1.551 (9) and 1.521 (12)
+  kcal/mol, paired change −0.030 [−0.119, +0.067] (95% bootstrap). All 163 focused CPU tests passed.
+- Why: the owner selected 12 for RBFE only. The paired intervals include zero for both targets.
+  ABFE, REST2, explicit grids and saved schedules are unchanged.
+- Refs: PR #43, docs/rbfe.md, docs/plans/2026-12-25-rbfe-initial-windows.md,
+  runs/rbfe_initial_3c78d37f317e/full_dg.csv
 
-### 2026-12-25 — [progress] A2A REST2 comparison against experiment
-- What: all 21 directed edges, one calculation of 5 ns/window. ΔΔG RMSE 1.572 [1.044, 2.033]
-  kcal/mol. For 17 ligands with the mean set to the experimental mean, ΔG RMSE 1.551
-  [0.681, 2.012] (95% bootstrap intervals). One complex leg below 50 independent samples.
-  All 42 legs checked. The last set is A2A GaMD, with no ABFE afterwards.
-- Refs: PR #42, docs/plans/2026-12-23-gamd-accuracy.md, image cufep:3c78d37f317e,
-  runs/gamd_full_3c78d37f317e/rbfe_dg.csv and rbfe.json
+### 2026-12-26 — [progress] TYK2 at all three initial window counts
+- What: 22 paired edges, each 5 ns/window, one run each. ΔΔG RMSE in kcal/mol at 9, 12 and
+  16 initial windows was 0.746, 0.652 and 0.806. The paired difference (12 minus 9) was −0.093
+  [−0.345, +0.121] (95% bootstrap). Excluding ejm_55 → ejm_54 changes the sign of the difference.
+  One low-overlap edge at 9 and one edge with few samples at 12 were included. A2A is in progress.
+- Refs: PR #43, docs/plans/2026-12-25-rbfe-initial-windows.md, runs/rbfe_initial_3c78d37f317e/full.json
 
-### 2026-12-25 — [amendment] Stop after RBFE
-- What: complete the 86 RBFE calculations including the four pilot cases. A stop marker at the first
-  ABFE configuration prevents the running launcher from submitting any ABFE command. Tested the
-  four-command boundary with a stand-in for the benchmark subprocess. Check each RBFE arm separately.
-- Why: the owner requested a pause after RBFE. No new ABFE until the owner resumes it.
-- Refs: PR #42, docs/plans/2026-12-23-gamd-accuracy.md, spikes/gamd_full.py
+### 2026-12-26 — [progress] Four directed RBFE edges at all three counts
+- What: checked all 16 new legs at 5 ns/window. A2A 4o → 4e ΔΔG was −4.603 ± 0.079 (12)
+  and −4.091 ± 0.056 (16) kcal/mol vs −0.717 experimental. One run each, errors are SE.
+  The first two results were preserved at the transition to explicit GPU selection.
+  All 78 remaining calculations were authorised and the first batch has started. CI passed.
+- Refs: PR #43, docs/plans/2026-12-25-rbfe-initial-windows.md, runs/rbfe_initial_3c78d37f317e/pilot.json
 
-### 2026-12-24 — [progress] TYK2 RBFE comparison complete
-- What: REST2 and GaMD on the same 22 edges, 5 ns/window. ΔΔG RMSE 0.746 and 0.839 kcal/mol.
-  Paired difference (GaMD minus REST2) +0.093 [−0.080, +0.307], 95% bootstrap interval.
-  Mean-aligned ΔG RMSE for 16 ligands 0.581 [0.383, 0.708] and 0.732 [0.424, 0.932].
-  One REST2 leg flagged for low overlap, retained. The 88 legs and the ligand estimates were checked.
-- Refs: PR #42, docs/plans/2026-12-23-gamd-accuracy.md, image cufep:3c78d37f317e,
-  runs/gamd_full_3c78d37f317e/full_dg.csv and full.json
+### 2026-12-25 — [progress] REST2 window comparison started
+- What: checked the 43 historical estimates against 86 legs. Started TYK2 at 12 initial windows
+  on devices 0–7. Run the same devices for both targets and both new counts. No new results yet.
+  The runner checks each batch. The report pairs directed edges and reconstructs ligand estimates
+  only for complete networks. All 21 focused CPU tests passed in the stock image.
+- Refs: PR #43, docs/plans/2026-12-25-rbfe-initial-windows.md, runs/rbfe_initial_3c78d37f317e/
 
-### 2026-12-24 — [progress] TYK2 RBFE REST2 results against experiment
-- What: 22/22 directed edges, one calculation of 5 ns/window, including the pilot. ΔΔG RMSE
-  0.746 [0.472, 1.050] kcal/mol. For 16 ligands with the mean fixed to the experimental mean,
-  ΔG RMSE 0.581 [0.383, 0.708] (95% bootstrap intervals). One NOT RELIABLE complex leg,
-  ejm_31 → ejm_48, included. No comparison with the running GaMD set yet.
-- Refs: PR #42, docs/plans/2026-12-23-gamd-accuracy.md, image cufep:3c78d37f317e,
-  runs/gamd_full_3c78d37f317e/ and runs/gamd_3c78d37f317e/
-
-### 2026-12-24 — [amendment] Two arms per protocol, RBFE first
-- What: the owner authorised the full comparisons on eight GPUs. Started TYK2 RBFE with REST2.
-  Run 82 new RBFE calculations before 186 ABFE calculations, at 5 ns/window. Use the 16 matching
-  pilot results once, with the same image and settings. The original pilot record stays intact.
-- Why: the owner requested REST2 off vs current REST2 only for ABFE and current REST2 vs GaMD
-  for RBFE, with priority for RBFE. The earlier 361 outstanding calculations no longer apply.
-- Refs: PR #42, spikes/gamd_full.sh, docs/plans/2026-12-23-gamd-accuracy.md,
-  runs/gamd_full_3c78d37f317e/
-
-### 2026-12-24 — [progress] RBFE pilot complete, stopped for review
-- What: one 5 ns/window calculation per edge and method. ΔΔG ± SE in kcal/mol, REST2 then GaMD:
-  TYK2 ejm_55 → ejm_54 +1.026 ± 0.182 and +0.566 ± 0.119 (experiment −1.320).
-  A2A 4o → 4e −4.363 ± 0.086 and −4.294 ± 0.081 (experiment −0.717).
-  All 22 pilot estimates checked against the 44 legs. No missing estimates or NOT RELIABLE flags.
-  The remaining 361 calculations have not been launched or scheduled. Explicit approval required.
-- Refs: PR #42, image cufep:3c78d37f317e, runs/gamd_3c78d37f317e/pilot.json,
-  docs/plans/2026-12-23-gamd-accuracy.md (diagnostics, MD estimates and review)
-
-### 2026-12-24 — [progress] ABFE pilot on the two compounds
-- What: 5 ns per window, three repeats each. Uncorrected mean errors ± repeat SD (kcal/mol) in
-  order of REST2 off, default REST2, GaMD: TYK2 ejm_49 −2.22 ± 1.19, −2.63 ± 0.48, −2.59 ± 1.36.
-  A2A 4k −5.05 ± 0.63, −3.28 ± 0.79, −5.56 ± 1.28. Nine of 36 legs had a window below 50
-  independent samples. No round trips in 16 of 18 complex legs. No change to defaults.
-- Refs: PR #42, image cufep:3c78d37f317e, runs/gamd_3c78d37f317e/pilot.json,
-  docs/plans/2026-12-23-gamd-accuracy.md (predictions, checks, conformations and restraints)
+### 2026-12-25 — [design] RBFE accuracy by initial window count
+- What: compare nine (reuse), twelve and sixteen initial adaptive windows with REST2. The owner
+  approved all 86 new calculations on eight GPUs, with output checks after the first eight.
+  Keep the two historical seven-GPU results in the main analysis and check sensitivity to them.
+- Why: measure the change in accuracy at the same 5 ns per window. No defaults change.
+- Refs: docs/plans/2026-12-25-rbfe-initial-windows.md, PR #42

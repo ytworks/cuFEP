@@ -11,6 +11,7 @@ the defaults here.
 """
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Literal
 
@@ -101,15 +102,20 @@ class HybridAlchemyConfig(_Section):
     dummy_bonded_terms: Literal["all", "separated"] = "separated"
 
 
+DEFAULT_RBFE_WINDOWS = 12
+
+
 class HybridAdaptiveConfig(_Section):
-    """Adaptive lambda scheduling as Midgley et al. (J. Chem. Inf. Model. 2025, 65, 512) set it for relative
-    transformations: a precalculation of the ligand in solution decides the windows of both legs."""
+    """Adaptive lambda scheduling for relative transformations (Midgley et al. 2025).
+
+    By default each leg starts from up to 12 windows and adapts independently (docs/rbfe.md).
+    """
 
     overlap_threshold: float = Field(default=0.04, gt=0.0, lt=0.5)
     overlap_matrix: Literal["stage", "pair"] = "stage"
     candidates: int = Field(default=101, ge=3)
     #: the windows of the first iteration: a number of evenly spaced windows or the lambda values
-    initial_windows: int | list[float] = 9
+    initial_windows: int | list[float] = DEFAULT_RBFE_WINDOWS
     #: MD per new window of the precalculation, recorded (one value, or one per leg): the paper's 50 ps in the
     #: solvent leg; in the complex leg those of the ABFE (500 ps after 500 ps of equilibration), because the pocket
     #: takes hundreds of picoseconds to adapt to a changed ligand (docs/protocol.md, "What was measured on TYK2")
@@ -125,6 +131,13 @@ class HybridAdaptiveConfig(_Section):
     #: windows of the solvent leg left a pair of windows of a complex leg of TYK2 at an overlap of 0.013); solvent:
     #: the precalculation of the solvent leg decides the windows of both legs (the paper's)
     legs: Literal["solvent", "each"] = "each"
+
+    @model_validator(mode="after")
+    def _fit_default_start_to_limits(self):
+        if "initial_windows" not in self.model_fields_set:
+            # Keep this implicit so later overrides of either limit can also raise the count again.
+            self.__dict__["initial_windows"] = min(DEFAULT_RBFE_WINDOWS, self.candidates, self.max_windows)
+        return self
 
     def window(self, leg: str) -> float:
         return float(_of_leg(self.window_ps, leg))
@@ -150,9 +163,9 @@ class LegWindows(_Section):
 class HybridLambdaSchedule(_Section):
     #: adaptive: adaptive lambda scheduling; fixed: the windows below
     mode: Literal["adaptive", "fixed"] = "adaptive"
-    #: fixed mode: a number of evenly spaced windows (OpenFE's 11) or the lambda values, for both legs or
+    #: fixed mode: a number of evenly spaced windows or the lambda values, for both legs or
     #: {complex: ..., solvent: ...}
-    windows: int | list[float] | LegWindows = 11
+    windows: int | list[float] | LegWindows = DEFAULT_RBFE_WINDOWS
     #: what the replicas of windows start from that a leg does not choose itself: the windows of fixed mode, those
     #: the complex leg takes from the solvent leg (``adaptive.legs: solvent``), and windows a leg keeps whose start
     #: configurations are made again. pre_equilibration: the end of the
@@ -198,36 +211,48 @@ class HybridLambdaSchedule(_Section):
         return v if isinstance(v, LegWindows) else _check_stage(v)
 
 
-def initial_window_problems(schedule: HybridLambdaSchedule, gamd: bool = False) -> list[str]:
-    """GaMD needs an interior window on the single morph stage of each leg, including the first
+def initial_window_problems(schedule: HybridLambdaSchedule, gamd: bool = False, rest2_scale: float = 1.0) -> list[str]:
+    """REST2 and GaMD need an interior window on the single morph stage of each leg, including the first
     placement of an adaptive schedule. Why adaptive lambda scheduling could not start from
     ``initial_windows`` (review of PR #17: nine windows to
     start with and ``max_windows: 2`` were accepted, and the precalculation ran nine): the windows must be
     candidates, and no more than ``max_windows``. The rule of the ABFE
     (:func:`cufep.config.schema.initial_window_problems`)."""
     from cufep.alchemy.candidates import initial_window_indices
+    from cufep.engine.protocol import rest2_scale_along_leg
+
+    def heated(values):
+        # A point so close to an endpoint that the scale rounds to 1 does not heat the replica.
+        return any(rest2_scale_along_leg(["morph"], "morph", x, rest2_scale) > 1 for x in values)
 
     if schedule.mode != "adaptive":
         problems = []
-        if gamd:
-            for leg in ("complex", "solvent"):
-                windows = schedule.windows_of(leg)
-                if (windows if isinstance(windows, int) else len(windows)) < 3:
-                    problems.append(f"sampling.gamd.enabled needs an intermediate window in the {leg} leg. "
-                                    "lambda_schedule.windows gives only the two ends, where the boost is zero")
+        for leg in ("complex", "solvent"):
+            windows = schedule.windows_of(leg)
+            n = windows if isinstance(windows, int) else len(windows)
+            if gamd and n < 3:
+                problems.append(f"sampling.gamd.enabled needs an intermediate window in the {leg} leg. "
+                                "lambda_schedule.windows gives only the two ends, where the boost is zero")
+            if rest2_scale > 1 and (n < 3 or isinstance(windows, list) and not heated(windows[1:-1])):
+                problems.append(f"REST2 needs an intermediate window with scale above 1 in the {leg} leg. "
+                                "Give lambda_schedule.windows at least 3 windows including both endpoints")
         return problems
     a = schedule.adaptive
     try:
-        n = len(initial_window_indices(a.initial_windows, a.candidates))
+        indices = initial_window_indices(a.initial_windows, a.candidates)
     except ValueError as exc:
         return [f"lambda_schedule.adaptive.initial_windows: {exc} (lambda_schedule.adaptive.candidates = "
                 f"{a.candidates})"]
+    n = len(indices)
     if n > a.max_windows:
         return [f"lambda_schedule.adaptive.initial_windows gives {n} lambda windows to start with, more than "
                 f"lambda_schedule.adaptive.max_windows = {a.max_windows}"]
     if gamd and n < 3:
         return ["sampling.gamd.enabled needs an intermediate window in lambda_schedule.adaptive.initial_windows. "
                 "The boost is zero at both ends"]
+    if rest2_scale > 1 and not heated(i / (a.candidates - 1) for i in indices[1:-1]):
+        return ["REST2 needs an intermediate window with scale above 1 in lambda_schedule.adaptive.initial_windows. "
+                "Use at least 3 windows and set max_windows to at least 3"]
     return []
 
 
@@ -264,6 +289,13 @@ class RbfeRest2Config(Rest2Config):
     of a relative run until 2026-11-30) also the residues around it in the complex leg."""
 
     region: Literal["ligand", "pocket", "perturbed"] = "perturbed"
+
+    @field_validator("scale")
+    @classmethod
+    def _finite_scale(cls, value):
+        if not math.isfinite(value):
+            raise ValueError("the REST2 scale must be finite")
+        return value
 
 
 class RbfeSampling(SamplingConfig):
@@ -335,7 +367,9 @@ class RbfeConfig(CommonConfig):
         if self.membrane.enabled and self.membrane.complex_leg != "bilayer":
             problems.append("membrane.complex_leg: water is a setting of the ABFE; a relative calculation runs the "
                             "complex leg in the bilayer")
-        problems += initial_window_problems(self.lambda_schedule, gamd=self.sampling.gamd.enabled)
+        rest2 = self.sampling.rest2
+        problems += initial_window_problems(self.lambda_schedule, gamd=self.sampling.gamd.enabled,
+                                            rest2_scale=rest2.scale)
         if self.lambda_schedule.mode == "fixed":
             for leg in ("complex", "solvent"):
                 problems += self.sampling.gamd.window_problems(leg, [self.lambda_schedule.windows_of(leg)])
@@ -347,7 +381,6 @@ class RbfeConfig(CommonConfig):
                             f"its first windows; with {schedule.adaptive.start_configurations} there is no such "
                             "start for given windows")
         problems += gcmc_problems(self)
-        rest2 = self.sampling.rest2
         if rest2.region == "perturbed" and rest2.residues:
             problems.append("sampling.rest2.region: perturbed heats atoms of the ligand only, and "
                             f"sampling.rest2.residues names {len(rest2.residues)} residue(s) of the protein; "

@@ -359,7 +359,7 @@ def test_a_run_directory_is_analysed_whatever_its_initial_windows_would_be_refus
     from cufep.rbfe.run import analyse_directory
 
     stored = {"system": {"protein": "p.pdb", "ligands": "l.sdf"},
-              "lambda_schedule": {"adaptive": {"max_windows": 2}}, "sampling": {"repeats": 1}}
+              "lambda_schedule": {"adaptive": {"initial_windows": 9, "max_windows": 2}}, "sampling": {"repeats": 1}}
     with pytest.raises(ValueError, match="max_windows"):
         RbfeConfig.model_validate(stored)
     (tmp_path / "resolved_config.yaml").write_text(yaml.safe_dump(stored))

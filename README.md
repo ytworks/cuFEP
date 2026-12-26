@@ -343,10 +343,11 @@ the raw errors (cuFEP only) from the like-for-like statistics. Every ligand with
 compared, NOT RELIABLE ones included; the report also compares the NOT RELIABLE ligands and the
 others apart and says where each NOT RELIABLE leg is below the level of overlap.
 
-The latest runs of the full sets with the defaults (December 2026): absolute calculations at the commits
-e9fc5fe, b5f706b and 502b183, three per ligand, TYK2 16 of 16 ligands and A2A 17 of 17 compounds, no result NOT RELIABLE;
-relative calculations at commits 172ef9f (TYK2, 22 edges) and 773cb0f (A2A, 21 edges), no
-leg NOT RELIABLE. Each method centred on the compounds of a set (kcal/mol):
+The recorded full sets used the defaults at the time (December 2026). The absolute calculations
+at commits e9fc5fe, b5f706b and 502b183 covered all 16 TYK2 and 17 A2A ligands, three runs per
+ligand, with no NOT RELIABLE result. The relative runs at commits 172ef9f (TYK2, 22 edges)
+and 773cb0f (A2A, 21 edges) had no NOT RELIABLE leg. These relative runs started with 9 windows per leg. New adaptive RBFE runs
+start with 12 by default. Each method is centred on the compounds of a set (kcal/mol).
 
 | set | method | RMSE after centring | Kendall tau |
 |---|---|---|---|
