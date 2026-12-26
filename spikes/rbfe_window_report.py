@@ -171,6 +171,10 @@ def compare(root, target, scope):
            "dg": {}, "sensitivity": {}, "fepplus": published_comparison(target, done, truth, common)}
     if scope == "full":
         out["baseline"] = paired({"w9": done["w9"]}, truth, list(done["w9"]))
+        # A2A stopped with only the pilot at 16. Keep all 21 edges for the 9 vs 12 comparison.
+        complete = {a: rows for a, rows in done.items() if len(rows) == len(expected)}
+        if 1 < len(complete) < len(done):
+            out["complete_arms"] = paired(complete, truth, expected)
         flagged = {r["id"] for r in rows if r["not_reliable"] or r["few_samples"]}
         out["sensitivity"] = {
             "without_flags": paired(done, truth, [k for k in common if k not in flagged]),
@@ -254,7 +258,10 @@ def markdown(scope, groups):
                                 "fewest_independent_samples", "min_swap", "round_trips", "total_ns"))
             lines.append(f"| {leg['id']} | {leg['arm']} | {leg['leg']} | {leg['initial_windows']} → "
                          f"{leg['n_states']} | {leg['initial_peak']:.2f} → {leg['production_peak']:.2f} | {values} |")
-        lines += ["", *score_lines("Paired ΔΔG", g), *score_lines("ΔΔG on common published edges", g["fepplus"])]
+        if "complete_arms" in g:
+            lines += ["", *score_lines("ΔΔG across all edges for completed arms", g["complete_arms"])]
+        lines += ["", *score_lines("ΔΔG on edges shared by all three arms", g),
+                  *score_lines("ΔΔG on common published edges", g["fepplus"])]
         if scope == "full":
             if g["baseline"]["common"] != g["common"]:
                 lines += score_lines("Historical ΔΔG on all available 9-window edges", g["baseline"])

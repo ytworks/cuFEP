@@ -78,6 +78,8 @@ def test_pilot_after_full_and_stopped_edge_do_not_leak_into_the_comparison(repor
     assert "4a~4o" not in full["fepplus"]["common"]
     assert not full["dg"]["w12"]["rows"] and full["dg"]["w9"]["rows"]
     assert "w12 - w9" not in full["dg_differences"] and "dg" not in full["sensitivity"]["eight_gpus"]
+    assert set(full["complete_arms"]["scores"]) == {"w9", "w16"}
+    assert full["complete_arms"]["scores"]["w9"]["n"] == 21 and full["scores"]["w9"]["n"] == 20
 
 
 def test_directed_paired_scores_and_network_estimates_are_on_their_own_sets(report):

@@ -88,13 +88,14 @@ def full(fig, groups):
                frameon=False, labelcolor=INK, handletextpad=0.3)
     for (ax, lig), group in zip(panels.T, groups, strict=True):
         target = group["target"].upper()
-        n = f"{len(group['common'])}/{len(group['expected'])}"
+        paired = group.get("complete_arms", group)
+        n = f"{len(paired['common'])}/{len(group['expected'])}"
         panel(ax, f"{target}   ·   ΔΔG RMSE   ·   {n} paired edges", [STYLE[k][0] for k in ARMS])
-        if not group["common"]:
+        if not paired["common"]:
             ax.xaxis.set_visible(False)
             ax.text(0.5, 0.5, "No paired edges yet", ha="center", va="center", color=GREY, transform=ax.transAxes)
         for i, arm in enumerate(ARMS):
-            score = group["scores"].get(arm, {})
+            score = paired["scores"].get(arm, {})
             estimate(ax, i, arm, score.get("rmse"), score.get("rmse_ci95"))
         data = group["dg"]
         ligands = sorted(data["fepplus"]["rows"], key=lambda r: r["experiment"])
@@ -116,7 +117,7 @@ def ligand_table(group, path):
     """Predictions and signed errors side by side on the common experimental scale."""
     arms = (*ARMS, "fepplus")
     fits = group["dg"]
-    if not all(fits[a]["scores"] for a in arms):
+    if sum(bool(fits[a]["scores"]) for a in ARMS) < 2:
         return
     rows = {a: {r["id"]: r for r in fits[a]["rows"]} for a in arms}
     names = sorted(rows["w9"], key=lambda k: rows["w9"][k]["experiment"])
@@ -143,6 +144,9 @@ def ligand_table(group, path):
     for i, arm in enumerate(arms):
         x = 3.0 + 2 * i
         label(x, -1.5, STYLE[arm][0], True, STYLE[arm][1])
+        if not fits[arm]["scores"]:
+            label(x, -0.88, "Incomplete", color=GREY)
+            continue
         label(x - 0.45, -0.88, "ΔG", color=GREY)
         label(x + 0.45, -0.88, "Error", color=GREY)
         for y, key in enumerate(names):
