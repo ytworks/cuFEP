@@ -5,6 +5,47 @@ Frozen history: entries are inserted at the marker and never edited or deleted.
 
 <!-- ARCHIVE-INSERT-POINT -->
 
+### 2026-12-25 — [amendment] Keep a GaMD calibration with its original starts
+- What: refuse a saved GaMD schedule without start_configs.npz at preflight and at reuse.
+  Both three-window cases (absolute and relative) failed the regression test before the fix.
+  All 86 GaMD legs of the comparison matched their saved calibration and starts. No new runs.
+- Why: a review found that new starts could receive a new checksum under the old calibration.
+  With GaMD off, main 092d9ef and the PR gave identical reduced energies and restored parameters
+  across nine states in each of three OpenMM Reference cases. GPU equivalence was not tested.
+- Refs: PR #42, docs/configuration.md, tests/unit/test_gamd_sampling.py
+
+### 2026-12-25 — [progress] RBFE complete and stopped before ABFE
+- What: all 86 predictions checked against 172 legs, 5 ns/window, one calculation per edge per arm.
+  A2A ΔΔG RMSE on 21 edges was 1.572 for REST2 and 1.439 for GaMD in kcal/mol. Paired difference
+  −0.133 [−0.248, −0.001] (95% bootstrap). Three complex legs below 50 independent samples retained.
+  Checked 33 ligand estimates per arm and 21 shared edges against published FEP+ predictions.
+  All four RBFE commands exited 0. The launch guard stopped the driver (exit 1) before ABFE.
+- Refs: PR #42, docs/plans/2026-12-23-gamd-accuracy.md, image cufep:3c78d37f317e,
+  runs/gamd_full_3c78d37f317e/rbfe.json, rbfe.csv and rbfe_dg.csv
+
+### 2026-12-25 — [progress] A2A REST2 comparison against experiment
+- What: all 21 directed edges, one calculation of 5 ns/window. ΔΔG RMSE 1.572 [1.044, 2.033]
+  kcal/mol. For 17 ligands with the mean set to the experimental mean, ΔG RMSE 1.551
+  [0.681, 2.012] (95% bootstrap intervals). One complex leg below 50 independent samples.
+  All 42 legs checked. The last set is A2A GaMD, with no ABFE afterwards.
+- Refs: PR #42, docs/plans/2026-12-23-gamd-accuracy.md, image cufep:3c78d37f317e,
+  runs/gamd_full_3c78d37f317e/rbfe_dg.csv and rbfe.json
+
+### 2026-12-25 — [amendment] Stop after RBFE
+- What: complete the 86 RBFE calculations including the four pilot cases. A stop marker at the first
+  ABFE configuration prevents the running launcher from submitting any ABFE command. Tested the
+  four-command boundary with a stand-in for the benchmark subprocess. Check each RBFE arm separately.
+- Why: the owner requested a pause after RBFE. No new ABFE until the owner resumes it.
+- Refs: PR #42, docs/plans/2026-12-23-gamd-accuracy.md, spikes/gamd_full.py
+
+### 2026-12-24 — [progress] TYK2 RBFE comparison complete
+- What: REST2 and GaMD on the same 22 edges, 5 ns/window. ΔΔG RMSE 0.746 and 0.839 kcal/mol.
+  Paired difference (GaMD minus REST2) +0.093 [−0.080, +0.307], 95% bootstrap interval.
+  Mean-aligned ΔG RMSE for 16 ligands 0.581 [0.383, 0.708] and 0.732 [0.424, 0.932].
+  One REST2 leg flagged for low overlap, retained. The 88 legs and the ligand estimates were checked.
+- Refs: PR #42, docs/plans/2026-12-23-gamd-accuracy.md, image cufep:3c78d37f317e,
+  runs/gamd_full_3c78d37f317e/full_dg.csv and full.json
+
 ### 2026-12-24 — [progress] TYK2 RBFE REST2 results against experiment
 - What: 22/22 directed edges, one calculation of 5 ns/window, including the pilot. ΔΔG RMSE
   0.746 [0.472, 1.050] kcal/mol. For 16 ligands with the mean fixed to the experimental mean,
