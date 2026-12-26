@@ -84,12 +84,12 @@ def _check_run_and_restart(job, preflight, monkeypatch):
 
 
 @pytest.mark.parametrize("scale", [1, 1.5])
-def test_abfe_adaptive_solvent_leg(tmp_path, prepared_ligand, monkeypatch, scale):
+def test_abfe_adaptive_solvent_leg(tmp_path, prepared_ligand, monkeypatch, scale, repo):
     from cufep.workflow import check_leg_reuse
 
     lig = tmp_path / "ether"
     shutil.copytree(prepared_ligand[0], lig / "prep")
-    (lig / "prep" / "prep.json").write_text(json.dumps({}))
+    (lig / "prep" / "prep.json").write_text(json.dumps({"made_from": {"ligand": lig.name}}))
     cfg = Config.model_validate({
         "system": {"protein": "p.pdb", "ligand": "l.sdf"},
         "backend": {"name": "openmm", "platform": "CPU"},
@@ -110,6 +110,21 @@ def test_abfe_adaptive_solvent_leg(tmp_path, prepared_ligand, monkeypatch, scale
         check_leg_reuse(Config.model_validate(job.config), lig, job.leg, 0, {}, job.production_ns)
 
     _check_run_and_restart(job, preflight, monkeypatch)
+    if scale > 1:
+        monkeypatch.syspath_prepend(str(repo / "spikes"))
+        from rest2_gamd_report import leg_record
+
+        actual = Config.model_validate(job.config)
+        actual.sampling.gamd.sigma0_kcal_per_mol = cfg.sampling.gamd.sigma0_kcal_per_mol
+        # This toy uses 0.25 ps iterations, rounded to 62 steps of 4 fs. The real
+        # 2.5 ps interval is exactly 625 steps and requires no such adjustment.
+        item = dict(name=job.ligand, repeat=0, leg="solvent", production_ns=16 * 62 * 4 / 1e6, gcmc=False)
+        stats = leg_record(lig, item, actual)
+        assert stats["calibrations"] == stats["simulated"] - 2
+        assert stats["md_ns"]["calibration"] > 0
+        actual.backend.name = "cupotential"
+        with pytest.raises(ValueError, match="backend"):
+            leg_record(lig, item, actual)
 
 
 @pytest.mark.needs("kartograf", "lomap", "cinnabar")

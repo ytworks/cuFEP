@@ -1004,6 +1004,12 @@ There is no cumulant correction. A single stage can end in a biased state, so on
 whole leg has the original endpoint interpretation. The dispersion correction of an ABFE
 leg and the release of the restraint are unchanged.
 
+In a combined run the calibration identifies the ligand or directed edge, leg, repeat
+and seed. The start record covers that calibration, the state IDs, positions, velocities,
+boxes and water masks. A restart checks the saved records against the job and the HREX
+samples and checkpoint. A reader combining published results alone checks the recorded
+job against its directory, so a copy under another repeat cannot count twice.
+
 ## Water relocation moves
 
 Water exchanges slowly between a buried binding site and the bulk. At the decoupled end of the
