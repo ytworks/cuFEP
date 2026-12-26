@@ -42,11 +42,19 @@ def test_dry_run_then_all_new_edges_once_after_pilot(runner, monkeypatch, tmp_pa
     assert not calls
 
 
-def test_resume_checks_both_set_and_compound_before_submitting_missing_edges(runner, tmp_path, monkeypatch):
+@pytest.mark.parametrize("frozen", [False, True])
+def test_resume_checks_both_set_and_compound_before_submitting_missing_edges(runner, tmp_path, monkeypatch, frozen):
     target = "tyk2"
     names = runner.edges(target)
     runner.write_files(target, "rbfe", "full", tmp_path, settings=runner.settings(names, 12))
     folder = runner.config_dir(tmp_path)
+    if frozen:
+        # The frozen image wrote the unused fixed grid of its day into every adaptive configuration.
+        for path in folder.glob("*.yaml"):
+            if path.name != runner.INDEX:
+                data = yaml.safe_load(path.read_text())
+                data["lambda_schedule"]["windows"] = 11
+                path.write_text(json.dumps(data))
     cfg = yaml.safe_load((folder / runner.SET_FILE).read_text())
     cfg["solvation"]["box_shape"] = "dodecahedron"
     cfg["resources"]["gpus"] = list(range(8))

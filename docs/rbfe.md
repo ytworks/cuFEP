@@ -199,24 +199,41 @@ explicitly, without cutoff, as the ABFE computes them (`docs/protocol.md`, "Inte
 
 ### Lambda windows
 
-By default each RBFE leg starts with 12 windows evenly spaced on the grid of 101 candidates, rounded
-to the nearest candidate. The precalculation adds a window where neighbouring windows overlap by
-0.04 or less, following Midgley et al. (J. Chem. Inf. Model. 2025, 65, 512). The 12 initial windows
-include λ = 0.45 and 0.55. The largest initial REST2 scale is 1.45 with the default peak setting of 1.5.
-The final number and positions of the windows depend on the overlap.
+Omit `lambda_schedule` to start both the complex and solvent legs with 12 adaptive windows.
+Rounding 12 evenly spaced points to the nearest of 101 candidates gives the initial λ values
+`[0, 0.09, 0.18, 0.27, 0.36, 0.45, 0.55, 0.64, 0.73, 0.82, 0.91, 1]`.
+The largest initial REST2 scale is 1.45 with the default peak setting of 1.5.
+The precalculation adds a window where neighbouring windows overlap by 0.04 or less, following
+Midgley et al. (J. Chem. Inf. Model. 2025, 65, 512). The final number and positions of the
+windows depend on the overlap in each leg.
 
-The previous default and the paper's starting count were 9. Set
-`lambda_schedule.adaptive.initial_windows: 9` to keep that start, including for new legs of an
-existing study. Saved schedules are reused on resume. With fewer than 12 candidates or a
-`max_windows` below 12, specify a starting count that fits both limits.
+Leave `lambda_schedule.adaptive.initial_windows` unset to use 12 windows, limited by the
+candidate grid and the cap on the total count. For example, `candidates: 11` gives 11 initial
+windows. Adding `max_windows: 10` gives 10. The count is resolved after applying the benchmark
+settings and is written to the set and edge configurations.
+
+An explicit count or list of λ values must fit both limits. To start with 9 as in the paper and
+the previous default, set `lambda_schedule.adaptive.initial_windows: 9`.
 
 Each leg has its own precalculation (`lambda_schedule.adaptive.legs: each`): 50 ps in each new window in the
 solvent leg (the paper's), 500 ps after 500 ps in the complex leg (the values of the ABFE), the windows of an
 iteration at the same time on the GPUs of the leg. The paper decides the windows of both legs from the ligand
 in solution (`legs: solvent`); in the TYK2 example that left a pair of windows of a complex leg at an overlap of
-0.013. `mode: fixed` uses the windows of `windows` (11 evenly spaced, OpenFE's
-number; a number or the lambda values, for both legs or `{complex: ..., solvent: ...}`). Windows that a leg does
-not choose itself all start from the end of its pre-equilibration, minimised
+0.013.
+
+With `lambda_schedule.mode: fixed` alone, both legs use 12 evenly spaced windows at λ = i/11
+for i = 0 through 11. Fixed windows do not round to the adaptive candidate grid. To choose
+your own, set `lambda_schedule.windows` to a count or list of λ values for both legs, or give
+each leg its own with `{complex: ..., solvent: ...}`.
+
+Both modes require at least one intermediate window in each leg when REST2 or GaMD is enabled.
+With REST2 the scale must exceed 1 in at least one intermediate window. Both endpoints always
+have scale 1. On the default adaptive grid all ten intermediate windows have a scale above 1.
+The fixed grid reaches about 1.4545 at λ = 5/11 and 6/11. On resume, cuFEP checks the actual
+scales of the saved windows, including windows taken from the solvent leg. It reuses valid
+windows. Use `--reschedule` to replace a schedule and start the leg again.
+
+Windows that a leg does not choose itself all start from the end of its pre-equilibration, minimised
 in their own state (OpenFE minimises every replica, 5000 steps) and 10 ps of MD in it, all at the same time on
 the GPUs of the leg; the equilibration of the replica exchange then relaxes them further. (At lambda 0 the atoms
 unique to B do not interact, so water can move where they are; a window in which they interact must not start
@@ -280,7 +297,8 @@ of a leg gives the number of hot atoms, the hot core atoms and the largest diffe
 (`rest2` in `result.json`). The scaling is that of the other regions (Wang, Friesner and Berne 2011): a pair of two
 hot atoms carries s, a pair of a hot and a cold atom sqrt(s), a pair of two cold atoms 1, and a proper torsion
 carries s if its four atoms are hot; the first and the last window are not scaled. If the rule finds every atom of
-the ligand, the System is that of `region: ligand`.
+the ligand, the System is that of `region: ligand`. If it finds no atoms with REST2 enabled,
+the leg stops before sampling. Set `sampling.rest2.region: ligand` to heat the entire ligand.
 
 To use [selective dihedral GaMD](protocol.md#selective-dihedral-gamd), set `sampling.rest2.scale: 1`
 and `sampling.gamd.enabled: true`. Each leg boosts the proper torsions of the entire hybrid ligand as
@@ -474,7 +492,7 @@ alchemy:
   dummy_bonded_terms: separated   # separated (the terms of Fleck, Wieder and Boresch 2021) | all (every term kept)
 lambda_schedule:
   mode: adaptive
-  windows: 11
+  windows: 12
   start_configurations: pre_equilibration
   adaptive:
     overlap_threshold: 0.04
@@ -537,7 +555,7 @@ output:
 | `lambda_schedule.adaptive.overlap_threshold`, `candidates`, `overlap_matrix` | 0.04, 101 candidates, the matrix of the stage | Midgley et al. 2025 |
 | `lambda_schedule.adaptive.legs` | each | the owner's choice of 2026-11-25: the paper's (`solvent`, the windows of the ligand in solution for both legs) left a pair of windows of the ejm_31 -> ejm_49 complex leg of TYK2 at an overlap of 0.013 (where a precalculation of the solvent leg of another run had added a window); each leg its own precalculation, as the ABFE |
 | `lambda_schedule.adaptive.window_ps`, `equilibration_ps` | solvent 50 ps and 0; complex 500 ps after 500 ps | the solvent leg: the paper's; the complex leg: the values of the ABFE, measured on TYK2 (`docs/protocol.md`, "What was measured on TYK2") |
-| `lambda_schedule.windows` | 11 | OpenFE's relative protocol (`lambda_windows`) |
+| `lambda_schedule.windows` | 12 windows | The owner's choice on 2026-12-26 to use the same default count in fixed mode. The accuracy comparison used adaptive schedules. |
 | `lambda_schedule.start_configurations` | pre_equilibration | windows a leg does not choose start from the end of its pre-equilibration, minimised in their own state, as OpenFE minimises every replica; `precalculation` (the start of the windows of the first iteration of adaptive lambda scheduling, Midgley et al. 2025, for given windows) is cuFEP's own, for comparisons of given windows with chosen ones |
 | `sampling.production_ns`, `equilibration_ns` | 5 ns, 1 ns per window | OpenFE's relative protocol |
 | `sampling.repeats` | 1 | the owner's decision of 2026-12-05: the absolute calculation runs three by default, a relative one one calculation per edge |

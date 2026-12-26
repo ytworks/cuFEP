@@ -60,13 +60,21 @@ def settings(names, n):
             "lambda_schedule": {"adaptive": {"initial_windows": n}}}
 
 
+def expected_config(target, directory, names, n, recorded):
+    expected = set_configuration(target, "rbfe", "full", directory, settings(names, n))
+    # The frozen image wrote 11 for the unused fixed grid. Check the adaptive settings in full.
+    if recorded.get("lambda_schedule", {}).get("windows") == 11:
+        expected["lambda_schedule"]["windows"] = 11
+    return expected
+
+
 def check_config(cfg, target, n):
     """Reconstruct the full-tier settings, allowing just the historical split and resolved auto values."""
     names = edges(target)
     pilot = n == 9 and cfg["system"]["ligand_names"] is not None
     if n == 9:
         names = [name for name in names if (name == PILOT[target][0]) == pilot]
-    expected = set_configuration(target, "rbfe", "full", cfg["output"]["dir"], settings(names, n))
+    expected = expected_config(target, cfg["output"]["dir"], names, n, cfg)
     if pilot:
         expected["system"]["ligand_names"] = names[0].split("~")
     for key in ("protein", "ligands"):
@@ -153,12 +161,13 @@ def jobs():
 
 def check_files(directory, target, n):
     names = edges(target)
-    cfg = set_configuration(target, "rbfe", "full", directory, settings(names, n))
     folder = config_dir(directory)
     index = read_index(directory)
+    recorded = yaml.safe_load((folder / SET_FILE).read_text())
+    cfg = expected_config(target, directory, names, n, recorded)
     files = [{"name": k, "file": f"{k}.yaml"} for k in names]
     if (index["set"] != SET_FILE or index["compounds"] != files or index["settings"] != settings(names, n)
-            or yaml.safe_load((folder / SET_FILE).read_text()) != cfg):
+            or recorded != cfg):
         raise ValueError(f"{directory}: wrong benchmark configuration")
     for name in names:
         cfg["network"]["edges"] = [name.split("~")]

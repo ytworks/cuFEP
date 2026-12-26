@@ -728,6 +728,9 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
         of_unique += [pair for pair in bonds_hybrid if kind(pair) in ("old", "new")]
         hot_ligand = perturbed_atoms(core_set, old_set | new_set, of_unique, differing,
                                      {h: params_a[h][1:] for h in core}, {h: params_b[h][1:] for h in core})
+        if not hot_ligand:
+            raise AlchemyError("REST2 is enabled but the perturbed region contains no atoms. "
+                               "Use sampling.rest2.region: ligand to heat the whole ligand")
     #: cold atoms in the ligand: only then the System differs from that of the whole-ligand region
     partial = hot_ligand != ligand_set
     cold_charge_change = max((abs(charge[h][1]) for h in ligand_set - hot_ligand), default=0.0)

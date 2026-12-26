@@ -36,9 +36,12 @@ def test_documented_defaults_are_the_defaults_of_the_code(repo):
     ({"network": {"edges": [["a", "a"]]}}, "to itself"),
     ({"network": {"edges": [["a", "b"], ["b", "a"]]}}, "twice"),
     ({"analysis": {"lrc": "reweight"}}, "lrc"),
-    # A start must fit both the cap and the candidate grid, including when the start is implicit.
-    ({"lambda_schedule": {"adaptive": {"max_windows": 2}}}, "max_windows"),
-    ({"lambda_schedule": {"adaptive": {"candidates": 11}}}, "12 windows do not fit on 11 candidates"),
+    # Explicit starts must fit both limits.
+    ({"lambda_schedule": {"adaptive": {"initial_windows": 12, "candidates": 11}}},
+     "12 windows do not fit on 11 candidates"),
+    ({"lambda_schedule": {"adaptive": {"initial_windows": 12, "max_windows": 11}}}, "max_windows"),
+    ({"lambda_schedule": {"adaptive": {"initial_windows": [0, 0.25, 0.5, 1], "max_windows": 3}}}, "max_windows"),
+    ({"sampling": {"rest2": {"scale": float("inf")}}}, "finite"),
     # the perturbed region of REST2 heats atoms of the ligand only; it is the default
     ({"sampling": {"rest2": {"region": "perturbed", "residues": ["B:960"]}}}, "heats atoms of the ligand only"),
     ({"sampling": {"rest2": {"residues": ["B:960"]}}}, "heats atoms of the ligand only"),
@@ -48,10 +51,78 @@ def test_settings_a_relative_run_cannot_take_are_refused_when_read(more, message
         RbfeConfig.model_validate(_minimal(**more))
 
 
-def test_explicit_previous_start_still_fits_a_smaller_grid():
-    adaptive = {"candidates": 11, "max_windows": 9, "initial_windows": 9}
-    cfg = RbfeConfig.model_validate(_minimal(lambda_schedule={"adaptive": adaptive}))
-    assert cfg.lambda_schedule.adaptive.initial_windows == 9
+@pytest.mark.parametrize("settings, start", [
+    ({}, 12), ({"candidates": 11}, 11), ({"max_windows": 10}, 10),
+    ({"candidates": 9, "max_windows": 11}, 9), ({"candidates": 11, "max_windows": 8}, 8),
+    ({"initial_windows": 9, "candidates": 11}, 9),
+    ({"initial_windows": [0, 0.3, 1], "candidates": 11}, [0, 0.3, 1]),
+])
+def test_only_an_omitted_relative_start_is_adjusted_to_fit_the_limits(tmp_path, settings, start):
+    from cufep.rbfe.config import load_rbfe_config
+
+    path = tmp_path / "config.yaml"
+    data = _minimal()
+    if settings:
+        data["lambda_schedule"] = {"adaptive": settings}
+    path.write_text(yaml.safe_dump(data))
+    cfg = load_rbfe_config(path)
+    assert cfg.lambda_schedule.adaptive.initial_windows == start
+    saved = cfg.model_dump(mode="json")
+    assert saved["lambda_schedule"]["adaptive"]["initial_windows"] == start
+    assert RbfeConfig.model_validate(saved) == cfg
+
+
+@pytest.mark.parametrize("schedule, field", [
+    ({"adaptive": {"max_windows": 2}}, "max_windows"),
+    ({"adaptive": {"initial_windows": 2}}, "initial_windows"),
+    ({"adaptive": {"initial_windows": [0, 1], "max_windows": 2}}, "initial_windows"),
+    ({"mode": "fixed", "windows": 2}, "lambda_schedule.windows"),
+    ({"mode": "fixed", "windows": {"complex": 12, "solvent": [0, 1]}}, "solvent"),
+    ({"mode": "fixed", "windows": {"complex": [0, 1e-20, 1], "solvent": 12}}, "complex"),
+])
+def test_rest2_requires_a_heated_window_before_a_run_writes_anything(tmp_path, schedule, field):
+    from click.testing import CliRunner
+
+    from cufep import cli
+
+    path, out = tmp_path / "config.yaml", tmp_path / "output"
+    data = _minimal(lambda_schedule=schedule)
+    path.write_text(yaml.safe_dump(data))
+    result = CliRunner().invoke(cli.main, ["rbfe", "run", str(path), "-o", str(out)])
+    assert result.exit_code == 1 and "REST2" in result.output and field in result.output, result.output
+    assert not out.exists()
+    data["sampling"] = {"rest2": {"scale": 1}}
+    RbfeConfig.model_validate(data)
+
+
+@pytest.mark.parametrize("intervals", [1, 2])
+def test_rest2_cannot_reuse_unheated_windows_even_when_the_record_has_the_right_peak(tmp_path, intervals):
+    from cufep.alchemy.schedule import fixed_schedule
+    from cufep.rbfe.leg import STAGES, _schedule_from_solvent, check_leg_reuse
+    from cufep.rbfe.run import check_legs_have_their_windows, check_windows_of_the_solvent_leg
+    from cufep.workflow import WorkflowError
+
+    cfg = RbfeConfig.model_validate(_minimal(sampling={"terminal_flip": {"enabled": False}},
+                                            lambda_schedule={"adaptive": {"legs": "solvent"}}))
+    edge = tmp_path / "edges" / "a~b"
+    solvent = edge / "repeat_0" / "solvent"
+    solvent.mkdir(parents=True)
+    schedule = fixed_schedule(STAGES, {"morph": intervals})
+    schedule.rest2_scale = cfg.sampling.rest2.scale
+    path = solvent / "schedule.yaml"
+    schedule.save(path)
+    original = path.read_bytes()
+    with pytest.raises(WorkflowError, match="REST2.*--reschedule"):
+        check_leg_reuse(cfg, edge, "solvent", 0)
+    # A directory can hold a schedule with no prepared systems for check_leg_reuse yet.
+    with pytest.raises(WorkflowError, match="REST2.*--reschedule"):
+        check_legs_have_their_windows(tmp_path, [("a", "b")], 1, None)
+    (solvent / "start_configs.npz").touch()
+    with pytest.raises(WorkflowError, match="REST2"):
+        check_windows_of_the_solvent_leg(cfg, tmp_path, [("a", "b")], ["complex"])
+    with pytest.raises(WorkflowError, match="REST2"):
+        _schedule_from_solvent(cfg, edge, 0, lambda line: None)
+    assert path.read_bytes() == original
 
 
 def test_the_complex_leg_is_pre_equilibrated_with_the_solute_held_and_no_free_md():
@@ -140,11 +211,28 @@ def test_a_relative_run_makes_grand_canonical_moves_of_water_in_the_complex_leg_
 
 
 
+def test_default_lambda_points_for_new_relative_legs():
+    from cufep.alchemy.schedule import first_iteration_states, schedule_from_windows
+    from cufep.rbfe.leg import STAGES
+
+    cfg = RbfeConfig.model_validate(_minimal())
+    adaptive = cfg.lambda_schedule.adaptive
+    scale = cfg.sampling.rest2.scale
+    start = first_iteration_states(STAGES, {"morph": adaptive.initial_windows}, adaptive.candidates, scale)
+    assert [s.lambda_hybrid for s in start] == [0, .09, .18, .27, .36, .45, .55, .64, .73, .82, .91, 1]
+    assert max(s.rest2_scale for s in start) == pytest.approx(1.45)
+
+    fixed = RbfeConfig.model_validate(_minimal(lambda_schedule={"mode": "fixed"}))
+    for leg in ("complex", "solvent"):
+        windows = {"morph": fixed.lambda_schedule.windows_of(leg)}
+        schedule = schedule_from_windows(STAGES, windows, windows, fixed.sampling.rest2.scale)
+        assert [s.lambda_hybrid for s in schedule.states] == pytest.approx([i / 11 for i in range(12)])
+
+
 def test_the_windows_and_the_production_of_a_relative_run_are_given_for_both_legs_or_for_each():
     """``lambda_schedule.windows`` and ``sampling.production_ns``: one value for both legs, or one for each
     (``{complex: ..., solvent: ...}``); the windows of a leg are a number or lambda values from 0 to 1."""
-    both = RbfeConfig.model_validate(_minimal())
-    assert both.lambda_schedule.windows_of("complex") == both.lambda_schedule.windows_of("solvent") == 11
+    both = RbfeConfig.model_validate(_minimal(lambda_schedule={"mode": "fixed"}))
     assert both.lambda_schedule.start_configurations == "pre_equilibration"
     assert both.sampling.production("complex") == both.sampling.production("solvent") == 5.0
     assert both.sampling.production_text() == "5"
@@ -161,7 +249,7 @@ def test_the_windows_and_the_production_of_a_relative_run_are_given_for_both_leg
         with pytest.raises(ValueError, match=message):
             RbfeConfig.model_validate(_minimal(lambda_schedule={"windows": windows}))
     assert each.lambda_schedule.windows_text() == "[0.0, 0.25, 0.5, 1.0] (complex leg) and 9 (solvent leg)"
-    assert both.lambda_schedule.windows_text() == "11"
+    assert both.lambda_schedule.windows_text() == "12"
     # review of 3367749: given windows are started as a precalculation that walks starts its first windows; with a
     # precalculation that starts them one from the other there is no such start, and the two settings are refused
     with pytest.raises(ValueError, match="with sequential there is no such start for given windows"):

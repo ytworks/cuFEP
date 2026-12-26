@@ -243,8 +243,11 @@ windows; `lambda_schedule.adaptive` holds its parameters. The rule is described 
 `schedule.yaml` in the leg directory; copying them into `lambda_schedule.windows` reproduces
 the schedule in fixed mode.
 
-For [RBFE](rbfe.md#lambda-windows), `lambda_schedule.adaptive.initial_windows` defaults to 12
-on the single morph stage. Set it to 9 to use the previous starting count.
+For [RBFE](rbfe.md#lambda-windows), omitting `lambda_schedule.adaptive.initial_windows` starts
+the single morph stage with `min(12, candidates, max_windows)` windows. An explicit count or list
+must fit the candidate grid and the cap. In fixed mode, omitting `lambda_schedule.windows`
+gives each leg 12 evenly spaced λ values, including 0 and 1. RBFE with REST2 requires
+a nonempty hot region and at least one intermediate window with a scale above 1 per leg.
 
 For ABFE the precalculation starts from `lambda_schedule.adaptive.initial_windows`. Each stage is given
 either as a number of evenly spaced windows or as its lambda values, an increasing list from

@@ -364,6 +364,22 @@ def hybrid_leg_spec(rcfg, built: HybridLeg, gcmc, leg: str, name: str, states: l
                    settings=hybrid_settings(rcfg, leg, built.edge_dir), gcmc=gcmc, flip=built.flip, **more)
 
 
+def check_rest2_windows(schedule, source) -> None:
+    """The peak in the settings alone does not imply that any replica is heated."""
+    from cufep.engine.protocol import HYBRID
+
+    if schedule.protocol != HYBRID:
+        return  # The leg checks the protocol separately.
+    try:
+        schedule.check_arrays()
+    except ValueError as exc:
+        raise WorkflowError(f"Invalid lambda schedule for {source}: {exc}. Use --reschedule") from exc
+    if schedule.rest2_scale > 1 and not any(
+            0 < s.lambda_hybrid < 1 and s.rest2_scale > 1 for s in schedule.states[1:-1]):
+        raise WorkflowError(f"REST2 is enabled for {source} but no intermediate window has a scale above 1. "
+                            "Use --reschedule with at least 3 windows including the two endpoints")
+
+
 def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     """Before a run writes or samples anything: the lambda windows and the samples (or the checkpoint of their
     start) that the directory of a leg holds must be ones this run can go on from. The checks the leg makes where
@@ -412,6 +428,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
                             f"{scale_named(schedule.rest2_scale)} but sampling.rest2.scale is "
                             f"{scale_named(rcfg.sampling.rest2.scale)}. Nothing was changed. Use the same value, or "
                             "start the leg anew with --reschedule.")
+    check_rest2_windows(schedule, sched_file)
     if "gamd" in schedule.provenance:
         has_starts_of(leg_dir, schedule)
     if start_file.exists():
@@ -560,6 +577,7 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
             unreadable = restarting = 0
             if _windows_there(solvent):
                 schedule = Schedule.load(solvent / "schedule.yaml")
+                check_rest2_windows(schedule, solvent / "schedule.yaml")
                 schedule.notes.append("the windows of the solvent leg (lambda_schedule.adaptive.legs: solvent)")
                 return schedule
             if alone:
@@ -715,6 +733,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
             raise WorkflowError("the lambda schedule of this leg was made with a REST2 scale of "
                                 f"{scale_named(schedule.rest2_scale)} but sampling.rest2.scale is "
                                 f"{scale_named(rest2.scale)}")
+        check_rest2_windows(schedule, job.leg)
 
     def run_with(backend: str):
         from cufep.alchemy.gamd_schedule import check_reuse, without_calibration
@@ -725,6 +744,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         stored = stored_windows(leg_dir, job.leg, STAGES, settings, log)
         if stored is not None:
             schedule, configs, _made = stored
+            check_scale(schedule)
             check_reuse(run, schedule, timestep_fs)
             log(f"lambda schedule ({schedule.mode}): the {len(schedule.states)} windows this leg already has")
         else:
@@ -777,6 +797,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                 schedule = without_calibration(placement)
                 cfgs, made = starts_of_given_windows(schedule, backend)
                 how = {**made, "windows": "those of the solvent leg"}
+            check_scale(schedule)
             if rcfg.sampling.gamd.enabled and "gamd" not in schedule.provenance:
                 pool_spec = spec_of(ends, backend, seed=seed + 31)
                 cfgs = calibrate_given(run, pool_spec, hybrid.system, schedule, cfgs)
@@ -786,7 +807,6 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
             run.timed("lambda_schedule", t0)
             log(f"lambda schedule ({schedule.mode}): {len(schedule.states)} windows in {time.perf_counter() - t0:.0f} s"
                 f" ({how['windows']})")
-        check_scale(schedule)
         # ---- 4. replica exchange ----------------------------------------------------------------
         spec = spec_of([s.to_dict() for s in schedule.states], backend, seed=seed + 17, frame_atoms=frame_atoms,
                        frame_ligand=frame_ligand, frame_ca=frame_ca)

@@ -35,7 +35,7 @@ Snapshot date: 2026-12-26. Main fff3759 includes the staged v2 restraint (#39), 
 Analysis version 10. The accuracy pages and benchmark records (#32) predate those changes.
 REST2 stays the default. PR #42 compared REST2 and GaMD on TYK2 (22 edges) and A2A (21).
 Full ABFE is paused. A saved GaMD calibration requires its original start configurations.
-PR #43: new RBFE adaptive schedules start with 12 windows per leg. Fixed mode stays at 11.
+PR #43: each new RBFE leg defaults to 12 initial adaptive windows or 12 fixed windows.
 The comparison stopped on request after 67 new calculations. TYK2 is complete. A2A is complete
 at 9 and 12 windows, with only two pilot edges at 16. No GPU jobs remain from this comparison.
 Plan: docs/plans/2026-12-25-rbfe-initial-windows.md.
@@ -109,6 +109,14 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-26 — [amendment] Resolve RBFE lambda defaults for both legs after overrides
+- What: use 12 windows in both modes. An implicit adaptive start respects the candidate count
+  and maximum. Benchmark files record the count. REST2 requires a heated window and a nonempty region.
+- Why: an omitted start failed with smaller grids, and fixed mode still produced 11 windows.
+  Endpoints alone leave REST2 inactive. New default lambda values and scales matched all 86 legs
+  of the adaptive 12-window runs. Fixed grids tested on CPU only. ABFE and REST2 defaults unchanged.
+- Refs: PR #43, docs/rbfe.md, docs/configuration.md, docs/plans/2026-12-25-rbfe-initial-windows.md
 
 ### 2026-12-26 — [amendment] Stop the comparison and start adaptive RBFE from 12 windows
 - What: retained 67 completed calculations. A2A at 16 stopped during 4a → 4q, leaving 19 edges
