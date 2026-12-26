@@ -130,7 +130,8 @@ def _overview(panels, limit, historical=False):
 
 def _details(panel):
     series = panel["series"]
-    columns = ["対象", "実験値", *(s["label"] for s in series)]
+    ligand = panel["quantity"] == "ΔG"
+    columns = ["化合物" if ligand else "対象", "実験値", *(s["label"] for s in series)]
     rows = ["<tbody>"]
     for i, (name, exp) in enumerate(zip(panel["ids"], panel["experiment"], strict=True)):
         rows.append(f'<tr><th scope="row">{escape(name)}</th><td>{_number(exp)}</td>')
@@ -143,9 +144,11 @@ def _details(panel):
             rows.append(f"<td>{_number(v)}{uncertainty}<small>誤差 {_number(v - exp, True)}{scatter}</small></td>")
         rows.append("</tr>")
     rows.append("</tbody>")
-    return ('<details><summary>個別の予測値と誤差を表示</summary>'
-            '<p>単位は kcal/mol。記録がある場合は ±1 SE と反復間の SD を併記しています。</p>'
-            + _table(columns, rows) + "</details>")
+    body = ('<p>単位は kcal/mol。記録がある場合は ±1 SE と反復間の SD を併記しています。</p>'
+            + _table(columns, rows))
+    if ligand:
+        return '<h3>化合物別の実験値・予測 ΔG・誤差</h3>' + body
+    return '<details><summary>個別の予測値と誤差を表示</summary>' + body + "</details>"
 
 
 def _panel(dest, i, panel):
@@ -170,12 +173,45 @@ def _list(items):
     return "<ul>" + "".join(f"<li>{escape(line)}</li>" for line in items) + "</ul>"
 
 
+def ligand_tables(report):
+    """The same ligand comparisons as the plots, in a portable Markdown table."""
+    panels = [p for p in report["panels"] if p["key"].endswith("_ligands")]
+    lines = ["# 化合物別 ΔG と順位の比較", "", *report["intro"], ""]
+    if report["holds"]:
+        lines += ["## 比較を保留した項目", "", *("- " + why for why in report["holds"]), ""]
+    lines += ["## 集計表", "", "実験平均にそろえた ΔG。単位は kcal/mol。誤差は予測値 − 実験値。", "",
+              "| 標的・方式 | 化合物数 | 手法 | RMSE [95% 区間] | MAE | Kendall τ | Spearman ρ | r² |",
+              "|---|---:|---|---:|---:|---:|---:|---:|"]
+    for p in panels:
+        for s in p["series"]:
+            m = s["metrics"]
+            rmse = _number(m["rmse"])
+            if m.get("rmse_ci95"):
+                lo, hi = m["rmse_ci95"]
+                rmse += f" [{lo:.3f}, {hi:.3f}]"
+            stats = " | ".join(_number(m.get(k)) for k in ("mae", "kendall_tau", "spearman", "pearson_r2"))
+            lines.append(f"| {p['heading']} | {len(p['ids'])} | {s['label']} | {rmse} | {stats} |")
+    for p in panels:
+        columns = [item for s in p["series"] for item in (s["label"] + " ΔG", "誤差")]
+        lines += ["", "## " + p["heading"], "", p["note"], "",
+                  "| 化合物 | 実験値 | " + " | ".join(columns) + " |", "|---|---:|" + "---:|" * len(columns)]
+        for i, (name, y) in enumerate(zip(p["ids"], p["experiment"], strict=True)):
+            cells = [name, _number(y)]
+            for s in p["series"]:
+                pred = s["values"][i]
+                se = None if s.get("se") is None else s["se"][i]
+                cells.extend([_number(pred) + (f" ± {_number(se)}" if se is not None else ""), _number(pred - y, True)])
+            lines.append("| " + " | ".join(cells) + " |")
+    lines += ["", "± は 1 SE。記録がある場合だけ示します。[図と比較条件](accuracy.html)", ""]
+    return "\n".join(lines)
+
+
 def write_html(dest: Path, report: dict) -> None:
     """Publish a self-contained report that can be read without a server or network."""
     panels = report["panels"]
     historical = report.get("historical", [])
     limit = _scale([*panels, *historical])
-    title = "REST2 と選択的二面角 GaMD の併用精度"
+    title = escape(report.get("title", "REST2 と選択的二面角 GaMD の併用精度"))
     parts = ['<!doctype html><html lang="ja"><head><meta charset="utf-8">',
              '<meta name="viewport" content="width=device-width,initial-scale=1">',
              f'<title>{title}</title><style>{_CSS}</style></head><body><main>',

@@ -39,7 +39,7 @@ PR #43: each new RBFE leg defaults to 12 initial adaptive windows or 12 fixed wi
 The comparison stopped on request after 67 new calculations. TYK2 is complete. A2A is complete
 at 9 and 12 windows, with only two pilot edges at 16. No GPU jobs remain from this comparison.
 PR #44 in progress. Combined run 681a3bc4858d started with the TYK2 RBFE pilot. No new controls.
-Its local preview compares the saved results and FEP+ on matched sets. Combined accuracy pending.
+Its report compares ligand ΔG for all 16 TYK2 and 17 A2A compounds. Combined accuracy pending.
 
 | item | status |
 |---|---|
@@ -110,6 +110,14 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-26 — [amendment] Lead the accuracy report with ligand ΔG
+- What: compare both saved #43 fits with FEP+ on all compounds, including A2A at 12 initial
+  windows. Show the stored paired RMSE differences and intervals, ranks, plots and per-ligand
+  tables in HTML and Markdown. Keep edge diagnostics separate. Checked both sets in Docker.
+- Why: the owner requested ligand ΔG and tables. The previous summary of matched edges omitted
+  the archived comparison on all 17 A2A compounds.
+- Refs: PR #44, docs/plans/2026-12-26-rbfe-abfe-rest2-gamd.md, spikes/rest2_gamd_accuracy.py.
 
 ### 2026-12-26 — [progress] Report paired accuracy and ranks against published predictions
 - What: add plots of predictions and signed errors, Kendall tau, correlations, uncertainty and

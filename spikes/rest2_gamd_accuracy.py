@@ -11,7 +11,7 @@ import numpy as np
 from gamd_report import BOOTSTRAPS, SEED, reference
 from rest2_gamd_archive import load_5ns
 from rest2_gamd_charts import write_chart
-from rest2_gamd_html import write_html
+from rest2_gamd_html import ligand_tables, write_html
 from rest2_gamd_jobs import MAIN, check_inputs, same
 
 from cufep.benchmarks.relative import FEPPLUS_SETTINGS, oriented, published_edges
@@ -145,33 +145,62 @@ def edge_panels(target, truth, archived, history, new):
                 edge=True)
 
 
-def ligand_panels(target, ref, rbfe, abfe):
+def saved_ligands(archive, truth, public):
+    """Use the saved #43 network fit and its paired comparison, without fitting the control again."""
+    dg = archive["dg"]
+    same("mean of the experimental values", dg["w12"]["reference"], "w12 ΔG reference")
+    for arm in ("w12", "fepplus"):
+        rows = dg[arm]["rows"]
+        same(list(truth), [r["id"] for r in rows], f"{arm} ΔG identifiers")
+        same(list(truth.values()), [r["experiment"] for r in rows], f"{arm} ΔG experiment")
+    same(public["values"], [r["prediction"] for r in dg["fepplus"]["rows"]], "published ΔG")
+    past = dg["w12"]
+    if not past["scores"]:
+        raise ValueError("missing w12 ΔG scores")
+    saved = row_series({r["id"]: r for r in past["rows"]}, truth, past=True, saved=past["scores"])
+    saved["label"] = "REST2 (12 initial windows)"
+    diff = archive["dg_differences"]["fepplus - w12"]
+    return saved, {k: diff[k] for k in ("rmse", "rmse_ci95")}
+
+
+def ligand_panels(target, ref, rbfe, abfe, archive=None):
     truth = {k: r["exp"] for k, r in ref.items()}
     exp = list(truth.values())
-    if abfe:
-        yield panel(target, "absolute", "ABFE · absolute binding", "ABFE 10 ns/窓の未中心化 ΔG",
-                    "Three repeats per ligand. No mean offset fitted.",
-                    "主評価。3 反復平均の絶対値。FEP+ の相対予測との比較では別途、実験平均にそろえる。",
-                    truth, [row_series(abfe, truth)])
     pub = series("fepplus", "FEP+", [r["fepplus"] for r in ref.values()], exp, centre=True)
-    new = []
+    subtitle = "Predictions aligned to the experimental mean on the same compounds."
+    note = "同じ化合物の実験平均にそろえた ΔG。"
+    curves = []
     if rbfe:
         from cufep.rbfe.network import Edge, ligand_dg
 
         edges = [Edge(*name.split("~"), row["prediction"], row["se"]) for name, row in rbfe.items()]
         values = ligand_dg(list(ref), edges, truth)["values"]
-        new.append(("RBFE", [values[k][0] for k in ref], [values[k][1] for k in ref]))
+        curves.append(series("combined", NEW, [values[k][0] for k in ref], exp,
+                             [values[k][1] for k in ref], centre=True))
+    if curves or archive is not None:
+        explanation = note + "RBFE は全ネットワークを使い、各予測の SE で重み付けした最尤推定。"
+        if archive is not None:
+            saved, diff = saved_ligands(archive, truth, pub)
+            curves.append(saved)
+            lo, hi = diff["rmse_ci95"]
+            explanation += (f" #43 保存値の RMSE 差（FEP+ − REST2 初期 12 窓）は {diff['rmse']:+.3f} "
+                            f"kcal/mol、95% 区間は [{lo:.3f}, {hi:.3f}]。")
+        comparison = panel(target, "rbfe_ligands", "RBFE · ligand ΔG", "RBFE と FEP+ の化合物別 ΔG",
+                           subtitle, explanation, truth, [*curves, pub], centre=True)
+        if archive is not None:
+            comparison["published_minus_w12"] = diff
+        yield comparison
     if abfe:
-        new.append(("ABFE", [abfe[k]["prediction"] for k in ref], None))
-    for method, pred, se in new or [("", None, None)]:
-        curves = [series("combined", NEW, pred, exp, se, centre=True)] if method else []
-        label = f"{method} と FEP+ の化合物別 ΔG" if method else "FEP+ 化合物別 ΔG（併用待ち）"
-        note = "相対精度の副評価。各系列の平均をこの化合物集合の実験平均にそろえた。"
-        if method == "RBFE":
-            note += " 併用の全辺から SE で重み付けした最尤推定。過去との比較には使わない。"
-        yield panel(target, (method.lower() or "public") + "_ligands", (method or "FEP+") + " · ligand ranking", label,
-                    "Mean matched to experiment on the same compounds. Relative accuracy only.",
-                    note, truth, [*curves, pub], centre=True)
+        yield panel(target, "absolute", "ABFE · absolute binding", "ABFE 10 ns/窓の未中心化 ΔG",
+                    "Three repeats per ligand. No mean offset fitted.",
+                    "3 反復平均の絶対値。FEP+ の相対予測との比較では別途、実験平均にそろえる。",
+                    truth, [row_series(abfe, truth)])
+        relative = series("combined", NEW, [abfe[k]["prediction"] for k in ref], exp, centre=True)
+        yield panel(target, "abfe_ligands", "ABFE · ligand ΔG", "ABFE と FEP+ の化合物別 ΔG",
+                    subtitle, note + "ABFE は各化合物の 3 反復平均。", truth, [relative, pub], centre=True)
+    elif not curves:
+        yield panel(target, "public_ligands", "FEP+ · ligand ΔG", "FEP+ 化合物別 ΔG",
+                    subtitle, note, truth, [pub], centre=True)
 
 
 def historical(target, legacy, ids):
@@ -193,7 +222,7 @@ def build(frozen, origin, groups, history, root):
     same(frozen["full_sha256"], hashlib.sha256(full).hexdigest(), "final w12 archive")
     archive = {g["target"]: g for g in json.loads(full)["groups"]}
     lookup = {g["case"]: g for g in groups}
-    panels, holds, old, archived_scores = [], [], [], []
+    panels, holds, old, archived_scores, edges = [], [], [], [], []
     for target in ("tyk2", "a2a"):
         case = f"rbfe/{target}"
         rb, ab = lookup.get(case), lookup.get(f"abfe/{target}")
@@ -208,12 +237,13 @@ def build(frozen, origin, groups, history, root):
         prior = frozen["history"][case]
         if prior["problems"]:
             holds.append(f"{target.upper()} 旧 REST2　{prior['problems'][0]}")
-        panels.extend(edge_panels(target, truth, archive[target], prior, edge_rows))
+        edges.extend(edge_panels(target, truth, archive[target], prior, edge_rows))
         if edge_rows and any(not r.get("se") or not math.isfinite(r["se"]) or r["se"] < 0
                              for r in edge_rows.values()):
             holds.append(f"{target.upper()} RBFE の化合物別 ΔG　正の SE がない辺があり最尤推定を保留")
             edge_rows = None
-        panels.extend(ligand_panels(target, ref, edge_rows, ligand_rows))
+        saved = None if prior["problems"] else archive[target]
+        panels.extend(ligand_panels(target, ref, edge_rows, ligand_rows, saved))
         folder = root / "reference_5ns" / target
         if folder.is_dir():
             try:
@@ -225,38 +255,59 @@ def build(frozen, origin, groups, history, root):
                 old.append(panel(target, "legacy", "ABFE · archived results only", "旧 ABFE 5 ns/窓（参考）",
                                  "Archived uncentred estimates only. Different protocol from the new 10 ns runs.",
                                  "旧環境の保存値。新規 10 ns との RMSE 差は算出しない。", exp, [legacy]))
-    intro = ["TYK2 と A2A の ΔΔG、絶対 ΔG、化合物の順位を、それぞれ同じ実験値で評価します。"]
+    panels.sort(key=lambda p: not p["key"].endswith("_rbfe_ligands"))
+    intro = ["FEP+ との比較には、標的ごとに同じ化合物の実験平均にそろえた ΔG を使います。"]
     if not groups:
-        intro.append("併用計算は進行中です。ここでは保存済みの REST2 と公表 FEP+ の値を示します。")
-        for p in panels:
-            if p["key"].endswith("_shared") and p["series"][0]["role"] == "past":
-                values = [f"{s['label']} {s['metrics']['rmse']:.3f}（τ {s['metrics']['kendall_tau']:.3f}）"
-                          for s in p["series"]]
-                intro.append(f"{p['heading']} {len(p['ids'])} 辺の RMSE（kcal/mol）は、" + "、".join(values) + "。")
+        intro.append("併用計算は進行中です。初期 12 窓の REST2 は #43 の保存値です。")
     for p in panels:
+        if p["key"].endswith(("_rbfe_ligands", "_abfe_ligands")):
+            values = []
+            for s in p["series"]:
+                tau = s["metrics"]["kendall_tau"]
+                rank = "—" if tau is None else f"{tau:.3f}"
+                values.append(f"{s['label']} {s['metrics']['rmse']:.3f}（τ {rank}）")
+            intro.append(f"{p['heading']}　{len(p['ids'])} 化合物の RMSE（kcal/mol）は、" + "、".join(values) + "。")
         for d in p["deltas"]:
             if d["rmse"] is not None and d["kendall_tau"] is not None:
                 intro.append(f"{p['heading']}　併用 − {d['label']} は RMSE {d['rmse']:+.3f} kcal/mol、"
                              f"Kendall τ {d['kendall_tau']:+.3f}。")
     return dict(run_id=root.name, panels=panels + old, holds=holds, intro=intro, historical=archived_scores,
+                title="化合物別 ΔG と順位の比較", edges=edges,
                 status="集計待ち" if not groups else "一部保留" if holds else "全件集計済み",
                 notes=["Kendall τ-b は同順位を考慮します。τ と Spearman ρ は順位相関、r² は Pearson r の二乗です。",
                        "MAE は平均絶対誤差。ペア RMSE は化合物の全組合せでの ΔΔG 誤差です。"
                        "併用 − 比較対象で RMSE と MAE は負、τ は正のとき併用の値が実験に近くなります。",
-                       "新規予測と FEP+ は 2,000 回の復元抽出による 95% 区間。RMSE 差は同じ辺か化合物を対応させ、"
-                       "平均合わせは抽出ごとに行います。共通の化合物を含む辺やネットワーク推定値には依存があるため、"
+                       "新規予測と FEP+ は 2,000 回の復元抽出による 95% 区間。RMSE 差は同じ対象を対応させ、"
+                       "平均合わせは抽出ごとに行います。ネットワーク推定値には依存があるため、"
                        "区間は対象の構成に対する感度を表します。",
-                       "旧 REST2 の指標と区間は保存値のみ。対照を再集計していないため、過去との差の区間はありません。",
+                       "RBFE の旧 REST2 の指標と区間、FEP+ との RMSE 差は #43 の保存値です。"
+                       "併用と旧 REST2 の差は、対照を再集計せずに点推定だけを示します。",
                        "ABFE の誤差棒は 1 反復の SE の二乗平均平方根。SD は 3 反復のばらつきです。"
                        "旧 ABFE の指標と区間は元の報告書で小数第 2 位に丸められています。",
                        "ABFE の 10 ns/窓、3 反復に一致する過去の全件記録は未確認です。"],
-                sources=[FEPPLUS_SETTINGS, "benchmarks/{tyk2,a2a}/ligands.csv と各 inputs/edge_predictions_*_out.csv",
-                         "PR #43　" + str(history / "full.json") + "　初期 12 窓。A2A 全辺は complete_arms を使用。",
+                sources=[FEPPLUS_SETTINGS, "benchmarks/{tyk2,a2a}/ligands.csv",
+                         "PR #43　" + str(history / "full.json") + "　初期 12 窓の dg.w12 と dg_differences。",
                          "PR #39　benchmark_{tyk2,a2a}_full_i37-bb37263/benchmark_report.md と同 CSV。OpenMM 8.4.0。",
                          f"PR #44　{root.name}/origin.json と同実行の併用結果。基準 {MAIN}。"])
 
 
 def export(dest, report):
+    """Keep edge diagnostics out of the ligand report and its CSV files."""
+    data = dict(report)
+    edges = data.pop("edges", [])
+    if edges:
+        appendix = dest / "edges"
+        appendix.mkdir(exist_ok=True)
+        write_bundle(appendix, dict(data, panels=edges, historical=[], title="補足資料　RBFE の ΔΔG",
+                                    intro=["化合物別 ΔG の評価とは分けて、全有向辺と共通辺の診断を示します。"],
+                                    sources=[*data["sources"], "各 inputs/edge_predictions_*_out.csv。"
+                                             "全辺は #43 の scores.w12、A2A は complete_arms。"]))
+    write_bundle(dest, data)
+    if any(p["key"].endswith("_ligands") for p in data["panels"]):
+        publish_text(dest / "ligands.md", ligand_tables(data))
+
+
+def write_bundle(dest, report):
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow(["panel", "method", "n", *KEYS, "rmse_lo", "rmse_hi", "tau_lo", "tau_hi"])

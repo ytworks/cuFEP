@@ -62,6 +62,39 @@ def test_import_rejects_a_subset_reordered_rows_or_another_experiment(report):
             report.checked(dict(group, rows=rows), truth)
 
 
+def test_ligand_comparison_keeps_the_saved_fit_and_paired_interval_without_rescoring(report, tmp_path):
+    ref = {"a": dict(exp=-5.0, fepplus=-9.0), "b": dict(exp=-3.0, fepplus=-7.0)}
+    rows = [dict(id=k, experiment=v["exp"], prediction=v["exp"], se=0.1) for k, v in ref.items()]
+    # Distinctive stored values would be lost if a new fit or scoring replaced the archive.
+    saved = dict(reference="mean of the experimental values", rows=rows,
+                 scores=dict(n=2.0, rmse=1.25, mue=1.0, kendall_tau=0.5))
+    archive = dict(dg=dict(w12=saved, fepplus=dict(rows=copy.deepcopy(rows))),
+                   dg_differences={"fepplus - w12": dict(rmse=-1.25, rmse_ci95=[-1.75, 0.2])})
+    p, = report.ligand_panels("a2a", ref, None, None, archive)
+    assert p["ids"] == ["a", "b"] and p["quantity"] == "ΔG"
+    assert [s["role"] for s in p["series"]] == ["past", "fepplus"]
+    prior, public = p["series"]
+    assert prior["values"] == public["values"] == [-5.0, -3.0]
+    assert prior["metrics"]["rmse"] == 1.25 and prior["metrics"]["kendall_tau"] == 0.5
+    assert not p["deltas"] and "-1.750" in p["note"] and "0.200" in p["note"]
+    output = dict(run_id="toy", status="waiting", intro=[], panels=[p], sources=[], notes=[], holds=["missing SE"])
+    report.export(tmp_path, output)
+    with (tmp_path / "metrics.csv").open() as f:
+        saved_row, public_row = csv.DictReader(f)
+    assert saved_row["panel"] == "a2a_rbfe_ligands" and saved_row["kendall_tau"] == "0.5"
+    assert public_row["rmse"] == "0.0"
+    table = (tmp_path / "ligands.md").read_text()
+    assert "missing SE" in table
+    assert "| a | -5.000 | -5.000 ± 0.100 | +0.000 | -5.000 | +0.000 |" in table
+    page = (tmp_path / "accuracy.html").read_text()
+    assert "<details>" not in page and "-5.000 ± 0.100" in page
+    for arm, key, changed in (("w12", "id", "b"), ("w12", "experiment", -7.0), ("fepplus", "prediction", 0.0)):
+        mismatch = copy.deepcopy(archive)
+        mismatch["dg"][arm]["rows"][0][key] = changed
+        with pytest.raises(ValueError):
+            list(report.ligand_panels("a2a", ref, None, None, mismatch))
+
+
 def test_absolute_offset_is_kept_for_primary_result_and_removed_for_relative_comparison(report, tmp_path):
     exp = {"a": -5.0, "b": -4.0, "c": -2.0}
     ref = {k: dict(exp=y, fepplus=y - 8) for k, y in exp.items()}

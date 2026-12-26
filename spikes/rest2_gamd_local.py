@@ -89,7 +89,10 @@ def main():
     export(dest, report)
     if groups:
         publish_text(dest / "comparison.json", json.dumps(groups, indent=2, allow_nan=False))
-        publish_text(dest / "comparison.md", "[精度比較表、順位相関、全チャート](accuracy.html)\n\n" + markdown(groups))
+        summary = "\n\n".join(report["intro"])
+        publish_text(dest / "comparison.md", "[化合物別 ΔG、順位相関、チャート](accuracy.html)　"
+                     + "[化合物別の表](ligands.md)\n\n" + summary
+                     + "\n\n[補足資料　RBFE の ΔΔG](edges/accuracy.html)\n\n" + markdown(groups))
 
 
 if __name__ == "__main__":
