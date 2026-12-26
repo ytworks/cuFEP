@@ -29,6 +29,7 @@ ACCURACY_AND_SOURCE_FILES = (
     "examples/*", "README.md", "README.ja.md", "CLAUDE.md", "PROGRESS.md", "docs/plans/*",
     "docs/LICENSING.md", "docs/wiki/*", "spikes/wiki_tables.py", "spikes/benchmark_progress.py",
     "spikes/m57_benchmark_repeats.py",
+    "spikes/rest2_gamd_accuracy.py",  # comparison with the published edges and ligand predictions
     # entries of PROGRESS.md, moved there unchanged (docs/progress/archiving.md): results against the
     # published predictions stay what they were
     "docs/progress/archive/*",

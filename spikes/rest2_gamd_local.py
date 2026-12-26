@@ -25,11 +25,15 @@ def freeze(preflight, history, image):
                 full_sha256=hashlib.sha256((history / "full.json").read_bytes()).hexdigest())
 
 
-def compare(frozen, origin, groups):
-    """No trajectory, sample, estimation or rescoring. Read the published combined RMSE."""
+def check_origin(frozen, origin):
     same(frozen["image"], origin["image"], "image")
     for key, value in frozen["preflight"].items():
         same(value, origin[key], key)
+
+
+def compare(frozen, origin, groups):
+    """No trajectory, sample, estimation or rescoring. Read the published combined RMSE."""
+    check_origin(frozen, origin)
     same(CASES, [g["case"] for g in groups], "groups")
     for group in groups:
         case = group["case"]
@@ -58,6 +62,7 @@ def main():
     parser.add_argument("record", type=Path)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--preflight", type=Path)
+    mode.add_argument("--preview", type=Path, help="show saved comparisons while the new jobs run")
     mode.add_argument("--import-results", type=Path, help="directory with new origin.json and comparison.json")
     parser.add_argument("--image")
     parser.add_argument("--history", type=Path, default=Path("runs/rbfe_initial_3c78d37f317e"))
@@ -71,13 +76,20 @@ def main():
         if not publish_new(args.record, json.dumps(frozen, allow_nan=False, indent=2)):
             parser.error("record already exists")
         return
-    root = args.import_results
-    groups = compare(json.loads(args.record.read_text()), json.loads((root / "origin.json").read_text()),
-                     json.loads((root / "comparison.json").read_text()))
-    dest = root / "local"
+    from rest2_gamd_accuracy import build, export
+
+    root = args.import_results or args.preview
+    frozen = json.loads(args.record.read_text())
+    origin = json.loads((root / "origin.json").read_text())
+    check_origin(frozen, origin)
+    groups = [] if args.preview else compare(frozen, origin, json.loads((root / "comparison.json").read_text()))
+    dest = root / ("preview" if args.preview else "local")
     dest.mkdir(exist_ok=True)
-    publish_text(dest / "comparison.json", json.dumps(groups, indent=2, allow_nan=False))
-    publish_text(dest / "comparison.md", markdown(groups))
+    report = build(frozen, origin, groups, args.history, root)
+    export(dest, report)
+    if groups:
+        publish_text(dest / "comparison.json", json.dumps(groups, indent=2, allow_nan=False))
+        publish_text(dest / "comparison.md", "[精度比較表、順位相関、全チャート](accuracy.html)\n\n" + markdown(groups))
 
 
 if __name__ == "__main__":

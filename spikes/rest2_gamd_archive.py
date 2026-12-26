@@ -28,7 +28,7 @@ def _read(folder, target, name, digest):
     return data.decode()
 
 
-def _scores(report):
+def _scores(report, column=2):
     table = report.split("## Agreement with experiment\n", 1)[-1].split("\n## ", 1)[0]
     fields = {label: key for key, label in STATISTICS}
     out = {}
@@ -37,11 +37,11 @@ def _scores(report):
         if len(cells) != 5 or cells[1] not in fields:
             continue
         key = fields[cells[1]]
-        value, low, high = map(float, re.split(r" \[|, ", cells[2].removesuffix("]")))
+        value, low, high = map(float, re.split(r" \[|, ", cells[column].removesuffix("]")))
         out["mae" if key == "mue" else key] = value
-        if key in ("rmse", "kendall_tau"):
-            out["rmse_ci95" if key == "rmse" else "tau_ci95"] = [low, high]
-    if len(out) != len(fields) + 2:
+        if key in ("rmse", "centred_rmse", "kendall_tau"):
+            out["tau_ci95" if key == "kendall_tau" else key + "_ci95"] = [low, high]
+    if len(out) != len(fields) + 3:
         raise ValueError("missing stored statistics in #39 report")
     return out
 
@@ -56,10 +56,12 @@ def load_5ns(folder: Path, target: str) -> dict:
         by_id = {row["ligand"]: row for row in raw}
         if len(raw) != len(by_id) or by_id.keys() != reference.keys():
             raise ValueError(f"{target}: different or duplicate compounds in #39")
-        result = dict(label="REST2 5 ns (#39)", role="past", values=[], se=[], sd=[], metrics=_scores(report))
+        result = dict(label="REST2 5 ns (#39)", role="past", values=[], se=[], sd=[], metrics=_scores(report),
+                      published=_scores(report, column=3))
         for name, expected in reference.items():
             row = by_id[name]
-            if row["n_repeats"] != "3" or float(row["exp"]) != expected["exp"]:
+            if (row["n_repeats"] != "3" or float(row["exp"]) != expected["exp"]
+                    or float(row["fepplus"]) != expected["fepplus"]):
                 raise ValueError(f"{target}/{name}: repeats or experiment differ in #39")
             for key, field in (("values", "cufep"), ("se", "cufep_error"), ("sd", "cufep_std")):
                 value = float(row[field])
