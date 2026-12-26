@@ -77,6 +77,7 @@ def test_pilot_after_full_and_stopped_edge_do_not_leak_into_the_comparison(repor
     full = module.compare(root, "a2a", "full")
     assert "4a~4o" not in full["fepplus"]["common"]
     assert not full["dg"]["w12"]["rows"] and full["dg"]["w9"]["rows"]
+    assert "w12 - w9" not in full["dg_differences"] and "dg" not in full["sensitivity"]["eight_gpus"]
 
 
 def test_directed_paired_scores_and_network_estimates_are_on_their_own_sets(report):
@@ -89,6 +90,13 @@ def test_directed_paired_scores_and_network_estimates_are_on_their_own_sets(repo
     assert len(a2a["sensitivity"]["without_flags"]["common"]) == 19
     assert set(a2a["common"]) - set(a2a["sensitivity"]["eight_gpus"]["common"]) == {"4o~4e"}
     assert a2a["dg"]["w12"]["scores"]["rmse"] == pytest.approx(0)
+    assert a2a["dg_differences"]["w16 - w9"]["rmse_ci95"] == pytest.approx([0, 0], abs=1e-10)
+    delta = a2a["dg_differences"]["w12 - w9"]
+    assert sum(x < 0 for x in delta["absolute_error_change"].values()) == 17
+    assert delta["rmse_ci95"] == pytest.approx([-x for x in reversed(a2a["dg"]["w9"]["scores"]["rmse_ci95"])])
+    reduced = a2a["sensitivity"]["eight_gpus"]["dg"]
+    assert reduced["w12"]["scores"]["rmse"] == pytest.approx(0)
+    assert reduced["w9"]["scores"]["rmse"] != pytest.approx(a2a["dg"]["w9"]["scores"]["rmse"])
     assert a2a["dg"]["fepplus"]["scores"]["mean_signed_error"] == pytest.approx(0)
     assert a2a["fepplus"]["scores"]["w12"]["n"] == 10
     assert groups["tyk2"]["fepplus"]["scores"]["bennett"]["n"] == 11

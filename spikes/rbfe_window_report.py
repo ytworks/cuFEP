@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import csv
 import io
+import itertools
 import json
 from pathlib import Path
 
@@ -125,13 +126,23 @@ def ligand_results(root, target, done, truth):
         for k, x, y in zip(ref, pub, exp)]}
     # Refit the arbitrary offset on the ligands of each bootstrap draw.
     idx = np.random.default_rng(SEED).integers(0, len(exp), (BOOTSTRAPS, len(exp)))
-    for result in dg.values():
+    draws = {}
+    for arm, result in dg.items():
         if result["scores"]:
             errors = {r["id"]: r["error"] for r in result["rows"]}
             rmse = np.std(np.array([errors[k] for k in ref])[idx], axis=1)
+            draws[arm] = rmse
             result["scores"]["rmse_ci95"] = np.percentile(rmse, [2.5, 97.5]).tolist()
             result["scores"]["max_abs_error"] = max(map(abs, errors.values()))
-    return dg
+    differences = {}
+    for a, b in itertools.combinations(draws, 2):
+        # Pair by ligand even if the two networks listed their compounds in a different order.
+        before, after = ({r["id"]: abs(r["error"]) for r in dg[arm]["rows"]} for arm in (a, b))
+        differences[f"{b} - {a}"] = {
+            "rmse": dg[b]["scores"]["rmse"] - dg[a]["scores"]["rmse"],
+            "rmse_ci95": np.percentile(draws[b] - draws[a], [2.5, 97.5]).tolist(),
+            "absolute_error_change": {k: after[k] - before[k] for k in ref}}
+    return dg, differences
 
 
 def totals(rows):
@@ -164,7 +175,13 @@ def compare(root, target, scope):
         out["sensitivity"] = {
             "without_flags": paired(done, truth, [k for k in common if k not in flagged]),
             "eight_gpus": paired(done, truth, [k for k in common if k != PILOT[target][0]])}
-        out["dg"] = ligand_results(root, target, done, truth)
+        out["dg"], out["dg_differences"] = ligand_results(root, target, done, truth)
+        if len(common) == len(expected):
+            # Refit every arm after removing the same edge, retaining all ligands.
+            kept = out["sensitivity"]["eight_gpus"]["common"]
+            reduced = {a: {k: rows[k] for k in kept} for a, rows in done.items()}
+            fits, diffs = ligand_results(root, target, reduced, {k: truth[k] for k in kept})
+            out["sensitivity"]["eight_gpus"].update(dg=fits, dg_differences=diffs)
     return out
 
 
@@ -176,10 +193,21 @@ def score_lines(title, data):
                      f"max |error| {number(s['max_abs_error'])}, τ {number(s['kendall_tau'])}, "
                      f"Pearson R² {number(s['pearson_r2'])}.")
     for label, d in data.get("differences", {}).items():
-        lines.append(f"- {label} ΔRMSE {number(d['rmse'])}{interval(d['rmse_ci95'])}.")
+        text = f"- {label} ΔRMSE {number(d['rmse'])}{interval(d['rmse_ci95'])}."
+        if "absolute_error_change" in d:
+            change = d["absolute_error_change"]
+            text += f" Smaller absolute error for {sum(x < 0 for x in change.values())}/{len(change)} ligands."
+        lines.append(text)
     if not data["scores"]:
         lines.append("No common results.")
     return lines + [""]
+
+
+def ligand_lines(title, results):
+    scores = {a: d["scores"] for a, d in results["dg"].items() if d["scores"]}
+    lines = score_lines(title, {"scores": scores, "differences": results["dg_differences"]})
+    return lines + [f"- {a} has no network estimate. {d['reason']}."
+                    for a, d in results["dg"].items() if not d["scores"]]
 
 
 def legs(group):
@@ -201,7 +229,8 @@ def markdown(scope, groups):
     if scope == "pilot":
         lines += ["The selected edges do not estimate accuracy on the full targets.", ""]
     else:
-        lines += [f"95% intervals use {BOOTSTRAPS:,} draws (seed {SEED}), paired by edge. Edges share ligands. "
+        lines += [f"95% intervals use {BOOTSTRAPS:,} draws (seed {SEED}), paired by edge for ΔΔG and by ligand "
+                  "for ΔG. Ligands in the same network share edges. "
                   "Intervals describe the sample and do not quantify run-to-run variation. Ligand ΔG requires "
                   "a complete network per arm. Predictions are shifted to the experimental mean for each draw "
                   "of ligands. Network SE is relative to the mean.", ""]
@@ -231,9 +260,9 @@ def markdown(scope, groups):
                 lines += score_lines("Historical ΔΔG on all available 9-window edges", g["baseline"])
             lines += score_lines("Excluding edges flagged in any arm", g["sensitivity"]["without_flags"])
             lines += score_lines("Excluding the original seven-GPU edge", g["sensitivity"]["eight_gpus"])
-            lines += score_lines("Mean-aligned ΔG", {"scores": {a: d["scores"] for a, d in g["dg"].items()
-                                                                if d["scores"]}})
-            lines += [f"- {a} has no network estimate. {d['reason']}." for a, d in g["dg"].items() if not d["scores"]]
+            if "dg" in g["sensitivity"]["eight_gpus"]:
+                lines += ligand_lines("ΔG refit without the historical seven-GPU edge", g["sensitivity"]["eight_gpus"])
+            lines += ligand_lines("Mean-aligned ΔG", g)
             lines += ["", "| Ligand | Arm | Exp | ΔG | Error | SE |", "|---|---|---:|---:|---:|---:|"]
             for arm, d in g["dg"].items():
                 for r in d["rows"]:

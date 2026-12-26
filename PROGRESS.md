@@ -37,7 +37,8 @@ REST2 stays the default. PR #42 compared REST2 and GaMD on TYK2 (22 edges) and A
 Full ABFE is paused. A saved GaMD calibration requires its original start configurations.
 In progress (#43): docs/plans/2026-12-25-rbfe-initial-windows.md, RBFE only. Use the 43 REST2 results
 from #42 for nine initial windows. New calculations use eight GPUs at 5 ns/window.
-TYK2 is complete at 12 and 16 initial windows. A2A is in progress.
+TYK2 is complete. The ΔG comparison includes a refit omitting ejm_55 → ejm_54 across all arms.
+A2A is in progress.
 
 | item | status |
 |---|---|
