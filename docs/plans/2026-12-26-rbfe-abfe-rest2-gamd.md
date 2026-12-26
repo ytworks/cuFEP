@@ -1,0 +1,121 @@
+# RBFE・ABFE における REST2 と選択的二面角 GaMD の併用と精度比較
+Status: In progress
+Refs: PR #39、#41、#42、#43、docs/{configuration,protocol,rbfe}.md、
+2026-12-23-gamd-accuracy.md、2026-12-25-rbfe-initial-windows.md
+
+## Context
+
+調査基準は origin/main の d2fe912b2a01f69135640e07753b3e1c7ebd88b8。更新時は SHA と全設定を再照合する。
+TYK2 と A2A で既定の REST2 に選択的二面角 GaMD を加え、全件の対実験 RMSE を過去の保存値と比較する。
+中間状態の配座遷移が改善する可能性と、過度の加熱で重なりや精度が悪化する可能性の両方を検証する。
+既定化の可否と値は検証後にオーナーが決定する。
+
+## Approach
+
+検証時の実効設定差はこの一項目だけとする。
+
+```diff
+ sampling:
+   gamd:
+-    enabled: false
++    enabled: true
+```
+
+| 変更箇所 | 実装と試験 |
+|---|---|
+| common_problems、check_state、progress | 一律の排他を状態・経路・倍率の検証に変更。端点、中間窓、校正、既存の非対応設定を検査 |
+| factory、hybrid、build_leg、alchemical_leg、install_gamd | 加熱領域と結合グラフから実際の proper torsion を追跡。移動済みのゼロ項、improper、拘束を除外 |
+| region_energies、calibrate、weighted_boost | REST2 適用後の対象窓ごとに校正。試料を推定から除外し E と k を固定 |
+| adaptive_schedule、cross_energies、add_bias、両方式の reduced_potentials | 既存フレームを含む交差評価で対象窓の非線形ブーストだけを一度加算。Context を復元 |
+| freeze、validate、check_reuse、LegSpec、checkpoint、restore | 併用のみ状態 ID、開始構造、校正・領域・基底の識別情報を拘束し誤再開を防ぐ |
+| worker、MC、HREX、MBAR、解析 | 交換前の状態割当で同じ Hamiltonian を使う。既存推定器に再重み付けを追加しない |
+
+脚の進行度 x=(段階番号+段階内 λ)/段階数、w=2 min(x,1−x)、s=1/rest2_scale=1/(1+0.5w)。
+RBFE は z=x、ABFE は参照表上の t を使い z=1−t。段階境界で x=0.5、s=2/3、w=1。
+discharge 終点と vanish 始点は同じ係数・同じ状態 ID を一度だけ使う。
+RBFE の group 4 には非加熱の proper も入る。3 結合のグラフ、全 4 原子の所属、周期性、
+位相、多重度、dummy 端での切替を調べる。固定項は両列、軟化項は 0 から元の項、
+加熱項は group 3、5、7 の倍率適用前の値を基底に入れる。
+
+```text
+V = (1-z)(C0+s H0) + z(C1+s H1)
+E = max(V), k = min(1/(E-min(V)), sigma0/(sd(V)*(E-mean(V))))
+k_eff = w k
+U_i = U_base,i + sum_r k_eff,i,r max(E_i,r-V_i,r,0)^2/2
+F_i = F_base,i - sum_r k_eff,i,r max(E_i,r-V_i,r,0) F_V,i,r
+
+load(frame including box, velocities and water mask)
+try:
+    refresh_neighbors()
+    base = evaluate_existing_groups_except_9()
+    basis = read_basis_once()
+    for i in targets:
+        V_i = reconstruct(basis, z_i, s_i)
+        u_in = beta * (base_i + boost(V_i, E_i, k_eff_i) + applicable_pV)
+finally:
+    restore(source_state)
+```
+
+内部単位は kJ/mol、mol/kJ、nm。σ₀=6 kcal/mol（換算係数 4.184）。両端で s=1、boost=0。
+各中間窓は λ、REST2、水移動を維持してブーストだけを切り、1 ns 校正の冒頭 0.1 ns を除外し
+0.5 ps 間隔で記録。追加窓も独自に校正し、同じノードの係数は再利用。開始時の位置、箱、
+速度、マスクと校正の対応を保存する。途中で外れた窓も費用に含める。
+
+RBFE の ΔΔG(A→B)=D_complex−D_solvent。逆向きは合成系で検証。末端反転は全 U の差を使う。
+GCMC は事前 NPT 後の固定箱、298.15 K、TIP3P の μex=−6.09 kcal/mol、V°w=0.030345 nm³。
+B=βμex+ln(Vsphere/V°w)。球内実水数 n で一次選別の対数比は挿入 B−ln(n+1)−βΔU′、
+削除 ln(n)−B−βΔU′。二次は −β(ΔU−ΔU′)。水だけの変更では Δboost=0。
+全系の実水数はマスクの和。共通の μ と温度なら交換時に μN は相殺する。
+交換の対数比は u_i(X)+u_j(Y)−u_j(X)−u_i(Y)。状態間のブースト差が両配置で同じ時だけ相殺する。
+
+ABFE の拘束は複合体の段階内で付加しブースト対象外。軟化項は z s 倍。
+M=RT(f_last−f_first)、C=−RT ln〈exp(−βΔUtail)〉coupled、D=M−C。
+標準状態での拘束解除 R°=−RT ln(8π²V°/Zrest)。ΔG_bind=D_solvent−D_complex−R°。
+
+## Invariants
+
+- 通常・単独・旧データの挙動、既定 YAML、例、CLI、ベンチマーク定義、解析版 10 と golden を維持。
+  既定側の計算、延長、再開、欠損補完、既存軌跡の再解析、指標の再算出は 0 件。保留中の ABFE 186 件も再開しない。
+- 全設定を上書き解決後と投入直前に型・配列順を含め照合。保存先・ID は別管理。main と実装の通常設定は差ゼロ。
+  併用の差が上記 1 キー以外なら投入を止めて報告する。事前に保存済みの入力、実験値、向き、対象、環境、
+  解析定義を照合し、実効差と未使用項目を区別。未確認・欠測・条件違いなら比較を保留する。
+- adaptive、各段階候補 101、上限 100 窓/脚、HREX 2.5 ps、平衡化 1 ns/窓、seed 20261118、MBAR。
+  ff14SB、TIP3P、OpenFF 2.2.1、AM1-BCC、298.15 K、4 fs、調製、膜、圧力、出力、精度、復旧と乱数派生も維持。
+- RBFE は両脚 each、stage 0.04、初期 [0,.09,.18,.27,.36,.45,.55,.64,.73,.82,.91,1]。
+  1.5 perturbed（初期最大 1.45）、GaMD は全ハイブリッドリガンド、5 ns/窓、1 回。
+  複合体のみ GCMC 4 ps ごと 2500 試行、terminal_flip ON、separated、lrc none。0.5 は強制しない。
+- ABFE は staged v2、複合体 21+44−1 窓（pair 0.30）、溶媒 5+9−1 窓（stage 0.18）。
+  1.5 pocket、GaMD はリガンドと複合体のみ別領域の 0.4 nm ポケット、10 ns/窓、3 回。
+  GCMC と relocation_mc は OFF。Boresch、interactions、rotatable、lrc reweight。
+
+## Verification
+
+合成系で解析解、有限差分、全窓直接評価、詳細釣り合い、MC 棄却復元、pymbar、追加窓、中断再開を検証。
+既存の判定基準を維持。既存ベンチマークの再集計試験は除外する。
+
+```bash
+scripts/lint.sh
+scripts/in_docker.sh python -m pytest -q tests/unit/test_{config,rbfe_config,gamd_config,gamd_force,gamd_legs,gamd_sampling,gamd_runs,gamd_diagnostics,rest2,paths,rbfe_hybrid,rbfe_gcmc,gcmc,terminal_flip,schedule,sampling,rest2_gamd*}.py
+scripts/in_docker.sh --gpus 0 cufep check-env
+scripts/in_docker.sh --gpus 0,1 python -m pytest tests/gpu -q
+```
+
+| 方式 | 標的 | 件数 | 過去 RMSE（kcal/mol） | 併用 | 差（併用−過去） | 条件と出典 |
+|---|---|---:|---:|---|---|---|
+| RBFE | TYK2 | 22 辺 | 0.652 | 未実施 | 未確定 | #43 full.json の scores.w12 |
+| RBFE | A2A | 21 辺 | 1.556 | 未実施 | 未確定 | #43 complete_arms.scores.w12（通常欄は 2 辺） |
+| ABFE | TYK2 | 16 化合物 | 1.18（参考） | 未実施 | 比較不可 | #39 5 ns・旧環境 |
+| ABFE | A2A | 17 化合物 | 4.18（参考） | 未実施 | 比較不可 | #39 5 ns・旧環境 |
+
+RBFE は全有向辺の ΔΔG。runs/rbfe_initial_3c78d37f317e の w12 を照合する。固定用 11 窓は未使用。
+ABFE は各 3 反復平均の未中心化 ΔG_bind。GPU ホストの runs/benchmark_{tyk2,a2a}_full_i37-bb37263
+で全件完了と 5 ns を確認した。10 ns 同条件の保存値がなければ併用の対実験 RMSE だけを報告する。
+初期 9 窓、GaMD 単独、平均合わせ、成功例の部分集合は対照にしない。
+失敗、警告、SD、SE、overlap、有効標本数、往復、閉合、拘束補正、水占有率は記録の範囲で報告する。
+
+新規は併用 43 辺＋33 化合物×3 反復、両脚 284 件。各群の先頭を一度だけ含める。
+脚ごとの MD（ns）は事前 MD＋0.005×初期窓数＋（複合体 1、溶媒 0.05）×予備計算窓数
+＋校正窓数＋（1＋本計算 ns）×最終窓数。新規分の工程別 GPU 時間は先頭ジョブから非公開で見積もる。
+全設定、両バックエンド、再開試験、独立レビューと全件比較表を完了条件にする。過加熱、実効条件の差、
+再開の不整合があれば原因を記録し、問題のある併用ジョブを停止・隔離する。撤回時は併用実装のみを戻し、
+従来の単独使用と保存データを維持する。

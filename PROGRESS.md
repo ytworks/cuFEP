@@ -31,14 +31,14 @@ OpenMM, on all GPUs of a machine, from two files.
 
 ## Current Status
 
-Snapshot date: 2026-12-26. Main fff3759 includes the staged v2 restraint (#39), OpenMM 8.6.1 (#41) and opt-in GaMD (#42).
+Snapshot date: 2026-12-26. Main d2fe912 includes staged v2 (#39), OpenMM 8.6.1 (#41), GaMD (#42) and RBFE 12 windows (#43).
 Analysis version 10. The accuracy pages and benchmark records (#32) predate those changes.
 REST2 stays the default. PR #42 compared REST2 and GaMD on TYK2 (22 edges) and A2A (21).
 Full ABFE is paused. A saved GaMD calibration requires its original start configurations.
 PR #43: each new RBFE leg defaults to 12 initial adaptive windows or 12 fixed windows.
 The comparison stopped on request after 67 new calculations. TYK2 is complete. A2A is complete
 at 9 and 12 windows, with only two pilot edges at 16. No GPU jobs remain from this comparison.
-Plan: docs/plans/2026-12-25-rbfe-initial-windows.md.
+In progress: docs/plans/2026-12-26-rbfe-abfe-rest2-gamd.md. Combined sampling only. No new controls.
 
 | item | status |
 |---|---|
@@ -109,6 +109,12 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-26 — [design] Combine REST2 with selective dihedral GaMD
+- What: keep the defaults. Compare the opt-in combination with stored predictions and scores only.
+  Both full staged v2 ABFE sets ran at 5 ns per window. Their scores cannot stand in for 10 ns.
+- Why: test whether lowering local torsion barriers improves accuracy with REST2 already active.
+- Refs: docs/plans/2026-12-26-rbfe-abfe-rest2-gamd.md, PR #39, PR #42, PR #43.
 
 ### 2026-12-26 — [amendment] Resolve RBFE lambda defaults for both legs after overrides
 - What: use 12 windows in both modes. An implicit adaptive start respects the candidate count
