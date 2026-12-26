@@ -170,3 +170,45 @@ GPU 側では A2A の差が保留となる。終了後、今回の `comparison.j
 scripts/in_docker.sh python spikes/rest2_gamd_local.py runs/reference_681a3bc4858d.json \
   --import-results runs/rest2_gamd_681a3bc4858d
 ```
+
+### 2026-12-26 の中間報告と FEP+ 比較
+
+主評価の全辺 ΔΔG と未中心化 ΔG_bind に加え、FEP+ 公表値と同じ集合で比較する。
+全件が揃った方式・標的だけ併用の列と差を示す。過去の予測から指標を再算出しない。
+以下の数値は併用計算中に確認した比較対象。誤差の単位は kcal/mol、角括弧は 95% 区間。
+
+| 標的 | 共通辺 | 手法 | RMSE | MAE | Kendall τ-b |
+|---|---:|---|---:|---:|---:|
+| TYK2 | 11 | REST2 初期 12 窓（#43 保存値） | 0.690 [0.449, 0.889] | 0.590 | 0.564 |
+| TYK2 | 11 | FEP+ Bennett | 0.580 [0.273, 0.813] | 0.436 | 0.636 [0.208, 0.959] |
+| TYK2 | 11 | FEP+ CCC | 0.578 [0.293, 0.810] | 0.445 | 0.636 [0.208, 0.959] |
+| A2A | 10 | FEP+ Bennett | 1.416 [0.968, 1.807] | 1.269 | 0.156 [−0.514, 0.707] |
+| A2A | 10 | FEP+ CCC | 1.394 [0.969, 1.757] | 1.258 | 0.200 [−0.436, 0.750] |
+
+TYK2 の共通辺では公表 2 手法の RMSE が保存済み REST2 より小さく、τ は高い。
+区間は広く、これだけで差の確実性は判断できない。A2A の #43 の共通辺集計は 2 辺で、
+上表の 10 辺には適用できない。A2A 全 21 辺と TYK2 全 22 辺の保存済み τ は各 0.610 と 0.555。
+全辺の指標と共通辺の指標を引き算しない。
+
+- [公表データ](../../benchmarks/README.md) の選択済み SDF レコードで両端を照合。
+  `edge_predictions_*_out.csv` の Bennett とサイクル閉合補正後の CCC は B−A に合わせ、
+  逆向きの SE は符号を変えない。実験値は同じ `ligands.csv` の差を使う。
+- 化合物別比較は TYK2 16 件、A2A 17 件。公表 FEP+ は相対法のため実験平均にそろえる。
+  併用 RBFE は全辺からの最尤推定、併用 ABFE は 3 反復平均を用いる。全組合せのペア RMSE、
+  Kendall τ-b、Spearman ρ、Pearson r と r² も表示。新規値と公表予測の 95% 区間は
+  2,000 回の復元抽出。差は同じ対象を抽出し、平均合わせは毎回行う。ネットワークには
+  共有化合物があるため、対象の構成に対する感度として読む。
+- 旧 5 ns の #39 は `reference_5ns/{tyk2,a2a}/` の `resolved_config.yaml` と
+  `benchmark_report.{md,csv}` をハッシュで照合。旧 ABFE と公表 FEP+ の平均誤差除去後の
+  RMSE、順位相関は当時の保存済み両列を参考表に転記。新規 10 ns の精度差には使わない。
+
+```bash
+scripts/in_docker.sh python spikes/rest2_gamd_local.py runs/reference_681a3bc4858d.json \
+  --preview runs/rest2_gamd_681a3bc4858d
+scripts/in_docker.sh python -m pytest -q tests/unit/test_rest2_gamd*.py tests/unit/test_harness.py
+```
+
+中間報告は実行ディレクトリの `preview/`、取り込み後の報告は `local/`。
+`accuracy.html` は実験対予測の散布図と符号付き誤差、記録のある SE と SD、
+指標と差を含み単体で開ける。`metrics.csv`、`predictions.csv`、`accuracy.json`、
+各図の PNG と SVG も保存。詳細な脚別診断は `local/comparison.json` に残す。
