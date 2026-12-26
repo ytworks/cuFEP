@@ -87,6 +87,43 @@ def test_a_whole_calibrated_leg_cannot_be_moved_to_another_repeat(tmp_path, hybr
 
 
 @pytest.mark.parametrize("hybrid", [False, True])
+def test_saved_result_alone_cannot_count_for_a_different_job(tmp_path, hybrid):
+    from cufep.rbfe.run import finished_leg_result
+    from cufep.workflow import leg_state
+
+    schedule, _, _ = frozen_leg(tmp_path / "source", hybrid)
+    calibration = schedule.provenance["gamd"]
+    identity = {k: v for k, v in calibration["job"].items() if k != "seed"}
+    unit = tmp_path / identity["edge" if hybrid else "ligand"]
+    here = unit / "repeat_0" / identity["leg"]
+    here.mkdir(parents=True)
+    result = dict(identity, gamd=calibration, n_states=3, delta_g=1.0, delta_g_error=0.1,
+                  quality={"overlap": {"lowest": 0.5, "ok": True}, "samples": {}})
+    (here / "result.json").write_text(json.dumps(result))
+    assert leg_state(here) == ("finished", result)
+    if hybrid:
+        assert finished_leg_result(here) == result
+    for other in (unit / "repeat_1" / here.name, unit / "repeat_0" / ("solvent" if hybrid else "complex"),
+                  tmp_path / "other" / "repeat_0" / here.name):
+        shutil.copytree(here, other)
+        state, error = leg_state(other)
+        assert state == "failed" and "different job" in error["error"]
+        if hybrid:
+            with pytest.raises(WorkflowError, match="GaMD.*different job"):
+                finished_leg_result(other)
+    # Even a valid directory cannot take a relabelled result or a damaged calibration.
+    (here / "result.json").write_text(json.dumps(dict(result, repeat=1)))
+    assert leg_state(here)[0] == "failed"
+    del calibration["job"]
+    (here / "result.json").write_text(json.dumps(result))
+    assert leg_state(here)[0] == "failed"
+    # Earlier standalone results have neither a REST2 basis nor a job in the calibration.
+    old = dict(result, gamd={"settings": {"system": {}}})
+    (here / "result.json").write_text(json.dumps(old))
+    assert leg_state(here) == ("finished", old)
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
 def test_a_different_start_cannot_be_substituted_even_with_identical_coefficients(tmp_path, hybrid):
     first, other = tmp_path / "one", tmp_path / "two"
     schedule, _, _ = frozen_leg(first, hybrid)

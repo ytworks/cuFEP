@@ -147,6 +147,29 @@ def check_job(schedule, leg_dir: Path, cfg=None, run: dict | None = None) -> Non
                             f"({unit}, leg, repeat or seed). Use --reschedule to make new windows")
 
 
+def check_result_job(leg_dir: Path, result: dict) -> None:
+    """Check a combined result against its directory without requiring a schedule or samples."""
+    from cufep.workflow import safe_name
+
+    record = dict(result["gamd"])
+    settings = record.get("settings")
+    system = settings.get("system") if isinstance(settings, dict) else None
+    if "job" not in record and not (isinstance(system, dict) and system.get("basis") == REST2_BASIS):
+        return
+    job = record.get("job")
+    digest = record.pop("sha256", None)
+    if not isinstance(job, dict) or digest != _digest(record):
+        raise ValueError("missing job or damaged REST2 + GaMD calibration in result.json")
+    directory = leg_dir.parent if leg_dir.name.startswith("previous_") else leg_dir
+    unit = "edge" if "edge" in result else "ligand"
+    name = job.get(unit)
+    if (not isinstance(name, str) or (name if unit == "edge" else safe_name(name)) != directory.parent.parent.name
+            or job.get("leg") != directory.name or not isinstance(job.get("repeat"), int)
+            or directory.parent.name != f"repeat_{job['repeat']}"
+            or any(result.get(key) != job[key] for key in (unit, "leg", "repeat"))):
+        raise ValueError(f"REST2 + GaMD result.json belongs to a different job ({unit}, leg or repeat)")
+
+
 def start_digest(schedule, configs) -> str:
     """Ordered coordinates, boxes, velocities and any water masks for this calibration."""
     digest = hashlib.sha256(schedule.provenance["gamd"]["sha256"].encode())

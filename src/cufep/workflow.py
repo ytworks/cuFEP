@@ -4734,6 +4734,17 @@ def leg_state(leg_dir: Path, expect_record: bool = False, root: bool = True) -> 
         return dict(identity, error=f"{name} of this leg could not be read in {READ_ATTEMPTS} attempts",
                     unreadable=name)
 
+    def finished(result: dict) -> tuple[str, dict]:
+        # A stored result can be combined without opening its schedule or HREX files.
+        if isinstance(result.get("gamd"), dict):
+            from cufep.alchemy.gamd_schedule import check_result_job
+
+            try:
+                check_result_job(leg_dir.absolute(), result)
+            except ValueError as exc:
+                return "failed", dict(identity, error=str(exc), unreadable="result.json")
+        return "finished", result
+
     there = [key for key in records if read[key] is not None or last[key] == "unreadable"]
     # the record at the root of the output directory, of a failure no record under the ligand or edge could hold. A
     # record there that cannot be read, or is no record of failures, stops the reader (WorkflowError), never a leg
@@ -4762,7 +4773,7 @@ def leg_state(leg_dir: Path, expect_record: bool = False, root: bool = True) -> 
         same_start = error.get("start_id") is not None and error.get("start_id") == result.get("start_id")
         later = None if same_start else _later(files["result"], files["error"])
         if later == "result":
-            return "finished", result
+            return finished(result)
         if same_start or later == "error":
             return "failed", error
         return "failed", dict(error, error=f"{error.get('error') or 'the leg failed'} (its result.json is there too, "
@@ -4772,7 +4783,7 @@ def leg_state(leg_dir: Path, expect_record: bool = False, root: bool = True) -> 
         # an error that is there and was never read counts where the result is not the later of the two
         return ("failed", cannot_be_read("error.json")) \
             if last["error"] == "unreadable" and _later(files["result"], files["error"]) != "result" \
-            else ("finished", result)
+            else finished(result)
     if error is not None:                             # (a result there that was never read stays where it is)
         return "failed", error
     if last["error"] == "unreadable":
