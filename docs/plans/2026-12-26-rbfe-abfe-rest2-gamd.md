@@ -102,10 +102,10 @@ scripts/in_docker.sh --gpus 0,1 python -m pytest tests/gpu -q
 
 | 方式 | 標的 | 件数 | 過去 RMSE（kcal/mol） | 併用 | 差（併用−過去） | 条件と出典 |
 |---|---|---:|---:|---|---|---|
-| RBFE | TYK2 | 22 辺 | 0.652 | 未実施 | 未確定 | #43 full.json の scores.w12 |
-| RBFE | A2A | 21 辺 | 1.556 | 未実施 | 未確定 | #43 complete_arms.scores.w12（通常欄は 2 辺） |
-| ABFE | TYK2 | 16 化合物 | 1.18（参考） | 未実施 | 比較不可 | #39 5 ns・旧環境 |
-| ABFE | A2A | 17 化合物 | 4.18（参考） | 未実施 | 比較不可 | #39 5 ns・旧環境 |
+| RBFE | TYK2 | 22 辺 | 0.652 | 先行辺実行中 | 未確定 | #43 full.json の scores.w12 |
+| RBFE | A2A | 21 辺 | 1.556 | 順番待ち | 未確定 | #43 complete_arms.scores.w12（通常欄は 2 辺） |
+| ABFE | TYK2 | 16 化合物 | 1.18（参考） | 順番待ち | 比較不可 | #39 5 ns・旧環境 |
+| ABFE | A2A | 17 化合物 | 4.18（参考） | 順番待ち | 比較不可 | #39 5 ns・旧環境 |
 
 RBFE は全有向辺の ΔΔG。runs/rbfe_initial_3c78d37f317e の w12 を照合する。固定用 11 窓は未使用。
 ABFE は各 3 反復平均の未中心化 ΔG_bind。GPU ホストの runs/benchmark_{tyk2,a2a}_full_i37-bb37263
@@ -144,3 +144,29 @@ spikes/run_frozen.sh python spikes/rest2_gamd_jobs.py --main-source runs/main-d2
 `--phase pilot` または `--phase remaining`、`--resume` を明示する。自動再投入は行わない。
 各群の全件が揃ったかは `spikes/rest2_gamd_report.py` で確認し、実行先の
 `comparison.json` と `comparison.md` に数値または保留理由を残す。
+
+### 2026-12-26 の投入記録
+
+実行 ID は `681a3bc4858d`、イメージは
+`sha256:4a7870aedc758e089b51a472d0ca24df8eafd96f46bea073583625eaf9f2568b`。
+固定イメージの環境検査と両バックエンドの併用試験 4 件を通過。main は d2fe912 のまま。
+通常設定は差ゼロ、併用は 1 キー差。RBFE 44＋42 脚、ABFE 96＋102 脚、既定条件 0 脚、
+ABFE の GCMC 有効 0 脚。先行辺 ejm_31 → ejm_42 の溶媒脚と複合体脚の起動を確認した。
+`runs/rest2_gamd_681a3bc4858d.log` に進行を、同名ディレクトリの `origin.json` に条件を保存。
+全件の完了と精度は未確認。
+
+GPU 側の #43 旧版には A2A の `complete_arms` がない。両標的の w12 の `summary.json` と
+実行元の `origin.json` が手元とバイト単位で一致したため、手元に保存された #43 最終版
+`runs/rbfe_initial_3c78d37f317e/full.json`（SHA-256
+`f05b5bae95d994a96122987baa5a88abd6192b64c7d02212b48cc998d24b6acb`）の値を採用。
+投入前の GPU 側で `main_snapshot`、通常・併用の `snapshot` を照合し、M・A・B、入力、
+環境を手元の `runs/preflight_681a3bc4858d.json` に取得した。これはキュー一覧とは別の記録。
+`rest2_gamd_local.py --preflight` で 43 辺の保存値と照合し、投入前に
+`runs/reference_681a3bc4858d.json` を固定。起動後の `origin.json` にも全項目が一致した。
+GPU 側では A2A の差が保留となる。終了後、今回の `comparison.json` を手元にある同じ ID の
+`origin.json` と並べ、次のコマンドで `local/comparison.md` を作る。過去の集計は行わない。
+
+```bash
+scripts/in_docker.sh python spikes/rest2_gamd_local.py runs/reference_681a3bc4858d.json \
+  --import-results runs/rest2_gamd_681a3bc4858d
+```
