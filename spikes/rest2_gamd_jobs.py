@@ -235,8 +235,22 @@ def verify_legs(out, case, record, rows):
 
     cfg = MODELS[case.split("/")[0]].model_validate(record["resolved"])
     units = out / "edges" if case.startswith("rbfe/") else out
-    for item in rows:
-        leg_record(units / item["name"], item, cfg)
+    return [leg_record(units / item["name"], item, cfg) for item in rows]
+
+
+def pilot_cost(out, case, record, legs):
+    """Private allocation estimate. Count overlapping workers on a device only once."""
+    file = "timing.json" if case.startswith("rbfe/") else "timing_rerun.json"
+    timing = json.loads((out / file).read_text())
+    if len(legs) != 2 * record["resolved"]["sampling"]["repeats"]:
+        raise ValueError("incomplete pilot")
+    allocated = len(timing["gpus"]) * timing["wall_seconds"] / 3600
+    count = len(record["names"])
+    result = dict(pilot_gpu_hours=allocated, estimated_group_gpu_hours=allocated * count,
+                  units_including_pilot=count, pilot_md_ns_per_leg=[leg["md_ns"] for leg in legs],
+                  assumption="All units like the first, both legs and all repeats. Includes preparation, "
+                             "adaptive placement, calibration, equilibration, production and idle allocation.")
+    publish_new(out / "pilot_cost.json", json.dumps(result, indent=2, allow_nan=False))
 
 
 def run_phase(root, case, record, phase, resume=False):
@@ -273,7 +287,13 @@ def run_phase(root, case, record, phase, resume=False):
     if not resume and not publish_new(queue, json.dumps(rows, indent=2)):
         raise ValueError(f"{out}: {phase} already started")
     dispatch(case, record, rows)
-    verify_legs(out, case, record, rows)
+    verified = verify_legs(out, case, record, rows)
+    if phase == "pilot" and not resume:
+        from cufep.workflow import as_diagnostic
+
+        as_diagnostic(lambda: pilot_cost(out, case, record, verified), "private pilot estimate")
+    elif phase == "pilot":
+        print(f"{case}: no allocation estimate from a partial pilot timing", file=sys.stderr)
     if not publish_new(done, hashlib.sha256((out / "summary.json").read_bytes()).hexdigest()):
         raise ValueError(f"{out}: duplicate completion")
 
@@ -301,7 +321,7 @@ def main():
     reference = main_snapshot(args.main_source, root)
     ordinary, combined = snapshot(root), snapshot(root, True)
     audit(reference, ordinary, combined)
-    from rest2_gamd_reference import saved
+    from rest2_gamd_reference import ORIGIN, saved
 
     history = {case: saved(case.split("/")[1], args.history, reference[case])
                for case in CASES if case.startswith("rbfe/")}
@@ -315,14 +335,19 @@ def main():
     if (not re.fullmatch("sha256:[0-9a-f]{64}", args.image or "") or data_root() != Path("/opt/cufep")
             or not Path(cufep.__file__).resolve().is_relative_to(sys.prefix)):
         parser.error("use the frozen image and pass its ID")
-    if any(not combined[k]["resolved"]["resources"]["gpus"] for k in selected):
-        parser.error("no GPU available")
+    for case in selected:
+        resolved = combined[case]["resolved"]
+        same(ORIGIN["host_gpus"], resolved["resources"]["gpus"], f"{case}.gpus")
+        same("cupotential", resolved["backend"]["name"], f"{case}.backend")
     import openmm
 
     origin = {"main": MAIN, "image": args.image, "harness": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
               "inputs": INPUTS, "M": reference, "A": ordinary, "B": combined, "history": history,
               "openmm": openmm.version.short_version,
               "cupotential": Path("/licenses/cuPotential-COMMIT").read_text().strip()}
+    # Read from the original 3c78d37f317e image identified by ORIGIN, before dispatch.
+    same("8.6.1", origin["openmm"], "OpenMM")
+    same("92c0a4f298c44a612e984cd0143cce025c6406dc", origin["cupotential"], "cuPotential")
     if not root.exists():
         if args.phase == "remaining" or args.resume:
             parser.error("no pilot for this ID")

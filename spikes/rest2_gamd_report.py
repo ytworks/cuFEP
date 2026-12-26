@@ -13,6 +13,7 @@ from gamd_report import md_ns, reference
 from rest2_gamd_jobs import CASES, INPUTS, MAIN, MODELS, audit, check_inputs, jobs, same
 
 from cufep.alchemy.gamd import REST2_BASIS
+from cufep.alchemy.gamd_schedule import check_job, validate
 from cufep.alchemy.schedule import Schedule
 from cufep.files import publish_text
 from cufep.workflow import analysis_record, leg_state
@@ -26,6 +27,9 @@ def leg_record(unit, item, cfg):
     if not result or status in ("missing", "failed"):
         raise ValueError(f"{path}: {(result or {}).get('error', status)}")
     schedule = Schedule.load(path / "schedule.yaml")
+    schedule.check_arrays()
+    validate(schedule)
+    check_job(schedule, path, cfg, result)
     boost = schedule.provenance["gamd"]
     spec = boost["settings"]
     sampling = cfg.sampling
@@ -131,6 +135,57 @@ def group(root, case, origin):
     return {**report, **scores(rows, history, problems)}
 
 
+def markdown(groups):
+    """Render published scores and holds without estimating anything from historical rows."""
+    lines = [
+        "# REST2 と選択的二面角 GaMD の併用精度",
+        "",
+        "対実験 RMSE と差の単位は kcal/mol。差が負なら併用で誤差が小さくなっています。",
+        "",
+        "| 方式 | 標的 | 併用予測数 / 対象 | 過去 RMSE | 併用 RMSE | 併用の 95% 区間 | 差（併用−過去） |",
+        "|---|---|---:|---:|---:|---:|---:|",
+    ]
+    sources, holds = [], []
+    for g in groups:
+        method, target = g["case"].upper().split("/")
+        label = f"{method} {target}"
+        history = g["history"]
+        count = sum(row["prediction"] is not None for row in g["rows"])
+        unit = "辺" if method == "RBFE" else "化合物"
+        past = "—" if history["rmse"] is None else f'{history["rmse"]:.3f}'
+        delta = "保留" if g["difference"] is None else f'{g["difference"]:+.3f}'
+        combined = interval = "—"
+        if g["rmse"] is not None:
+            combined = f'{g["rmse"]:.3f}'
+            lo, hi = g["ci95"]
+            interval = f"{lo:.3f}–{hi:.3f}"
+        reasons = []
+        if "reference_only" in history:
+            past, delta = f'{history["reference_only"]:.2f}（参考）', "比較不可"
+            reasons.append("過去は 5 ns/窓・OpenMM 8.4.0。現行の 10 ns/窓に一致する全件記録は未確認です。")
+        elif history["problems"]:
+            reasons.append(f'過去記録の照合を保留しました（{history["problems"][0]}）。')
+        if g["problems"]:
+            reasons.append(f'併用の全件を確認できません（{g["problems"][0]}）。')
+        if reasons:
+            holds.append(f"- **{label}**　" + " ".join(reasons))
+        lines.append(f'| {method} | {target} | {count} / {g["expected"]} {unit} | {past} | {combined} | '
+                     f'{interval} | {delta} |')
+        field = f' の `{history["field"]}`' if history.get("field") else ""
+        sources.append(f'- **{label}**　過去は `{history["source"]}`{field}、併用は `{g["source"]}/summary.json`。')
+    lines += [
+        "",
+        "RBFE は全有向辺の ΔΔG、ABFE は化合物ごとに 3 反復を平均した未中心化 ΔG_bind を使います。",
+        "併用の 95% 区間は、辺または化合物を復元抽出して得た 2,000 個の RMSE の 2.5～97.5 パーセンタイルです。",
+        "全件を検証できた群だけ併用 RMSE を示し、過去との条件一致を確認できた群だけ差を示します。",
+    ]
+    if holds:
+        lines += ["", "## 比較を保留した理由", "", *holds]
+    lines += ["", "## 出典", "", *sources, "",
+              "警告、脚別の診断と全照合結果は [comparison.json](comparison.json) に記録しています。", ""]
+    return "\n".join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
@@ -142,6 +197,7 @@ def main():
     audit(origin["M"], origin["A"], origin["B"])
     groups = [group(root, case, origin) for case in CASES]
     publish_text(root / "comparison.json", json.dumps(groups, indent=2, allow_nan=False))
+    publish_text(root / "comparison.md", markdown(groups))
     for g in groups:
         print(g["case"], g["expected"], "stored", g["history"]["rmse"], "combined", g["rmse"],
               "difference", g["difference"], "holds", g["history"]["problems"] + g["problems"])

@@ -41,6 +41,19 @@ def test_modified_reference_is_refused_before_import(runner, tmp_path):
         runner.main_snapshot(tmp_path, tmp_path)
 
 
+@pytest.mark.parametrize("case,file,repeats", [("rbfe/tyk2", "timing.json", 1),
+                                                ("abfe/a2a", "timing_rerun.json", 3)])
+def test_pilot_cost_counts_the_allocation_once_including_both_legs(runner, tmp_path, case, file, repeats):
+    record = runner.snapshot(tmp_path, True)[case]
+    (tmp_path / file).write_text(json.dumps(dict(wall_seconds=1800, gpus=[0, 1])))
+    legs = [{"md_ns": {"adaptive": i, "calibration": 2}} for i in range(2 * repeats)]
+    runner.pilot_cost(tmp_path, case, record, legs)
+    cost = json.loads((tmp_path / "pilot_cost.json").read_text())
+    assert cost["pilot_gpu_hours"] == 1
+    assert cost["estimated_group_gpu_hours"] == len(record["names"])
+    assert cost["pilot_md_ns_per_leg"] == [leg["md_ns"] for leg in legs]
+
+
 def test_audit_rejects_an_ordinary_change_and_hidden_or_ill_typed_overrides(runner, tmp_path):
     m, b = runner.snapshot(tmp_path), runner.snapshot(tmp_path, True)
     assert b["abfe/tyk2"]["benchmark"]["sampling"]["production_ns"] == 5
