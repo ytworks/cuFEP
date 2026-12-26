@@ -36,8 +36,8 @@ Analysis version 10. The accuracy pages and benchmark records (#32) predate thos
 REST2 stays the default. PR #42 compared REST2 and GaMD on TYK2 (22 edges) and A2A (21).
 Full ABFE is paused. A saved GaMD calibration requires its original start configurations.
 In progress (#43): docs/plans/2026-12-25-rbfe-initial-windows.md, RBFE only. Use the 43 REST2 results
-from #42 for nine initial windows. The eight new pilot results at 12 and 16 are checked.
-The remaining 78 calculations on eight GPUs at 5 ns/window are in progress.
+from #42 for nine initial windows. New calculations use eight GPUs at 5 ns/window.
+TYK2 is complete at 12 and 16 initial windows. A2A is in progress.
 
 | item | status |
 |---|---|
@@ -108,6 +108,13 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-26 — [progress] TYK2 at all three initial window counts
+- What: 22 paired edges, each 5 ns/window, one run each. ΔΔG RMSE in kcal/mol at 9, 12 and
+  16 initial windows was 0.746, 0.652 and 0.806. The paired difference (12 minus 9) was −0.093
+  [−0.345, +0.121] (95% bootstrap). Excluding ejm_55 → ejm_54 changes the sign of the difference.
+  One low-overlap edge at 9 and one edge with few samples at 12 were included. A2A is in progress.
+- Refs: PR #43, docs/plans/2026-12-25-rbfe-initial-windows.md, runs/rbfe_initial_3c78d37f317e/full.json
 
 ### 2026-12-26 — [progress] Four directed RBFE edges at all three counts
 - What: checked all 16 new legs at 5 ns/window. A2A 4o → 4e ΔΔG was −4.603 ± 0.079 (12)
