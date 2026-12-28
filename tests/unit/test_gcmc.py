@@ -427,15 +427,16 @@ def test_the_walk_back_from_the_decoupled_end_has_the_waters_of_the_md_there(wat
     states = list(schedule_from_windows(["vanish"], {"vanish": 4}, {"vanish": 4}).states)
     spec = LegSpec(name="gcmc", system_xml=mm.XmlSerializer.serialize(alch.system),
                    states=[s.to_dict() for s in states], n_atoms=system.getNumParticles(), backend="openmm",
-                   platform="CPU", precision="mixed",
+                   platform="Reference", precision="double",
                    temperature_K=300.0, pressure_bar=None, barostat="none", timestep_fs=2.0, steps_per_iteration=10,
                    seed=5, gcmc=moves, lrc=tail.to_dict())
 
     def context(seed: int):
         integrator = mm.LangevinMiddleIntegrator(300.0, 1.0, 0.002)
         integrator.setRandomNumberSeed(seed)
-        ctx = mm.Context(alch.system, integrator, mm.Platform.getPlatformByName("CPU"),
-                         {"Threads": "1", "DeterministicForces": "true"})
+        # This fixture needs an actual insertion to exercise mask transfer. With CPU PME the same
+        # seed can instead leave 245 waters when OPENMM_CPU_THREADS changes despite Threads=1.
+        ctx = mm.Context(alch.system, integrator, mm.Platform.getPlatformByName(spec.platform))
         ctx.setPeriodicBoxVectors(*[mm.Vec3(*row) for row in box])
         ctx.setPositions(pos)
         ctx.setVelocitiesToTemperature(300.0, seed)

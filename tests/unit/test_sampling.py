@@ -100,10 +100,10 @@ def test_mbar_recovers_harmonic_free_energies():
 
 def test_mbar_start_does_not_change_the_solution_and_jax_is_off():
     """The solve starts from BAR or from given free energies; the answer is that from zeros."""
-    import pymbar
-
     from cufep.analysis.mbar import _pymbar
-    _pymbar()
+
+    # Let cuFEP select the solver before PyMBAR reads the environment, even when this test runs alone.
+    pymbar, _ = _pymbar()
     assert pymbar.mbar_solvers.use_jit is False                       # NumPy solver, see _pymbar
     rng = np.random.default_rng(5)
     k_spring = np.array([1.0, 1.6, 2.6, 4.2, 6.7, 10.7])

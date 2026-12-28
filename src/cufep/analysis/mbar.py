@@ -285,6 +285,24 @@ def _mbar(u_kn: np.ndarray, n_k: np.ndarray, initial_f_k=None, max_iterations: i
         return solve()
 
 
+def _relative_to_first(result, u_kn):
+    """First row of PyMBAR's differences, with exact identities preserved.
+
+    PyMBAR 4.2 only looks for identical states in verbose mode. Identical
+    input rows give identical normalized weights, hence zero variance of
+    their difference. Subtracting nearly equal entries of the numerical
+    covariance matrix instead leaves platform-dependent roundoff. Compare
+    the original samples exactly, before energy capping, with no tolerance.
+    """
+    f = np.array(result["Delta_f"][0], copy=True)
+    df = np.array(result["dDelta_f"][0], copy=True)
+    if np.isfinite(u_kn[0]).all():
+        for i in range(1, len(f)):
+            if np.array_equal(u_kn[0], u_kn[i]):
+                f[i] = df[i] = 0.0
+    return f, df
+
+
 def solve_mbar(u: np.ndarray, states: np.ndarray, initial_f_k=None, overlap: bool = True,
                max_iterations: int = 1000):
     """Return (f_k, df_k relative to state 0, overlap matrix or None) in kT."""
@@ -293,7 +311,7 @@ def solve_mbar(u: np.ndarray, states: np.ndarray, initial_f_k=None, overlap: boo
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         res = mbar.compute_free_energy_differences()
         matrix = overlap_of(mbar) if overlap else None
-    return np.asarray(res["Delta_f"][0]), np.asarray(res["dDelta_f"][0]), matrix
+    return (*_relative_to_first(res, u_kn), matrix)
 
 
 def overlap_of(mbar) -> np.ndarray:
@@ -892,7 +910,7 @@ def solve_decorrelated(u_kn: np.ndarray, n_k: np.ndarray, initial_f_k=None, max_
                 matrix = overlap_of(mbar)
             except Exception:  # noqa: BLE001
                 matrix = None
-    f, df = np.asarray(res["Delta_f"][0]), np.asarray(res["dDelta_f"][0])
+    f, df = _relative_to_first(res, u_kn)
     return (f, df, matrix) if overlap else (f, df)
 
 
