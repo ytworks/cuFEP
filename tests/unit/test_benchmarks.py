@@ -89,7 +89,7 @@ def test_bootstrap_interval_brackets_the_estimate():
 @pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
 def test_registry_and_curated_files_are_consistent():
     registry = load_registry()
-    assert set(registry) == {"tyk2", "a2a"}
+    assert set(registry) == {"tyk2", "a2a", "jnk1_charge", "thrombin_grandfep", "thrombin_abfep_holo"}
     for name, n in (("tyk2", 16), ("a2a", 17)):
         entry, ref = registry[name], read_reference(name)
         assert len(ref) == n
@@ -179,6 +179,17 @@ def test_the_tiers_choose_the_ligands_and_smoke_never_lengthens_a_setting_of_the
         "restraints: {interactions: {length_ns: 0.2, discard_ns: 0.05}}\n")
     shorter = benchmark_config("a2a", "smoke", tmp_path / "s").restraints.interactions
     assert (shorter.length_ns, shorter.discard_ns) == (0.2, 0.05)
+
+
+def test_holo_never_scores_a_surviving_subset(tmp_path, monkeypatch):
+    root = tmp_path / "benchmarks" / "thrombin_abfep_holo"
+    root.mkdir(parents=True)
+    monkeypatch.setenv("CUFEP_DATA", str(tmp_path))
+    (root / "ligands.csv").write_text("compound,exp_dg_kcal_mol,fepplus_dg_kcal_mol\nA,-8,-7\nB,-10,-8\n")
+    (tmp_path / "summary.json").write_text(json.dumps([{"ligand": "A", "n_repeats": 3, "dg_bind": -7}]))
+    text = report("thrombin_abfep_holo", tmp_path)
+    assert "1/11" in text and "comparison withheld" in text
+    assert "RMSE" not in text and not (tmp_path / "benchmark_report.png").exists()
 
 
 def test_report_from_a_synthetic_run(tmp_path):

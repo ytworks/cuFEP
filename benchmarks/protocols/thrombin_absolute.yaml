@@ -1,0 +1,17 @@
+system:
+  protein: ../thrombin_abfep_holo/protein.pdb
+  ligand: ../thrombin_abfep_holo/ligands.sdf
+  cofactor_chains: ["I"]
+forcefield:
+  cofactor_charges: am1bcc-nagl
+backend:
+  name: openmm
+alchemy:
+  charge_change: counterion
+sampling:
+  rest2:
+    region: ligand
+  production_ns: 5.0
+  repeats: 3
+output:
+  dir: runs/benchmark_thrombin_abfep_holo_full

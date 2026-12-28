@@ -17,7 +17,7 @@ compute backend; stock OpenMM is the second backend and is always available. `cu
 **relative binding free energies (RBFE)** of a network of ligands with the same backends, sampling and
 analysis ([Relative binding free energies](#relative-binding-free-energies)).
 
-> **Status: version 0.1, under development.** Neutral ligands only, no cofactors yet. The
+> **Version 0.1 is under development.** Charged calculations and cofactor support are experimental. The
 > interfaces and the defaults may still change. See [PROGRESS.md](PROGRESS.md) for the current
 > state and [Limitations](#limitations).
 
@@ -372,15 +372,17 @@ accuracy pages of the wiki
 
 Version 0.1:
 
-- neutral ligands only (a ligand with a net charge stops with a message); no cofactors;
-- no symmetry correction: the graph symmetry number of the ligand is reported, and a small
+- charged ABFE and charge-changing RBFE require explicit compensation. See the
+  [single-ligand and single-edge examples](examples/README.md#one-ligand-or-one-edge)
+  and [receptor parameters](docs/receptor-parameters.md).
+- no automatic symmetry correction. The graph symmetry number of the ligand is reported, and a small
   symmetric ligand that turns over in its pocket leaves the unrestrained window without overlap,
   which the result reports;
 - symmetric POPC-type bilayers only; grand canonical water sampling only in the complex leg
   (`sampling.gcmc`: off by default in `cufep run`, on in `cufep rbfe`);
-- REST2 covers the ligand and the residues within 0.4 nm of it (in `cufep rbfe` the atoms the
-  transformation changes); a slow rearrangement further away is sampled faster only if its residues
-  are named (`sampling.rest2.residues`).
+- REST2 covers the ligand and the residues within 0.4 nm by default (in `cufep rbfe` the atoms the
+  transformation changes). The [optional settings](docs/configuration.md#optional-sampling-and-placement)
+  expand or restrict this region.
 
 See [protocol: Limits of version 0.1](docs/protocol.md#limits-of-version-01).
 

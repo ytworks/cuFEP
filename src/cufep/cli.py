@@ -179,6 +179,14 @@ def lambda_window_table(cfg) -> str:
                 + (f" ({', '.join(r2.residues)})" if r2.residues else "")
             )
         )
+        if r2.region == "protein":
+            region = "the ligand and the entire protein"
+        if r2.region == "sidechains":
+            region = f"the ligand and side chains within {r2.pocket_cutoff_nm:g} nm of it"
+            if r2.residues:
+                region += f" plus side chains of {', '.join(r2.residues)}"
+        if r2.atoms:
+            region += f" plus atoms {', '.join(r2.atoms)}"
         lines += ["# REST2", f"hot region: {region}; {r2.scale:g} times the temperature in the middle of each leg, "
                              "unscaled in the first and the last lambda window."]
     else:
@@ -232,9 +240,19 @@ def plan(config: str) -> None:
     click.echo("")
     click.echo(report.to_markdown())
     click.echo(f"ligands ({len(ligands)}): " + ", ".join(f"{lig.name} [{lig.formal_charge:+d}]" for lig in ligands))
+    _optional_sampling(resolved)
     click.echo("\n" + lambda_window_table(resolved))
     click.echo("\n" + restraint_selection_lines(resolved))
     click.echo("\n# resolved configuration\n" + dump_config(resolved))
+
+
+def _optional_sampling(cfg):
+    a, g = cfg.lambda_schedule.adaptive, cfg.sampling.gcmc
+    if a.bar_iterations:
+        click.echo(f"up to {a.bar_iterations} BAR placement iterations before adaptive overlap refinement")
+    if g.ncmc:
+        ps = g.ncmc.stages * g.ncmc.steps_per_stage * cfg.dynamics.timestep_fs / 1000
+        click.echo(f"complex GCNCMC every {g.interval_ps:g} ps, {g.attempts} trial(s) of {ps:g} ps each")
 
 
 @main.command()
@@ -391,8 +409,25 @@ def rbfe_plan(config: str) -> None:
         exp = experiment.get(lig.name)
         click.echo(f"ligand {lig.name}: {lig.n_atoms} atoms" + (f", experiment {exp:.2f} kcal/mol" if exp else ""))
     for r in rows:
+        if r["lomap_score"] is None:
+            click.echo(f"edge {r['ligand_a']} -> {r['ligand_b']}: SepTop, no shared ligand atoms")
+            continue
         click.echo(f"edge {r['ligand_a']} -> {r['ligand_b']}: {r['mapped']} atoms mapped, {r['unique_a']} unique to "
                    f"{r['ligand_a']}, {r['unique_b']} unique to {r['ligand_b']}; LOMAP score {r['lomap_score']:.2f}")
+    if len(edges) == 1:
+        a, b = edges[0]
+        charges = {lig.name: lig.formal_charge for lig in ligands}
+        click.echo(f"ddG = dG({b}) - dG({a}), complex and solvent, {rcfg.sampling.repeats} repeat(s). "
+                   f"Charge {charges[a]:+d} -> {charges[b]:+d} e")
+    if rcfg.alchemy.charge_change != "reject":
+        click.echo(f"charge-changing edges use {rcfg.alchemy.charge_change} in both legs")
+    _optional_sampling(rcfg)
+    swap = rcfg.sampling.water_swap
+    if swap.enabled:
+        click.echo(f"complex Water-Swap every {swap.interval_ps:g} ps, centre {swap.center_atom}, "
+                   f"prepared radius {swap.radius_nm:g} nm")
+    if rcfg.sampling.terminal_flip.axes:
+        click.echo(f"terminal flip axes in both legs: {rcfg.sampling.terminal_flip.axes}")
     ls = rcfg.lambda_schedule
     click.echo(f"lambda windows: {ls.mode}" + (f" from {ls.adaptive.initial_windows}, overlap threshold "
                                                  f"{ls.adaptive.overlap_threshold:g} ({ls.adaptive.legs} leg decides)"
@@ -463,7 +498,34 @@ def rbfe_analyze(directory: str, write: bool) -> None:
 
 @main.group()
 def benchmark() -> None:
-    """Built-in benchmarks against experiment and FEP+ (TYK2 kinase, A2A receptor in a bilayer)."""
+    """Run and compare the built-in binding benchmarks."""
+
+
+@benchmark.command("reuse-solvent")
+@click.argument("source", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.argument("target", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option("--dry-run", is_flag=True, help="Validate all source legs without copying them.")
+def benchmark_reuse_solvent(source: Path, target: Path, dry_run: bool) -> None:
+    """Seed fresh full RBFE configs with a matching control's solvent samples."""
+    from cufep.benchmarks.reuse import reuse_solvent
+    try:
+        records = reuse_solvent(source, target, dry_run=dry_run)
+        click.echo(f"{'Validated' if dry_run else 'Copied'} {len(records)} solvent legs.")
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@benchmark.command("audit")
+@click.argument("root", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option("-o", "--output", type=click.Path(dir_okay=False, path_type=Path),
+              help="Write the per-state, per-edge and residue inventory as JSON.")
+def benchmark_audit(root: Path, output) -> None:
+    """Inspect a public benchmark checkout or its structure_inputs directory without MD."""
+    from cufep.benchmarks.audit import audit_report
+    try:
+        click.echo(audit_report(root, output))
+    except (ValueError, OSError, KeyError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @benchmark.command("list")
@@ -471,6 +533,14 @@ def benchmark_list() -> None:
     """Show the benchmark sets."""
     from cufep.benchmarks.runner import load_registry, read_reference
     for name, entry in load_registry().items():
+        if "states" in entry:
+            from cufep.benchmarks.published import files
+            ready = all(p.is_file() for p in files(entry).values())
+            count = f"{entry['states']} states"
+            if "edges" in entry:
+                count += f", {entry['edges']} directed edges"
+            click.echo(f"{name}: {entry['title']} ({count})" + ("" if ready else " [inputs not imported]"))
+            continue
         click.echo(
             f"{name}: {entry['title']} ({len(read_reference(name))} ligands; subset: {', '.join(entry['subset'])})"
         )
@@ -478,39 +548,53 @@ def benchmark_list() -> None:
 
 _PROTOCOL = click.option("--protocol", type=click.Choice(["abfe", "rbfe"]), default="abfe", show_default=True,
                          help="abfe: absolute binding free energies of every ligand (`cufep run`); rbfe: relative "
-                              "binding free energies on the LOMAP network of the set (`cufep rbfe`).")
+                              "binding free energies on the published or LOMAP network (`cufep rbfe`).")
 
 
-def _rbfe_benchmark_config(name: str, tier: str, output, gpus):
-    from cufep.benchmarks.relative import benchmark_rbfe_config
-
-    if tier == "subset":
-        raise click.ClickException("a relative benchmark has the tiers smoke and full")
-    try:
-        rcfg = benchmark_rbfe_config(name, tier, output)
-    except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(str(exc)) from exc
-    if gpus:
-        rcfg.resources.gpus = "auto" if gpus == "auto" else [int(x) for x in gpus.split(",")]
-    return rcfg
+_SETTINGS = click.option("--settings", "settings_file", type=click.Path(exists=True, dir_okay=False),
+                         help="A YAML of settings put on top of those of the set's example, e.g. "
+                              "'forcefield: {ligand: openff-2.3.0}' (not system or output: the benchmark gives them).")
 
 
 @benchmark.command("plan")
 @click.argument("name")
-@click.option("--tier", type=click.Choice(["smoke", "full"]), default="full", show_default=True)
-@click.option("--protocol", type=click.Choice(["rbfe"]), default="rbfe", show_default=True,
-              help="The network of the relative benchmark (an absolute benchmark has none).")
-def benchmark_plan(name: str, tier: str, protocol: str) -> None:
-    """Show the ligands and the network of the relative benchmark NAME, without simulating."""
+@click.option("--tier", type=click.Choice(["smoke", "subset", "full"]), default="full", show_default=True)
+@click.option("--protocol", type=click.Choice(["rbfe", "abfe"]), default="rbfe", show_default=True)
+@_SETTINGS
+def benchmark_plan(name: str, tier: str, protocol: str, settings_file) -> None:
+    """Check the benchmark selections and settings without writing files or running MD."""
+    from cufep.benchmarks.configs import _given, check_full_absolute, set_configuration
     from cufep.benchmarks.relative import plan_lines
+    from cufep.config.schema import Config
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.workflow import check_ligand, ligands_of_run
 
-    rcfg = _rbfe_benchmark_config(name, tier, None, None)
+    if protocol == "rbfe" and tier == "subset":
+        raise click.ClickException("a relative benchmark has the tiers smoke and full")
     try:
-        lines = plan_lines(name, tier, rcfg)
+        data = set_configuration(name, protocol, tier, None, _given(protocol, settings_file, None))
+        if protocol == "abfe":
+            cfg = Config.model_validate(data)
+            ligands = ligands_of_run(cfg)
+            for ligand in ligands:
+                check_ligand(ligand, cfg)
+            if tier == "full":
+                check_full_absolute(name, [lig.name for lig in ligands], cfg.sampling.repeats)
+            lines = [f"benchmark {name}, tier {tier}, absolute: {len(ligands)} ligand(s)",
+                     *(f"{lig.name} [{lig.formal_charge:+d}]" for lig in ligands)]
+        else:
+            cfg = RbfeConfig.model_validate(data)
+            lines = plan_lines(name, tier, cfg)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(str(exc)) from exc
     for line in lines:
         click.echo(line)
+    sampling = cfg.sampling
+    click.echo(f"{sampling.repeats} repeat(s), production per window: "
+               f"complex {sampling.production('complex'):g} ns, solvent {sampling.production('solvent'):g} ns")
+    click.echo(f"charge change: {cfg.alchemy.charge_change}, REST2 region: {sampling.rest2.region}, "
+               f"GCMC: {sampling.gcmc.enabled}, Water-Swap: {sampling.water_swap.enabled}")
+    _optional_sampling(cfg)
 
 
 _TIER = click.option("--tier", type=click.Choice(["smoke", "subset", "full"]), default=None,
@@ -518,14 +602,11 @@ _TIER = click.option("--tier", type=click.Choice(["smoke", "subset", "full"]), d
                           "every ligand. Default: smoke, or that of the files in the directory.")
 _SET_PROTOCOL = click.option("--protocol", type=click.Choice(["abfe", "rbfe"]), default=None,
                              help="abfe: absolute binding free energies of every ligand (`cufep run`); rbfe: relative "
-                                  "binding free energies on the LOMAP network of the set (`cufep rbfe`). Default: "
+                                  "binding free energies on the published or LOMAP network (`cufep rbfe`). Default: "
                                   "abfe, or that of the files in the directory.")
 _OUTPUT = click.option("-o", "--output", help="Directory of the set (default: runs/benchmark_<name>_<tier>, "
                                               "runs/benchmark_rbfe_<name>_<tier> with --protocol rbfe); its "
                                               "configuration files are in <directory>/configs.")
-_SETTINGS = click.option("--settings", "settings_file", type=click.Path(exists=True, dir_okay=False),
-                         help="A YAML of settings put on top of those of the set's example, e.g. "
-                              "'forcefield: {ligand: openff-2.3.0}' (not system or output: the benchmark gives them).")
 _GPUS = click.option("--gpus", help="'auto' or a comma separated list of CUDA device numbers.")
 _REPEATS = click.option("--repeats", type=int, help="The number of repeats (abfe).")
 
@@ -558,7 +639,10 @@ def _benchmark_settings(name: str, tier: str, repeats, gpus, protocol: str) -> d
     if protocol == "abfe":
         from cufep.benchmarks.runner import example_notices
 
-        example, notices = example_notices(name)
+        try:
+            example, notices = example_notices(name)
+        except (ValueError, KeyError) as exc:
+            raise click.ClickException(str(exc)) from exc
         for notice in notices:
             click.echo(f"note: {example}: {notice}", err=True)
     settings: dict = {}

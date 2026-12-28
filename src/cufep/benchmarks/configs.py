@@ -89,12 +89,18 @@ def settings_differences(written: dict, given: dict) -> list[str]:
     setting (``name: written -> given``); empty when they are the same."""
     a, b = _flat(written), _flat(given)
     return [f"{key}: {a.get(key, 'not set')} (the files) -> {b.get(key, 'not set')} (this command)"
-            for key in sorted(set(a) | set(b)) if a.get(key) != b.get(key)]
+            for key in sorted(set(a) | set(b)) if key not in a or key not in b or a[key] != b[key]]
 
 
 def merged(base: dict, top: dict) -> dict:
     """``base`` with the settings of ``top`` in place of its own (sections merged, other values replaced)."""
     out = copy.deepcopy(base)
+    # Input examples have passed through model_dump and already contain the
+    # instantaneous mover's defaults. Apply the YAML rule for switching to
+    # individual NCMC trials here too.
+    if top.get("ncmc") is not None and base.get("ncmc") is None:
+        out.pop("attempts", None)
+        out.pop("batch_size", None)
     for key, value in top.items():
         if isinstance(value, dict) and isinstance(out.get(key), dict):
             out[key] = merged(out[key], value)
@@ -128,8 +134,11 @@ def set_configuration(name: str, protocol: str, tier: str, out_dir, settings: di
         Config.model_validate(data)
         return data
     from cufep.benchmarks.relative import benchmark_rbfe_data
+    from cufep.benchmarks.runner import load_registry
     from cufep.rbfe.config import RbfeConfig
 
+    if "published_edges" in load_registry().get(name, {}) and "edges" in (settings.get("network") or {}):
+        raise BenchmarkFilesError(f"{name}: network.edges is fixed by the published map")
     data = merged(benchmark_rbfe_data(name, tier, out_dir), settings)
     data = absolute_input_paths(data, input_paths(protocol), Path.cwd())
     config = RbfeConfig.model_validate(data)
@@ -166,6 +175,19 @@ def compound_configurations(protocol: str, data: dict, log=None) -> tuple[dict, 
         one["network"]["edges"] = [[a, b]]
         out.append((edge_name(a, b), one))
     return data, out, how
+
+
+def check_full_absolute(name: str, ligands: list[str], repeats: int) -> None:
+    """The preview and the files must cover the same published compounds and repeats."""
+    from cufep.benchmarks.published import state_table
+    from cufep.benchmarks.runner import load_registry
+
+    entry = load_registry().get(name, {})
+    if "states" in entry:
+        if set(ligands) != set(state_table(entry)):
+            raise BenchmarkFilesError("the full benchmark requires every compound in the reference")
+        if repeats != entry["repeats"]:
+            raise BenchmarkFilesError(f"full {name} requires {entry['repeats']} repeats")
 
 
 def config_dir(out_dir) -> Path:
@@ -221,14 +243,25 @@ def _write_files(name: str, protocol: str, tier: str, out_dir: Path, settings_fi
             "again, move that directory away")
     data = set_configuration(name, protocol, tier, out_dir, given)
     data, compounds, how = compound_configurations(protocol, data, log)
-    folder.mkdir(parents=True, exist_ok=True)
-    publish_text(folder / SET_FILE, _dump(data))
-    for compound, values in compounds:
-        publish_text(folder / f"{compound}.yaml", _dump(values))
     index = {"benchmark": name, "protocol": protocol, "tier": tier, "directory": str(out_dir),
              "settings_file": None if settings_file is None else str(settings_file), "settings": given,
              "compounds_from": how, "set": SET_FILE,
              "compounds": [{"name": compound, "file": f"{compound}.yaml"} for compound, _values in compounds]}
+    from cufep.benchmarks.runner import load_registry
+    entry = load_registry()[name]
+    if "states" in entry:
+        from cufep.benchmarks.published import fingerprints
+        from cufep.benchmarks.reuse import implementation_digest
+        if tier == "full" and protocol == "abfe":
+            check_full_absolute(name, [lig for lig, _ in compounds], data["sampling"]["repeats"])
+        if protocol == "rbfe":
+            index["compounds_from"] = "published directed map"
+        index["input_sha256"] = fingerprints(entry)
+        index["implementation_sha256"] = implementation_digest()
+    folder.mkdir(parents=True, exist_ok=True)
+    publish_text(folder / SET_FILE, _dump(data))
+    for compound, values in compounds:
+        publish_text(folder / f"{compound}.yaml", _dump(values))
     publish_text(folder / INDEX, _dump(index))
     return folder
 
@@ -256,14 +289,6 @@ def _compounds_of_the_set(protocol: str, whole) -> list[str]:
     return [edge_name(*e) for e in (whole.network.edges or [])]
 
 
-def _flat(data: dict, path: str = "") -> dict:
-    out = {}
-    for key, value in data.items():
-        name = f"{path}.{key}" if path else key
-        out.update(_flat(value, name) if isinstance(value, dict) else {name: value})
-    return out
-
-
 def load_files(out_dir, index: dict) -> tuple[object, list[tuple[str, object]], dict[str, str]]:
     """(the configuration of the set, (name, configuration) of every compound whose file can be read, the reason for
     every compound whose file cannot), read as ``cufep run`` or ``cufep rbfe run`` reads a file. Refused before
@@ -278,6 +303,8 @@ def load_files(out_dir, index: dict) -> tuple[object, list[tuple[str, object]], 
     protocol = index["protocol"]
     load = _loader(protocol)
     whole = load(folder / index["set"])
+    from cufep.benchmarks.published import validate_selection
+    validate_selection(index, whole)
     if Path(whole.output.dir).resolve() != out_dir:
         raise BenchmarkFilesError(f"{folder / index['set']}: output.dir is {whole.output.dir}, not the directory of "
                                   f"the set {out_dir}; nothing was run")
@@ -622,6 +649,12 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
     refuse_links_on_the_way(out_dir, [config_dir(out_dir)])
     protocol = index["protocol"]
     whole, compounds, unreadable = load_files(out_dir, index)
+    if "input_sha256" in index:
+        from cufep.benchmarks.reuse import implementation_digest
+
+        if index.get("implementation_sha256") != implementation_digest():
+            raise BenchmarkFilesError("the implementation changed since the published map was configured. "
+                                      "Use the original image or generate new configs in a fresh directory")
     listed = [entry["name"] for entry in index["compounds"]]
     unknown = sorted(set(only or []) - set(listed))
     if unknown:

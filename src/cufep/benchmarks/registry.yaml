@@ -29,3 +29,36 @@ a2a:
   ligands: benchmarks/a2a/ligands.sdf
   reference: benchmarks/a2a/ligands.csv
   subset: [4e, 4c, 4g, 4d, 4q]
+
+# For these versioned maps the public edges, including state names and direction, are part of the input.
+jnk1_charge:
+  title: JNK1, Ross et al. v1.0 charge_annhil/jnk1 (5 states, 3 compounds)
+  rbfe_example: benchmarks/jnk1_charge/rbfe.yaml
+  protein: benchmarks/jnk1_charge/inputs/jnk1_protein.pdb
+  ligands: benchmarks/jnk1_charge/inputs/jnk1_ligands.sdf
+  reference: benchmarks/jnk1_charge/ligands.csv
+  fepplus_edges: benchmarks/jnk1_charge/inputs/jnk1_out.csv
+  pka: benchmarks/jnk1_charge/inputs/jnk1_pka.txt
+  published_edges: benchmarks/jnk1_charge/inputs/jnk1_edges.csv
+  states: 5
+  edges: 8
+thrombin_grandfep:
+  title: Thrombin, Hui and de Groot 2026 (GrandFEP)
+  rbfe_example: benchmarks/protocols/thrombin_relative.yaml
+  protein: benchmarks/thrombin_grandfep/protein.pdb
+  ligands: benchmarks/thrombin_grandfep/ligands.sdf
+  reference: benchmarks/thrombin_grandfep/ligands.csv
+  grandfep_dg: benchmarks/thrombin_grandfep/references.csv
+  grandfep_ddg: benchmarks/thrombin_grandfep/edge_references.csv
+  published_edges: benchmarks/thrombin_grandfep/edges.csv
+  states: 21
+  edges: 21
+thrombin_abfep_holo:
+  title: Thrombin holo, Chen et al. 2023
+  example: benchmarks/protocols/thrombin_absolute.yaml
+  protein: benchmarks/thrombin_abfep_holo/protein.pdb
+  ligands: benchmarks/thrombin_abfep_holo/ligands.sdf
+  reference: benchmarks/thrombin_abfep_holo/ligands.csv
+  subset: [6a, 6b, 3a, 3b, 1a]
+  states: 11
+  repeats: 3

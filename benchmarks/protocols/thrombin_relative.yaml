@@ -1,0 +1,11 @@
+# NPT control for the water exchange comparison. The registry supplies the directed map.
+system:
+  protein: ../thrombin_grandfep/protein.pdb
+  ligands: ../thrombin_grandfep/ligands.sdf
+backend:
+  name: openmm
+sampling:
+  gcmc:
+    enabled: false
+output:
+  dir: runs/benchmark_rbfe_thrombin_grandfep_full

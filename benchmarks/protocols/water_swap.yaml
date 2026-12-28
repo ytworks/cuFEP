@@ -1,0 +1,11 @@
+# Complex leg only. Pair with the complete Thrombin NPT map.
+backend:
+  name: openmm
+sampling:
+  gcmc:
+    enabled: false
+  water_swap:
+    enabled: true
+    center_atom: "H:189:CG"
+    radius_nm: 0.85
+    interval_ps: 25.6

@@ -4,3 +4,6 @@ runs
 **/*.pyc
 spikes/out
 *.egg-info
+benchmarks/thrombin_grandfep
+benchmarks/thrombin_abfep_holo
+benchmarks/.thrombin_*.*

@@ -10,3 +10,8 @@ core.*
 # Claude Code: working copies of parallel sessions, personal settings
 .claude/worktrees/
 .claude/settings.local.json
+
+# Published benchmark data imported into a local checkout
+/benchmarks/thrombin_grandfep/
+/benchmarks/thrombin_abfep_holo/
+/benchmarks/.thrombin_*.*/

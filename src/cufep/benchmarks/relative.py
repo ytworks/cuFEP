@@ -2,10 +2,9 @@
 
 A set runs with the settings of its relative example (``rbfe_example`` in the registry): everything in that
 configuration but the input files, which are the set's, the ligands and their network, and the output
-directory. ``full`` runs every compound of the set on the LOMAP network of ``cufep rbfe`` (``network.edges``
-of the example is not used); ``smoke`` runs the first edge of the example alone, with shortened sampling (never
-lengthening a setting of the example). The experimental values are those of the set's table
-(``ligands.csv``), which the relative calculation also uses to set the one constant of the dG.
+directory. ``full`` runs every compound on the registered directed map when present, otherwise on the
+LOMAP network. ``smoke`` uses the first published or example edge with shortened sampling. The experimental
+values of the set's table set the additive constant of the dG, after population weighting where needed.
 """
 from __future__ import annotations
 
@@ -32,7 +31,9 @@ def _entry(name: str) -> dict:
 
 
 def example_path(name: str) -> Path:
-    return data_root() / _entry(name)["rbfe_example"]
+    from cufep.benchmarks.published import inputs
+
+    return data_root() / inputs(name, "rbfe")["rbfe_example"]
 
 
 def benchmark_rbfe_config(name: str, tier: str, out_dir: str | Path | None = None):
@@ -58,8 +59,12 @@ def benchmark_rbfe_data(name: str, tier: str, out_dir: str | Path | None) -> dic
     data["system"].update(protein=str(root / entry["protein"]), ligands=str(root / entry["ligands"]),
                           experiment=None)
     data["output"]["dir"] = str(out_dir or Path("runs") / f"benchmark_rbfe_{name}_{tier}")
+    edges = example.network.edges
+    if "published_edges" in entry:
+        from cufep.benchmarks.published import directed_map
+        edges = list(directed_map(entry))
     if tier == "smoke":
-        first = [list(example.network.edges[0])] if example.network.edges else None
+        first = [list(edges[0])] if edges else None
         if first is None:
             raise ValueError(f"{example_path(name)} gives no edge for the smoke tier")
         data["system"]["ligand_names"] = first[0]
@@ -67,12 +72,16 @@ def benchmark_rbfe_data(name: str, tier: str, out_dir: str | Path | None) -> dic
         _shorten(data, SMOKE)
     else:
         data["system"]["ligand_names"] = None
-        data["network"]["edges"] = None
+        data["network"]["edges"] = [list(e) for e in edges] if "published_edges" in entry else None
     return data
 
 
 def experiment(name: str) -> dict[str, float]:
     """The experimental dG (kcal/mol) of every compound of the set, from its table."""
+    if "pka" in _entry(name):
+        # Experimental affinities belong to the parents. Only the post-integration report
+        # can reference the result to their mean.
+        return {}
     return {compound: ref["exp"] for compound, ref in read_reference(name).items()}
 
 
@@ -83,6 +92,11 @@ def published_edges(name: str) -> dict[frozenset, dict]:
     The map names its records (A2A: "4e D", 4jS ...), the set its compounds: a record is the compound whose record
     it is in the set's table (``sdf_record``), and an edge of another state of a compound (its other rotamer, its
     deprotonated form) is not an edge of the set (review of PR #21: the A2A edges were looked up by record names)."""
+    if "grandfep_dg" in _entry(name):
+        from cufep.benchmarks.published import directed_map
+        return {frozenset((a, b)): {"ligand_a": a, "ligand_b": b, "exp_ddg": value,
+                                    "bennett_ddg": None, "bennett_se": None, "ccc_ddg": None, "ccc_se": None}
+                for (a, b), value in directed_map(_entry(name)).items()}
     root = data_root()
     with open(root / _entry(name)["reference"], newline="") as fh:
         compound_of = {r["sdf_record"].strip(): r["compound"].strip() for r in csv.DictReader(fh)}
@@ -115,6 +129,8 @@ def plan_rows(name: str, rcfg) -> tuple[list, list[tuple[str, str]], str, list[d
 
     ligands = ligands_of(rcfg)
     edges, how = edges_of(rcfg, ligands, lambda _line: None)
+    if "published_edges" in _entry(name):
+        how = "published directed map"
     published = published_edges(name)
     rows = mapped_edges(rcfg, ligands, edges)
     for r in rows:
@@ -134,7 +150,7 @@ def plan_lines(name: str, tier: str, rcfg) -> list[str]:
              "", "| edge | atoms mapped | unique to A | unique to B | LOMAP score | in the published map |",
              "|---|---|---|---|---|---|"]
     lines += [f"| {r['ligand_a']} -> {r['ligand_b']} | {r['mapped']} | {r['unique_a']} | {r['unique_b']} | "
-              f"{r['lomap_score']:.2f} | {'yes' if r['in_published_map'] else 'no'} |" for r in rows]
+              f"{_f(r['lomap_score'], missing='SepTop')} | {'yes' if r['in_published_map'] else 'no'} |" for r in rows]
     return lines
 
 
@@ -415,6 +431,9 @@ def report(name: str, run_dir: str | Path, write: bool = True) -> str:
     run_dir = Path(run_dir)
     summary = json.loads((run_dir / "summary.json").read_text())
     check_run_is_of_the_set(name, list(summary["ligands"]), run_dir)
+    if "published_edges" in _entry(name):
+        from cufep.benchmarks.map_report import map_report
+        return map_report(name, run_dir, summary, write)
     network = run_dir / "network.json"
     edges_from = json.loads(network.read_text()).get("edges_from") if network.exists() else None
     ligands, edges, shifted = _rows(name, run_dir, summary)

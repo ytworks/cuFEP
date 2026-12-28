@@ -4,6 +4,85 @@
 |---|---|---|---|
 | `tyk2` | TYK2 kinase (PDB 4GIH) | `jacs_set/tyk2` | 16 |
 | `a2a` | Adenosine A2A receptor (PDB 5OLZ), membrane | `gpcrs/a2a_hip278` | 17 compounds (29 states) |
+| `jnk1_charge` | JNK1 kinase, RBFE | Ross v1.0 `charge_annhil/jnk1` | 5 states of 3 compounds, 8 edges |
+| `thrombin_grandfep` | Thrombin, RBFE | Hui and de Groot | 21 states, 21 edges |
+| `thrombin_abfep_holo` | Thrombin, experimental ABFE | Chen et al., holo | 11 ligands, 3 repeats each |
+
+## Published maps
+
+The three new entries use the published input states and directed maps with cuFEP's
+force fields. Import both Thrombin sets separately following the [source and licence
+notes](THIRD_PARTY/thrombin.md). The imported material stays out of Git and the Docker
+build context. The original
+JNK1 files are from [Ross v1.0](https://github.com/schrodinger/public_binding_free_energy_benchmark/tree/b93b88882ddd6808d0930d74ff32a3c5c6ef3f5e)
+under the MIT licence. File hashes are in `THIRD_PARTY/SHA256SUMS`.
+
+Use the same pinned image and data root throughout. For a frozen run, set `IMAGE` to the
+image built from the chosen commit. Replace `cufep` in every command below with
+`spikes/run_frozen.sh --work-data` from the repository root. This reads the imported
+inputs and settings under `/work` while keeping the installed code in the image.
+Without this flag the image uses its bundled data, which omit both Thrombin sets.
+
+```bash
+spikes/run_frozen.sh --work-data benchmark plan thrombin_grandfep --protocol rbfe --tier full
+```
+
+First check the inputs and generate all configurations without MD.
+
+```bash
+cufep benchmark plan jnk1_charge --protocol rbfe --tier full
+cufep benchmark plan thrombin_grandfep --protocol rbfe --tier full
+cufep benchmark plan thrombin_grandfep --protocol rbfe --tier full --settings benchmarks/protocols/water_swap.yaml
+cufep benchmark plan thrombin_abfep_holo --protocol abfe --tier full
+cufep benchmark configs jnk1_charge --protocol rbfe --tier full -o runs/jnk
+cufep benchmark configs thrombin_grandfep --protocol rbfe --tier full -o runs/control
+cufep benchmark configs thrombin_grandfep --protocol rbfe --tier full -o runs/swap --settings benchmarks/protocols/water_swap.yaml
+cufep benchmark configs thrombin_abfep_holo --protocol abfe --tier full -o runs/holo
+```
+
+**Validation sequence after GPU checks.** Both Thrombin arms use stock OpenMM and NPT
+during ordinary MD. The only difference is the complex water move. The matched solvent
+legs are copied once, including their samples and restart records. Reuse requires a
+fresh target, identical code and inputs, matching solvent conditions and a completed
+control. The normal resume checks still apply. An interrupted copy cannot publish a
+partial set of edges.
+
+```bash
+cufep benchmark run jnk1_charge --protocol rbfe --tier full -o runs/jnk
+cufep benchmark run thrombin_grandfep --protocol rbfe --tier full -o runs/control
+cufep benchmark reuse-solvent runs/control runs/swap --dry-run
+cufep benchmark reuse-solvent runs/control runs/swap
+cufep benchmark run thrombin_grandfep --protocol rbfe --tier full -o runs/swap
+```
+
+Each full run keeps every edge in the denominator. The 79 distinct legs comprise
+21 shared solvent legs, 42 Thrombin complexes and 16 JNK1 legs. The initial
+12 windows × 5 ns give 4.74 µs of production before adaptive additions, equilibration
+or switching. GrandFEP used 16 windows, one 15 ns complex run and three shared 8 ns
+solvent runs per window. Its published results are separate comparators. The
+paired difference cancels the common solvent. With one repeat its standard error
+assumes independent complex estimates. The JNK1 report uses the pH 7.2 solution
+populations, sums binding constants within each parent and propagates the state
+covariance before comparing three compounds. Experimental parent values must not
+be fitted as independent measurements of every microstate.
+
+The report in `rbfe_report.json`, Markdown and CSV distinguishes coverage from
+accuracy. The comparison requires the complete map, all planned repeats and full
+lengths. Smoke runs and short diagnostics do not qualify. The overlap and sampling
+checks are unchanged. The [holo configuration](protocols/thrombin_absolute.yaml)
+preserves chain I, including the protonated sulfate, as a whole molecule with NAGL
+charges. The ligands still use AM1-BCC. This is a cuFEP parameterization of the public
+structure. Its counterion path and the receptor need physical validation before using
+the comparison. After GPU validation the full command is
+`cufep benchmark run thrombin_abfep_holo --protocol abfe --tier full -o runs/holo`.
+Only all 11 ligands with all three full repeats qualify for the report.
+
+To inventory all public maps without launching extra benchmarks, run
+`cufep benchmark audit PATH_TO_ROSS_V1 -o runs/audit.json` on the extracted tree.
+The cycle rank change is a screening flag. It does not prove that a ring bond is broken
+by the chosen atom mapping. Public CSVs do not recover exclusions stored only in FMP.
+
+## TYK2 and A2A
 
 A set runs with the settings of its example (`examples/kinase_tyk2/config.yaml`,
 `examples/membrane_a2a/config.yaml`; `src/cufep/benchmarks/registry.yaml`): everything in that
