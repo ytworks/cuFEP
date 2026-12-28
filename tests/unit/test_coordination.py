@@ -67,10 +67,14 @@ def _inputs(tmp_path, pairs=_PAIRS, records=(), xml=_TERMS):
 
 @pytest.mark.parametrize("records", [(), ("CONECT   77   78   79",)])
 def test_explicit_coordination_energy_and_charge(tmp_path, records):
+    from cufep.workflow import _solute_of
+
     pdb, spec = _inputs(tmp_path, records=records)
     ff = make_forcefield(spec)
     prepared = prepare_protein(pdb, forcefield=ff)
     assert _charges(ff, prepared)[-4:] == pytest.approx([1.4, -.7, -1.1, .4])
+    assert _solute_of(prepared.topology, [])["protein"] == [
+        a.index for a in prepared.topology.atoms() if a.residue.chain.id == "A"]
     bonds = [(a.name, b.name) for a, b in prepared.topology.bonds() if a.name == "ZN" or b.name == "ZN"]
     assert len(bonds) == 2 and {s for pair in bonds for s in pair} == {"ZN", "CL", "O"}
     system = ff.createSystem(prepared.topology)
@@ -123,6 +127,9 @@ def test_custom_cysteine_donor_keeps_peptide_links_and_its_own_parameters(tmp_pa
     # charge and type. Its graph alone is indistinguishable from the default CYX.
     from xml.etree import ElementTree as ET
 
+    from cufep.config.schema import Rest2Config
+    from cufep.workflow import _solute_of, rest2_region
+
     base = app.ForceField("amber14/protein.ff14SB.xml")._templates["CYM"]
     tree = ET.fromstring(_TERMS)
     ET.SubElement(tree.find("AtomTypes"), "Type", {"name": "mtS", "class": "mtS", "element": "S", "mass": "32"})
@@ -158,6 +165,22 @@ def test_custom_cysteine_donor_keeps_peptide_links_and_its_own_parameters(tmp_pa
     assert _charges(ff, protein)[sg.index] == pytest.approx(-.8844)
     assert sum(a.residue != b.residue for a, b in protein.topology.bonds()) == 3
     assert [r.name for r in protein.topology.residues()] == ["GLY", "CZS", "GLY", "MZN"]
+    members = _solute_of(protein.topology, [])
+    hot, _ = rest2_region(Rest2Config(region="protein"), protein.topology, protein.positions_nm(),
+                          [], members["protein"], protein.input_chains)
+    donor = {a.index for a in sg.residue.atoms()}
+    assert len(donor.intersection(hot)) == len(donor) == 10
+    assert members["solute"] == members["protein"] == sorted(hot) == [
+        a.index for a in protein.topology.atoms() if a.residue.name != "MZN"]
+    # Modeller copies topology objects when a cofactor or solvent is added. A molecule
+    # on another chain with matching atom names must not inherit the donor's role.
+    cofactor = app.Topology()
+    residue = cofactor.addResidue("X01", cofactor.addChain("Z"))
+    for atom in sg.residue.atoms():
+        cofactor.addAtom(atom.name, atom.element, residue)
+    model = app.Modeller(protein.topology, protein.positions)
+    model.add(cofactor, protein.positions_nm()[sorted(donor)] * unit.nanometer)
+    assert _solute_of(model.topology, [])["protein"] == members["protein"]
 
 
 @pytest.mark.needs("rdkit", "openff.toolkit")

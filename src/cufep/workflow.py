@@ -426,9 +426,12 @@ def _remove_clashing_waters(modeller, ligand_xyz_nm: np.ndarray) -> int:
 def _solute_of(topology, ligand_atoms) -> dict:
     """The atoms of the protein, of the ligand and of both (the solute) in a topology, as a
     prepared system records them (:func:`_write_system`, :func:`load_prepared`)."""
+    from cufep.prep.coordination import prepared_peptide_donors
     from cufep.prep.protein import AMINO_ACIDS, CAPS
 
-    protein = [a.index for a in topology.atoms() if a.residue.name in AMINO_ACIDS or a.residue.name in CAPS]
+    donors = prepared_peptide_donors(topology)
+    protein = [a.index for a in topology.atoms()
+               if a.residue.name in AMINO_ACIDS or a.residue.name in CAPS or a.residue in donors]
     ligand = [int(i) for i in ligand_atoms]
     return {"topology": topology, "protein": protein, "ligand": ligand, "solute": sorted(set(protein) | set(ligand))}
 
