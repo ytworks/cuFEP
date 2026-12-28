@@ -26,10 +26,28 @@ input check use `plan`.
 The default comparison requires cuPotential and CUDA. It evaluates the same
 positions with OpenMM in double precision, OpenMM at the plugin precision
 and cuPotential. The plugin uses mixed precision for a request of double.
+
+Even with `backend.name: openmm`, the two-backend comparison prepares one
+system per leg using cuPotential's box requirements. The solvent box is
+cubic and the minimum height for water boxes includes the usual margin
+above three times the cutoff. This can change the water count relative to
+stock OpenMM production. Both backends evaluate the same box and atoms.
+`comparison.json` records the sizing rule as `box_built_for_backend`.
+The configured backend still applies to SepTop endpoint MD.
+
 `--stock-only` checks the fast energy evaluation against direct OpenMM
 evaluation and checks that energies and forces are finite. This option uses
-the configured OpenMM platform, defaulting to CPU when the YAML omits it.
+the stock box requirements and the configured OpenMM platform, defaulting
+to CPU when the YAML omits it.
 It provides no comparison against cuPotential.
+
+The absolute comparison (`cufep validate`) uses the same two-backend box
+rule. With a stock configuration or a saved preparation that does not
+record cuPotential boxes, it prepares the comparison in a separate
+`.abfe-validation-*` directory under `output.dir`, preserving the production
+preparation. The absolute command prints the path of its new
+`abfe-comparison-*/comparison.json`. Its coordinates are three frames from
+each of three states on the unrestrained discharge and vanish path.
 
 See `resolved_config.yaml` and `comparison.json` in the new directory.
 Each leg uses the first, middle and last windows for minimization, then
@@ -45,6 +63,16 @@ free energy.
   against direct calculations on each backend.
 * `largest_force_difference_kJ_mol_nm` gives the maximum norm of a difference
   between atomic force vectors in kJ/(mol nm).
+
+For both commands, `legs.<leg>.pairs` keeps the individual comparisons.
+Rows are configurations. Columns are the states in `states`, indexed from
+zero. Subtract the energy at the row's `own_states` index when comparing
+states. `reference_deltas_kT` gives that difference on the double precision
+reference. The other two energy matrices give signed differences of those
+changes, first direct evaluation minus reference, then fast evaluation
+minus direct. The force matrix gives the largest atomwise difference per
+configuration and state. Inspect both adjacent and distant windows. Even
+extreme energies on recoupling are retained. A null is unavailable.
 
 Unavailable backends, failed legs, nonfinite values or missing comparisons
 fail the command. A successful exit means the requested measurements were

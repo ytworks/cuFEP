@@ -79,6 +79,67 @@ def test_validation_fails_without_a_real_comparison(tmp_path, monkeypatch):
     assert result.exit_code == 1 and "not installed" in result.output
 
 
+@pytest.mark.needs("openff.toolkit", "rdkit", "openmmforcefields", "kartograf", "lomap", "cinnabar")
+@pytest.mark.parametrize("protocol", ["rbfe", "abfe"])
+def test_two_backend_validation_of_stock_input_prepares_compatible_boxes(tmp_path, monkeypatch, protocol):
+    """The stock solvent dodecahedron (2.121 nm high) fails the plugin's 0.9 nm cutoff check."""
+    from test_rbfe_run import _config, _ligands, _protein
+
+    from cufep import run, validate, workflow
+    from cufep.backends.cupotential import CuPotentialBackend
+    from cufep.config.auto import AutoReport
+    from cufep.config.schema import Config
+    from cufep.prep import ligand
+
+    root = tmp_path / "out"
+    ligands = _ligands(tmp_path, root)
+    pair = _config(tmp_path, root, "fixed")
+    pair.dynamics.cutoff_nm = 0.9
+    pair.solvation.box_shape = "dodecahedron"
+    pair.solvation.padding_complex_nm = 2.0
+    pair.solvation.padding_solvent_nm = 1.5
+    monkeypatch.setattr(CuPotentialBackend, "available", staticmethod(lambda: (True, "")))
+    monkeypatch.setattr(run, "prepare_protein_and_settings", lambda c, *a: (c, AutoReport(), _protein()))
+    assign = ligand.assign_partial_charges
+    monkeypatch.setattr(ligand, "assign_partial_charges",
+                        lambda mol, method, **kw: assign(mol, method, cache_dir=root / "cache"))
+    checked = []
+
+    def check(system):
+        CuPotentialBackend.check_system(system, integrator="stock")
+        checked.append(system.getNumParticles())
+
+    if protocol == "rbfe":
+        def compare(cfg, built, states, device, stock_only):
+            check(built.hybrid.system)
+            return {}
+
+        monkeypatch.setattr(validate, "_hybrid_comparison", compare)
+        assert validate.validate_rbfe(pair)
+        report = json.loads(next(root.glob("rbfe-validation-*/comparison.json")).read_text())
+        assert report["box_built_for_backend"] == "cupotential"
+        assert pair.backend.name == "openmm" and pair.backend.platform == "CPU"
+        assert not (root / "edges").exists()
+    else:
+        cfg = Config(system={"protein": pair.system.protein, "ligand": pair.system.ligands},
+                     backend=pair.backend, solvation=pair.solvation, output={"dir": root})
+        monkeypatch.setattr(workflow, "ligands_of_run", lambda *args: ligands)
+
+        def compare_absolute(resolved, mol, protein, directory, device, echo):
+            import openmm as mm
+
+            workflow.prepare_ligand(resolved, mol, protein, directory, False, resolved.solvation.box_shape, echo)
+            for leg in ("complex", "solvent"):
+                check(mm.XmlSerializer.deserialize(workflow.load_prepared(directory / "prep", leg)["system_xml"]))
+            return True
+
+        monkeypatch.setattr(validate, "_compare", compare_absolute)
+        assert validate.validate(cfg)
+        assert cfg.backend.name == "openmm" and cfg.backend.platform == "CPU"
+        assert not (root / ligands[0].name / "prep").exists()
+    assert len(checked) == 2
+
+
 def test_comparison_detects_known_energy_and_force_differences_on_identical_coordinates(monkeypatch):
     """Exercise the three-context comparison on stock OpenMM with one deliberately perturbed backend."""
     from types import SimpleNamespace
@@ -118,6 +179,12 @@ def test_comparison_detects_known_energy_and_force_differences_on_identical_coor
     expected = 2 / (R_GAS * cfg.thermodynamics.temperature_K)
     assert row["direct_vs_reference_kT"]["cuPotential mixed"]["worst"] == pytest.approx(expected)
     assert all(r["worst"] == pytest.approx(0) for r in row["fast_vs_direct_kT"].values())
+    pairs = row["pairs"]
+    deltas = np.array(pairs["direct_minus_reference_kT"]["cuPotential mixed"])
+    np.testing.assert_allclose(np.diag(deltas), 0)
+    assert abs(deltas[0, -1]) == pytest.approx(expected)
+    assert deltas[-1, 0] == pytest.approx(-deltas[0, -1])
+    assert np.max(pairs["max_atom_force_error_kJ_mol_nm"]["cuPotential mixed"]) == pytest.approx(5)
 
 
 @pytest.mark.needs("openff.toolkit", "rdkit", "openmmforcefields", "kartograf", "lomap", "cinnabar")
@@ -174,6 +241,7 @@ def test_validate_stock_uses_both_prepared_hybrids_and_the_requested_grid(tmp_pa
     assert result.exit_code == 0, result.output
     data = json.loads(next(out.glob("rbfe-validation-*/comparison.json")).read_text())
     assert data["stock_only"] and set(data["legs"]) == {"complex", "solvent"}
+    assert data["box_built_for_backend"] == "openmm"
     for row in data["legs"].values():
         assert [s["lambda_hybrid"] for s in row["states"]] == [0, .5, 1]
         stats = row["fast_vs_direct_kT"][row["reference"]]

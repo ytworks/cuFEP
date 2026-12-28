@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from tempfile import mkdtemp
 
 import numpy as np
 
@@ -116,6 +117,14 @@ def verdict(results: dict[str, bool | None]) -> bool:
     return bool(results) and all(value is True for value in results.values())
 
 
+def _comparison_preparation(cfg):
+    """Use the stricter box rule for both backends, independently of the requested production backend."""
+    prep = cfg.model_copy(deep=True)
+    prep.backend.name = "cupotential"
+    prep.backend.platform = "CUDA"
+    return prep
+
+
 def validate(cfg, ligand_name: str | None = None, device: int = 0, echo=print) -> bool:
     from cufep import run as driver
     from cufep.backends.cupotential import CuPotentialBackend
@@ -134,14 +143,63 @@ def validate(cfg, ligand_name: str | None = None, device: int = 0, echo=print) -
     resolved, _report, protein, _ = driver.plan(cfg, echo, [ligand])
     out_dir = Path(resolved.output.dir)
     lig_dir = ligand_directories(out_dir, [ligand.name])[ligand.name]
-    # the prepared systems are those of `cufep run` in the same directory: the lock of the directory
-    # keeps the two from making them at the same time (review of PR 1)
+    # Inspect a reusable preparation under the same lock as a run (review of PR 1).
     out_dir.mkdir(parents=True, exist_ok=True)
     lock = driver.lock_output_directory(out_dir)
     try:
+        record = lig_dir / "prep" / "prep.json"
+        if resolved.backend.name != "cupotential" or (
+                record.exists() and json.loads(record.read_text()).get("box_built_for_backend") != "cupotential"):
+            # A stock preparation can be too small. Do not replace it or leave a larger
+            # diagnostic box where a subsequent stock run would silently pick it up.
+            resolved = _comparison_preparation(resolved)
+            resolved.output.dir = Path(mkdtemp(prefix=".abfe-validation-", dir=out_dir))
+            lig_dir = resolved.output.dir / lig_dir.name
+            echo(f"Preparing shared cuPotential-compatible boxes for both backends under {lig_dir}")
         return _compare(resolved, ligand, protein, lig_dir, device, echo)
     finally:
         lock.close()
+
+
+def _state_pairs(ref, own, direct, fast, force_errors):
+    """Keep the full state-to-state observations, including very large cross energies."""
+    def changes(rows):
+        values = np.asarray(rows)
+        return values - values[np.arange(len(own)), own, None]
+
+    def numbers(values):
+        return [[float(x) if np.isfinite(x) else None for x in row] for row in values]
+
+    reference = changes(direct[ref])
+    return {"own_states": own, "reference_deltas_kT": numbers(reference),
+            "direct_minus_reference_kT": {k: numbers(changes(v) - reference)
+                                          for k, v in direct.items() if k != ref},
+            "fast_minus_direct_kT": {k: numbers(changes(v) - changes(direct[k])) for k, v in fast.items()},
+            "max_atom_force_error_kJ_mol_nm": {k: numbers(v) for k, v in force_errors.items()}}
+
+
+def _direct_frame(contexts, states, temperature, reference, direct, forces):
+    """Evaluate the same frame directly, retaining one state's reference forces at a time."""
+    import openmm.unit as u
+
+    from cufep.sampling.states import R_GAS, set_state
+
+    for rows in [*direct.values(), *forces.values()]:
+        rows.append([])
+    for state in states:
+        for name in (reference, *(key for key in contexts if key != reference)):
+            ctx = contexts[name]
+            set_state(ctx, state)
+            s = ctx.getState(getEnergy=True, getForces=True)
+            value = s.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole) / (R_GAS * temperature)
+            f = s.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer)
+            if not np.isfinite(value) or not np.isfinite(f).all():
+                raise ValueError(f"{name}: non-finite energy or force at {state}")
+            direct[name][-1].append(float(value))
+            if name == reference:
+                reference_force = f
+            else:
+                forces[name][-1].append(float(np.linalg.norm(f - reference_force, axis=1).max()))
 
 
 def _compare(resolved, ligand, protein, lig_dir, device: int, echo) -> bool:
@@ -150,6 +208,7 @@ def _compare(resolved, ligand, protein, lig_dir, device: int, echo) -> bool:
 
     from cufep.backends import get_backend
     from cufep.backends.cupotential import CuPotentialBackend
+    from cufep.files import publish_text
     from cufep.sampling.states import StateEnergyEvaluator
     from cufep.workflow import leg_system, load_prepared, prepare_ligand
 
@@ -159,6 +218,7 @@ def _compare(resolved, ligand, protein, lig_dir, device: int, echo) -> bool:
     info = json.loads((lig_dir / "prep" / "prep.json").read_text())
     T = resolved.thermodynamics.temperature_K
     results: dict[str, bool | None] = {}
+    diagnostics = {}
     not_compared: dict[str, str] = {}
     for leg in ("complex", "solvent"):
         results[leg] = None
@@ -218,12 +278,18 @@ def _compare(resolved, ligand, protein, lig_dir, device: int, echo) -> bool:
                 s = c.getState(getPositions=True)
                 frames.append((state, s.getPositions(asNumpy=True), s.getPeriodicBoxVectors()))
         rows = {name: [] for name in contexts}
+        direct = {name: [] for name in contexts}
+        ref = "stock double"
+        forces = {name: [] for name in contexts if name != ref}
         for _state, p, b in frames:
             for name, (c, _i, ev) in contexts.items():
                 c.setPeriodicBoxVectors(*b)
                 c.setPositions(p)
                 rows[name].append(ev.reduced_potentials()[0])
+            _direct_frame({k: v[0] for k, v in contexts.items()}, states, T, ref, direct, forces)
         own = [states.index(f[0]) for f in frames]
+        diagnostics[leg] = {"reference": ref, "states": [s.to_dict() for s in states],
+                            "pairs": _state_pairs(ref, own, direct, rows, forces)}
         compared = {name: between_state_differences(rows["stock double"], rows[name], own)
                     for name in ("stock mixed", "cuPotential")}
         # compared if every backend has a pair to compare; the numbers below are no verdict
@@ -250,6 +316,10 @@ def _compare(resolved, ligand, protein, lig_dir, device: int, echo) -> bool:
         )
         for c, _i, _e in contexts.values():
             del c
+    folder = Path(mkdtemp(prefix="abfe-comparison-", dir=resolved.output.dir))
+    record = {"ligand": ligand.name, "legs": diagnostics, "not_compared": not_compared}
+    publish_text(folder / "comparison.json", json.dumps(record, indent=2, allow_nan=False))
+    echo(f"Wrote state and force differences to {folder / 'comparison.json'}")
     echo("The two backends approximate Ewald sums differently; cuFEP never mixes samples from both backends in one "
          "estimate. The numbers are given without a verdict.")
     if not_compared:
@@ -285,7 +355,7 @@ def _hybrid_comparison(cfg, built, states, device, stock_only):
     from cufep.backends import get_backend
     from cufep.backends.base import backend_precision
     from cufep.rbfe.states import HybridEnergyEvaluator
-    from cufep.sampling.states import R_GAS, set_state
+    from cufep.sampling.states import set_state
 
     temperature = cfg.thermodynamics.temperature_K
     system = built.hybrid.system
@@ -314,7 +384,7 @@ def _hybrid_comparison(cfg, built, states, device, stock_only):
     evaluators = {name: HybridEnergyEvaluator(ctx, states, temperature, None) for name, ctx in contexts.items()}
     direct = {name: [] for name in contexts}
     fast = {name: [] for name in contexts}
-    forces = {name: 0.0 for name in contexts if name != ref}
+    forces = {name: [] for name in contexts if name != ref}
     own = sorted({0, len(states) // 2, len(states) - 1})
     for i in own:
         set_state(stock, states[i])
@@ -324,20 +394,7 @@ def _hybrid_comparison(cfg, built, states, device, stock_only):
         for name, ctx in contexts.items():
             ctx.setPositions(positions)
             fast[name].append(evaluators[name].reduced_potentials()[0])
-            direct[name].append([])
-        for state in states:
-            for name, ctx in contexts.items():
-                set_state(ctx, state)
-                s = ctx.getState(getEnergy=True, getForces=True)
-                value = s.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole) / (R_GAS * temperature)
-                f = s.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer)
-                if not np.isfinite(value) or not np.isfinite(f).all():
-                    raise ValueError(f"{name}: non-finite energy or force at lambda {state.lambda_hybrid}")
-                direct[name][-1].append(float(value))
-                if name == ref:
-                    reference_force = f
-                else:
-                    forces[name] = max(forces[name], float(np.linalg.norm(f - reference_force, axis=1).max()))
+        _direct_frame(contexts, states, temperature, ref, direct, forces)
     compared = {name: between_state_differences(direct[ref], rows, own)
                 for name, rows in direct.items() if name != ref}
     fast_error = {name: between_state_differences(direct[name], rows, own) for name, rows in fast.items()}
@@ -346,13 +403,12 @@ def _hybrid_comparison(cfg, built, states, device, stock_only):
         raise ValueError("could not compare every pair of hybrid states")
     return {"reference": ref, "states": [s.to_dict() for s in states], "minimized_at": own,
             "direct_vs_reference_kT": compared, "fast_vs_direct_kT": fast_error,
-            "largest_force_difference_kJ_mol_nm": forces}
+            "pairs": _state_pairs(ref, own, direct, fast, forces),
+            "largest_force_difference_kJ_mol_nm": {k: float(np.max(v)) for k, v in forces.items()}}
 
 
 def validate_rbfe(cfg, edge=None, device=0, echo=print, *, stock_only=False):
     """Prepare a directed edge in isolation, including both physical searches for automatic SepTop."""
-    from tempfile import mkdtemp
-
     import yaml
 
     from cufep.backends.cupotential import CuPotentialBackend
@@ -403,7 +459,10 @@ def validate_rbfe(cfg, edge=None, device=0, echo=print, *, stock_only=False):
     cfg = edge_config(resolved, a, b)
     by_name = {lig.name: lig for lig in ligands}
     edge_dir = folder / "edges" / edge
-    prepare_edge(cfg, by_name[a], by_name[b], protein, edge_dir, cfg.solvation.box_shape, echo)
+    prep = cfg if stock_only else _comparison_preparation(cfg)
+    if prep.backend.name != cfg.backend.name:
+        echo("Preparing shared cuPotential-compatible boxes for both backends.")
+    prepare_edge(prep, by_name[a], by_name[b], protein, edge_dir, cfg.solvation.box_shape, echo)
     results = {}
     for leg in ("complex", "solvent"):
         selections = None
@@ -417,8 +476,9 @@ def validate_rbfe(cfg, edge=None, device=0, echo=print, *, stock_only=False):
         states = _hybrid_states(cfg, edge, leg)
         echo(f"{edge} {leg}: comparing {len(states)} morph states at the initial or supplied windows")
         results[leg] = _hybrid_comparison(cfg, built, states, device, stock_only)
-        echo(json.dumps({k: v for k, v in results[leg].items() if k != "states"}, allow_nan=False))
+        echo(json.dumps({k: v for k, v in results[leg].items() if k not in ("states", "pairs")}, allow_nan=False))
     report = {"edge": edge, "repeat": 0, "stock_only": stock_only,
+              "box_built_for_backend": prep.backend.name,
               "gamd_probe": bool(cfg.sampling.gamd.enabled), "legs": results}
     publish_text(folder / "comparison.json", json.dumps(report, indent=2, allow_nan=False))
     echo("The differences are reported without a numerical verdict.")
