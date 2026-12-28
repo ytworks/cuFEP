@@ -112,6 +112,13 @@ Open items:
 
 ## Change Log
 
+### 2026-12-29 — [progress] Generate and verify full binding comparisons
+- What: all 72 ordinary edges and 44 absolute inputs matched explicit controls. Added restartable
+  minimization, full series launch checks, scoring, state and solvent sensitivity procedures.
+  The 16 smoke legs reused identical samples on restart. Full-map estimates are pending.
+- Why: test each parameter while reserving fresh blocks to choose defaults.
+- Refs: PR #47, docs/binding-execution.md, docs/plans/2026-12-29-binding-defaults.md.
+
 ### 2026-12-29 — [progress] Check the same prepared box on both GPU backends
 - What: prepare dual checks with the stricter box rule, keeping ordinary stock preparations separate.
   All 1,998 CPU and 161 GPU checks passed across runs. Both legs ran on all eight inputs.
