@@ -79,16 +79,24 @@ def test_resume_checks_both_set_and_compound_before_submitting_missing_edges(run
     assert not calls
 
 
-def test_schedule_with_an_inserted_window_is_not_a_different_initial_grid(runner):
+@pytest.mark.parametrize("redistribute", [False, True])
+def test_schedule_with_an_inserted_window_is_not_a_different_initial_grid(runner, redistribute):
     start = [i / 100 for i in runner.initial_indices(12)]
     values = sorted([*start, 0.5])
+    if redistribute:
+        values = [0, 0.06, 0.12, *start[2:]]
     states = [{"lambda_hybrid": x, "rest2_scale": runner.rest2_scale_along_leg(["morph"], "morph", x, 1.5)}
               for x in values]
     schedule = dict(mode="adaptive", edge="a~b", leg="complex", seed=20261118, repeat=0, rest2_scale=1.5,
                     windows={"morph": values}, states=states,
                     provenance=dict(initial_windows={"morph": 12}, initial_lambda={"morph": start},
                                     overlap_threshold=0.04, overlap_matrix="stage", candidates=101))
-    assert max(runner.check_schedule(schedule, "a~b", "complex", 12)) == 1.5
+    schedule["provenance"]["iterations"] = [{"lambda": start}, {"lambda": values}]
+    assert runner.check_schedule(schedule, "a~b", "complex", 12) == [s["rest2_scale"] for s in states]
+    schedule["provenance"]["iterations"][-1]["lambda"] = start
+    with pytest.raises(ValueError, match="schedule"):
+        runner.check_schedule(schedule, "a~b", "complex", 12)
+    schedule["provenance"]["iterations"][-1]["lambda"] = values
     with pytest.raises(ValueError, match="schedule"):
         runner.check_schedule(schedule, "a~b", "complex", 16)
     schedule["provenance"]["initial_lambda"]["morph"][1] = 0.08

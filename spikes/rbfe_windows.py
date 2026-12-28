@@ -93,13 +93,17 @@ def check_schedule(schedule, edge, leg, n):
     p = schedule["provenance"]
     start = [i / 100 for i in initial_indices(n)]
     values = schedule["windows"]["morph"]
+    # Redistribution can move an interior initial window. Compare each grid
+    # with the recorded iteration that actually used it.
+    steps = p.get("iterations")
     seed = 20261118 + (104729 if leg == "solvent" else 0)
     scales = [rest2_scale_along_leg(["morph"], "morph", x, 1.5) for x in values]
     if (schedule["mode"] != "adaptive" or schedule["rest2_scale"] != 1.5
             or (schedule["edge"], schedule["leg"], schedule["repeat"], schedule["seed"]) != (edge, leg, 0, seed)
             or (p["candidates"], p["overlap_threshold"], p["overlap_matrix"]) != (101, 0.04, "stage")
             or p["initial_windows"] != {"morph": n} or p["initial_lambda"] != {"morph": start}
-            or not set(start) <= set(values) or values != sorted(set(values))
+            or not steps or steps[0]["lambda"] != start or steps[-1]["lambda"] != values
+            or len(values) < n or values != sorted(set(values)) or values[0] != 0 or values[-1] != 1
             or [s["lambda_hybrid"] for s in schedule["states"]] != values
             or [s["rest2_scale"] for s in schedule["states"]] != scales):
         raise ValueError(f"{edge} {leg}: schedule differs from w{n}")

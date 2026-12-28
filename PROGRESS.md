@@ -38,8 +38,8 @@ Full ABFE is paused. A saved GaMD calibration requires its original start config
 PR #43: each new RBFE leg defaults to 12 initial adaptive windows or 12 fixed windows.
 The comparison stopped on request after 67 new calculations. TYK2 is complete. A2A is complete
 at 9 and 12 windows, with only two pilot edges at 16. No GPU jobs remain from this comparison.
-PR #46, docs/plans/2026-12-28-rbfe-accuracy.md, paused for review. No active pilot jobs.
-Keep the 11 completed w12 r0 controls. Do not resume the three-repeat queue or start new work.
+PR #46, docs/plans/2026-12-28-rbfe-accuracy.md, approved for the first eight legs only.
+Use the two frozen images and the 11 w12 r0 controls. Never resume the three-repeat queue.
 
 | item | status |
 |---|---|
@@ -110,6 +110,13 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-28 — [progress] Limit the reviewed pilot to eight individual legs
+- What: Separate the four NAGL legs from the four complex diagnostics. Check the two
+  control sets and their origins. Use paired single estimates and withhold one-leg ddG.
+  The two frozen images accepted the job lists. The 48 focused CPU tests passed.
+- Why: Review approved the six comparisons on five directed edges with no extra repeats.
+- Refs: PR #46 review 8152041201, docs/plans/2026-12-28-rbfe-accuracy.md.
 
 ### 2026-12-28 — [amendment] Revise the eight-leg RBFE proposal after review
 - What: Keep five directed edges across six comparisons. Test amide transitions on TYK2

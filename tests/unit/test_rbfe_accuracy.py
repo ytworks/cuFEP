@@ -1,6 +1,4 @@
-"""Pilot reuses preparation alone, with independent repeats and no automatic rollout."""
-import json
-import math
+"""The four diagnostics cannot submit controls or produce a one-leg ddG."""
 from pathlib import Path
 
 import pytest
@@ -13,37 +11,6 @@ def pilot(monkeypatch):
     import rbfe_accuracy
 
     return rbfe_accuracy
-
-
-def test_only_preselected_edges_repeated_and_conditions_are_separate(pilot):
-    jobs = list(pilot.queue())
-    for target in pilot.PILOT:
-        for arm in pilot.ARMS:
-            selected = [(r, names) for t, k, r, names in jobs if (t, k) == (target, arm)]
-            assert [r for r, names in selected] == [0, 1, 2]
-            for r, names in selected:
-                assert set(names) < set(pilot.edges(target))
-                assert set(names) <= set(pilot.selection(target, "w12"))
-                assert set(pilot.PILOT[target]) <= set(names)
-                cfg = pilot.settings(target, arm, r)
-                assert cfg["sampling"]["seed"] == 20261118 + 7919 * r and cfg["sampling"]["repeats"] == 1
-                assert set("~".join(ab) for ab in cfg["network"]["edges"]) == set(pilot.edges(target))
-                assert ("forcefield" in cfg) == (arm in pilot.CHARGES)
-                assert cfg["sampling"]["rest2"].get("normalize_improper_order", False) == (arm in pilot.P1)
-
-
-def test_changed_edge_settings_rejected_before_reusing_a_directory(pilot, tmp_path):
-    target, arm = "tyk2", "p1_geometric25"
-    cfg = pilot.settings(target, arm, 2)
-    full = pilot.check_files(tmp_path, target, cfg)
-    assert full.sampling.rest2.scale == 2.5 and full.sampling.rest2.ladder == "geometric"
-    assert full.sampling.record_amides
-    edge = pilot.config_dir(tmp_path) / (pilot.PILOT[target][0] + ".yaml")
-    data = yaml.safe_load(edge.read_text())
-    data["sampling"]["seed"] = 1
-    edge.write_text(yaml.safe_dump(data))
-    with pytest.raises(ValueError, match="changed"):
-        pilot.check_files(tmp_path, target, cfg)
 
 
 def test_prep_copy_is_complete_independent_and_never_repaired_silently(pilot, tmp_path):
@@ -65,41 +32,94 @@ def test_prep_copy_is_complete_independent_and_never_repaired_silently(pilot, tm
     assert pilot.hashes(src) == hashes
 
 
-def test_uncertainty_uses_independent_runs_and_flags_exclude_both_arms(pilot, tmp_path):
-    target, variant = "a2a", "p3_nagl"
-    names = pilot.selection(target, variant)
-    for label, values in (("w12", [1, 2, 3]), (variant, [1, 3, 5])):
-        for r, value in enumerate(values):
-            path = tmp_path / target / label / f"r{r}"
-            path.mkdir(parents=True)
-            rows = {name: dict(ddg=value+i, se=0.01, not_reliable=[],
-                               few_samples=["complex"] if label == variant and r == 2 and i == 0 else [])
-                    for i, name in enumerate(names)}
-            (path / "verified.json").write_text(json.dumps(rows))
-    summary = pilot.summarize(tmp_path, target, variant)
-    first = summary["rows"][1]
-    assert first["change"] == 1 and first["change_se"] == pytest.approx(math.sqrt(5/3))
-    assert first["r0_minus_mean"] == -2
-    assert summary["flagged"] == [names[0]]
-    assert summary["without_flags"]["w12"]["rmse"] != summary["main"]["w12"]["rmse"]
+def test_exactly_four_complex_jobs_and_no_relaunch_after_completion(pilot, tmp_path, monkeypatch):
+    done, commands = set(), []
+
+    def run(cmd, check):
+        commands.append(cmd)
+        done.add(Path(cmd[3]).parent)
+
+    def verify(directory, name, cfg, arm):
+        return {name: {"legs": {"complex": {}}}} if directory in done else None
+
+    monkeypatch.setattr(pilot.subprocess, "run", run)
+    monkeypatch.setattr(pilot, "verify", verify)
+    for job in pilot.JOBS:
+        target, arm, name = job
+        directory = tmp_path / arm
+        directory.mkdir()
+        cfg = pilot.config(target, arm, directory)
+        assert cfg.sampling.repeats == 1 and cfg.sampling.seed == 20261118
+        assert cfg.sampling.record_amides and name in pilot.edges(target)
+        for _ in range(2):
+            pilot.batch(job, directory, cfg)
+    assert [(Path(c[3]).parent.name, c[4:]) for c in commands] == [
+        ("p1_linear15", ["--edge", "4a~4o", "--leg", "complex"]),
+        ("p1_linear25", ["--edge", "ejm_50~ejm_48", "--leg", "complex"]),
+        ("p2_pair20", ["--edge", "ejm_49~ejm_50", "--leg", "complex"]),
+        ("p2_1ps", ["--edge", "ejm_49~ejm_50", "--leg", "complex"]),
+    ]
+    with pytest.raises(ValueError, match="unplanned"):
+        pilot.prepare(tmp_path, ("tyk2", "w12", "ejm_49~ejm_50"))
 
 
-def test_interruption_keeps_the_original_inputs_and_stops_before_the_next_batch(pilot, tmp_path, monkeypatch):
-    jobs = [dict(target=t, arm=a, repeat=r, names=names) for t, a, r, names in list(pilot.queue())[:2]]
-    origin = dict(sha256={"ligands.sdf": "original"}, jobs=jobs)
+def test_reject_mixed_repeats_extra_legs_and_a_missing_verified_result(pilot, tmp_path):
+    name = "4a~4o"
+    cfg = pilot.config("a2a", "p1_linear15", tmp_path)
+    unit = tmp_path / "edges" / name
+    for path in (unit / "repeat_1", unit / "repeat_0" / "solvent"):
+        path.mkdir(parents=True)
+        with pytest.raises(ValueError, match="unplanned"):
+            pilot.verify(tmp_path, name, cfg, "p1_linear15")
+        path.rmdir()
+    (tmp_path / "verified.json").write_text("{}")
+    with pytest.raises(ValueError, match="lost"):
+        pilot.verify(tmp_path, name, cfg, "p1_linear15")
+
+
+def test_control_sample_cannot_produce_a_diagnostic_ddg(pilot, tmp_path, monkeypatch):
+    name = "ejm_50~ejm_48"
+    cfg = pilot.config("tyk2", "p1_linear25", tmp_path)
+    folder = tmp_path / "edges" / name / "repeat_0" / "complex"
+    folder.mkdir(parents=True)
+    (folder / "result.json").write_text("{}")
+    file = tmp_path / "resolved_config.yaml"
+    file.write_text(yaml.safe_dump(pilot.config("tyk2", "w12", tmp_path).model_dump(mode="json")))
+    with pytest.raises(ValueError, match="changed resolved"):
+        pilot.verify(tmp_path, name, cfg, "p1_linear25")
+    file.write_text(yaml.safe_dump(cfg.model_dump(mode="json")))
+    quality = {"samples": {"ok": False}, "overlap": {"ok": True}}
+    monkeypatch.setattr(pilot, "leg_result", lambda *args: ({"spacing": {}}, quality))
+    row = pilot.verify(tmp_path, name, cfg, "p1_linear25")[name]
+    assert "ddg" not in row and "se" not in row
+    assert row["few_samples"] == ["complex"] and row["not_reliable"] == []
+
+
+def test_interrupted_job_preserves_origin_and_stops_before_the_next_leg(pilot, tmp_path, monkeypatch):
     started = []
 
-    def stop(root, target, arm, r, names):
-        started.append(target)
-        raise ValueError("missing leg")
+    def stop(job, directory, cfg):
+        started.append(job)
+        raise ValueError("missing result")
 
     monkeypatch.setattr(pilot, "batch", stop)
-    with pytest.raises(ValueError, match="missing leg"):
-        pilot.execute(tmp_path, origin)
+    monkeypatch.setattr(pilot, "prepare", lambda root, job: (root, None))
+    monkeypatch.setattr(pilot, "verify", lambda *args: None)
+    with pytest.raises(ValueError, match="missing result"):
+        pilot.execute(tmp_path, {"image": "first"}, True)
     assert pilot.read(tmp_path / "state.json")["phase"] == "stopped"
     with pytest.raises(ValueError, match="differs"):
-        pilot.execute(tmp_path, dict(origin, sha256={"ligands.sdf": "different"}))
-    assert started == [jobs[0]["target"]]
+        pilot.execute(tmp_path, {"image": "changed"}, True)
+    assert started == [pilot.JOBS[0]]
     (tmp_path / "origin.json").unlink()
     with pytest.raises(ValueError, match="missing pilot origin"):
-        pilot.execute(tmp_path, origin)
+        pilot.execute(tmp_path, {}, True)
+
+
+def test_threshold_counterfactual_stops_at_first_divergence_or_rounding_tie(pilot):
+    same = {"lambda": [0, .5, 1], "pair_overlap": [.1, .28], "bad_sections": [[0, .5]]}
+    different = dict(same, pair_overlap=[.1, .23])
+    tie = dict(same, pair_overlap=[.1, .25])
+    rows = pilot.pair_decisions([same, different, tie])
+    assert [r["sections25"] for r in rows] == [[[0, .5]], [[0, 1]]]
+    assert pilot.pair_decisions([tie, same])[0]["sections25"] is None
