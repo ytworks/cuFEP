@@ -129,6 +129,7 @@ def validate(cfg, ligand_name: str | None = None, device: int = 0, echo=print) -
     ligands = ligands_of_run(cfg, [ligand_name] if ligand_name else [])
     ligand = select_ligands(ligands, [ligand_name], "--ligand")[0] if ligand_name else ligands[0]
     if getattr(ligand, "formal_charge", 0):
+        cfg = driver._automatic_absolute(cfg, [ligand], echo)
         check_ligand(ligand, cfg)
     resolved, _report, protein, _ = driver.plan(cfg, echo, [ligand])
     out_dir = Path(resolved.output.dir)

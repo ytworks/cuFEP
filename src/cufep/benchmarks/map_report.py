@@ -165,7 +165,6 @@ def check_absolute(name: str, root: Path, summary: list[dict]) -> None:
     from cufep.benchmarks.configs import load_files, read_index
     from cufep.benchmarks.runner import benchmark_config
     from cufep.config.schema import Config
-    from cufep.workflow import check_prepared, combine_ligand, leg_state, ligand_directories, ligands_of_run
 
     index = read_index(root)
     if (index["benchmark"], index["protocol"], index["tier"]) != (name, "abfe", "full"):
@@ -182,14 +181,30 @@ def check_absolute(name: str, root: Path, summary: list[dict]) -> None:
         raise ValueError("holo receptor, charge method or recorded protocol differs from the plan")
     if any(cfg.sampling.production(k) < reference.sampling.production(k) for k in LEGS):
         raise ValueError("short production in the absolute benchmark")
+    check_absolute_results(root, summary, cfg)
+
+
+def check_absolute_results(root: Path, summary: list[dict], cfg) -> None:
+    """Validate every ligand and repeat, also when an ordinary run supplies solvent legs."""
+    from cufep.workflow import (
+        check_prepared,
+        combine_ligand,
+        leg_state,
+        ligand_directories,
+        ligands_of_run,
+        refuse_links_on_the_way,
+    )
+
     molecules = {lig.name: lig for lig in ligands_of_run(cfg)}
     if len(summary) != len(molecules) or {row["ligand"] for row in summary} != molecules.keys():
         raise ValueError("missing or duplicate compounds in the absolute benchmark")
     dirs = ligand_directories(root, molecules)
+    refuse_links_on_the_way(root, dirs.values())
     for row in summary:
         key = row["ligand"]
         folder = dirs[key]
-        prep = check_prepared(cfg, molecules[key], folder, False, cfg.solvation.box_shape, log=lambda msg: None)
+        prep = check_prepared(cfg, molecules[key], folder, cfg.membrane.enabled, cfg.solvation.box_shape,
+                              log=lambda msg: None)
         if not prep:
             raise ValueError(f"{key}: missing preparation")
         current = combine_ligand(folder, key, cfg.sampling.repeats, cfg, publish=False)
@@ -208,7 +223,9 @@ def check_absolute(name: str, root: Path, summary: list[dict]) -> None:
                         or result["temperature_K"] != cfg.thermodynamics.temperature_K
                         or not math.isfinite(result["delta_g_decouple"])
                         or not 0 < result["delta_g_error"] < math.inf or not 0 < result["timestep_fs"] < math.inf
-                        or any(result["counterion"][k] != v for k, v in prep["counterion"][leg].items())):
+                        or bool(result.get("counterion")) != bool(prep.get("counterion"))
+                        or any(result["counterion"][k] != v
+                               for k, v in (prep.get("counterion") or {}).get(leg, {}).items())):
                     raise ValueError(f"{key} repeat {i}, {leg}: inconsistent charge, identity or analysis")
                 plan, used = check_duration(result, cfg, leg, i)
                 _check_water_moves(folder / f"repeat_{i}" / leg, result, cfg, plan, used)
@@ -249,7 +266,7 @@ def check_edge(root: Path, row: dict, cfg: RbfeConfig, ligands: dict) -> dict:
 
 def _paired(root: Path, index: dict, provenance: dict, actual: dict) -> dict:
     """Compare against the frozen control. Never follow a path from the manifest to read a live run."""
-    from cufep.benchmarks.reuse import samples_digest
+    from cufep.benchmarks.reuse import paired_estimate, samples_digest
 
     if any(provenance[k] != index[k] for k in ("benchmark", "input_sha256", "implementation_sha256")):
         raise ValueError("solvent provenance conflicts with the run")
@@ -259,7 +276,7 @@ def _paired(root: Path, index: dict, provenance: dict, actual: dict) -> dict:
         raise ValueError("incomplete or duplicate solvent provenance")
     paired = {}
     for pair, edge in actual.items():
-        differences, variance = [], 0.0
+        differences = []
         for row in edge["repeats"]:
             key, i = edge["edge"], row["repeat"]
             control = controls[key, i]
@@ -270,13 +287,8 @@ def _paired(root: Path, index: dict, provenance: dict, actual: dict) -> dict:
                     or not math.isfinite(control["complex_dg_kcal_mol"])
                     or not 0 < control["complex_se_kcal_mol"] < math.inf):
                 raise ValueError(f"{key} repeat {i}: solvent samples or estimates differ from the control")
-            differences.append(row["complex_dg"] - control["complex_dg_kcal_mol"])
-            variance += row["solvent_se"] ** 2
-        n = len(differences)
-        se = (math.hypot(row["complex_se"], control["complex_se_kcal_mol"]) if n == 1
-              else float(np.std(differences, ddof=1)) / math.sqrt(n))
-        paired[pair] = {"difference_from_control": sum(differences) / n, "difference_se": se,
-                        "shared_solvent_variance": variance / n ** 2}
+            differences.append((row["complex_dg"] - control["complex_dg_kcal_mol"], row["solvent_se"]))
+        paired[pair] = paired_estimate(differences)
     return paired
 
 
@@ -364,7 +376,7 @@ def map_report(name: str, run_dir: Path, summary: dict, write: bool) -> str:
                 row.update(paired[row["ligand_a"], row["ligand_b"]])
             lines.append("Differences are this run minus the control at transfer. Identical solvent legs cancel. "
                          "The shared variance of the solvent mean is in (kcal/mol)². With one repeat the difference "
-                         "SE assumes independent complex estimates. With multiple repeats it uses the standard error "
+                         "SE is unavailable. With multiple repeats it uses the standard error "
                          "of the paired differences.")
     if complete:
         states = list(table)

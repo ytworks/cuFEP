@@ -82,11 +82,12 @@ def with_rdkit_aromaticity(rdmol):
 
 def protein_atoms_of(topology, among=None) -> np.ndarray:
     """The atoms of the protein (amino-acid residues and caps), those of ``among`` if given."""
-    from cufep.prep.protein import AMINO_ACIDS, CAPS
+    from cufep.prep.protein import CAPS, peptide_residues
 
+    peptides = peptide_residues(topology)
     allowed = None if among is None else {int(i) for i in among}
     return np.array([a.index for a in topology.atoms()
-                     if (a.residue.name in AMINO_ACIDS or a.residue.name in CAPS)
+                     if (a.residue in peptides or a.residue.name in CAPS)
                      and (allowed is None or a.index in allowed)], dtype=int)
 
 

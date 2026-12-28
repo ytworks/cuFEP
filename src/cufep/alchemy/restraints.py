@@ -589,11 +589,12 @@ def stable_structure_fractions(topology, frames, frame_atoms) -> dict[int, float
     """
     import mdtraj as md
 
-    from cufep.prep.protein import AMINO_ACIDS
+    from cufep.prep.protein import peptide_residues
 
     atoms = list(topology.atoms())
+    peptides = peptide_residues(topology)
     row = {int(a): i for i, a in enumerate(np.asarray(frame_atoms, dtype=int))}
-    protein = np.array([a.index for a in atoms if a.residue.name in AMINO_ACIDS and a.index in row], dtype=int)
+    protein = np.array([a.index for a in atoms if a.residue in peptides and a.index in row], dtype=int)
     if not len(protein):
         return {}
     residues: list[int] = []
@@ -614,11 +615,12 @@ def backbone_hosts(topology) -> dict[int, tuple[int, int, int]]:
     """The residues that can hold the host anchors of ``restraints.selection: interactions``, with
     their backbone atoms (N, CA, C) as numbers of the System: the amino-acid residues that have
     exactly one atom of each name. A cap has no such three atoms and is none."""
-    from cufep.prep.protein import AMINO_ACIDS
+    from cufep.prep.protein import peptide_residues
 
     hosts = {}
+    peptides = peptide_residues(topology)
     for residue in topology.residues():
-        if residue.name not in AMINO_ACIDS:
+        if residue not in peptides:
             continue
         named: dict[str, list[int]] = {}
         for atom in residue.atoms():
@@ -782,9 +784,10 @@ def ligand_next_to_protein(positions_nm: np.ndarray, ligand: np.ndarray, protein
 
 
 def _c_alpha_atoms(topology) -> np.ndarray:
-    from cufep.prep.protein import AMINO_ACIDS
+    from cufep.prep.protein import peptide_residues
 
-    return np.array([a.index for a in topology.atoms() if a.residue.name in AMINO_ACIDS and a.name == "CA"], dtype=int)
+    peptides = peptide_residues(topology)
+    return np.array([a.index for a in topology.atoms() if a.residue in peptides and a.name == "CA"], dtype=int)
 
 
 def binding_site_frames(topology, frames_nm: np.ndarray, ligand: np.ndarray, ligand_heavy: np.ndarray,
@@ -795,13 +798,14 @@ def binding_site_frames(topology, frames_nm: np.ndarray, ligand: np.ndarray, lig
     to the protein (``frames``). Then every frame is superposed on the backbone atoms around the
     ligand (``site``, the C-alpha atoms if there are fewer than 12), so that domain motions elsewhere
     do not count as flexibility of the site (OpenFE's "local" RMSF): ``aligned``."""
-    from cufep.prep.protein import AMINO_ACIDS
+    from cufep.prep.protein import peptide_residues
 
+    peptides = peptide_residues(topology)
     ca = _c_alpha_atoms(topology)
     if frame_boxes_nm is not None:
         # the ligand in the periodic image nearest to the protein, whatever image it was written in
         frames_nm = ligand_next_to_protein(frames_nm, ligand, ca, frame_boxes_nm)
-    backbone_all = np.array([a.index for a in topology.atoms() if a.residue.name in AMINO_ACIDS
+    backbone_all = np.array([a.index for a in topology.atoms() if a.residue in peptides
                              and a.name in ("N", "CA", "C")], dtype=int)
     centroid = frames_nm[0, ligand_heavy, :].mean(axis=0)
     near = backbone_all[np.linalg.norm(frames_nm[0, backbone_all, :] - centroid, axis=1) < host_max_distance_nm + 0.5]
@@ -875,9 +879,10 @@ def find_boresch_restraint(topology, frames_nm: np.ndarray, ligand_atoms: list[i
     kt = R_GAS * temperature_K
     atoms = list(topology.atoms())
     lig = np.asarray(ligand_atoms, dtype=int)
-    from cufep.prep.protein import AMINO_ACIDS
-    protein = np.array([a.index for a in atoms if a.residue.name in AMINO_ACIDS], dtype=int)
-    ca = np.array([a.index for a in atoms if a.residue.name in AMINO_ACIDS and a.name == "CA"], dtype=int)
+    from cufep.prep.protein import peptide_residues
+    peptides = peptide_residues(topology)
+    protein = np.array([a.index for a in atoms if a.residue in peptides], dtype=int)
+    ca = np.array([a.index for a in atoms if a.residue in peptides and a.name == "CA"], dtype=int)
     if len(ca) < 4:
         raise RestraintError("too few protein C-alpha atoms for a restraint search")
     notes: list[str] = []
@@ -906,7 +911,7 @@ def find_boresch_restraint(topology, frames_nm: np.ndarray, ligand_atoms: list[i
         raise RestraintError("no suitable ligand atoms for the restraint (ligand too flexible or too small)")
 
     # host pool: backbone atoms, stable secondary structure, low RMSF
-    backbone = [a.index for a in atoms if a.residue.name in AMINO_ACIDS and a.name in ("N", "CA", "C")]
+    backbone = [a.index for a in atoms if a.residue in peptides and a.name in ("N", "CA", "C")]
     pool = np.array(backbone, dtype=int)
     if s.dssp_filter:
         stable = _stable_secondary_structure(topology, atoms, aligned, protein)

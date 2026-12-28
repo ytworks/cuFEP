@@ -111,8 +111,10 @@ def safe_name(name: str) -> str:
 #: what cuFEP itself writes directly under ``output.dir``; no ligand directory may take one of
 #: these names (a source scan in the tests keeps the list complete)
 OUTPUT_ROOT_NAMES = frozenset({
+    "solvent_source.json", "solvent_comparison.json",
     "cache", "cufep.log", "resolved_config.yaml", "resolved_config.refused.yaml", "auto_report.md",
     "protein_prepared.pdb", "summary.json", "summary.csv", "timing.json", "timing_rerun.json",
+    "compounds.json", "compounds.csv",
     "benchmark_report.md", "benchmark_report.csv", "benchmark_report.png", "benchmark_report_ligands.png",
     "frozen_schedules", ".cufep.lock",
     # the records of the units not run and of the failures kept at the root (review of 7d6831a: a ligand could take
@@ -363,6 +365,10 @@ def ligands_of_run(cfg: Config, only_ligands=()) -> list:
         raise WorkflowError("ligand names in the SDF are not unique; give every record a distinct title line")
     ligand_directories(cfg.output.dir, names)
     select_names(names, only_ligands, "--ligand")
+    if cfg.analysis.state_populations:
+        from cufep.analysis.populations import population_model
+
+        population_model(cfg, ligands)
     return ligands
 
 
@@ -423,20 +429,31 @@ def _remove_clashing_waters(modeller, ligand_xyz_nm: np.ndarray) -> int:
     return len(doomed)
 
 
-def _solute_of(topology, ligand_atoms) -> dict:
-    """The atoms of the protein, of the ligand and of both (the solute) in a topology, as a
-    prepared system records them (:func:`_write_system`, :func:`load_prepared`)."""
-    from cufep.prep.coordination import prepared_peptide_donors
-    from cufep.prep.protein import AMINO_ACIDS, CAPS
+def _solute_of(topology, ligand_atoms, receptor=None) -> dict:
+    """Keep the complete receptor in solute frames and position restraints. Only
+    the peptide and caps belong to protein selections, including restraint anchors."""
+    from cufep.prep.protein import CAPS, peptide_residues, receptor_components, residue_key
 
-    donors = prepared_peptide_donors(topology)
-    protein = [a.index for a in topology.atoms()
-               if a.residue.name in AMINO_ACIDS or a.residue.name in CAPS or a.residue in donors]
+    peptides = peptide_residues(topology)
+    protein = [a.index for a in topology.atoms() if a.residue in peptides or a.residue.name in CAPS]
     ligand = [int(i) for i in ligand_atoms]
-    return {"topology": topology, "protein": protein, "ligand": ligand, "solute": sorted(set(protein) | set(ligand))}
+    solute = set(protein) | set(ligand)
+    if receptor is not None:
+        pending = receptor_components(receptor.topology)
+        seen = set()
+        for residue in topology.residues():
+            key = (*residue_key(residue), residue.name)
+            if key in pending:
+                if key in seen:
+                    raise WorkflowError(f"ambiguous receptor component {key}")
+                seen.add(key)
+                solute.update(a.index for a in residue.atoms())
+        if pending != seen:
+            raise WorkflowError(f"missing receptor components after solvation: {sorted(pending - seen)}")
+    return {"topology": topology, "protein": protein, "ligand": ligand, "solute": sorted(solute)}
 
 
-def _write_system(prep_dir: Path, name: str, modeller, system, ligand_atoms: list[int]) -> None:
+def _write_system(prep_dir: Path, name: str, modeller, system, ligand_atoms: list[int], receptor=None) -> None:
     import openmm as mm
     import openmm.app as app
     import openmm.unit as unit
@@ -447,7 +464,7 @@ def _write_system(prep_dir: Path, name: str, modeller, system, ligand_atoms: lis
     top = modeller.topology
     pos = np.asarray(modeller.positions.value_in_unit(unit.nanometer), dtype=float)
     box = np.array([[float(v) for v in vec.value_in_unit(unit.nanometer)] for vec in top.getPeriodicBoxVectors()])
-    members = _solute_of(top, ligand_atoms)
+    members = _solute_of(top, ligand_atoms, receptor)
     protein, solute = members["protein"], members["solute"]
     publish_text(prep_dir / f"{name}_system.xml", mm.XmlSerializer.serialize(system))
     publish_text(prep_dir / f"{name}_topology.json", json.dumps(topology_to_dict(top)))
@@ -2314,12 +2331,13 @@ def residue_names(topology, input_chains: dict | None = None) -> dict[int, str]:
     between chain breaks and names them anew: the two pieces of one chain of the A2A example were
     named ``ALA59.A`` and ``HIS278.B``, review of eb6f89f); where that does not tell them apart
     either, also the number of the prepared chain among those of the protein (``VAL981.X#2``)."""
-    from cufep.prep.protein import AMINO_ACIDS, CAPS
+    from cufep.prep.protein import CAPS, peptide_residues
 
+    peptides = peptide_residues(topology)
     chains, plain = [], {}
     for residue in topology.residues():
         plain[residue.index] = f"{residue.name}{residue.id}{str(getattr(residue, 'insertionCode', '') or '').strip()}"
-        if (residue.name in AMINO_ACIDS or residue.name in CAPS) and residue.chain not in chains:
+        if (residue in peptides or residue.name in CAPS) and residue.chain not in chains:
             chains.append(residue.chain)
     number = {chain.index: k + 1 for k, chain in enumerate(chains)}
     given = {chain.index: str((input_chains or {}).get(chain.id, chain.id) or "").strip() for chain in chains}
@@ -3212,12 +3230,13 @@ def interaction_restraint(cfg: Config, prep: dict, rdmol, eq, trajectories, temp
     records = interactions_of_frames(topology, xyz, frame_atoms, ligand, rdmol)
     stable = stable_structure_fractions(topology, xyz, frame_atoms)
     # the backbone atoms of the protein residues that are no hosts (caps), which the distance method looks at too
-    from cufep.prep.protein import AMINO_ACIDS, CAPS
+    from cufep.prep.protein import CAPS, peptide_residues
 
+    peptides = peptide_residues(topology)
     others: dict[int, tuple[int, ...]] = {}
     for atom in atoms:
         residue = atom.residue
-        if (residue.index not in hosts and (residue.name in AMINO_ACIDS or residue.name in CAPS)
+        if (residue.index not in hosts and (residue in peptides or residue.name in CAPS)
                 and atom.name in ("N", "CA", "C") and atom.index in row):
             others[residue.index] = (*others.get(residue.index, ()), atom.index)
     frames = rule.Frames(xyz=xyz, atoms=frame_atoms, ligand=ligand, hosts=hosts, stable_fraction=stable,
@@ -3758,17 +3777,17 @@ def prepare_ligand(cfg: Config, ligand, protein, lig_dir: Path, membrane: bool, 
     built = complex_in(in_leg)
     restraint_record = None
     if for_restraint is not None:
-        solute_correspondence(_solute_of(for_restraint["modeller"].topology, for_restraint["ligand"]),
-                              _solute_of(built["modeller"].topology, built["ligand"]))
+        solute_correspondence(_solute_of(for_restraint["modeller"].topology, for_restraint["ligand"], protein),
+                              _solute_of(built["modeller"].topology, built["ligand"], protein))
         _write_system(prep_dir, BILAYER_COMPLEX, for_restraint["modeller"], for_restraint["system"],
-                      for_restraint["ligand"])
+                      for_restraint["ligand"], protein)
         restraint_record = {"name": BILAYER_COMPLEX, "barostat": for_restraint["barostat"],
                             "n_atoms": for_restraint["system"].getNumParticles(),
                             "membrane_info": for_restraint["membrane_info"]}
         warnings += [note for note in for_restraint["notes"] if note.startswith("membrane: ")]
     warnings += built["notes"]
     barostat, membrane_info = built["barostat"], built["membrane_info"]
-    _write_system(prep_dir, "complex", built["modeller"], built["system"], built["ligand"])
+    _write_system(prep_dir, "complex", built["modeller"], built["system"], built["ligand"], protein)
     n_complex = built["system"].getNumParticles()
 
     # ---- ligand in solvent -----------------------------------------------------------------
@@ -5980,6 +5999,24 @@ def run_leg(job: LegJob) -> dict:
     return result
 
 
+def named_protein_atom(spec, atoms, protein, input_chains, option):
+    """A unique protein atom in the original PDB numbering, including insertion codes."""
+    if input_chains is None:
+        raise WorkflowError(f"{option} needs the chain map of the prepared protein")
+    chain, number, name = spec.split(":")
+    found = []
+    for i in protein:
+        atom = atoms[i]
+        r = atom.residue
+        source = input_chains.get(r.chain.id)
+        if (atom.name == name and source is not None and source.strip() == chain
+                and str(r.id).strip() + (r.insertionCode or "").strip() == number):
+            found.append(i)
+    if len(found) != 1:
+        raise WorkflowError(f"{option}: {spec!r} matches {len(found)} atoms in the input protein")
+    return found[0]
+
+
 def rest2_region(rest2, topology, positions_nm, ligand, protein,
                  input_chains: dict[str, str] | None = None) -> tuple[list[int], list[str]]:
     """Protein atoms of the REST2 hot region (whole residues) and the names of their residues.
@@ -6044,16 +6081,9 @@ def rest2_region(rest2, topology, positions_nm, ligand, protein,
                            if a.index in backbone and b.element and b.element.symbol == "H"}
         chosen = {atoms[i].residue.index for i in hot}
     for spec in getattr(rest2, "atoms", ()):
-        if input_chains is None:
-            raise WorkflowError("sampling.rest2.atoms needs the chain map of the prepared protein")
-        chain, number, name = spec.split(":")
-        found = [i for i in protein if atoms[i].name == name
-                 and input_chains.get(atoms[i].residue.chain.id) == chain
-                 and str(atoms[i].residue.id) + (atoms[i].residue.insertionCode or "").strip() == number]
-        if len(found) != 1:
-            raise WorkflowError(f"sampling.rest2.atoms: {spec!r} matches {len(found)} atoms in the input protein")
-        hot.add(found[0])
-        chosen.add(atoms[found[0]].residue.index)
+        i = named_protein_atom(spec, atoms, protein, input_chains, "sampling.rest2.atoms")
+        hot.add(i)
+        chosen.add(atoms[i].residue.index)
     if not hot and rest2.region in ("protein", "sidechains"):
         raise WorkflowError(f"sampling.rest2.region {rest2.region} selects no protein atoms")
     names = [f"{protein_residues[k].name}{protein_residues[k].id}"

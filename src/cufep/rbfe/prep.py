@@ -23,6 +23,19 @@ def edge_name(a: str, b: str) -> str:
     return f"{a}~{b}"
 
 
+def check_septop_lipids(heavy_b, lipids, box, what):
+    """A membrane built around A has never excluded lipid atoms from the pose of B."""
+    from cufep.alchemy.lrc import nearest_image
+    from cufep.prep.membrane import CLASH_NM
+    from cufep.workflow import WorkflowError
+
+    for point in heavy_b:
+        distances = np.linalg.norm(nearest_image(lipids - point, box), axis=1)
+        if np.any(distances < CLASH_NM):
+            raise WorkflowError(f"{what}: SepTop ligand B overlaps a lipid at {distances.min():.4f} nm "
+                                f"(less than {CLASH_NM} nm). Check the pose and membrane placement")
+
+
 def rigid_transform(source: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Rotation R and translation t with ``source @ R.T + t`` closest to ``target`` (Kabsch)."""
     cs, ct = source.mean(axis=0), target.mean(axis=0)
@@ -52,10 +65,10 @@ def _modeller_with_ligand_replaced(modeller, ligand_a, ligand_b):
     return out
 
 
-def _write_end_state(prep_dir: Path, name: str, modeller, system, ligand_atoms: list[int]) -> None:
+def _write_end_state(prep_dir: Path, name: str, modeller, system, ligand_atoms: list[int], receptor=None) -> None:
     from cufep.workflow import _write_system
 
-    _write_system(prep_dir, name, modeller, system, ligand_atoms)
+    _write_system(prep_dir, name, modeller, system, ligand_atoms, receptor)
 
 
 def system_mapping(mapping: dict[int, int], ligand_a_atoms: list[int], ligand_b_atoms: list[int]) -> dict[int, int]:
@@ -156,6 +169,15 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
             # overlap their oxygens, even if all input waters were suitable.
             pos_b = np.asarray(modeller_b.positions.value_in_unit(unit.nanometer))
             heavy_b = pos_b[ligand_atom_indices(modeller_b.topology)][ligand_b.heavy_atom_indices()]
+            if with_protein and membrane:
+                from cufep.prep.membrane import lipid_atoms
+
+                top = modeller_b.topology
+                indices = set(lipid_atoms(top, protein))
+                lipid = [a.index for a in top.atoms() if a.index in indices and a.element is not None
+                         and a.element.atomic_number > 1]
+                box = np.asarray(top.getPeriodicBoxVectors().value_in_unit(unit.nanometer))
+                check_septop_lipids(heavy_b, pos_b[lipid], box, what)
             removed = _remove_clashing_waters(modeller, heavy_b)
             if removed:
                 notes.append(f"{what}: removed {removed} added water(s) overlapping ligand B")
@@ -177,8 +199,9 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
         hydrogens_b = {i for i, a in enumerate(ligand_b.offmol.atoms) if a.atomic_number == 1}
         kept = constrained_bond_rule(mapping, system_a, system_b, dict(enumerate(atoms_a)), dict(enumerate(atoms_b)),
                                      hydrogens_a, hydrogens_b)
-        _write_end_state(prep_dir, f"{leg}_a", modeller_a, system_a, atoms_a)
-        _write_end_state(prep_dir, f"{leg}_b", modeller_b, system_b, atoms_b)
+        receptor = protein if with_protein else None
+        _write_end_state(prep_dir, f"{leg}_a", modeller_a, system_a, atoms_a, receptor)
+        _write_end_state(prep_dir, f"{leg}_b", modeller_b, system_b, atoms_b, receptor)
         legs[leg] = {"n_atoms_a": system_a.getNumParticles(), "n_atoms_b": system_b.getNumParticles(),
                      "core_atoms": len(kept), "mapping": {str(i): j for i, j in sorted(kept.items())},
                      "barostat": "membrane" if (with_protein and membrane) else "isotropic",
@@ -250,6 +273,10 @@ def edge_made_from(cfg, ligand_a, ligand_b, box_shape: str) -> dict:
         protocol["septop"] = {"temperature_K": cfg.thermodynamics.temperature_K,
                               "multiplicity": [cfg.alchemy.septop_multiplicity.get(lig.name, 1)
                                                for lig in (ligand_a, ligand_b)]}
+        if cfg.membrane.enabled:
+            from cufep.prep.membrane import CLASH_NM
+
+            protocol["septop"]["lipid_clearance_nm"] = CLASH_NM
     return {"protein_sha256": digest, "ligand_a": ligand_a.digest(), "ligand_b": ligand_b.digest(), **protocol,
             "forcefield": forcefield_record(cfg), "membrane": cfg.membrane.model_dump(mode="json"),
             "solvation": cfg.solvation.model_dump(mode="json"), "box_shape": box_shape,

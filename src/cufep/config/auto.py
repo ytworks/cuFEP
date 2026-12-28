@@ -8,6 +8,7 @@ fallback that was needed (``result.json``).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from cufep.config.schema import Config
 
@@ -33,6 +34,47 @@ class AutoReport:
 def automatic_box_shape(cfg) -> str:
     """Shape for the alchemical complex, also used to verify recorded runs."""
     return "cube" if cfg.membrane.in_complex_leg else "dodecahedron"
+
+
+def resolve_phosphorylation(cfg, log=print):
+    """Enable the paired Amber phosphate files only for explicit PDB states without parameters.
+
+    Run on the original input before a dump turns an omitted setting into an explicit False.
+    A selected cofactor chain is processed as one molecule, outside the peptide force field.
+    """
+    ff = cfg.forcefield
+    if ("phosphorylated" in ff.model_fields_set or ff.phosphorylated
+            or ff.protein != type(ff).model_fields["protein"].default):
+        return cfg
+    path = Path(cfg.system.protein)
+    if not path.is_file():
+        return cfg  # The input reader owns errors for missing files.
+    from cufep.prep.forcefield import PHOSPHORYLATED
+
+    found = set()
+    with path.open() as pdb:
+        for line in pdb:
+            if line.startswith("ENDMDL"):
+                break
+            if line.startswith(("ATOM  ", "HETATM")) and line[21:22] not in cfg.system.cofactor_chains:
+                name = line[17:20].strip()
+                if name in PHOSPHORYLATED:
+                    found.add(name)
+    if not found:
+        return cfg
+    if ff.residue_templates:
+        from xml.etree import ElementTree
+
+        for file in ff.residue_templates:
+            templates = ElementTree.parse(file).findall("./Residues/Residue")
+            found.difference_update(t.get("name") for t in templates)
+    if not found:
+        return cfg
+    chosen = cfg.model_copy(deep=True)
+    chosen.forcefield.phosphorylated = True
+    if log is not None:
+        log("forcefield.phosphorylated: true (PDB residues " + ", ".join(sorted(found)) + ")")
+    return chosen
 
 
 def resolve(cfg: Config, protein=None) -> tuple[Config, AutoReport]:

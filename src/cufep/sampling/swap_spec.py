@@ -12,11 +12,13 @@ class WaterSwapSpec:
     radius_nm: float
     interval_ps: float
     reference_volume_nm3: float
+    stages: int = 80
+    steps_per_stage: int | None = None
 
 
 def water_swap_spec(config, prep, *, ligand=None) -> WaterSwapSpec:
     """Use the pose of A for the hybrid, excluding dummy atoms of B."""
-    from cufep.workflow import WorkflowError
+    from cufep.workflow import WorkflowError, named_protein_atom
 
     topology = prep["topology"]
     atoms = list(topology.atoms())
@@ -31,18 +33,8 @@ def water_swap_spec(config, prep, *, ligand=None) -> WaterSwapSpec:
         distances = np.linalg.norm(positions[alpha] - positions[heavy].mean(axis=0), axis=1)
         centre = alpha[int(np.argmin(distances))]
     else:
-        chains = prep.get("input_chains") or {}
-        selected = []
-        for atom in protein:
-            r = atom.residue
-            chain = str(chains.get(r.chain.id, r.chain.id) or "").strip()
-            resid = str(r.id) + (r.insertionCode or "").strip()
-            if f"{chain}:{resid}:{atom.name}" == config.center_atom:
-                selected.append(atom.index)
-        if len(selected) != 1:
-            raise WorkflowError(f"sampling.water_swap.center_atom {config.center_atom} matches "
-                                f"{len(selected)} protein atoms, expected one")
-        centre = selected[0]
+        centre = named_protein_atom(config.center_atom, atoms, prep["protein"], prep.get("input_chains"),
+                                    "sampling.water_swap.center_atom")
     waters = []
     for r in topology.residues():
         if r.name == "HOH":
@@ -53,7 +45,8 @@ def water_swap_spec(config, prep, *, ligand=None) -> WaterSwapSpec:
     if not waters:
         raise WorkflowError("sampling.water_swap needs waters in the complex")
     volume = float(np.linalg.det(prep["box"]))
-    return WaterSwapSpec(np.array(waters, dtype=int), centre, config.radius_nm, config.interval_ps, volume)
+    return WaterSwapSpec(np.array(waters, dtype=int), centre, config.radius_nm, config.interval_ps, volume,
+                         config.stages, config.steps_per_stage)
 
 
 class SwapAdapter:
@@ -73,6 +66,7 @@ class SwapAdapter:
             self.engine = "stock OpenMM NCMC with cuPotential endpoint energies"
         self.mover = WaterSwapMover(context, swap.waters, swap.centre, spec.temperature_K, seed,
                                     radius_nm=swap.radius_nm, timestep_fs=spec.timestep_fs,
+                                    stages=swap.stages, steps_per_stage=swap.steps_per_stage,
                                     reference_volume_nm3=swap.reference_volume_nm3, trial_source=source)
 
     def attempt(self, state):

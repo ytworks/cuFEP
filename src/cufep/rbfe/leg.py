@@ -214,11 +214,9 @@ def ligand_flip_groups(edge_dir: Path, leg: str, opposite_substituent_stays: boo
     (:func:`cufep.sampling.terminal_flip.ligand_graph`; the bonds to hydrogen are the constraints). Whether a leg
     has such groups is asked before its System is built (:func:`hybrid_settings`); the groups the moves turn are
     those of the System (:func:`hybrid_flips`), which a leg holds against these."""
-    from cufep.sampling.terminal_flip import hybrid_flip_groups, ligand_graph
+    from cufep.sampling.terminal_flip import mapped_flip_groups
 
-    mol_a, mol_b, mapping = edge_ligands(edge_dir, leg)
-    to_a, to_b, bonds, with_hydrogen = ligand_graph(mol_a, mol_b, mapping)
-    return hybrid_flip_groups(mol_a, mol_b, mapping, to_a, to_b, bonds, with_hydrogen, opposite_substituent_stays, axes)
+    return mapped_flip_groups(*edge_ligands(edge_dir, leg), opposite_substituent_stays, axes)
 
 
 def hybrid_flips(edge_dir: Path, built: HybridLeg, leg: str,
@@ -252,7 +250,13 @@ def flip_settings(rcfg, edge_dir: Path | None, leg: str | None) -> dict | None:
     flip = rcfg.sampling.terminal_flip
     if not flip.enabled or edge_dir is None or leg is None:
         return None
-    groups = ligand_flip_groups(edge_dir, leg, flip.opposite_substituent_stays, flip.axes)[0]
+    axes = flip.axes
+    if flip.axes_by_edge:
+        from cufep.rbfe.prep import prep_record
+
+        info = prep_record(edge_dir)
+        axes = flip.axes_for(info["ligand_a"], info["ligand_b"])
+    groups = ligand_flip_groups(edge_dir, leg, flip.opposite_substituent_stays, axes)[0]
     if not groups:
         return None
     # the groups in the numbers of the ligands: the atoms of A as its record has them, the unique atoms of B after them
@@ -270,7 +274,7 @@ def hybrid_flip_spec(rcfg, edge_dir: Path, built: HybridLeg, leg: str, log=print
     if not rcfg.sampling.terminal_flip.enabled:
         return None
     stays = rcfg.sampling.terminal_flip.opposite_substituent_stays
-    axes = rcfg.sampling.terminal_flip.axes
+    axes = rcfg.sampling.terminal_flip.axes_for(built.info["ligand_a"], built.info["ligand_b"])
     groups, record = hybrid_flips(edge_dir, built, leg, stays, axes)
     if len(groups) != len(ligand_flip_groups(edge_dir, leg, stays, axes)[0]):
         raise WorkflowError("the terminal groups of the hybrid System are not those of the two ligands (a constraint "

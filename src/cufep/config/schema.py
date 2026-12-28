@@ -14,6 +14,7 @@ results.
 from __future__ import annotations
 
 import copy
+import math
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -64,6 +65,7 @@ class _Section(BaseModel):
 class SystemConfig(_Section):
     protein: Path
     ligand: Path
+    use_sdf_experiment: bool = Field(default=True, exclude_if=lambda value: value)
     #: optional cofactors as SDF files (kept in both end states of the complex leg)
     cofactors: list[Path] = Field(default_factory=list)
     #: entire noncovalent PDB chains with explicit bonds, orders and hydrogens, parameterized as molecules
@@ -822,6 +824,9 @@ class WaterSwapConfig(_Section):
     center_atom: str = Field(default="auto", min_length=1)
     radius_nm: float = Field(default=0.85, gt=0.0, allow_inf_nan=False)
     interval_ps: float = Field(default=25.6, gt=0.0, allow_inf_nan=False)
+    stages: int = Field(default=80, ge=2, multiple_of=2, strict=True, exclude_if=lambda n: n == 80)
+    steps_per_stage: int | None = Field(default=None, ge=2, multiple_of=2, strict=True,
+                                        exclude_if=lambda n: n is None)
 
 
 class SamplingConfig(_Section):
@@ -888,7 +893,46 @@ class SamplingConfig(_Section):
         return float(getattr(v, leg)) if isinstance(v, LegLengths) else float(v)
 
 
+StateName = Annotated[str, Field(min_length=1, pattern=r"\S")]
+
+
+class FixedPopulations(_Section):
+    compound: StateName
+    fractions: dict[StateName, Annotated[float, Field(strict=True, gt=0, le=1)]]
+
+    @field_validator("fractions")
+    @classmethod
+    def _normalised(cls, fractions):
+        if not math.isclose(math.fsum(fractions.values()), 1.0, rel_tol=0, abs_tol=1e-12):
+            raise ValueError("solution fractions must sum to one per compound")
+        return fractions
+
+    def states(self):
+        return list(self.fractions)
+
+
+class ProtonationPair(_Section):
+    compound: StateName
+    deprotonated: StateName
+    protonated: StateName
+    pka: float = Field(strict=True, allow_inf_nan=False)
+
+    def states(self):
+        return [self.deprotonated, self.protonated]
+
+
 class AnalysisConfig(_Section):
+    state_populations: list[FixedPopulations | ProtonationPair] = Field(default_factory=list,
+                                                                      exclude_if=lambda value: not value)
+
+    @field_validator("state_populations")
+    @classmethod
+    def _disjoint_groups(cls, rows):
+        states = [s for row in rows for s in row.states()]
+        if len(set(states)) != len(states) or len({row.compound for row in rows}) != len(rows):
+            raise ValueError("state_populations must not repeat a state or compound")
+        return rows
+
     estimator: Literal["mbar"] = "mbar"
     #: long-range dispersion correction for the ligand-environment LJ at the coupled end state
     #: reweight = explicit tail by reweighting (default); isotropic = homogeneous tail, as in
@@ -940,6 +984,7 @@ class ResourcesConfig(_Section):
 
 class OutputConfig(_Section):
     dir: Path = Path("runs/cufep")
+    reuse_solvent_from: Path | None = Field(default=None, exclude_if=lambda p: p is None)
 
 
 class CommonConfig(_Section):
@@ -1105,6 +1150,8 @@ def common_problems(cfg: "CommonConfig") -> list[str]:
     if any(len(s.split(":")) != 3 or not all(s.split(":")[1:]) for s in hot.atoms):
         problems.append("sampling.rest2.atoms entries must be chain:residue:atom")
     swap = cfg.sampling.water_swap
+    if not swap.enabled and (swap.stages != 80 or swap.steps_per_stage is not None):
+        problems.append("water_swap stages and steps_per_stage require sampling.water_swap.enabled")
     if swap.enabled:
         if cfg.sampling.gcmc.enabled or cfg.sampling.relocation_mc.enabled:
             problems.append("sampling.water_swap requires sampling.gcmc.enabled and sampling.relocation_mc.enabled "
@@ -1630,7 +1677,7 @@ def read_settings(path: str | Path) -> dict | None:
 #: the settings of an absolute configuration that name input files or directories: a relative one is relative to the
 #: file it is written in (:func:`absolute_input_paths`)
 INPUT_PATHS = (("system", "protein"), ("system", "ligand"), ("system", "cofactors"),
-               ("forcefield", "residue_templates"), ("lambda_schedule", "file"))
+               ("forcefield", "residue_templates"), ("lambda_schedule", "file"), ("output", "reuse_solvent_from"))
 
 
 def absolute_input_paths(data: dict, fields, base: str | Path) -> dict:
@@ -1656,10 +1703,31 @@ def absolute_input_paths(data: dict, fields, base: str | Path) -> dict:
     return data
 
 
+class _ConfigLoader(yaml.SafeLoader):
+    """Keep a duplicate SDF title from being silently overwritten before validation."""
+
+    def construct_mapping(self, node, deep=False):
+        data = super().construct_mapping(node, deep)
+        if "fractions" in data:
+            for key, mapping in node.value:
+                if key.value == "fractions" and isinstance(mapping, yaml.MappingNode):
+                    seen = set()
+                    for state, _ in mapping.value:
+                        if isinstance(state, yaml.ScalarNode):
+                            if state.value in seen:
+                                raise ValueError(f"state_populations has duplicate fraction for {state.value!r}")
+                            seen.add(state.value)
+        return data
+
+
+def config_yaml(path: Path) -> dict:
+    return yaml.load(path.read_text(), Loader=_ConfigLoader) or {}
+
+
 def load_config_with_notices(path: str | Path) -> tuple[Config, list[str]]:
     """:func:`load_config`, and the notices about settings of earlier versions in the file."""
     path = Path(path)
-    data = yaml.safe_load(path.read_text()) or {}
+    data = config_yaml(path)
     if not isinstance(data, dict):
         raise ValueError(f"{path}: the top level of the configuration must be a mapping")
     data, notices = migrate_settings(data)

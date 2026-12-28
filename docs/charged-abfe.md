@@ -1,8 +1,16 @@
 # Charged ligands in absolute binding calculations
 
-The default `alchemy.charge_change: reject` stops on a ligand with a nonzero formal charge.
-To discharge a ligand and counterions together, merge these settings into the absolute
-calculation's YAML. A neutral ligand in the same SDF keeps its ordinary path.
+For an ordinary `cufep run`, provide the protein and a posed ligand with explicit
+hydrogens and formal charges. When a selected ligand has nonzero charge and the
+choice is omitted, cuFEP selects `counterion` and, for active REST2 with no region
+specified, heats the ligand alone. Check `cufep plan` or the run's `auto_report.md`.
+An explicit `alchemy.charge_change: reject` still stops the run. A fully expanded
+configuration makes this choice explicit.
+
+The following settings pin the experimental protocol. In a mixed SDF, neutral
+ligands have no counterion transformation. REST2 settings apply to the whole
+selection. A neutral-only selection keeps the original pocket default. Use a
+separate directory if changing the selection also changes the sampled region.
 
 ```yaml
 alchemy:

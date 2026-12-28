@@ -6,8 +6,15 @@ Use the files below with the usual commands. You can check the selection with
 `cufep plan` or `cufep rbfe plan` before running any MD. The JNK1 example reads
 the original files from `benchmarks/jnk1_charge/inputs`.
 
+With one pose, the whole ABFE file can be `system: {protein: receptor.pdb, ligand: pose.sdf}`.
+For one RBFE edge use `system: {protein: receptor.pdb, ligands: pair.sdf}` with two named poses.
+Use `network.edges: [[A, B]]` to fix the direction. The ABFE restraint atoms come from MD.
+The following two examples also select records and suppress compound assay tags on individual states.
+
 | Calculation | YAML | Production per window |
 |---|---|---|
+| One charged pose with automatic protocol selection | [JNK1 19a_charg](kinase_jnk1/one_ligand_auto.yaml) | 10 ns × 3 |
+| One pair with automatic protocol selection | [JNK1 6a → 19a_charg](rbfe_jnk1/one_edge_auto.yaml) | 5 ns × 1 |
 | One neutral ligand with experimental Water-Swap | [TYK2 ejm_31](kinase_tyk2/config_water_swap.yaml) | 10 ns × 3 repeats |
 | One directed edge with all defaults | [TYK2 ejm_31 → ejm_46](rbfe_tyk2/one_edge.yaml) | 5 ns × 1 |
 | One edge using separate ligand topologies | [TYK2 ejm_31 → ejm_46](rbfe_tyk2/one_edge_septop.yaml) | 5 ns × 1 |
@@ -19,6 +26,9 @@ the original files from `benchmarks/jnk1_charge/inputs`.
 
 These inputs select individual calculations. Use the [benchmark commands](../benchmarks/README.md#published-maps)
 for evaluation across the entire map.
+
+For multiple states, see [population weighting](../docs/state-populations.md).
+For two runs that differ in complex water moves, see [solvent reuse](../docs/solvent-reuse.md).
 
 To return to the defaults, start from the original input in a fresh output directory.
 In particular, remove the entire `sampling.gcmc` override when switching back from

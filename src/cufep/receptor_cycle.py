@@ -186,7 +186,7 @@ def prepare_apo(cfg, ligand, protein, lig_dir: Path, membrane: bool, box_shape: 
         return info
     built = receptor_in_its_environment(cfg, protein, None, bool(membrane), bool(membrane), box_shape, log,
                                         name=f"{ligand.name}: the receptor without the ligand")
-    _write_system(prep_dir, APO_SYSTEM, built["modeller"], built["system"], [])
+    _write_system(prep_dir, APO_SYSTEM, built["modeller"], built["system"], [], protein)
     info = {"n_atoms": built["system"].getNumParticles(), "barostat": built["barostat"],
             "membrane_info": built["membrane_info"], "notes": built["notes"], "made_from": made_from}
     publish_text(done, json.dumps(info, indent=1))

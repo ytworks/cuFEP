@@ -27,7 +27,7 @@ from cufep.prep.orient import (
     slab_orientation,
     transfer_energy_orientation,
 )
-from cufep.prep.protein import AMINO_ACIDS, CAPS, WATER
+from cufep.prep.protein import AMINO_ACIDS, CAPS, WATER, peptide_residues, receptor_components, residue_key
 
 WATER_SPACING_NM = 0.29
 MIN_DISTANCE_TO_ATOMS_NM = 0.30
@@ -69,7 +69,7 @@ def _unit_vectors(n: int = 40) -> np.ndarray:
     return np.stack([r * np.cos(phi), r * np.sin(phi), z], axis=1)
 
 
-def hydrate_protein_interior(modeller, z_limit_nm: float, seed: int = 0, log=print) -> int:
+def hydrate_protein_interior(modeller, z_limit_nm: float, seed: int = 0, log=print, *, components=()) -> int:
     """Place water molecules in protein cavities within ``|z| < z_limit_nm``. Returns the number added.
 
     A grid point becomes a water if it is free (no heavy atom within 3.0 A), away from the
@@ -79,12 +79,9 @@ def hydrate_protein_interior(modeller, z_limit_nm: float, seed: int = 0, log=pri
 
     top, pos = modeller.topology, _positions(modeller)
     heavy = np.array([a.index for a in top.atoms() if a.element is not None and a.element != elem.hydrogen])
-    protein = np.array([a.index for a in top.atoms() if a.element is not None and a.element != elem.hydrogen
-                        and (a.residue.name in AMINO_ACIDS or a.residue.name in CAPS)])
-    lipid = np.array([a.index for a in top.atoms() if a.element is not None and a.element != elem.hydrogen
-                      and a.residue.name not in AMINO_ACIDS and a.residue.name not in CAPS
-                      and a.residue.name not in WATER and a.residue.name != LIGAND_RESNAME
-                      and len(list(a.residue.atoms())) > 1], dtype=int)
+    kinds = _atom_kinds(top, components)
+    protein = heavy[kinds[heavy] == "protein"]
+    lipid = heavy[kinds[heavy] == "lipid"]
     if len(protein) == 0:
         return 0
     p = pos[protein]
@@ -141,13 +138,14 @@ def hydrate_protein_interior(modeller, z_limit_nm: float, seed: int = 0, log=pri
     return len(chosen)
 
 
-def membrane_quality(modeller) -> dict:
+def membrane_quality(modeller, *, components=()) -> dict:
     """Numbers used to judge a built bilayer."""
     top, pos = modeller.topology, _positions(modeller)
     box = top.getPeriodicBoxVectors().value_in_unit(unit.nanometer)
-    phosphorus = np.array([a.index for a in top.atoms() if a.element == elem.phosphorus
-                           and a.residue.name not in AMINO_ACIDS], dtype=int)
-    protein = np.array([a.index for a in top.atoms() if a.residue.name in AMINO_ACIDS
+    peptides = peptide_residues(top)
+    phosphorus = np.array([a.index for a in top.atoms() if a.element == elem.phosphorus and a.residue not in peptides
+                           and (*residue_key(a.residue), a.residue.name) not in components], dtype=int)
+    protein = np.array([a.index for a in top.atoms() if a.residue in peptides
                         and a.element is not None and a.element != elem.hydrogen], dtype=int)
     water_o = np.array(
         [a.index for a in top.atoms() if a.residue.name in WATER and a.element == elem.oxygen], dtype=int
@@ -187,16 +185,32 @@ def _molecules(topology) -> list[list[int]]:
     return list(groups.values())
 
 
-def _kind(residue) -> str:
-    if residue.name in AMINO_ACIDS or residue.name in CAPS:
+_SOLUTE = ("protein", "ligand", "cofactor")
+
+
+def _kind(residue, components=(), peptides=()) -> str:
+    if residue.name in AMINO_ACIDS or residue.name in CAPS or residue in peptides:
         return "protein"
     if residue.name == LIGAND_RESNAME:
         return "ligand"
     if residue.name in WATER:
         return "water"
+    if (*residue_key(residue), residue.name) in components:
+        return "cofactor"
     if len(list(residue.atoms())) == 1:
         return "ion"
     return "lipid"
+
+
+def _atom_kinds(topology, components):
+    peptides = peptide_residues(topology)
+    roles = [_kind(r, components, peptides) for r in topology.residues()]
+    return np.array([roles[a.residue.index] for a in topology.atoms()])
+
+
+def lipid_atoms(topology, protein) -> list[int]:
+    """Atom indices of lipids added to a prepared receptor, excluding its own components."""
+    return np.flatnonzero(_atom_kinds(topology, receptor_components(protein.topology)) == "lipid").tolist()
 
 
 CLASH_NM = 0.24
@@ -219,7 +233,7 @@ def contact_is_new(pos, i: int, j: int, built_box_nm, box_nm) -> bool:
     return nearest(box_nm) < nearest(built_box_nm)
 
 
-def trim_membrane(modeller, padding_nm: float, log=print) -> dict:
+def trim_membrane(modeller, padding_nm: float, log=print, *, components=()) -> dict:
     """Cut the bilayer and solvent down to a square box just large enough for the protein.
 
     ``Modeller.addMembrane`` only tiles whole copies of its 6.4 x 6.7 nm lipid patch, so a
@@ -236,9 +250,9 @@ def trim_membrane(modeller, padding_nm: float, log=print) -> dict:
 
     top, pos = modeller.topology, _positions(modeller)
     atoms = list(top.atoms())
-    kinds = np.array([_kind(a.residue) for a in atoms])
+    kinds = _atom_kinds(top, components)
     heavy = np.array([a.element is not None and a.element != elem.hydrogen for a in atoms])
-    solute = np.isin(kinds, ("protein", "ligand"))
+    solute = np.isin(kinds, _SOLUTE)
     centre = 0.5 * (pos[solute, :2].min(axis=0) + pos[solute, :2].max(axis=0))
     radius = float(np.linalg.norm(pos[solute, :2] - centre, axis=1).max())
     target = 2.0 * radius + 2.0 * padding_nm
@@ -356,7 +370,7 @@ def _select_for_box(edge, old, rel, pos, atoms, kinds, heavy, molecules) -> dict
     mol_of = np.full(len(atoms), -1, dtype=int)
     for m, mol in enumerate(molecules):
         kind = kinds[mol[0]]
-        if kind in ("protein", "ligand"):
+        if kind in _SOLUTE:
             continue
         if kind == "lipid":
             anchor = [i for i in mol if atoms[i].element == elem.phosphorus] or mol
@@ -419,7 +433,8 @@ def _select_for_box(edge, old, rel, pos, atoms, kinds, heavy, molecules) -> dict
             "removed_waters": removed_waters, "n_inside_per_leaflet": n_inside_per_leaflet}
 
 
-def add_ions(modeller, forcefield, ionic_strength_M: float, exclusion_z_nm: float, seed: int = 0, log=print) -> dict:
+def add_ions(modeller, forcefield, ionic_strength_M: float, exclusion_z_nm: float, seed: int = 0, log=print,
+             *, components=()) -> dict:
     """Neutralise the system and add salt by replacing bulk water molecules with Na+ / Cl-.
 
     Only waters outside the bilayer (``|z| > exclusion_z_nm``) and at least 0.5 nm from the
@@ -438,7 +453,8 @@ def add_ions(modeller, forcefield, ionic_strength_M: float, exclusion_z_nm: floa
         raise MembraneError(f"the system has a non-integer net charge ({charge:.3f})")
     pos = _positions(modeller)
     atoms = list(top.atoms())
-    solute = np.array([a.index for a in atoms if _kind(a.residue) in ("protein", "ligand")
+    kinds = _atom_kinds(top, components)
+    solute = np.array([a.index for a in atoms if kinds[a.index] in _SOLUTE
                        and a.element is not None and a.element != elem.hydrogen], dtype=int)
     waters = [r for r in top.residues() if r.name in WATER]
     n_pairs = int(np.floor((len(waters) - abs(total)) * ionic_strength_M / 55.4 + 0.5))
@@ -531,7 +547,8 @@ def add_membrane(modeller, forcefield, cfg, log=print, forcefield_with_water=Non
         log(f"membrane: oriented with the '{orientation.method}' method "
             f"(hydrophobic thickness {10 * orientation.thickness_nm:.0f} A)")
     pos = _positions(modeller)
-    protein_z = pos[[a.index for a in modeller.topology.atoms() if a.residue.name in AMINO_ACIDS], 2]
+    peptides = peptide_residues(modeller.topology)
+    protein_z = pos[[a.index for a in modeller.topology.atoms() if a.residue in peptides], 2]
     if protein_z.min() > -1.0 or protein_z.max() < 1.0:
         raise MembraneError("the protein does not span z = 0 +/- 1 nm; the membrane orientation is wrong. "
                             "With `membrane.orientation: input` the PDB must have the membrane normal along z "
@@ -544,19 +561,21 @@ def add_membrane(modeller, forcefield, cfg, log=print, forcefield_with_water=Non
     if more_sites:
         build = forcefield_with_water(BILAYER_BUILD_WATER)
     # Ions are added afterwards: the bilayer is trimmed first, which would unbalance them.
+    components = receptor_components(modeller.topology)
+    extra = {"components": components} if components else {}
     modeller.addMembrane(build, lipidType=cfg.membrane.lipid, membraneCenterZ=0.0 * unit.nanometer,
                          minimumPadding=cfg.membrane.padding_nm * unit.nanometer,
                          ionicStrength=0.0 * unit.molar, neutralize=False)
-    info.update(trim_membrane(modeller, cfg.membrane.padding_nm, log))
-    quality = membrane_quality(modeller)
+    info.update(trim_membrane(modeller, cfg.membrane.padding_nm, log, **extra))
+    quality = membrane_quality(modeller, **extra)
     z_limit = quality["phosphate_plane_nm"] + 0.3 if quality["phosphate_plane_nm"] > 0 else 2.0
-    info["internal_waters_added"] = hydrate_protein_interior(modeller, z_limit, log=log)
-    info.update(add_ions(modeller, build, cfg.thermodynamics.ionic_strength_M, z_limit + 0.2, log=log))
+    info["internal_waters_added"] = hydrate_protein_interior(modeller, z_limit, log=log, **extra)
+    info.update(add_ions(modeller, build, cfg.thermodynamics.ionic_strength_M, z_limit + 0.2, log=log, **extra))
     if more_sites:
         info["water_sites_added"] = add_extra_sites(modeller, forcefield)
         log(f"membrane: built with 3-site waters; {info['water_sites_added']} waters got the extra site of "
             f"{water_file}")
-    quality = membrane_quality(modeller)
+    quality = membrane_quality(modeller, **extra)
     info.update(quality)
     up, low = quality["lipids_upper"], quality["lipids_lower"]
     info["water"] = water_file

@@ -11,12 +11,15 @@ A run is described by one YAML file. The principles:
   value.
 
 Only `system.protein` and `system.ligand` are required. `cufep init --full` writes a file
-with every setting, `cufep plan config.yaml` shows what a run would use, including the
+with the expanded defaults, `cufep plan config.yaml` shows what a run would use, including the
 lambda windows, and every run writes the settings it used to `resolved_config.yaml`.
 
 ## All settings and their defaults
 
-A unit test keeps this block identical to the defaults in the code.
+A unit test keeps this block identical to the defaults in the code. For automatic
+input-dependent choices, start from the minimal YAML. A field present in a full
+template counts as an explicit choice, including `reject` and `false`. Some optional
+fields are omitted from the expanded defaults to keep older sample records compatible.
 
 ```yaml
 version: 1
@@ -167,7 +170,7 @@ sampling:
   record_whole_system_frames: false  # MD 0 for the restraint (with lambda_schedule.start_well: every trajectory) also stores the whole system at its analysed frames
   rest2:
     scale: 1.5                    # temperature of the hot region / temperature of the run, mid-leg; 1.0 = off
-    region: pocket                # pocket (also protein residues near the ligand) | ligand
+    region: pocket                # pocket (also protein residues near the ligand) | ligand | protein | sidechains
     pocket_cutoff_nm: 0.4
     residues: []                  # protein residues added to the hot region, as in the input PDB: ["960", "A:981", "B:898A"]
   gamd:
@@ -216,6 +219,23 @@ output:
 
 ## One ligand and optional Water-Swap
 
+For a single pose use just the `system` block below. With the default
+`restraints.selection: interactions`, MD of the complex identifies interactions
+and selects the Boresch anchors and reference geometry. The force constants stay
+at `openfe`. To fit them from fluctuations, set `restraints.force_constants: auto`.
+The anchors are recorded per repeat in `restraint.json`.
+
+An omitted charge method lets cuFEP choose [counterions for a charged
+ligand](charged-abfe.md). Standard [phosphorylated residues](receptor-parameters.md)
+with explicit PDB state names select the matching Amber parameters. Inspect the
+choices with `cufep plan`. A [single relative edge](rbfe.md#one-directed-edge)
+uses `system.ligands` and two poses. Manual overrides remain in effect.
+
+For both commands, use [solution populations](state-populations.md) with
+`analysis.state_populations` to combine supplied states. To ignore assay tags
+on the SDF without grouping states, use `system.use_sdf_experiment: false`.
+For matched water sampling comparisons, see [reusing a solvent leg](solvent-reuse.md).
+
 The two fields under `system` still suffice for an absolute calculation. A one-record
 SDF selects one ligand. With a larger SDF, add `ligand_names: [ejm_31]` under `system`
 to select a title. The example below keeps the three independent repeats and the 10 ns
@@ -241,7 +261,9 @@ The following choices apply to both protocols.
 | `sampling.water_swap.enabled` | false | Enable experimental fixed-number NCMC water transfers in the complex only. The solvent leg keeps its existing settings and sample record. |
 | `center_atom` | auto | Follow the protein Cα nearest the centroid of the prepared ligand heavy atoms (ligand A for RBFE). To fix a common site across a series, supply a unique input chain, residue number including insertion code and atom name, e.g. `"H:189:CG"`. |
 | `radius_nm` | 0.85 | Sphere radius in the prepared cell. It scales with the cube root of the ratio of current to prepared volume, including on restart. |
-| `interval_ps` | 25.6 | MD time per replica between proposals, checked at iteration boundaries. The 12.8 ps switching trajectories contribute no production time or MBAR frames. |
+| `interval_ps` | 25.6 | MD time per replica between proposals, checked at iteration boundaries. Switching trajectories contribute no production time or MBAR frames. |
+| `stages` | 80 | Even number of perturbations, at least two. |
+| `steps_per_stage` | null | Even number of integration steps per perturbation, at least two. When omitted, use 160 fs per stage (40 steps at 4 fs or 80 at 2 fs). The default proposal lasts 12.8 ps. |
 
 Use soluble protein, rigid `amber14/tip3p.xml` and a 2 or 4 fs time step.
 The trial uses stock OpenMM. With cuPotential for the replicas, both endpoint
@@ -249,7 +271,8 @@ energies are read from the live replica. GPU equivalence still needs physical va
 Switch off GCMC (on by default in RBFE), relocation MC and GaMD. ABFE requires a neutral
 ligand, Boresch restraints and `receptor_reorganization.mode: "off"`. RBFE requires equal
 formal charges and `alchemy.charge_change: reject`. Incompatible combinations fail when
-the YAML is read. The site must match exactly one protein atom at system construction.
+the YAML is read. An explicit site must match exactly one protein atom. Both plan
+commands check this and explicit `rest2.atoms` against the prepared receptor before MD.
 The result of the complex leg gives counts by window in `water_swap`. A run with this
 option cannot reuse complex samples that lack the settings record. The solvent can be
 reused after the usual input and restart checks. See
@@ -306,10 +329,10 @@ sampling:
   candidate indices and decisions. Final refinement and production MBAR retain
   the existing criteria. A saved schedule is reused on restart.
 
-For a [charged ligand](../examples/kinase_jnk1/one_ligand_charge.yaml), choose
-[`alchemy.charge_change: counterion`](charged-abfe.md) and ligand-only REST2.
-For an [edge that changes charge](../examples/rbfe_jnk1/one_edge_charge.yaml)
-use [`water_to_ion`](rbfe.md#charge). Both require water moves off.
+The [charged ligand](../examples/kinase_jnk1/one_ligand_charge.yaml) and
+[charge-changing pair](../examples/rbfe_jnk1/one_edge_charge.yaml) examples
+pin [counterion](charged-abfe.md) and [water-to-ion](rbfe.md#charge)
+compensation explicitly. Both require water moves off.
 Use [receptor parameters](receptor-parameters.md) for modified residues, metal
 templates, or fixed cofactors. The optional
 [`forcefield.coordination_bonds`](receptor-parameters.md#explicit-bonds-between-a-metal-and-other-receptor-residues)

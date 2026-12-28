@@ -80,6 +80,11 @@ def test_two_counterions_respect_input_ions_and_periodic_separation():
     record = select_ions(system, topology, xyz, box, [1], 2)
     assert record["atoms"] == [4, 5]
     assert record["initial_separation_nm"] == pytest.approx([1.5, 0.7])
+    # Salt parameters rounded on input must not change which ions are selected.
+    for delta, farthest in ((5e-9, 4), (2e-8, 3)):
+        nb.setParticleParameters(4, -1 + delta, 0.3, 0.5)
+        nb.setParticleParameters(6, 1 - delta, 0.3, 0.5)
+        assert select_ions(system, topology, xyz, box, [1], 2)["atoms"][0] == farthest
 
 
 @pytest.mark.parametrize("smiles,ion", [("C[NH3+]", "Cl-"), ("[O-]C=O", "Na+")])
@@ -154,6 +159,39 @@ def test_charged_preparation_refuses_incompatible_paths_before_writing(tmp_path,
     with pytest.raises(LigandError, match="rest2.region"):
         prepare_ligand(cfg, ligand, None, tmp_path, False, "cube")
     assert not (tmp_path / "prep").exists()
+
+
+def test_one_charged_pose_selects_counterion_without_protocol_settings(tmp_path, repo, monkeypatch):
+    from cufep import run as driver
+    from cufep.config.auto import AutoReport
+    from cufep.config.schema import load_config
+
+    template = load_config(repo / "examples/kinase_jnk1/one_ligand_charge.yaml")
+    sdf = tmp_path / "single.sdf"
+    from rdkit import Chem
+
+    with Chem.SDWriter(str(sdf)) as writer:
+        for mol in Chem.SDMolSupplier(str(template.system.ligand), removeHs=False):
+            if mol.GetProp("_Name") == "19a_charg":
+                writer.write(mol)
+    path = tmp_path / "pose.yaml"
+    path.write_text(f"system: {{protein: {template.system.protein}, ligand: single.sdf}}\n")
+    cfg = load_config(path)
+    cfg.output.dir = tmp_path / "new"
+    monkeypatch.setattr(driver, "prepare_protein_and_settings",
+                        lambda cfg, *_: (cfg, AutoReport(), None))
+    resolved, report, _, _ = driver.plan(cfg)
+    assert resolved.alchemy.charge_change == "counterion" and resolved.sampling.rest2.region == "ligand"
+    assert [key for key, _, _ in report.decisions] == ["alchemy.charge_change", "sampling.rest2.region"]
+    assert resolved.restraints.selection == "interactions"
+    assert cfg.alchemy.charge_change == "reject" and cfg.sampling.rest2.region == "pocket"
+    observed = []
+    monkeypatch.setattr(driver, "_run", lambda selected, *args, **kw: observed.append((selected, kw["planned"][1])))
+    driver.run(cfg)
+    assert observed == [(resolved, report)]
+    cfg.sampling.rest2.region = "pocket"
+    with pytest.raises(LigandError, match="requires sampling.rest2.region: ligand"):
+        driver.plan(cfg)
 
 
 def test_charge_checked_before_planning_or_writing_only_for_selected_ligands(tmp_path, repo, monkeypatch):

@@ -6,6 +6,13 @@ ligands keep their own connectivity, constraints and conformations. They can
 occupy overlapping positions in the input. Give each molecule as a complete
 SDF record with explicit hydrogens and a binding pose in the protein frame.
 
+For an ordinary [two-pose calculation](rbfe.md#what-cufep-chooses-for-two-poses),
+cuFEP selects SepTop automatically when the topology is omitted and Kartograf
+returns no mapped atoms. It disables the default complex GCMC moves if the
+input contains no GCMC settings. An explicit `alchemy.topology: hybrid` requires
+a mapping. A partial mapping still selects the hybrid, even for a ring change.
+To choose SepTop for such an edge, give the explicit settings below.
+
 The [one-edge TYK2 example](../examples/rbfe_tyk2/one_edge_septop.yaml)
 selects ejm_31 → ejm_46 from an existing three-ligand SDF. It demonstrates
 the same method on a pair that can also be mapped. From the repository root run
@@ -34,8 +41,8 @@ output:
 
 Replace `ring` and `chain` with SDF titles. Run `cufep rbfe plan config.yaml`
 then `cufep rbfe run config.yaml`. For two ligands, omitting the edge selects
-SDF order. For a larger network supply every edge. SepTop skips both Kartograf
-and LOMAP. It reports zero shared ligand atoms. Leave GCMC, Water-Swap and
+SDF order. For a larger network supply every edge. Explicit SepTop skips both
+Kartograf and LOMAP. It reports zero shared ligand atoms. Leave GCMC, Water-Swap and
 GaMD off for this path. REST2 and the choice of fixed or adaptive windows
 remain available. The stock OpenMM and split cuPotential backends use the same
 Hamiltonian. The GPU comparison still requires a machine with the plugin.
@@ -106,6 +113,12 @@ of B. The two end systems contain the same remaining waters. For coincident
 input atoms, B is translated by 0.0001 nm before minimization to avoid a
 singularity in the PME exclusion calculation.
 
+For membrane proteins the bilayer is built around ligand A. In the complex,
+cuFEP checks ligand B against lipid heavy atoms under periodic boundaries.
+A heavy-atom contact closer than 0.24 nm stops preparation. Check both
+poses and the membrane placement before rerunning. Receptor cofactors are
+excluded from the lipid selection.
+
 The automatic choice of anchors here uses the prepared input poses. For each
 ligand cuFEP tries bonded heavy-atom triples in order of centrality of the
 first atom. It tests nearby backbone N–Cα–C triples in either direction
@@ -120,8 +133,11 @@ pose and anchors for flexible ligands. An unusable anchor set stops the leg.
 Both molecules are hot in the perturbed REST2 region. For equal formal charges
 the exchange of charge alone preserves the total at every x. REST2 scaling
 of a charged hot region can change the intermediate system charge. The end
-states have unit REST2 scale. A change in formal charge requires the explicit
-[co-alchemical water treatment](rbfe.md) and its input restrictions.
+states have unit REST2 scale. A change in formal charge requires the
+[co-alchemical water treatment](rbfe.md#charge) and its input restrictions.
+For an ordinary two-pose calculation with a charge change of ±1 or ±2 e,
+omitting `alchemy.charge_change` selects `water_to_ion`. In a larger network
+select it explicitly. Charge-changing edges require a soluble system.
 The PME contribution to each state's reduced potential is evaluated directly.
 The usual overlap, independent sample and connected-window checks apply.
 

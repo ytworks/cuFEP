@@ -3,6 +3,7 @@ system:
   protein: ../../benchmarks/jnk1_charge/inputs/jnk1_protein.pdb
   ligands: ../../benchmarks/jnk1_charge/inputs/jnk1_ligands.sdf
   ligand_names: [6a, 19a_charg]
+  use_sdf_experiment: false
 network:
   edges: [[6a, 19a_charg]]
 backend:

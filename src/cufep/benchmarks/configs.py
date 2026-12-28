@@ -125,6 +125,8 @@ def set_configuration(name: str, protocol: str, tier: str, out_dir, settings: di
     from it name the same inputs wherever they are read from (review of cd337cf)."""
     from cufep.config.schema import absolute_input_paths
 
+    if (settings.get("analysis") or {}).get("state_populations"):
+        raise BenchmarkFilesError("state_populations is for ordinary runs. The benchmark defines its own populations")
     if protocol == "abfe":
         from cufep.benchmarks.runner import benchmark_config
         from cufep.config.schema import Config
@@ -146,34 +148,53 @@ def set_configuration(name: str, protocol: str, tier: str, out_dir, settings: di
     return data
 
 
+def _edge_axes(data, whole, a, b):
+    """Represent an edge's effective axes identically in its file and in the run that reads it."""
+    flip = whole.sampling.terminal_flip
+    if flip.axes_by_edge:
+        options = data["sampling"]["terminal_flip"]
+        options.pop("axes_by_edge")
+        axes = flip.axes_for(a, b)
+        if axes:
+            options["axes"] = [list(axis) for axis in axes]
+    return data
+
+
 def compound_configurations(protocol: str, data: dict, log=None) -> tuple[dict, list[tuple[str, dict]], str]:
     """(the configuration of the set, its compounds as (name, configuration) in the order of the set, how they were
     chosen). A relative set's network is planned here (LOMAP, unless the configuration gives the edges) and written
     into the configuration of the set, so that every file names an edge of one network."""
+    from cufep.run import check_protein_selectors
+
     data = copy.deepcopy(data)
     if protocol == "abfe":
         from cufep.config.schema import Config
         from cufep.workflow import ligands_of_run
 
         out = []
-        for ligand in [lig.name for lig in ligands_of_run(Config.model_validate(data))]:
+        config = Config.model_validate(data)
+        check_protein_selectors(config)
+        for ligand in [lig.name for lig in ligands_of_run(config)]:
             one = copy.deepcopy(data)
             one["system"]["ligand_names"] = [ligand]
             out.append((ligand, one))
         return data, out, "the ligands of the set"
     from cufep.rbfe.config import RbfeConfig
     from cufep.rbfe.prep import edge_name
-    from cufep.rbfe.run import edges_of, ligands_of
+    from cufep.rbfe.run import check_flip_selections, edges_of, ligands_of
 
     rcfg = RbfeConfig.model_validate(data)
-    edges, how = edges_of(rcfg, ligands_of(rcfg), log or (lambda _line: None))
+    ligands = ligands_of(rcfg)
+    edges, how = edges_of(rcfg, ligands, log or (lambda _line: None))
+    check_flip_selections(rcfg, ligands, edges)
+    check_protein_selectors(rcfg)
     data["network"]["edges"] = [list(e) for e in edges]
     out = []
     for a, b in edges:
         one = copy.deepcopy(data)
         one["system"]["ligand_names"] = [a, b]
         one["network"]["edges"] = [[a, b]]
-        out.append((edge_name(a, b), one))
+        out.append((edge_name(a, b), _edge_axes(one, rcfg, a, b)))
     return data, out, how
 
 
@@ -320,6 +341,9 @@ def load_files(out_dir, index: dict) -> tuple[object, list[tuple[str, object]], 
                                                                                if extra else "")
             + (f" listed twice {', '.join(twice)}" if twice else ""))
     reference = _flat(whole.model_dump(mode="json"))
+    edge_pairs = {}
+    if protocol == "rbfe" and whole.sampling.terminal_flip.axes_by_edge:
+        edge_pairs = {edge_name(a, b): (a, b) for a, b in whole.network.edges}
     selection = {".".join(key) for key in SELECTION[protocol]}
     problems, compounds, unreadable = [], [], {}
     for entry in index["compounds"]:
@@ -330,6 +354,8 @@ def load_files(out_dir, index: dict) -> tuple[object, list[tuple[str, object]], 
             continue
         compounds.append((entry["name"], cfg))
         mine = _flat(cfg.model_dump(mode="json"))
+        if edge_pairs:
+            reference = _flat(_edge_axes(whole.model_dump(mode="json"), whole, *edge_pairs[entry["name"]]))
         differ = sorted(k for k in set(reference) | set(mine) if k not in selection and reference.get(k) != mine.get(k))
         if differ:
             problems.append(f"{entry['file']} differs from the set in " + ", ".join(
@@ -478,9 +504,10 @@ def _resolved(protocol: str, whole, out_dir: Path, log):
         return resolved, report, protein, ligands
     from cufep.rbfe.config import RbfeConfig
     from cufep.rbfe.run import ligands_of
-    from cufep.run import prepare_protein_and_settings
+    from cufep.run import check_protein_selectors, prepare_protein_and_settings
 
     resolved, report, protein = prepare_protein_and_settings(whole, whole.system.protein, log)
+    check_protein_selectors(whole, protein)
     resolved = RbfeConfig.model_validate({**resolved.model_dump(mode="json"), "output": {"dir": str(out_dir)}})
     return resolved, report, protein, ligands_of(resolved)
 
@@ -494,6 +521,7 @@ def for_compound(protocol: str, resolved, cfg):
         data[section][key] = getattr(getattr(cfg, section), key)
         if key == "edges":
             data[section][key] = [list(e) for e in data[section][key]]
+            _edge_axes(data, resolved, *data[section][key][0])
     return type(resolved).model_validate(data)
 
 
@@ -516,10 +544,11 @@ def _check_and_record(index: dict, resolved, report, protein, ligands, out_dir: 
         return
     from cufep.benchmarks.relative import experiment
     from cufep.rbfe.prep import edge_name
-    from cufep.rbfe.run import check_before_writing, write_run_files
+    from cufep.rbfe.run import check_before_writing, check_flip_selections, write_run_files
 
     edges = [tuple(e) for e in resolved.network.edges]
     selected = [e for e in edges if edge_name(*e) in chosen]
+    check_flip_selections(resolved, ligands, selected)
     left_out = {**units_not_run(out_dir), **{name: "its file could not be read" for name in unreadable}}
     check_before_writing(resolved, out_dir, ligands, edges, selected, None, False, log, left_out=left_out)
     write_run_files(out_dir, resolved, [lig.name for lig in ligands], edges, index["compounds_from"],
@@ -901,7 +930,7 @@ def combine_set(out_dir, index: dict, failed: list[str], not_run: dict[str, str]
                 [r, leg] for r in range(repeats) for leg in legs_with_a_result(dirs[n], r))
             s["n_repeats_planned"] = repeats
             summary.append(s)
-        write_summary(out_dir, summary, ligands)
+        write_summary(out_dir, summary, ligands, use_sdf_experiment=cfg.system.use_sdf_experiment)
         return summary
     from cufep.rbfe.run import analyse_directory, write_results
 

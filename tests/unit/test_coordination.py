@@ -75,6 +75,7 @@ def test_explicit_coordination_energy_and_charge(tmp_path, records):
     assert _charges(ff, prepared)[-4:] == pytest.approx([1.4, -.7, -1.1, .4])
     assert _solute_of(prepared.topology, [])["protein"] == [
         a.index for a in prepared.topology.atoms() if a.residue.chain.id == "A"]
+    assert _solute_of(prepared.topology, [], prepared)["solute"] == list(range(prepared.topology.getNumAtoms()))
     bonds = [(a.name, b.name) for a, b in prepared.topology.bonds() if a.name == "ZN" or b.name == "ZN"]
     assert len(bonds) == 2 and {s for pair in bonds for s in pair} == {"ZN", "CL", "O"}
     system = ff.createSystem(prepared.topology)
@@ -165,12 +166,13 @@ def test_custom_cysteine_donor_keeps_peptide_links_and_its_own_parameters(tmp_pa
     assert _charges(ff, protein)[sg.index] == pytest.approx(-.8844)
     assert sum(a.residue != b.residue for a, b in protein.topology.bonds()) == 3
     assert [r.name for r in protein.topology.residues()] == ["GLY", "CZS", "GLY", "MZN"]
-    members = _solute_of(protein.topology, [])
+    members = _solute_of(protein.topology, [], protein)
     hot, _ = rest2_region(Rest2Config(region="protein"), protein.topology, protein.positions_nm(),
                           [], members["protein"], protein.input_chains)
     donor = {a.index for a in sg.residue.atoms()}
     assert len(donor.intersection(hot)) == len(donor) == 10
-    assert members["solute"] == members["protein"] == sorted(hot) == [
+    assert members["solute"] == list(range(protein.topology.getNumAtoms()))
+    assert members["protein"] == sorted(hot) == [
         a.index for a in protein.topology.atoms() if a.residue.name != "MZN"]
     # Modeller copies topology objects when a cofactor or solvent is added. A molecule
     # on another chain with matching atom names must not inherit the donor's role.

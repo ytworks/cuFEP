@@ -210,3 +210,16 @@ def test_charge_transfer_with_two_alchemical_ions_matches_every_state(tmp_path, 
             assert row["total_charge_e"] == pytest.approx(0.0, abs=1e-8)
             assert energy == pytest.approx(evaluator.beta * potential(ctx), abs=2e-5)
         del evaluator, ctx
+
+
+def test_lipid_check_uses_periodic_box_and_only_the_selected_lipid_atoms():
+    from cufep.rbfe.prep import check_septop_lipids
+    from cufep.workflow import WorkflowError
+
+    box = 3 * np.eye(3)
+    xyz = np.array([[2.9, 1., 1.], [0.3, 1., 1.]])
+    heavy_b = np.array([[0.1, 1., 1.]])
+    with pytest.raises(WorkflowError, match="lipid"):
+        check_septop_lipids(heavy_b, xyz[:1], box, "test")
+    check_septop_lipids(heavy_b, xyz[1:] + [0.2, 0., 0.], box, "test")
+    check_septop_lipids(heavy_b, xyz[:0], box, "test")

@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
+import statistics
 import tempfile
 from pathlib import Path
 
@@ -31,6 +33,15 @@ def _settings(cfg) -> dict:
     for name in ("gcmc", "water_swap"):
         settings["sampling"].pop(name, None)
     return settings
+
+
+def paired_estimate(pairs):
+    """Solvent cancels. A single pair with a shared seed cannot estimate complex covariance."""
+    differences, solvent_errors = zip(*pairs)
+    n = len(pairs)
+    return {"difference_from_control": statistics.fmean(differences),
+            "difference_se": statistics.stdev(differences) / math.sqrt(n) if n > 1 else None,
+            "shared_solvent_variance": math.fsum(e * e for e in solvent_errors) / n ** 2}
 
 
 def _check_run(path: Path, code: str):
@@ -74,7 +85,7 @@ def samples_digest(hrex: Path) -> str:
     return digest.hexdigest()
 
 
-def _validated_samples(edge: Path, cfg, row: dict) -> dict:
+def _validated_samples(edge: Path, cfg, row: dict, *, absolute_prep=None) -> dict:
     from cufep.rbfe.leg import check_leg_reuse
     from cufep.rbfe.run import finished_leg_result
     from cufep.sampling.storage import read_samples, stored_attributes
@@ -82,7 +93,14 @@ def _validated_samples(edge: Path, cfg, row: dict) -> dict:
 
     repeat = row["repeat"]
     solvent = edge / f"repeat_{repeat}" / "solvent"
-    result = finished_leg_result(solvent)
+    if absolute_prep is None:
+        result = finished_leg_result(solvent)
+    else:
+        from cufep.workflow import leg_state
+
+        status, result = leg_state(solvent)
+        if status != "finished":
+            raise ValueError(f"{solvent}: incomplete result")
     if not result:
         raise ValueError(f"{solvent}: incomplete result")
     hrex = solvent / "hrex"
@@ -104,18 +122,21 @@ def _validated_samples(edge: Path, cfg, row: dict) -> dict:
     states = result["n_states"]
     if read_samples(hrex)["u"].shape != (n, states, states):
         raise ValueError(f"{solvent}: sample dimensions do not match the result")
-    check_leg_reuse(cfg, edge, "solvent", repeat)
+    if absolute_prep is None:
+        check_leg_reuse(cfg, edge, "solvent", repeat)
+    else:
+        from cufep.workflow import check_leg_reuse as check_absolute_leg
+
+        check_absolute_leg(cfg, edge, "solvent", repeat, absolute_prep, s.production("solvent"))
     return {"edge": edge.name, "repeat": repeat, "iterations": n, "samples_sha256": digest,
             "result_sha256": _sha256(solvent / "result.json").hex(),
             **{f"{key}_kcal_mol": row[key] for key in ("complex_dg", "complex_se", "solvent_dg", "solvent_se")}}
 
 
 def _validated_control(source: Path, requested, index: dict) -> list[dict]:
-    from cufep.benchmarks.map_report import check_edge, full_configuration
+    from cufep.benchmarks.map_report import full_configuration
     from cufep.config.auto import resolve
-    from cufep.rbfe.prep import edge_name, load_end_states
-    from cufep.rbfe.run import check_pre_equilibrations, ligands_of, network_differences
-    from cufep.workflow import NOT_RUN_FILE, read_not_run_record, refuse_links_on_the_way
+    from cufep.workflow import NOT_RUN_FILE
 
     for name in ("resolved_config.yaml", "network.json", "summary.json", NOT_RUN_FILE):
         if (source / name).is_symlink():
@@ -124,11 +145,20 @@ def _validated_control(source: Path, requested, index: dict) -> list[dict]:
     written = full_configuration(source, index)
     if cfg.model_dump(exclude={"resources"}) != written.model_dump(exclude={"resources"}):
         raise ValueError(f"{source}: resolved configuration differs from the requested control")
+    return validated_relative(source, cfg)
+
+
+def validated_relative(source, cfg):
+    from cufep.benchmarks.map_report import check_edge
+    from cufep.rbfe.prep import edge_name, load_end_states
+    from cufep.rbfe.run import check_pre_equilibrations, edges_of, ligands_of, network_differences
+    from cufep.workflow import read_not_run_record, refuse_links_on_the_way
+
     ligands = {lig.name: lig for lig in ligands_of(cfg)}
     network = json.loads((source / "network.json").read_text())
-    edges = cfg.network.edges
+    edges, _ = edges_of(cfg, list(ligands.values()), log=lambda msg: None)
     if network["ligands"] != list(ligands) or network["edges"] != [list(e) for e in edges]:
-        raise ValueError(f"{source}: network differs from the published map")
+        raise ValueError(f"{source}: network differs from the requested map")
     summary = json.loads((source / "summary.json").read_text())
     stored = {e["edge"]: e for e in summary["edges"]}
     if (any(read_not_run_record(source, summary)) or summary.get("failed_in_this_run") or summary.get("not_run")

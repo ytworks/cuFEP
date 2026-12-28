@@ -195,7 +195,51 @@ def _template_names(topology, templates, report):
                     res.name = "NME"
 
 
-def _template_bonds(topology, positions_nm, templates, links=(), peptide_donors=frozenset()):
+def _backbone(atoms):
+    return {("N", elem.nitrogen), ("CA", elem.carbon), ("C", elem.carbon), ("O", elem.oxygen)} <= {
+        (a.name, a.element) for a in atoms}
+
+
+def _peptide_templates(templates):
+    """An internal or terminal peptide can have its own parameters without binding a metal."""
+    names = set()
+    for name, template in templates.items():
+        if not (_backbone(template.atoms)
+                and any(template.atoms[j].name in ("N", "C") for j in template.externalBonds)):
+            continue
+        bonds = {frozenset((template.atoms[i].name, template.atoms[j].name)) for i, j in template.bonds}
+        if not all(frozenset(bond) in bonds for bond in (("N", "CA"), ("CA", "C"), ("C", "O"))):
+            raise ProteinError(f"{name}: incomplete peptide backbone in the supplied template")
+        names.add(name)
+    return names
+
+
+def peptide_residues(topology):
+    """Recover nonstandard peptide residues from the actual junctions after topology copies."""
+    residues = {r for r in topology.residues() if r.name in AMINO_ACIDS}
+    for a, b in topology.bonds():
+        if a.residue is not b.residue and a.residue.chain is b.residue.chain and {a.name, b.name} == {"N", "C"}:
+            for r in (a.residue, b.residue):
+                if r not in residues and _backbone(r.atoms()):
+                    residues.add(r)
+    return residues
+
+
+def receptor_components(topology):
+    """Identify additional receptor residues *before* adding solvent or a bilayer.
+
+    Modeller can change atom numbers. Its copies preserve residue identifiers. Exclude
+    all free ions, including those in the input, but retain explicitly bonded centres.
+    """
+    from cufep.prep.ligand import LIGAND_RESNAME
+
+    bonded = {a.residue for pair in topology.bonds() for a in pair if pair[0].residue is not pair[1].residue}
+    return {(*residue_key(r), r.name) for r in topology.residues()
+            if r.name not in AMINO_ACIDS | CAPS | WATER and r.name != LIGAND_RESNAME
+            and (r in bonded or not _is_ion(r))}
+
+
+def _template_bonds(topology, positions_nm, templates, links=(), peptides=frozenset()):
     """Restore ffxml connectivity that would be lost on passing a PDB through PDBFixer.
 
     Atom names select the supplied protonation state. Refuse extra atoms, missing heavy
@@ -240,12 +284,12 @@ def _template_bonds(topology, positions_nm, templates, links=(), peptide_donors=
                     pairs.append((by_index[a], by_index[b]))
             for name in declared:
                 atom = atoms.get(name)
-                if res.name not in MODIFIED_AMINO_ACIDS | peptide_donors or atom is None or name not in ("N", "C"):
+                if res.name not in peptides or atom is None or name not in ("N", "C"):
                     raise ProteinError(f"{_label(res)}: ExternalBond at {name} has no declared coordination partner")
                 k, partner = (i-1, "C") if atom.name == "N" else (i+1, "N")
                 other = (next((a for a in residues[k].atoms() if a.name == partner), None)
                          if 0 <= k < len(residues) else None)
-                if (other is None or other.residue.name not in AMINO_ACIDS | CAPS | peptide_donors
+                if (other is None or other.residue.name not in AMINO_ACIDS | CAPS | peptides
                         or np.linalg.norm(positions_nm[atom.index] - positions_nm[other.index]) > MAX_PEPTIDE_BOND_NM):
                     raise ProteinError(f"{_label(res)}: template requires a peptide bond at {atom.name}")
                 pairs.append((atom, other))
@@ -510,10 +554,10 @@ def prepare_protein(pdb_path: str | Path, forcefield: app.ForceField | None = No
     top, pos = fixer0.topology, np.asarray(fixer0.positions.value_in_unit(unit.nanometer), dtype=float)
     bond_names = getattr(forcefield, "_cufep_coordination_bonds", ())
     links = coordination.resolve(top, bond_names, forcefield)
-    donors = coordination.peptide_donors(links, templates)
+    peptides = _peptide_templates(templates)
     if templates:
         _template_names(top, templates, report)
-        _template_bonds(top, pos, templates, links, donors)
+        _template_bonds(top, pos, templates, links, peptides)
         _check_template_links(pdb_path, top, templates, links)
     for metal, donor in bond_names:
         report.notes.append(f"ffxml coordination bond between {metal} and {donor}")
@@ -526,7 +570,7 @@ def prepare_protein(pdb_path: str | Path, forcefield: app.ForceField | None = No
     unknown = []
     for res in top.residues():
         name = res.name.upper()
-        if name in AMINO_ACIDS | donors:
+        if name in AMINO_ACIDS | peptides:
             kinds[res.index] = "aa"
         elif name in CAPS:
             kinds[res.index] = "cap"
@@ -766,7 +810,7 @@ def prepare_protein(pdb_path: str | Path, forcefield: app.ForceField | None = No
                       for a, b in links]
     prepared_links = coordination.resolve(fixer.topology, prepared_names, forcefield)
     special = _template_bonds(fixer.topology, np.asarray(fixer.positions.value_in_unit(unit.nanometer)), templates,
-                              prepared_links, donors)
+                              prepared_links, peptides)
     variants = [special.get(res.index, infer_variant(res) if res.name in AMINO_ACIDS else None)
                 for res in fixer.topology.residues()]
     # residues whose hydrogens were given but do not decide their state (infer_variant)

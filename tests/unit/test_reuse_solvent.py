@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 
 import numpy as np
 import pytest
@@ -180,3 +181,72 @@ def test_transfer_is_atomic_and_rechecks_the_digest_before_publishing_any_repeat
     with pytest.raises(ValueError, match="changed during transfer"):
         reuse.reuse_solvent(source, target)
     assert not (target / "edges").exists() and not list(target.glob(".reuse-*"))
+
+
+def test_ordinary_relative_transfer_and_paired_resume(control, tmp_path):
+    from cufep import solvent_reuse as ordinary
+    from cufep.analysis.mbar import KCAL
+    from cufep.rbfe.run import edge_result
+    from cufep.workflow import WorkflowError
+
+    source, _ = control
+    cfg, _, _ = configs.load_files(source, configs.read_index(source))
+    dest = tmp_path / "ordinary"
+    cfg.output.dir, cfg.output.reuse_solvent_from = dest, source
+    with pytest.raises(WorkflowError, match="implementation"):
+        with ordinary.ordinary_run(cfg, False, None, None):
+            pytest.fail("no proof of identical inputs")
+    assert not dest.exists()
+    (source / ordinary.ORIGIN).write_text(json.dumps(ordinary._inputs(cfg)))
+    changed = cfg.model_copy(deep=True)
+    changed.sampling.repeats = 1
+    with pytest.raises(WorkflowError, match="different inputs"):
+        with ordinary.ordinary_run(changed, False, None, None):
+            pytest.fail("requested a different protocol")
+    assert not dest.exists()
+    with ordinary.ordinary_run(cfg, False, None, None) as legs:
+        assert legs == ["complex"]
+        edge = dest / "edges" / EDGE
+        for i in range(2):
+            path = f"edges/{EDGE}/repeat_{i}/complex"
+            assert not (dest / path).exists()
+            shutil.copytree(source / path, dest / path)
+            file = dest / path / "result.json"
+            data = json.loads(file.read_text())
+            data["delta_g"] += KCAL * (1 + i)
+            file.write_text(json.dumps(data))
+        shutil.copyfile(source / "network.json", dest / "network.json")
+        row = edge_result(edge, "toluene", "phenol", 2)
+        (dest / "summary.json").write_text(json.dumps({"edges": [row], "ligands": ["toluene", "phenol"]}))
+    comparison = dest / ordinary.COMPARISON
+    diff = json.loads(comparison.read_text())["differences"][EDGE]
+    assert diff == pytest.approx({"difference_from_control": 1.5, "difference_se": .5, "shared_solvent_variance": .045})
+    source.rename(tmp_path / "offline")
+    changed = cfg.model_copy(deep=True)
+    changed.sampling.gcmc.enabled = True
+    with pytest.raises(WorkflowError, match="changed"):
+        with ordinary.ordinary_run(changed, False, None, None):
+            pytest.fail("a resume must use the original complex protocol")
+    assert comparison.is_file()
+    with pytest.raises(InterruptedError):
+        with ordinary.ordinary_run(cfg, False, None, None):
+            raise InterruptedError
+    assert not comparison.exists()
+    data["delta_g_error"] = None
+    file.write_text(json.dumps(data))
+    with ordinary.ordinary_run(cfg, False, None, None):
+        pass
+    assert not comparison.exists()
+    manifest = edge / "repeat_0/solvent/hrex/manifest.json"
+    saved = manifest.read_bytes()
+    attrs = json.loads(saved)
+    attrs["attrs"]["n_equilibration_iterations"] += 1
+    manifest.write_text(json.dumps(attrs))
+    with pytest.raises(WorkflowError, match="changed"):
+        with ordinary.ordinary_run(cfg, False, None, None):
+            pytest.fail("changed equilibration length")
+    manifest.write_bytes(saved)
+    (edge / "repeat_0/solvent/schedule.yaml").write_text("changed")
+    with pytest.raises(WorkflowError, match="changed"):
+        with ordinary.ordinary_run(cfg, False, None, None):
+            pytest.fail("changed schedule")

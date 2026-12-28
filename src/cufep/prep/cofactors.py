@@ -109,16 +109,22 @@ def add_cofactors(protein, molecules, cfg, forcefield):
 
     if not molecules:
         return
+    if len(molecules) > 99:
+        raise ProteinError("too many cofactors for three-character residue names")
+    # Graph checks below see each molecule under its temporary LIG name. A named XML
+    # matcher could otherwise replace its assigned charges after the final rename.
+    names = [f"X{i:02d}" for i in range(1, len(molecules) + 1)]
+    for name in names:
+        if name in forcefield._templates:
+            raise ProteinError(f"generated cofactor name {name} conflicts with a force-field residue template")
     check_unique_templates(molecules, forcefield)
     method = cfg.forcefield.cofactor_charges or cfg.forcefield.ligand_charges
     modeller = app.Modeller(protein.topology, protein.positions)
-    for i, molecule in enumerate(molecules, 1):
-        if i > 99:
-            raise ProteinError("too many cofactors for three-character residue names")
+    for name, molecule in zip(names, molecules, strict=True):
         assign_partial_charges(molecule, method)
         top, pos = molecule.to_openmm()
         residue = next(top.residues())
-        residue.name = f"X{i:02d}"
+        residue.name = name
         residue.chain.id = next((x for x in "ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkjihgfedcba0123456789"
                                  if x not in {c.id for c in modeller.topology.chains()}), None)
         if residue.chain.id is None:

@@ -5,6 +5,12 @@ interacting in the complex at both endpoints and is absent from the solvent leg.
 Its chemical state stays fixed while its coordinates evolve under MD. Receptor
 cofactors are excluded from the alchemical ligand and from the protein atoms used
 to choose restraint anchors. The ABFE receptor-only calculation also retains them.
+The solute includes every cofactor, each explicitly coordinated metal centre and
+its donors. Their heavy atoms follow the same position restraints as the rest of
+the solute during pre-equilibration. Saved solute frames and correspondence between
+bilayer and aqueous systems include these atoms. Free ions, water and membrane
+lipids stay outside the solute. Existing preparations with user templates or
+cofactors that predate this selection require a fresh output directory.
 
 The defaults use the ordinary protein and water files, with no extra components.
 cuFEP stops on an unparameterized TYS, TPO, SEP, PTR, CSO or CSS before PDBFixer
@@ -12,6 +18,13 @@ can replace it with its parent. The examples below are options for distinct kind
 of input. Relative input paths are resolved from the YAML file.
 
 ## Phosphoserine, phosphothreonine and phosphotyrosine
+
+With the default protein file, a minimal ABFE or RBFE input selects the Amber
+phosphate parameters when the PDB contains a state listed below and
+`forcefield.phosphorylated` is omitted. Explicit `false` disables this choice.
+The check skips whole cofactor chains and states already named by custom
+templates. It uses the deposited residue names and never infers a protonation
+state from pH. To select the paired files explicitly, use the following settings.
 
 ```yaml
 forcefield:
@@ -65,6 +78,12 @@ for each new residue type. The files may contain `Info`, `AtomTypes`, `Residues`
 `HarmonicBondForce`, `HarmonicAngleForce`, `PeriodicTorsionForce` and
 `NonbondedForce`. Define the heavy atoms and hydrogens, charges, all internal
 `Bond` entries, and peptide `ExternalBond` entries for N and C where appropriate.
+Use a distinct PDB residue name of one to three characters for each template.
+For a modified amino acid, include the bonded N–CA–C–O backbone. Declare both
+peptide junctions on an internal residue, only C at the N terminus and only N
+at the C terminus. These junctions require no metal or `coordination_bonds`.
+A residue uses the named template even if another residue in the protein has
+the same bonded graph and different charges.
 Use distinct new type names for new coefficients and the same 1–4 scaling as the
 protein. Includes, scripts and replacement of existing templates are refused.
 cuFEP checks the named atoms, connectivity, selected template and coverage of the
@@ -106,9 +125,9 @@ one per donor. The CZS template needs one `<ExternalBond atomName="SG"/>`
 and its peptide junctions at N and C. An internal peptide donor should contain
 N, CA, C and O and all side-chain atoms of the specified state. Preserve the
 original chain and sequence identifiers in the YAML even when protein preparation
-renumbers the chains. A custom peptide code outside cuFEP's amino-acid list
-remains in the interacting receptor with its peptide bonds, but is excluded from
-automatic protein anchor selection.
+renumbers the chains. A custom residue with a peptide backbone linked to its
+chain participates in protein selections, including REST2 and the search for
+restraint anchors. The metal itself remains outside these selections.
 
 Use new atom types in the supplied ffxml for both ends of every metal bond.
 The files must specify the charge distribution, protonation state, bonded and
@@ -156,7 +175,8 @@ imported Thrombin PDB. cuFEP derives stereochemistry from the supplied coordinat
 No bond is inferred by proximity. The chain cannot share bonds with the receptor.
 
 Each chain followed by each SDF is represented as a single residue X01, X02, …,
-in input order. The original residue numbers within such a chain are unavailable
+in input order. A generated name must not collide with a force-field residue
+template. The original residue numbers within such a chain are unavailable
 for selection. The force field is `forcefield.ligand`. For these components alone,
 `forcefield.cofactor_charges` accepts `am1bcc`, `am1bcc-nagl` or `null` to inherit
 `forcefield.ligand_charges`. OpenMM matches residue graphs by element and

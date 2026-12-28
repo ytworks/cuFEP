@@ -68,9 +68,10 @@ def _exposed_residues(topology, positions_nm: np.ndarray) -> tuple[np.ndarray, n
     """C-alpha positions, hydrophobic flags and solvent-exposed flags of the protein residues."""
     import mdtraj as md
 
-    from cufep.prep.protein import AMINO_ACIDS
+    from cufep.prep.protein import peptide_residues
 
-    idx = np.array([a.index for a in topology.atoms() if a.residue.name in AMINO_ACIDS], dtype=int)
+    peptides = peptide_residues(topology)
+    idx = np.array([a.index for a in topology.atoms() if a.residue in peptides], dtype=int)
     sub = md.Topology.from_openmm(topology).subset(idx)
     traj = md.Trajectory(positions_nm[idx][None, :, :], sub)
     sasa = md.shrake_rupley(traj, mode="residue")[0] * 100.0                 # A^2
@@ -129,10 +130,11 @@ _INTERFACE_NM = 0.09
 def _transfer_weights(topology, positions_nm: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     import mdtraj as md
 
-    from cufep.prep.protein import AMINO_ACIDS
+    from cufep.prep.protein import peptide_residues
 
+    peptides = peptide_residues(topology)
     atoms = [a for a in topology.atoms()
-             if a.residue.name in AMINO_ACIDS and a.element is not None and a.element.symbol != "H"]
+             if a.residue in peptides and a.element is not None and a.element.symbol != "H"]
     idx = np.array([a.index for a in atoms], dtype=int)
     sub = md.Topology.from_openmm(topology).subset(idx)
     asa = md.shrake_rupley(md.Trajectory(positions_nm[idx][None], sub), mode="atom")[0] * 100.0
@@ -187,7 +189,7 @@ def memembed_orientation(topology, positions_nm: np.ndarray, timeout: float = 90
     import openmm.app as app
     import openmm.unit as unit
 
-    from cufep.prep.protein import AMINO_ACIDS
+    from cufep.prep.protein import peptide_residues
 
     exe = shutil.which("memembed")
     if exe is None:
@@ -197,8 +199,9 @@ def memembed_orientation(topology, positions_nm: np.ndarray, timeout: float = 90
     chain = top.addChain("A")
     pos, ca_in = [], []
     n_res = 0
+    peptides = peptide_residues(topology)
     for res in topology.residues():
-        if res.name not in AMINO_ACIDS:
+        if res not in peptides:
             continue
         n_res += 1
         new = top.addResidue(_CANON.get(res.name, res.name), chain, id=str(n_res))

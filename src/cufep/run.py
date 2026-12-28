@@ -66,12 +66,45 @@ from cufep.workflow import (
 )
 
 
+def _automatic_absolute(cfg: Config, ligands, log=print, *, report=None) -> Config:
+    """Resolve previously unsupported inputs before a dump loses the omitted/explicit distinction."""
+    from cufep.config.auto import resolve_phosphorylation
+
+    def decision(key, value, reason):
+        if log is not None:
+            log(f"auto: {key} = {value} ({reason})")
+        if report is not None:
+            report.add(key, value, reason)
+
+    original = cfg
+    cfg = resolve_phosphorylation(cfg, log=None)
+    if cfg is not original:
+        decision("forcefield.phosphorylated", "true", "phosphorylated residues in the input PDB")
+    if not any(getattr(lig, "formal_charge", 0) for lig in ligands):
+        return cfg
+    if "charge_change" in cfg.alchemy.model_fields_set and cfg.alchemy.charge_change == "reject":
+        return cfg
+    chosen = cfg.model_copy(deep=True)
+    if "charge_change" not in cfg.alchemy.model_fields_set:
+        chosen.alchemy.charge_change = "counterion"
+        decision("alchemy.charge_change", "counterion", "charged ligand")
+    hot = chosen.sampling.rest2
+    if hot.scale > 1 and "region" not in hot.model_fields_set:
+        hot.region = "ligand"
+        decision("sampling.rest2.region", "ligand", "preserve PME charge with counterions")
+    check_configuration(chosen)
+    return chosen
+
+
 def plan(cfg: Config, log=print, ligands=None) -> tuple[Config, AutoReport, object, list]:
     """Static part of a run: prepare the protein, read the ligands, resolve ``auto`` settings."""
     check_configuration(cfg)
+    preview = ligands is None
+    automatic = AutoReport()
     if ligands is None:
         # the ligands first: what they are called decides where anything is written
         ligands = ligands_of_run(cfg)
+        cfg = _automatic_absolute(cfg, ligands, log, report=automatic)
         for ligand in ligands:
             check_ligand(ligand, cfg)
         # what restraints.selection: interactions needs, before any MD: a plan is of every complex leg.
@@ -79,14 +112,14 @@ def plan(cfg: Config, log=print, ligands=None) -> tuple[Config, AutoReport, obje
         check_interaction_inputs(cfg, ligands)
     names = [lig.name for lig in ligands]
     resolved, report, protein = prepare_protein_and_settings(cfg, cfg.system.protein, log)
+    report.decisions[:0] = automatic.decisions
+    if preview:
+        check_protein_selectors(cfg, protein)
     log(f"{len(ligands)} ligand(s): {', '.join(names[:8])}{' ...' if len(names) > 8 else ''}")
     return resolved, report, protein, ligands
 
 
-def prepare_protein_and_settings(cfg: CommonConfig, protein_pdb, log=print):
-    """The part of the plan of a run that the absolute and the relative calculation share: the prepared protein
-    and the configuration with its ``auto`` settings resolved (:func:`cufep.config.auto.resolve`), with the report
-    of both. Returns (the resolved configuration, of the type of ``cfg``; the report; the protein)."""
+def _prepare_receptor(cfg: CommonConfig, protein_pdb):
     from cufep.prep.cofactors import add_cofactors, load_cofactors
     from cufep.prep.forcefield import ForceFieldSpec, make_forcefield
     from cufep.prep.protein import prepare_protein
@@ -96,6 +129,38 @@ def prepare_protein_and_settings(cfg: CommonConfig, protein_pdb, log=print):
     protein = prepare_protein(protein_pdb, forcefield=ff, ph=cfg.thermodynamics.ph,
                               cofactor_chains=cfg.system.cofactor_chains)
     add_cofactors(protein, cofactors, cfg, ff)
+    return protein
+
+
+def check_protein_selectors(cfg: CommonConfig, protein=None):
+    """Check explicit selectors on the prepared receptor, without a solvent box or GPU.
+
+    Return the receptor for reuse by a run. Ordinary relative plans skip preparation.
+    """
+    from cufep.workflow import _solute_of, named_protein_atom
+
+    swap = cfg.sampling.water_swap
+    selectors = [("sampling.rest2.atoms", spec) for spec in cfg.sampling.rest2.atoms]
+    if swap.enabled and swap.center_atom != "auto":
+        selectors.append(("sampling.water_swap.center_atom", swap.center_atom))
+    if not selectors:
+        return None
+    if protein is None:
+        protein = _prepare_receptor(cfg, cfg.system.protein)
+    atoms = list(protein.topology.atoms())
+    members = _solute_of(protein.topology, [])["protein"]
+    for option, spec in selectors:
+        named_protein_atom(spec, atoms, members, protein.input_chains, option)
+    return protein
+
+
+def prepare_protein_and_settings(cfg: CommonConfig, protein_pdb, log=print, *, protein=None):
+    """Prepare a receptor once, then resolve the ABFE or RBFE settings and report."""
+    from cufep.config.auto import resolve_phosphorylation
+
+    cfg = resolve_phosphorylation(cfg, log)
+    if protein is None:
+        protein = _prepare_receptor(cfg, protein_pdb)
     for line in protein.report.lines():
         log(f"protein: {line}")
     resolved, report = resolve(cfg, protein)
@@ -183,18 +248,25 @@ def run(cfg: Config, reschedule: bool = False, log=None, only_ligands=None, only
     selected = select_jobs([lig.name for lig in ligands], 1, only_ligands, only_legs)
     # Both legs need charge compensation. An unselected record in a mixed SDF never does.
     names = {name for name, _, _ in selected}
+    automatic = AutoReport()
+    cfg = _automatic_absolute(cfg, [lig for lig in ligands if lig.name in names], log=None, report=automatic)
     for ligand in ligands:
         if ligand.name in names:
             check_ligand(ligand, cfg)
     with_complex_leg = {name for name, _, leg in selected if leg == "complex"}
     check_interaction_inputs(cfg, [lig for lig in ligands if lig.name in with_complex_leg])
+    receptor = check_protein_selectors(cfg) if with_complex_leg else None
+    from cufep.solvent_reuse import ordinary_run
+
     out_dir = Path(cfg.output.dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    lock = lock_output_directory(out_dir)
-    try:
+    with ordinary_run(cfg, reschedule, only_ligands, only_legs) as only_legs:
+        if receptor is not None or automatic.decisions:
+            log = never_raising(log or _Log(out_dir / "cufep.log"))
+            extra = {"protein": receptor} if receptor is not None else {}
+            planned = (*prepare_protein_and_settings(cfg, cfg.system.protein, log, **extra), ligands)
+            planned[1].decisions[:0] = automatic.decisions
+            return _run(cfg, out_dir, reschedule, log, only_ligands, only_legs, ligands, planned=planned)
         return _run(cfg, out_dir, reschedule, log, only_ligands, only_legs, ligands)
-    finally:
-        lock.close()
 
 
 def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, reschedule: bool, log,
@@ -337,6 +409,9 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
     check_before_writing(resolved, ligands, selected, out_dir, reschedule, log, left_out=left_out,
                          left_legs=base.legs)
     if part_of_set is None:
+        from cufep.solvent_reuse import record_inputs
+
+        record_inputs(out_dir, resolved)
         write_run_record(out_dir, resolved, report, protein, log)
     apo_sizes: dict[str, object] = {}
     for lig in ligands:
@@ -546,7 +621,16 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
             # a ligand that is not part of this run keeps the repeats of the run that combined it
             s["n_repeats_planned"] = repeats if s["ligand"] in to_run else int(s.get("repeats_planned") or 0)
         if part_of_set is None:
-            write_summary(out_dir, summary, ligands)
+            use_tags = resolved.system.use_sdf_experiment and not resolved.analysis.state_populations
+            record = None
+            if resolved.analysis.state_populations:
+                from cufep.analysis.populations import absolute_compounds, compound_lines
+
+                record = absolute_compounds(out_dir, resolved, ligands, summary)
+            write_summary(out_dir, summary, ligands, use_sdf_experiment=use_tags, compounds=record)
+            if record is not None:
+                for line in compound_lines(record):
+                    log(line)
         for lig in ligands:
             # (a ligand that stays left out gets no figure; of one left out before, a leg this run did not run gets
             # none; nothing is written or removed through a link: review of 3a6c3ed)
@@ -814,10 +898,12 @@ def waiting_for_partner(summary: list[dict]) -> list[str]:
     return out
 
 
-def write_summary(out_dir: Path, summary: list[dict], ligands) -> None:
+def write_summary(out_dir: Path, summary: list[dict], ligands, *, use_sdf_experiment=True, compounds=None) -> None:
+    from cufep.analysis.populations import write_compounds
+
     refuse_tables_that_lose_ligands(out_dir, summary)      # (before the first file is replaced: review of 830e8ff)
     exp = {}
-    for lig in ligands:
+    for lig in ligands if use_sdf_experiment else ():
         for key in ("r_exp_dg", "exp_dg", "dG_exp"):
             if key in lig.properties:
                 try:
@@ -840,6 +926,7 @@ def write_summary(out_dir: Path, summary: list[dict], ligands) -> None:
 
     publish_with(out_dir / "summary.csv", table, newline="")
     publish_text(out_dir / "summary.json", jsonio.dumps(summary, indent=1))
+    write_compounds(out_dir, compounds)
 
 
 def write_timing(out_dir: Path, jobs, t_run: float, t_prepared: float, monitor, mps_used: bool, log,

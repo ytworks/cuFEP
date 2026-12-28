@@ -85,6 +85,77 @@ def _charges(ff, protein):
                      for i in range(system.getNumParticles())])
 
 
+def test_ion_name_alone_cannot_force_a_polyatomic_template():
+    import openmm.app as app
+
+    ff = make_forcefield(ForceFieldSpec())
+    top = app.Topology()
+    res = top.addResidue("CL", top.addChain())
+    top.addBond(top.addAtom("C", app.element.carbon, res), top.addAtom("O", app.element.oxygen, res))
+    assert ff.getUnmatchedResidues(top) == [res]
+
+
+@pytest.mark.parametrize(("source", "number"), [("NGLY", 1), ("ALA", 2), ("CGLY", 3)])
+def test_external_peptide_without_a_metal_keeps_its_charge_and_links(tmp_path, source, number):
+    from xml.etree import ElementTree as ET
+
+    from cufep.alchemy.restraints import backbone_hosts
+    from cufep.analysis.interactions import protein_atoms_of
+    from cufep.workflow import _solute_of
+
+    # Same graph as one standard residue on the other chain, with a different charge.
+    base = make_forcefield(ForceFieldSpec())._templates[source]
+    xml = ET.Element("ForceField")
+    res = ET.SubElement(ET.SubElement(xml, "Residues"), "Residue", name="XAA")
+    for a in base.atoms:
+        ET.SubElement(res, "Atom", name=a.name, type=a.type, charge=str(a.parameters["charge"] + (a.name == "CA")))
+    for i, j in base.bonds:
+        ET.SubElement(res, "Bond", atomName1=base.atoms[i].name, atomName2=base.atoms[j].name)
+    for i in base.externalBonds:
+        ET.SubElement(res, "ExternalBond", atomName=base.atoms[i].name)
+    path = tmp_path/"parameters.xml"
+    ET.ElementTree(xml).write(path)
+    ff = make_forcefield(ForceFieldSpec(residue_templates=(path,)))
+    pdb = _peptide(tmp_path/"modified.pdb")
+    plain = pdb.read_text().split("END")[0]
+    mixed = plain.replace(f"{source[-3:]} A   {number}", f"XAA A   {number}")
+    shifted = [ln[:21]+"B"+ln[22:30]+f"{float(ln[30:38])+20:8.3f}"+ln[38:]
+               for ln in plain.splitlines() if ln.startswith("HETATM")]
+    pdb.write_text(mixed+"\n".join(shifted)+"\nTER\nEND\n")
+    prepared = prepare_protein(pdb, forcefield=ff)
+    top = prepared.topology
+    assert sum(a.residue != b.residue for a, b in top.bonds()) == 4
+    assert _solute_of(top, [])["protein"] == list(range(top.getNumAtoms()))
+    assert len(backbone_hosts(top)) == 6 and len(protein_atoms_of(top)) == top.getNumAtoms()
+    assert _charges(ff, prepared).sum() == pytest.approx(1, abs=1e-5)
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_phosphate_resolution_respects_the_input_state_and_explicit_overrides(tmp_path, relative):
+    from cufep.config.auto import resolve_phosphorylation
+    from cufep.config.schema import Config
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.run import prepare_protein_and_settings
+
+    pdb = _peptide(tmp_path/"input.pdb", "S1P")
+    system = {"protein": pdb, "ligands" if relative else "ligand": "input.sdf"}
+    model = RbfeConfig if relative else Config
+    cfg = model.model_validate({"system": system, "backend": {"name": "openmm", "platform": "CPU"}})
+    cfg_resolved, _, prepared = prepare_protein_and_settings(cfg, pdb)
+    assert cfg_resolved.forcefield.phosphorylated and not cfg.forcefield.phosphorylated
+    assert sum(a.name == "H1P" for a in prepared.topology.atoms()) == 1
+    for ff in ({"phosphorylated": False}, {"protein": "unrelated.xml"}):
+        pinned = model.model_validate({"system": system, "forcefield": ff})
+        assert not resolve_phosphorylation(pinned).forcefield.phosphorylated
+    cfg.system.cofactor_chains = ["A"]
+    assert not resolve_phosphorylation(cfg).forcefield.phosphorylated
+    cfg.system.cofactor_chains = []
+    xml = tmp_path/"own.xml"
+    xml.write_text('<ForceField><Residues><Residue name="S1P"/></Residues></ForceField>')
+    cfg.forcefield.residue_templates = [xml]
+    assert not resolve_phosphorylation(cfg).forcefield.phosphorylated
+
+
 @pytest.mark.parametrize(("name", "charge"), [("SEP", -2), ("TPO", -2), ("PTR", -2), ("S1P", -1)])
 def test_phosphate_state_and_both_peptide_bonds(tmp_path, name, charge):
     pdb = _peptide(tmp_path/"input.pdb", name)
@@ -202,6 +273,36 @@ def test_external_ffxml_bound_metal_complex_and_template_safety(tmp_path):
         make_forcefield(spec)
 
 
+def test_only_the_membrane_lipid_is_trimmed_away_from_a_receptor_component():
+    from types import SimpleNamespace
+
+    import openmm.app as app
+
+    from cufep.prep.membrane import lipid_atoms, trim_membrane
+    from cufep.prep.protein import receptor_components
+    from cufep.workflow import _solute_of
+
+    def pair(top, name):
+        r = top.addResidue(name, top.addChain())
+        top.addBond(top.addAtom("C", app.element.carbon, r), top.addAtom("O", app.element.oxygen, r))
+
+    top = app.Topology()
+    pair(top, "ALA")
+    pair(top, "X01")
+    free = top.addResidue("NA", top.addChain())
+    top.addAtom("NA", app.element.sodium, free)
+    receptor = SimpleNamespace(topology=top)
+    patch = app.Topology()
+    pair(patch, "POP")
+    model = app.Modeller(top, np.array([[0, 0, 0], [.1, 0, 0], [3, 0, 0], [3.1, 0, 0], [2, 0, 0]]) * unit.nanometer)
+    model.add(patch, np.array([[-4, 0, 0], [-4.1, 0, 0]]) * unit.nanometer)
+    model.topology.setPeriodicBoxVectors(np.eye(3)*12*unit.nanometer)
+    assert lipid_atoms(model.topology, receptor) == [5, 6]
+    trim_membrane(model, 0.6, components=receptor_components(top))
+    assert [r.name for r in model.topology.residues()] == ["ALA", "X01", "NA"]
+    assert _solute_of(model.topology, [], receptor)["solute"] == [0, 1, 2, 3]
+
+
 def _formaldehyde():
     return [_atom(30, "C", "FMT", "I", 1, (12, 5, 5)),
             _atom(31, "O", "FMT", "I", 1, (13.2, 5, 5)),
@@ -223,16 +324,53 @@ def test_cofactor_chain_requires_explicit_order_and_no_protein_bonds(tmp_path):
 
 
 @pytest.mark.needs("rdkit", "openff.toolkit")
+def test_generated_cofactor_name_cannot_select_a_charged_ffxml_template(tmp_path, monkeypatch):
+    from cufep.config.schema import Config
+    from cufep.run import prepare_protein_and_settings
+
+    # The chain is neutral. An identically connected X01 template would silently give it +1 e
+    # after the LIG to X01 rename, even though the pre-rename template check succeeds.
+    pdb = _peptide(tmp_path/"input.pdb", extra=_formaldehyde())
+    xml = tmp_path/"residues.xml"
+    xml.write_text("""<ForceField><Residues><Residue name="X01">
+        <Atom name="C" type="protein-C" charge="1"/>
+        <Atom name="O" type="protein-O" charge="0"/>
+        <Atom name="H1" type="protein-H" charge="0"/>
+        <Atom name="H2" type="protein-H" charge="0"/>
+        <Bond atomName1="C" atomName2="O"/><Bond atomName1="C" atomName2="H1"/>
+        <Bond atomName1="C" atomName2="H2"/>
+    </Residue></Residues></ForceField>""")
+    cfg = Config.model_validate(dict(system={"protein": pdb, "ligand": "ligand.sdf", "cofactor_chains": ["I"]},
+                                     forcefield={"residue_templates": [xml]},
+                                     backend={"name": "openmm", "platform": "CPU"}))
+    monkeypatch.setattr("cufep.prep.cofactors.assign_partial_charges",
+                        lambda m, method: m.offmol.assign_partial_charges("gasteiger"))
+    with pytest.raises(ProteinError, match="X01"):
+        prepare_protein_and_settings(cfg, pdb)
+
+
+@pytest.mark.needs("rdkit", "openff.toolkit")
 def test_cofactors_in_both_complex_endpoints_only_and_content_recorded(tmp_path, monkeypatch):
+    import json
+
     from rdkit import Chem
     from rdkit.Chem import AllChem
     from test_rbfe_run import _config, _ligands
 
     from cufep.config.schema import Config
     from cufep.prep.cofactors import check_unique_templates
-    from cufep.rbfe.prep import edge_made_from, load_end_states, prepare_edge
+    from cufep.prep.membrane import lipid_atoms
+    from cufep.rbfe.prep import edge_made_from, load_end_states, prepare_edge, prepared_edge
+    from cufep.receptor_cycle import prepare_apo
     from cufep.run import prepare_protein_and_settings
-    from cufep.workflow import prep_made_from
+    from cufep.workflow import (
+        WorkflowError,
+        load_prepared,
+        prep_made_from,
+        prepare_ligand,
+        run_pre_equilibration,
+        solute_correspondence,
+    )
 
     out = tmp_path/"out"
     a, b = _ligands(tmp_path, out)
@@ -275,7 +413,45 @@ def test_cofactors_in_both_complex_endpoints_only_and_content_recorded(tmp_path,
             assert len(list(residues["X01"].atoms())) == 4
             ids = [atom.index for atom in residues["X02"].atoms()]
             assert set(ids).isdisjoint(prepared["ligand"])
+            extras = set(prepared["solute"]) - set(prepared["protein"]) - set(prepared["ligand"])
+            assert extras == set(ids) | {a.index for a in residues["X01"].atoms()}
             assert sum(nb.getParticleParameters(i)[0].value_in_unit(unit.elementary_charge)
                        for i in ids) == pytest.approx(-1)
+            assert not lipid_atoms(prepared["topology"], protein)
+    old = json.loads((edge/"prep/prep.json").read_text())
+    del old["made_from"]["forcefield"]["receptor_selection_version"]
+    (edge/"prep/prep.json").write_text(json.dumps(old))
+    with pytest.raises(WorkflowError, match="other inputs"):
+        prepared_edge(cfg, a, b, edge, "cube")
+
+    ab.output.dir = out
+    ab.backend = cfg.backend
+    ab.solvation = cfg.solvation
+    ab.dynamics = cfg.dynamics
+    ab.thermodynamics = cfg.thermodynamics
+    here = out/"absolute"
+    prepare_ligand(ab, a, protein, here, False, "cube")
+    prepare_apo(ab, a, protein, here, False, "cube")
+    for name in ("complex", "apo"):
+        built = load_prepared(here/"prep", name)
+        extra = {atom.index for atom in built["topology"].atoms() if atom.residue.name in ("X01", "X02")}
+        assert extra == set(built["solute"]) - set(built["ligand"]) - set(built["protein"])
+        assert len(extra) == 11
+        assert extra <= solute_correspondence(built, built).keys()
+    built = load_prepared(here/"prep", "complex")
+
+    class Checked(Exception):
+        pass
+
+    def check_restraints(system, positions, box, frame_atoms, settings, *args, **kwargs):
+        extra = [a for a in built["topology"].atoms() if a.residue.name in ("X01", "X02")]
+        assert {a.index for a in extra} <= set(frame_atoms)
+        assert set(settings.restrained_atoms) & {a.index for a in extra} == {
+            a.index for a in extra if a.element.atomic_number > 1}
+        raise Checked
+
+    monkeypatch.setattr("cufep.sampling.equilibrate.pre_equilibrate", check_restraints)
+    with pytest.raises(Checked):
+        run_pre_equilibration(ab, "complex", built, None, "isotropic", {}, 42, here/"equil.npz", 0)
     sdf.write_text(sdf.read_text()+"\n")
     assert edge_made_from(cfg, a, b, "cube")["forcefield"] != info["made_from"]["forcefield"]

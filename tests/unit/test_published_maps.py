@@ -82,6 +82,16 @@ def test_full_absolute_summary_must_match_each_leg(tmp_path, monkeypatch):
 
     original = rows()
     map_report.check_absolute(name, tmp_path, original)
+    from cufep import solvent_reuse
+    from cufep.benchmarks import reuse
+
+    (tmp_path / "summary.json").write_text(json.dumps(original))
+    (folder / "prep").mkdir()
+    (folder / "prep/prep.json").write_text(json.dumps(prep))
+    monkeypatch.setattr(reuse, "_validated_samples", lambda unit, cfg, data, **kw: data)
+    paired = solvent_reuse._absolute_control(tmp_path, cfg)
+    assert paired[0]["solvent_dg"] == pytest.approx(20 / 4.184)
+    assert paired[0]["complex_dg"] == pytest.approx(-40 / 4.184)
     result["production_ns"] = 0.01
     path.write_text(json.dumps(result))
     with pytest.raises(ValueError, match="differs from the leg results"):
@@ -307,7 +317,10 @@ def test_paired_difference_cancels_verified_shared_solvent(tmp_path, monkeypatch
     assert result["shared_solvent"]["verified"]
     pair = result["edges"][0]
     assert pair["difference_from_control"] == pytest.approx(2 if repeats == 1 else 2.5)
-    assert pair["difference_se"] == pytest.approx(np.hypot(0.1, 0.2) if repeats == 1 else 0.5)
+    if repeats == 1:
+        assert pair["difference_se"] is None
+    else:
+        assert pair["difference_se"] == pytest.approx(0.5)
     assert pair["shared_solvent_variance"] == pytest.approx(0.1 ** 2 / repeats)
 
     # The metadata still lists a shared leg, but its samples have since changed.

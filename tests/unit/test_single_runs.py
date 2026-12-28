@@ -50,6 +50,11 @@ def test_only_complex_samples_depend_on_swap(repo, relative):
     assert settings(cfg, "complex") == {**previous, "water_swap": cfg.sampling.water_swap.model_dump()}
     assert not old.sampling.water_swap.enabled
     assert not cfg.sampling.gcmc.enabled
+    cfg.sampling.water_swap.stages = 12
+    cfg.sampling.water_swap.steps_per_stage = 6
+    custom = settings(cfg, "complex")["water_swap"]
+    assert (custom["stages"], custom["steps_per_stage"]) == (12, 6)
+    assert settings(cfg, "solvent") == settings(old, "solvent")
     assert type(cfg).model_validate(yaml.safe_load(yaml.safe_dump(cfg.model_dump(mode="json")))) == cfg
 
 
@@ -60,6 +65,9 @@ def test_only_complex_samples_depend_on_swap(repo, relative):
     (False, {"forcefield": {"water": "amber14/opc.xml"}}),
     (False, {"sampling": {"water_swap": {"enabled": True, "center_atom": "CA"}}}),
     (False, {"dynamics": {"timestep_fs": 3}}),
+    (False, {"sampling": {"water_swap": {"enabled": True, "steps_per_stage": 3}}}),
+    (True, {"sampling": {"water_swap": {"enabled": True, "stages": 0}}}),
+    (True, {"sampling": {"water_swap": {"enabled": False, "stages": 20}}}),
 ])
 def test_incompatible_swap_refused_before_sampling(relative, override):
     data = {"system": {"protein": "p.pdb", "ligands" if relative else "ligand": "l.sdf"},
@@ -69,6 +77,16 @@ def test_incompatible_swap_refused_before_sampling(relative, override):
         data.setdefault(section, {}).update(values)
     with pytest.raises(ValidationError, match="water_swap"):
         (RbfeConfig if relative else Config).model_validate(data)
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_solvent_source_is_relative_to_yaml_and_output_stays_relative_to_workdir(relative, tmp_path):
+    key = "ligands" if relative else "ligand"
+    path = tmp_path / "trial.yaml"
+    path.write_text(f"system: {{protein: p, {key}: l}}\noutput: {{dir: trial, reuse_solvent_from: original}}\n")
+    cfg = (load_rbfe_config if relative else load_config)(path)
+    assert cfg.output.reuse_solvent_from == tmp_path / "original"
+    assert str(cfg.output.dir) == "trial"
 
 
 def test_site_and_worker_on_prepared_complex(dipeptides_in_water, repo, monkeypatch):
@@ -81,6 +99,7 @@ def test_site_and_worker_on_prepared_complex(dipeptides_in_water, repo, monkeypa
     prep = dict(topology=top, positions=x, box=box, ligand=ligand, protein=protein,
                 input_chains={ca.residue.chain.id: "H"})
     options = cfg.sampling.water_swap
+    options.stages, options.steps_per_stage = 16, 8
     auto = water_swap_spec(options, prep)
     assert auto.centre == ca.index
     options.center_atom = f"H:{ca.residue.id}:CA"
@@ -97,6 +116,7 @@ def test_site_and_worker_on_prepared_complex(dipeptides_in_water, repo, monkeypa
     mover, steps, gcmc, _ = water_movers(spec, ctx, start=9)
     assert gcmc is None and steps == 6400
     assert mover.mover.volume == pytest.approx(np.linalg.det(box))
+    assert (mover.mover.stages, mover.mover.steps_per_stage) == (16, 8)
     options.center_atom = "H:999:CA"
     with pytest.raises(WorkflowError, match="matches 0"):
         water_swap_spec(options, prep)

@@ -15,7 +15,6 @@ import math
 from pathlib import Path
 from typing import Literal
 
-import yaml
 from pydantic import Field, StrictInt, field_validator, model_validator
 
 from cufep.config.schema import (
@@ -45,6 +44,7 @@ class RbfeSystem(_Section):
     #: experimental binding free energies (kcal/mol): a CSV with the columns ``ligand`` and ``dg``; without it
     #: the tags ``r_exp_dg`` or ``exp_dg`` of the SDF records
     experiment: Path | None = None
+    use_sdf_experiment: bool = Field(default=True, exclude_if=lambda value: value)
 
 
 class NetworkConfig(_Section):
@@ -273,6 +273,16 @@ class RbfeGcmcConfig(GcmcConfig):
     enabled: bool = True
 
 
+FlipAxis = tuple[Literal["A", "B"], StrictInt, StrictInt]
+
+
+class EdgeFlipAxes(_Section):
+    """Axes in the SDF numbering of a directed ligand pair."""
+
+    edge: tuple[str, str]
+    axes: list[FlipAxis] = Field(min_length=1)
+
+
 class TerminalFlipConfig(_Section):
     """Terminal flip Monte Carlo (:mod:`cufep.sampling.terminal_flip`): half a turn of a terminal aromatic group of
     the hybrid ligand whose two orientations differ, accepted with the potential energy of the replica's state;
@@ -288,20 +298,39 @@ class TerminalFlipConfig(_Section):
     #: own (not in SOMD2's implementation)
     opposite_substituent_stays: bool = True
     #: [endpoint, anchor, pivot]. Empty keeps automatic aromatic selection and old records.
-    axes: list[tuple[Literal["A", "B"], StrictInt, StrictInt]] = Field(default_factory=list,
-                                                                       exclude_if=lambda axes: not axes)
+    axes: list[FlipAxis] = Field(default_factory=list, exclude_if=lambda axes: not axes)
+    axes_by_edge: list[EdgeFlipAxes] = Field(default_factory=list, exclude_if=lambda entries: not entries)
 
     @model_validator(mode="after")
     def _check_axes(self):
-        if self.axes and not self.enabled:
-            raise ValueError("terminal_flip.axes requires terminal_flip.enabled")
-        seen = set()
-        for endpoint, a, b in self.axes:
-            key = (endpoint, frozenset((a, b)))
-            if min(a, b) < 0 or a == b or key in seen:
-                raise ValueError("terminal_flip.axes needs distinct bonds of two different nonnegative atom indices")
-            seen.add(key)
+        if (self.axes or self.axes_by_edge) and not self.enabled:
+            raise ValueError("terminal_flip.axes and axes_by_edge require terminal_flip.enabled")
+        if self.axes and self.axes_by_edge:
+            raise ValueError("give only one of terminal_flip.axes and terminal_flip.axes_by_edge")
+        if len({frozenset(item.edge) for item in self.axes_by_edge}) != len(self.axes_by_edge):
+            raise ValueError("terminal_flip.axes_by_edge lists an edge twice")
+        for axes in [self.axes, *(item.axes for item in self.axes_by_edge)]:
+            seen = set()
+            for endpoint, a, b in axes:
+                key = (endpoint, frozenset((a, b)))
+                if min(a, b) < 0 or a == b or key in seen:
+                    raise ValueError("terminal_flip.axes needs distinct bonds with nonnegative, distinct indices")
+                seen.add(key)
         return self
+
+    def check_edges(self, edges) -> None:
+        if not self.axes_by_edge:
+            return
+        directed = set(map(tuple, edges))
+        for item in self.axes_by_edge:
+            if item.edge not in directed:
+                a, b = item.edge
+                why = "reversed" if (b, a) in directed else "unknown"
+                raise ValueError(f"terminal_flip.axes_by_edge: {why} edge {a} -> {b}")
+
+    def axes_for(self, a: str, b: str) -> list[FlipAxis]:
+        """An unlisted edge uses automatic selection."""
+        return next((item.axes for item in self.axes_by_edge if item.edge == (a, b)), self.axes)
 
 
 class RbfeRest2Config(Rest2Config):
@@ -388,6 +417,13 @@ class RbfeConfig(CommonConfig):
     @model_validator(mode="after")
     def _agree(self):
         problems = common_problems(self)
+        if self.analysis.state_populations:
+            if len(self.analysis.state_populations) < 2:
+                problems.append("relative state_populations requires at least two compounds")
+            if self.system.experiment is not None:
+                problems.append("system.experiment is for individual states, incompatible with state_populations")
+        if self.network.edges is not None:
+            self.sampling.terminal_flip.check_edges(self.network.edges)
         if self.alchemy.topology == "septop":
             if self.sampling.gcmc.enabled or self.sampling.water_swap.enabled or self.sampling.gamd.enabled:
                 problems.append("septop requires sampling.gcmc.enabled, sampling.water_swap.enabled and "
@@ -431,13 +467,13 @@ class RbfeConfig(CommonConfig):
 #: the settings of a relative configuration that name input files: a relative one is relative to the file it is
 #: written in (:func:`cufep.config.schema.absolute_input_paths`)
 INPUT_PATHS = (("system", "protein"), ("system", "ligands"), ("system", "experiment"), ("system", "cofactors"),
-               ("forcefield", "residue_templates"))
+               ("forcefield", "residue_templates"), ("output", "reuse_solvent_from"))
 
 
 def load_rbfe_config(path: str | Path) -> RbfeConfig:
     """Read a YAML; relative paths of the system are relative to the file."""
-    from cufep.config.schema import absolute_input_paths
+    from cufep.config.schema import absolute_input_paths, config_yaml
 
     path = Path(path)
-    data = yaml.safe_load(path.read_text()) or {}
+    data = config_yaml(path)
     return RbfeConfig.model_validate(absolute_input_paths(data, INPUT_PATHS, path.resolve().parent))

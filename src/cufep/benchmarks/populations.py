@@ -10,6 +10,14 @@ import numpy as np
 from cufep.analysis.mbar import KCAL, R_GAS
 
 
+def pair_populations(ph: float, pka: float) -> tuple[float, float]:
+    """Log fractions of the deprotonated and protonated states, without exponentiating pKa."""
+    log_ratio = math.log(10) * (ph - pka)
+    if not math.isfinite(log_ratio):
+        raise ValueError("invalid pH or pKa")
+    return -float(np.logaddexp(0, -log_ratio)), -float(np.logaddexp(0, log_ratio))
+
+
 def log_populations(table: dict[str, dict], path: Path | None, *, ph: float | None = None) -> dict[str, float]:
     """Read the public two-state pKa file (deprotonated, protonated, pKa).
 
@@ -32,11 +40,7 @@ def log_populations(table: dict[str, dict], path: Path | None, *, ph: float | No
                     or base in result or acid in result
                     or int(table[acid]["formal_charge"]) != int(table[base]["formal_charge"]) + 1):
                 raise ValueError(f"{path}: invalid deprotonated/protonated pair {base}, {acid}")
-            log_ratio = math.log(10) * (ph - float(pka))
-            if not math.isfinite(log_ratio):
-                raise ValueError(f"{path}: invalid pH or pKa")
-            result[base] = -float(np.logaddexp(0, -log_ratio))
-            result[acid] = -float(np.logaddexp(0, log_ratio))
+            result[base], result[acid] = pair_populations(ph, float(pka))
     for state, parent in parents.items():
         if state not in result:
             if list(parents.values()).count(parent) != 1:
@@ -46,8 +50,8 @@ def log_populations(table: dict[str, dict], path: Path | None, *, ph: float | No
 
 
 def compounds(states: list[str], dg, covariance, table: dict[str, dict], log_p: dict[str, float],
-              temperature_K: float) -> tuple[list[str], np.ndarray, np.ndarray]:
-    """Sum disjoint bound states, then centre once per parent and transform uncertainty.
+              temperature_K: float, *, reference: str = "experiment") -> tuple[list[str], np.ndarray, np.ndarray]:
+    """Sum disjoint bound states, then apply the compound reference and transform uncertainty.
 
     log_p contains log solution fractions. pKa and experimental inputs are fixed.
     """
@@ -67,12 +71,15 @@ def compounds(states: list[str], dg, covariance, table: dict[str, dict], log_p: 
         groups[table[state].get("parent", state)].append(i)
     m = len(groups)
     jac = np.zeros((m, n))
-    values, target = np.empty(m), np.empty(m)
+    values, target = np.empty(m), np.zeros(m)
+    if reference not in ("absolute", "network", "experiment"):
+        raise ValueError("invalid reference for compound free energies")
     for j, indices in enumerate(groups.values()):
-        exp = {float(table[states[i]]["exp_dg_kcal_mol"]) for i in indices}
-        if len(exp) != 1:
-            raise ValueError("inconsistent experimental values for states of one compound")
-        target[j] = exp.pop()
+        if reference == "experiment":
+            exp = {float(table[states[i]]["exp_dg_kcal_mol"]) for i in indices}
+            if len(exp) != 1:
+                raise ValueError("inconsistent experimental values for states of one compound")
+            target[j] = exp.pop()
         weights = np.array([log_p[states[i]] for i in indices])
         if not np.isfinite(weights).all() or not math.isclose(float(logsumexp(weights)), 0, abs_tol=1e-12):
             raise ValueError("solution populations must sum to one per compound")
@@ -80,6 +87,7 @@ def compounds(states: list[str], dg, covariance, table: dict[str, dict], log_p: 
         total = logsumexp(log_k)
         values[j] = -kt * total
         jac[j, indices] = np.exp(log_k - total)
-    values += target.mean() - values.mean()
-    jac -= jac.mean(axis=0)
+    if reference != "absolute":
+        values += target.mean() - values.mean()
+        jac -= jac.mean(axis=0)
     return list(groups), values, jac @ covariance @ jac.T

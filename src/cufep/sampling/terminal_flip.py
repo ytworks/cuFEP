@@ -249,6 +249,12 @@ def ligand_graph(mol_a, mol_b, mapping: dict[int, int]) -> tuple[dict[int, int],
     return to_a, to_b, bonds, with_hydrogen
 
 
+def mapped_flip_groups(mol_a, mol_b, mapping, opposite_substituent_stays=False, axes=()):
+    """Resolve the directed axes on the same ligand graph for planning and restart checks."""
+    return hybrid_flip_groups(mol_a, mol_b, mapping, *ligand_graph(mol_a, mol_b, mapping),
+                              opposite_substituent_stays=opposite_substituent_stays, axes=axes)
+
+
 def _axis_degrees(mol, anchor: int, pivot: int) -> int:
     """The turn on one endpoint, for an oriented single bond outside rings."""
     from rdkit import Chem

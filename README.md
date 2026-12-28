@@ -372,7 +372,9 @@ accuracy pages of the wiki
 
 Version 0.1:
 
-- charged ABFE and charge-changing RBFE require explicit compensation. See the
+- For charged ABFE or a charge-changing RBFE pair, cuFEP selects charge compensation
+  from the input poses unless you specify a method. Multi-edge maps still need an
+  explicit charge protocol. See the
   [single-ligand and single-edge examples](examples/README.md#one-ligand-or-one-edge)
   and [receptor parameters](docs/receptor-parameters.md).
 - no automatic symmetry correction. The graph symmetry number of the ligand is reported, and a small

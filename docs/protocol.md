@@ -45,11 +45,15 @@ What happens to the protein (all of it is reported in `auto_report.md`):
   caps and hydrogens run on OpenMM's Reference platform with a fixed seed (before revision
   15 the caps of one input landed up to 1.9 A apart from one preparation to the next).
 
-The absolute protocol requires explicit hydrogens and rejects a charged ligand unless
-[counterion discharge](charged-abfe.md) is selected. Both methods require
+The absolute protocol requires explicit hydrogens. For charged input,
+ordinary runs select [counterion discharge](charged-abfe.md) when the method
+is omitted. Both methods require
 [parameters for modified residues and cofactors](receptor-parameters.md).
 The [relative protocol](rbfe.md#charge)
-supports equal nonzero charges and an explicit charge compensation option. Where the ligand sits is
+supports equal nonzero charges and selects water-to-ion compensation for a single
+charge-changing pair. If the mapper returns no common atoms for a pair, cuFEP can
+use [separated topologies](septop.md). An explicit choice always takes precedence.
+Where the ligand sits is
 not judged: earlier versions also stopped on a ligand outside the protein, a clash, a
 covalent contact or a metal ion within 3 A of the ligand, and warned of a metal ion within
 6 A, levels of cuFEP's own that are gone (owner, 2026-11-20).
@@ -2105,8 +2109,8 @@ reliability and efficiency of binding free energy calculations", J. Comput. Aide
 
 ## Limits of version 0.1
 
-The default absolute path requires a neutral ligand. The experimental charged path
-uses explicit counterions in both legs. No automatic symmetry correction (the ligand's graph
+The experimental charged absolute path uses explicit counterions in both legs
+and requires a soluble receptor. No automatic symmetry correction (the ligand's graph
 symmetry number is reported); a small symmetric ligand that turns over in its pocket leaves
 the unrestrained window without overlap, which the result line reports. Symmetric POPC-type
 bilayers only. Grand canonical water sampling only as an option of the complex leg, in a sphere

@@ -247,6 +247,10 @@ def plan(config: str) -> None:
 
 
 def _optional_sampling(cfg):
+    if cfg.analysis.state_populations:
+        groups = cfg.analysis.state_populations
+        click.echo(f"Solution populations at pH {cfg.thermodynamics.ph:g} for "
+                   + ", ".join(f"{g.compound} ({', '.join(g.states())})" for g in groups))
     a, g = cfg.lambda_schedule.adaptive, cfg.sampling.gcmc
     if a.bar_iterations:
         click.echo(f"up to {a.bar_iterations} BAR placement iterations before adaptive overlap refinement")
@@ -317,6 +321,17 @@ def analyze(directory: str, config, equilibration_ns, equilibration_iterations) 
     from cufep import jsonio
     from cufep.workflow import WorkflowError, analyse_leg_directory
 
+    root = Path(directory)
+    if (root / "resolved_config.yaml").is_file() and not (root / "hrex").exists():
+        from cufep.analysis.populations import analyse_absolute_directory
+
+        if any(v is not None for v in (config, equilibration_ns, equilibration_iterations)):
+            raise click.ClickException("the compound analysis uses the recorded settings. Use a leg for overrides")
+        try:
+            click.echo(jsonio.dumps(analyse_absolute_directory(root), indent=2))
+        except (KeyError, ValueError, OSError, WorkflowError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        return
     try:
         done = analyse_leg_directory(directory, _load(config) if config is not None else None, equilibration_ns,
                                      equilibration_iterations)
@@ -395,10 +410,11 @@ def _load_rbfe(config: str):
 @click.argument("config", type=click.Path(exists=True, dir_okay=False))
 def rbfe_plan(config: str) -> None:
     """Show the ligands, the edges and their atom mappings of CONFIG, without simulating."""
-    from cufep.rbfe.run import edges_of, experiment_of, ligands_of, mapped_edges
+    from cufep.rbfe.run import edges_of, experiment_of, ligands_of, mapped_edges, resolve_single_edge
 
     rcfg = _load_rbfe(config)
     try:
+        rcfg = resolve_single_edge(rcfg, click.echo)
         ligands = ligands_of(rcfg)
         edges, _how = edges_of(rcfg, ligands, click.echo)
         rows = mapped_edges(rcfg, ligands, edges)
@@ -428,6 +444,8 @@ def rbfe_plan(config: str) -> None:
                    f"prepared radius {swap.radius_nm:g} nm")
     if rcfg.sampling.terminal_flip.axes:
         click.echo(f"terminal flip axes in both legs: {rcfg.sampling.terminal_flip.axes}")
+    for item in rcfg.sampling.terminal_flip.axes_by_edge:
+        click.echo(f"terminal flip axes in both legs of {item.edge[0]} -> {item.edge[1]}: {item.axes}")
     ls = rcfg.lambda_schedule
     click.echo(f"lambda windows: {ls.mode}" + (f" from {ls.adaptive.initial_windows}, overlap threshold "
                                                  f"{ls.adaptive.overlap_threshold:g} ({ls.adaptive.legs} leg decides)"
@@ -567,6 +585,7 @@ def benchmark_plan(name: str, tier: str, protocol: str, settings_file) -> None:
     from cufep.benchmarks.relative import plan_lines
     from cufep.config.schema import Config
     from cufep.rbfe.config import RbfeConfig
+    from cufep.run import check_protein_selectors
     from cufep.workflow import check_ligand, ligands_of_run
 
     if protocol == "rbfe" and tier == "subset":
@@ -575,6 +594,7 @@ def benchmark_plan(name: str, tier: str, protocol: str, settings_file) -> None:
         data = set_configuration(name, protocol, tier, None, _given(protocol, settings_file, None))
         if protocol == "abfe":
             cfg = Config.model_validate(data)
+            check_protein_selectors(cfg)
             ligands = ligands_of_run(cfg)
             for ligand in ligands:
                 check_ligand(ligand, cfg)

@@ -59,12 +59,25 @@ Each full run keeps every edge in the denominator. The 79 distinct legs comprise
 21 shared solvent legs, 42 Thrombin complexes and 16 JNK1 legs. The initial
 12 windows × 5 ns give 4.74 µs of production before adaptive additions, equilibration
 or switching. GrandFEP used 16 windows, one 15 ns complex run and three shared 8 ns
-solvent runs per window. Its published results are separate comparators. The
-paired difference cancels the common solvent. With one repeat its standard error
-assumes independent complex estimates. The JNK1 report uses the pH 7.2 solution
-populations, sums binding constants within each parent and propagates the state
-covariance before comparing three compounds. Experimental parent values must not
-be fitted as independent measurements of every microstate.
+solvent runs per window. Its published results are separate comparators.
+
+For each edge, the paired difference is the new estimate minus the control
+recorded at transfer. The identical solvent contribution cancels. With one
+repeat the complex covariance cannot be estimated and `difference_se` is
+`null`. With multiple repeats the report uses the sample standard deviation
+of the paired differences divided by the square root of the repeat count.
+`shared_solvent_variance` records the variance of the common solvent mean
+in (kcal/mol)².
+
+JNK1 uses `system.use_sdf_experiment: false` for the full network and each
+generated edge. The repeated SDF values describe parent compounds. The
+report uses the [pH 7.2 solution populations](jnk1_charge/inputs/jnk1_pka.txt),
+sums binding constants within each parent and propagates the full state
+covariance. After all eight edges qualify it aligns the mean over the three
+compounds with their experimental mean and scores those three affinities.
+The state edges retain the published Bennett and CCC predictions without
+experimental edge errors. For ordinary runs see [combining ligand
+states](../docs/state-populations.md).
 
 The report in `rbfe_report.json`, Markdown and CSV distinguishes coverage from
 accuracy. The comparison requires the complete map, all planned repeats and full

@@ -1,0 +1,8 @@
+# Select one pose from a multi-record SDF. The SDF's assay tags apply to compounds, not individual states.
+system:
+  protein: ../../benchmarks/jnk1_charge/inputs/jnk1_protein.pdb
+  ligand: ../../benchmarks/jnk1_charge/inputs/jnk1_ligands.sdf
+  ligand_names: [19a_charg]
+  use_sdf_experiment: false
+output:
+  dir: runs/jnk1_abfe_auto

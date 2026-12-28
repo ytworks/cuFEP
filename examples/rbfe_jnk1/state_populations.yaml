@@ -1,0 +1,33 @@
+# The eight published transformations connect all five states of three compounds.
+system:
+  protein: ../../benchmarks/jnk1_charge/inputs/jnk1_protein.pdb
+  ligands: ../../benchmarks/jnk1_charge/inputs/jnk1_ligands.sdf
+  use_sdf_experiment: false
+network:
+  edges:
+    - [6a, 19a_neu]
+    - [6a, 19b_charg]
+    - [6a, 19b_neu]
+    - [6a, 19a_charg]
+    - [19a_neu, 19b_neu]
+    - [19a_neu, 19a_charg]
+    - [19b_neu, 19b_charg]
+    - [19b_charg, 19a_charg]
+backend:
+  name: openmm
+thermodynamics:
+  ph: 7.2
+alchemy:
+  charge_change: water_to_ion
+sampling:
+  rest2:
+    region: ligand
+  gcmc:
+    enabled: false
+analysis:
+  state_populations:
+    - {compound: 6a, fractions: {6a: 1.0}}
+    - {compound: 19a, deprotonated: 19a_neu, protonated: 19a_charg, pka: 9.46}
+    - {compound: 19b, deprotonated: 19b_charg, protonated: 19b_neu, pka: 2.13}
+output:
+  dir: runs/jnk1_rbfe_populations

@@ -12,6 +12,8 @@ import openmm as mm
 import openmm.app as app
 import openmm.unit as unit
 
+PHOSPHORYLATED = frozenset({"SEP", "TPO", "PTR", "S1P", "T1P", "Y1P"})
+
 
 @dataclass
 class ForceFieldSpec:
@@ -55,6 +57,10 @@ def forcefield_record(cfg) -> dict:
         record["phosphorylated"] = {path.name: digest(path) for path in _phosphate_files()}
     if cfg.forcefield.residue_templates:
         record["residue_templates_sha256"] = [digest(path) for path in cfg.forcefield.residue_templates]
+    if cfg.forcefield.residue_templates or cfg.system.cofactors or cfg.system.cofactor_chains:
+        # Earlier systems omitted the extra receptor atoms from the solute. Neither their
+        # pre-equilibration restraints nor their saved frames can be reused.
+        record["receptor_selection_version"] = 2
     if cfg.system.cofactors:
         record["cofactors_sha256"] = [digest(path) for path in cfg.system.cofactors]
     if cfg.system.cofactor_chains:
@@ -71,6 +77,9 @@ def _load_residues(forcefield, path):
     if root.tag != "ForceField" or any(node.tag not in sections for node in root):
         raise ValueError(f"{path}: use a self-contained residue ffxml without scripts or includes")
     templates = root.findall("./Residues/Residue")
+    names = [node.get("name", "") for node in templates]
+    if len(set(names)) != len(names) or any(not name or len(name) > 3 or name.strip() != name for name in names):
+        raise ValueError(f"{path}: use unique PDB residue names of one to three characters")
     if not templates or any(node.get("override") or node.get("name") in forcefield._templates
                             or node.get("name") == "LIG" for node in templates):
         raise ValueError(f"{path}: supply new residue templates only, without overrides")
@@ -84,8 +93,12 @@ def _named_matcher(forcefield, residue, bonded, ignore_external, ignore_extra):
     template = forcefield._templates.get(residue.name)
     # A metal-bound cysteine can have exactly CYX's graph. Constrain the match to its
     # explicitly named template. OpenMM still checks every atom and external bond.
-    user_named = forcefield._cufep_coordination_bonds and residue.name in forcefield._cufep_user_templates
-    if template is not None and (len(template.atoms) == 1 or user_named):
+    if template is None:
+        return None
+    if len(template.atoms) == 1:
+        atoms = list(residue.atoms())
+        return template if len(atoms) == 1 and atoms[0].element == template.atoms[0].element else None
+    if residue.name in forcefield._cufep_user_templates:
         return template
     return None
 
@@ -162,7 +175,7 @@ def make_forcefield(spec: ForceFieldSpec, ligands=(), include_lipid: bool = Fals
         files[0] = str(base)
         files.append(str(extension))
     forcefield = app.ForceField(*files)
-    residues = {"SEP", "TPO", "PTR", "S1P", "T1P", "Y1P"} if spec.phosphorylated else set()
+    residues = set(PHOSPHORYLATED) if spec.phosphorylated else set()
     user_templates = set()
     previous_types = set(forcefield._atomTypes)
     for path in spec.residue_templates:
@@ -174,6 +187,12 @@ def make_forcefield(spec: ForceFieldSpec, ligands=(), include_lipid: bool = Fals
     forcefield._cufep_user_types = set(forcefield._atomTypes) - previous_types
     forcefield._cufep_coordination_bonds = spec.coordination_bonds
     forcefield._cufep_templates = {name: forcefield._templates[name] for name in residues}
+    if user_templates:
+        # Explicit parameters belong only to their named residue. Otherwise a standard
+        # residue with the same graph can also receive this template, or match two sets
+        # of charges. Leave OpenMM's normal terminal and protonation matching intact.
+        for candidates in forcefield._templateSignatures.values():
+            candidates[:] = [t for t in candidates if t.name not in user_templates]
     forcefield.registerTemplateMatcher(_named_matcher)
     ligands = tuple(ligands)
     if len(ligands) > 1 or (ligands and residues):

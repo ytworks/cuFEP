@@ -2,6 +2,7 @@
 system:
   protein: inputs/jnk1_protein.pdb
   ligands: inputs/jnk1_ligands.sdf
+  use_sdf_experiment: false
 backend:
   name: openmm
 thermodynamics:

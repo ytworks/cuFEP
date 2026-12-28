@@ -23,6 +23,10 @@ class MappingError(ValueError):
     """Two ligands cannot be mapped as asked."""
 
 
+class NoAtomMapping(MappingError):
+    """Kartograf completed successfully and returned no common atoms."""
+
+
 @dataclass(frozen=True)
 class MappingSettings:
     atom_max_distance: float = 0.95
@@ -54,8 +58,8 @@ def kartograf_mapping(ligand_a, ligand_b, settings: MappingSettings | None = Non
     a, b = _component(ligand_a), _component(ligand_b)
     mappings = list(_mapper(settings).suggest_mappings(a, b))
     if not mappings or not mappings[0].componentA_to_componentB:
-        raise MappingError(f"Kartograf maps no atom of {ligand_a.name} onto {ligand_b.name}: are the poses "
-                           "placed on each other?")
+        raise NoAtomMapping(f"Kartograf maps no atom of {ligand_a.name} onto {ligand_b.name}: are the poses "
+                            "placed on each other?")
     return {int(i): int(j) for i, j in mappings[0].componentA_to_componentB.items()}
 
 

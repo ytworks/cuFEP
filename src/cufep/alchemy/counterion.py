@@ -51,7 +51,8 @@ def select_ions(system, topology, positions, box, ligand, formal: int) -> dict:
     element, sign = ("Cl", -1) if formal > 0 else ("Na", 1)
     last = max(ligand)
     candidates = [a.index for a in topology.atoms() if a.index > last and a.element is not None
-                  and a.element.symbol == element and len(list(a.residue.atoms())) == 1 and q[a.index] == sign]
+                  and a.element.symbol == element and len(list(a.residue.atoms())) == 1
+                  and math.isclose(q[a.index], sign, rel_tol=0, abs_tol=1e-8)]
     if len(candidates) < abs(formal):
         raise AlchemyError(f"need {abs(formal)} {element} counterion(s) added by solvation, found {len(candidates)}. "
                            "Check the box size and thermodynamics.ionic_strength_M")

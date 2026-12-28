@@ -56,39 +56,6 @@ def resolve(topology, pairs, forcefield):
     return links
 
 
-def peptide_donors(links, templates):
-    """Dedicated donor templates with a peptide backbone and an explicit backbone junction."""
-    names = set()
-    for _, donor in links:
-        template = templates[donor.residue.name]
-        if ({"N", "CA", "C", "O"} <= {a.name for a in template.atoms}
-                and any(template.atoms[j].name in ("N", "C") for j in template.externalBonds)):
-            names.add(donor.residue.name)
-    return names
-
-
-def prepared_peptide_donors(topology):
-    """Find the same donor residues after Modeller has copied the prepared topology.
-
-    A peptide junction stays within its protein chain. Its coordinated metal occupies
-    a separate single-atom residue. Test the actual bonds of each residue, never a
-    globally registered residue name or the entire connected metal complex.
-    """
-    junctions, donors = set(), set()
-    for a, b in topology.bonds():
-        if a.residue is b.residue:
-            continue
-        if a.residue.chain is b.residue.chain:
-            if {a.name, b.name} == {"C", "N"}:
-                junctions.update((a.residue, b.residue))
-            continue
-        for metal, donor in ((a, b), (b, a)):
-            if (metal.element is not None and metal.element.symbol not in _NONMETALS
-                    and len(list(metal.residue.atoms())) == 1):
-                donors.add(donor.residue)
-    return {r for r in junctions & donors if {"N", "CA", "C", "O"} <= {a.name for a in r.atoms()}}
-
-
 def verify_terms(system, neighbors, links):
     """Check proper torsion coverage across the new bonds and the 1–2 exclusions."""
     if not links:
