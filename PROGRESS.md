@@ -31,14 +31,15 @@ OpenMM, on all GPUs of a machine, from two files.
 
 ## Current Status
 
-Snapshot date: 2026-12-26. Main fff3759 includes the staged v2 restraint (#39), OpenMM 8.6.1 (#41) and opt-in GaMD (#42).
+Snapshot date: 2026-12-28. Main d2fe912 includes the staged v2 restraint (#39), OpenMM 8.6.1 (#41) and opt-in GaMD (#42).
 Analysis version 10. The accuracy pages and benchmark records (#32) predate those changes.
 REST2 stays the default. PR #42 compared REST2 and GaMD on TYK2 (22 edges) and A2A (21).
 Full ABFE is paused. A saved GaMD calibration requires its original start configurations.
 PR #43: each new RBFE leg defaults to 12 initial adaptive windows or 12 fixed windows.
 The comparison stopped on request after 67 new calculations. TYK2 is complete. A2A is complete
 at 9 and 12 windows, with only two pilot edges at 16. No GPU jobs remain from this comparison.
-Plan: docs/plans/2026-12-25-rbfe-initial-windows.md.
+PR #46, docs/plans/2026-12-28-rbfe-accuracy.md, phase 1 in progress. Saved w12 results reproduced.
+New pilot MD and GPU tests pending. Local Docker reports no GPU vendor.
 
 | item | status |
 |---|---|
@@ -109,6 +110,14 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-28 — [progress] Refit the saved RBFE networks with three weighting rules
+- What: checked the 86 legs of #43 (5 ns per window, one calculation per edge). Adding a fitted
+  variance changes centred ligand RMSE by +0.0005 [−0.0037, +0.0052] on TYK2 and +0.0008
+  [−0.0240, +0.0213] on A2A in kcal/mol (paired 95% bootstrap intervals over ligands).
+  The original edge values are unchanged. No default change. The new three-run pilot needs GPUs.
+- Refs: #45, PR #46, docs/plans/2026-12-28-rbfe-accuracy.md, spikes/rbfe_weighting.py,
+  runs/rbfe_accuracy/weighting/weighting.json
 
 ### 2026-12-26 — [amendment] Resolve RBFE lambda defaults for both legs after overrides
 - What: use 12 windows in both modes. An implicit adaptive start respects the candidate count
