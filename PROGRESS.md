@@ -38,8 +38,8 @@ Full ABFE is paused. A saved GaMD calibration requires its original start config
 PR #43: each new RBFE leg defaults to 12 initial adaptive windows or 12 fixed windows.
 The comparison stopped on request after 67 new calculations. TYK2 is complete. A2A is complete
 at 9 and 12 windows, with only two pilot edges at 16. No GPU jobs remain from this comparison.
-PR #46, docs/plans/2026-12-28-rbfe-accuracy.md, approved for the first eight legs only.
-Use the two frozen images and the 11 w12 r0 controls. Never resume the three-repeat queue.
+PR #46, docs/plans/2026-12-28-rbfe-accuracy.md. First eight legs launched with 6016aa3.
+Check run8-6016aa33a04c on the GPU host. Stop for review at eight. Never resume the old queue.
 
 | item | status |
 |---|---|
@@ -110,6 +110,13 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-28 — [progress] Start the reviewed RBFE jobs on eight GPUs
+- What: Checked all 22 control legs, the eight NAGL endpoint systems and the shared
+  11-edge descriptive comparison. Both legs of TYK2 ejm_55→ejm_54 started.
+  Listed the purpose and inputs of each job and itemized conditional follow-ups.
+- Refs: PR #46, 6016aa3, docs/plans/2026-12-28-rbfe-accuracy-counts.md,
+  runs/rbfe_accuracy/first8/ in the run8-6016aa33a04c archive on the GPU host.
 
 ### 2026-12-28 — [progress] Limit the reviewed pilot to eight individual legs
 - What: Separate the four NAGL legs from the four complex diagnostics. Check the two
