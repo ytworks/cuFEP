@@ -137,13 +137,15 @@ def check_protein_selectors(cfg: CommonConfig, protein=None):
 
     Return the receptor for reuse by a run. Ordinary relative plans skip preparation.
     """
-    from cufep.workflow import _solute_of, named_protein_atom
+    from cufep.workflow import _solute_of, named_protein_atom, named_rest2_residues
 
     swap = cfg.sampling.water_swap
-    selectors = [("sampling.rest2.atoms", spec) for spec in cfg.sampling.rest2.atoms]
+    rest2 = cfg.sampling.rest2
+    residues = rest2.residues if rest2.scale > 1 else []
+    selectors = [("sampling.rest2.atoms", spec) for spec in rest2.atoms]
     if swap.enabled and swap.center_atom != "auto":
         selectors.append(("sampling.water_swap.center_atom", swap.center_atom))
-    if not selectors:
+    if not selectors and not residues:
         return None
     if protein is None:
         from cufep.config.auto import resolve_phosphorylation
@@ -152,6 +154,9 @@ def check_protein_selectors(cfg: CommonConfig, protein=None):
         protein = _prepare_receptor(cfg, cfg.system.protein)
     atoms = list(protein.topology.atoms())
     members = _solute_of(protein.topology, [])["protein"]
+    if residues:
+        named_rest2_residues(residues, {atoms[i].residue.index: atoms[i].residue for i in members},
+                             protein.input_chains)
     for option, spec in selectors:
         named_protein_atom(spec, atoms, members, protein.input_chains, option)
     return protein
@@ -412,9 +417,11 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
     check_before_writing(resolved, ligands, selected, out_dir, reschedule, log, left_out=left_out,
                          left_legs=base.legs)
     if part_of_set is None:
+        from cufep.analysis.populations import record_experiment
         from cufep.solvent_reuse import record_inputs
 
         record_inputs(out_dir, resolved)
+        resolved = record_experiment(out_dir, resolved, lig_dirs)
         write_run_record(out_dir, resolved, report, protein, log)
     apo_sizes: dict[str, object] = {}
     for lig in ligands:
@@ -630,7 +637,8 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
                 from cufep.analysis.populations import absolute_compounds, compound_lines
 
                 record = absolute_compounds(out_dir, resolved, ligands, summary)
-            write_summary(out_dir, summary, ligands, use_sdf_experiment=use_tags, compounds=record)
+            write_summary(out_dir, summary, ligands, use_sdf_experiment=use_tags, compounds=record,
+                          experiment=resolved.system.experiment)
             if record is not None:
                 for line in compound_lines(record):
                     log(line)
@@ -901,12 +909,13 @@ def waiting_for_partner(summary: list[dict]) -> list[str]:
     return out
 
 
-def write_summary(out_dir: Path, summary: list[dict], ligands, *, use_sdf_experiment=True, compounds=None) -> None:
-    from cufep.analysis.populations import write_compounds
+def write_summary(out_dir: Path, summary: list[dict], ligands, *, use_sdf_experiment=True, compounds=None,
+                  experiment=None) -> None:
+    from cufep.analysis.populations import read_experiment, write_compounds
 
     refuse_tables_that_lose_ligands(out_dir, summary)      # (before the first file is replaced: review of 830e8ff)
-    exp = {}
-    for lig in ligands if use_sdf_experiment else ():
+    exp = read_experiment(experiment, [lig.name for lig in ligands]) if experiment is not None else {}
+    for lig in ligands if use_sdf_experiment and experiment is None else ():
         for key in ("r_exp_dg", "exp_dg", "dG_exp"):
             if key in lig.properties:
                 try:

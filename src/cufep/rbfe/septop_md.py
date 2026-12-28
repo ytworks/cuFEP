@@ -27,24 +27,32 @@ class _EndpointSettings(CommonConfig):
     """The settings shared with the ABFE interaction search, without a hybrid Hamiltonian."""
 
     restraints: RestraintConfig
+    anchor_filters: dict
 
     def holds_solute(self, leg: str) -> bool:
-        return leg == "complex"
+        return leg == "complex" and self.restraints.selection == "interactions"
 
 
-def _settings(cfg):
-    return _EndpointSettings(restraints=RestraintConfig(interactions=cfg.alchemy.septop_restraints.interactions),
+def _settings(cfg, side="a"):
+    rc = cfg.alchemy.septop_restraints
+    anchors = getattr(rc, side)
+    filters = rc.model_dump(include={"host_min_distance_nm", "host_max_distance_nm", "dssp_filter"})
+    restraint = RestraintConfig(selection=rc.selection, interactions=rc.interactions,
+                                force_constants=rc.force_constants, k_r_kcal_per_A2=rc.k_r_kcal_per_A2,
+                                k_angle_kcal_per_rad2=rc.k_angle_kcal_per_rad2,
+                                **(anchors.model_dump() if anchors else {}), **filters)
+    return _EndpointSettings(restraints=restraint, anchor_filters=filters,
                              **{k: getattr(cfg, k) for k in CommonConfig.model_fields})
 
 
 def enabled(cfg, leg: str) -> bool:
     return (leg == "complex" and cfg.alchemy.topology == "septop"
-            and cfg.alchemy.septop_restraints.selection == "interactions")
+            and cfg.alchemy.septop_restraints.selection in ("interactions", "manual"))
 
 
 def check_interaction_ligands(cfg, ligands) -> None:
     """Input-only check, also in a dry run. The configuration is that of the specific edge."""
-    if enabled(cfg, "complex"):
+    if enabled(cfg, "complex") and cfg.alchemy.septop_restraints.selection == "interactions":
         workflow.check_interaction_inputs(_settings(cfg), ligands, septop=True)
 
 
@@ -61,6 +69,7 @@ def _origin(cfg, edge_dir: Path, repeat: int, side: str) -> dict:
              f"complex_{side}_topology.json"]
     return {"edge": edge_dir.name, "repeat": repeat, "side": side, "seed": seed,
             "inputs": {name: _digest(edge_dir / "prep" / name) for name in names},
+            **({"anchor_filters": cfg.anchor_filters} if cfg.anchor_filters else {}),
             "settings": cfg.restraints.model_dump(mode="json")}
 
 
@@ -76,7 +85,9 @@ def _endpoint(cfg, edge_dir, repeat, side, folder, end, run) -> dict | None:
     restraint_from_interactions checks and reuses individual trajectories.
     """
     eq_file, done = folder / "equil.npz", folder / "restraint.json"
-    files = [trajectory_file(folder, i) for i in range(cfg.restraints.interactions.trajectories)]
+    rc = cfg.restraints
+    manual = rc.selection == "manual"
+    files = [] if manual else [trajectory_file(folder, i) for i in range(rc.interactions.trajectories)]
     origin = _origin(cfg, edge_dir, repeat, side)
     digest, seed = workflow.record_digest(origin), origin["seed"]
     prep = dict(end[side], septop_digest=digest)
@@ -95,7 +106,10 @@ def _endpoint(cfg, edge_dir, repeat, side, folder, end, run) -> dict | None:
         _verify_digest(eq, digest, eq_file)
         if not workflow.check_equil_file(eq, eq_file, cfg, "complex", membrane, seed, log):
             raise WorkflowError(f"SepTop pre-equilibration in {eq_file} lacks its settings")
-        made_with = workflow.restraint_md_made_with(cfg, seed, membrane, eq)
+        if manual:
+            origin["equil_sha256"] = _digest(eq_file)
+        else:
+            made_with = workflow.restraint_md_made_with(cfg, seed, membrane, eq)
         for i, file in enumerate(files):
             if file.exists():
                 workflow.check_restraint_md_file(file, i, made_with, log)
@@ -110,6 +124,16 @@ def _endpoint(cfg, edge_dir, repeat, side, folder, end, run) -> dict | None:
             workflow.check_restraint_start(record, done, eq)
             restraint = BoreschRestraint.from_dict(record["restraint"])
             log(f"SepTop {side.upper()}: using {done}")
+        elif run is not None and manual:
+            restraint, fluctuations = workflow.manual_boresch_restraint(
+                rc.host_atoms, rc.guest_atoms, prep["ligand"], eq, len(prep["positions"]),
+                rc.k_r_kcal_per_A2 * workflow.KCAL * 100, rc.k_angle_kcal_per_rad2 * workflow.KCAL,
+                where=eq_file, force_constants=rc.force_constants, temperature_K=cfg.thermodynamics.temperature_K,
+                input_pose=prep["positions"], input_box=prep["box"])
+            record = {"origin": origin, "restraint": restraint.to_dict(), "trajectories": [],
+                      "info": {"selection": "manual", "force_constants": rc.force_constants,
+                               "fluctuations": fluctuations}}
+            record["digest"] = workflow.record_digest(record)
         elif run is not None:
             from cufep.rbfe.leg import edge_ligands
 
@@ -133,6 +157,7 @@ def _endpoint(cfg, edge_dir, repeat, side, folder, end, run) -> dict | None:
 
 def _endpoints(cfg, edge_dir: Path, repeat: int, run=None) -> dict | None:
     from cufep.rbfe.prep import load_end_states
+    from cufep.rbfe.septop import pose_options
 
     leg = edge_dir / f"repeat_{repeat}" / "complex"
     folders = {s: leg / f"septop_{s}" for s in ("a", "b")}
@@ -143,16 +168,28 @@ def _endpoints(cfg, edge_dir: Path, repeat: int, run=None) -> dict | None:
             raise WorkflowError(f"{leg} already holds SepTop interaction MD. Use a new output.dir")
         if eq_file.exists() and cfg.alchemy.topology == "septop":
             with np.load(eq_file) as eq:
-                _verify_digest(eq, None, eq_file)
+                _verify_digest(eq, workflow.record_digest(pose_options(cfg, "complex")), eq_file)
         return None
     downstream = eq_file.exists() or any((leg / p).exists() for p in ("schedule.yaml", "start_configs.npz", "hrex"))
     if downstream and (not eq_file.exists() or any(not (f / "restraint.json").exists() for f in folders.values())):
         raise WorkflowError(f"{leg} lacks SepTop restraints or the hybrid pre-equilibration. Use a new output.dir")
-    if run is None and not any(folder.exists() for folder in folders.values()):
+    manual = cfg.alchemy.septop_restraints.selection == "manual"
+    if run is None and not manual and not any(folder.exists() for folder in folders.values()):
         return None
     end = load_end_states(edge_dir, "complex")
-    settings = _settings(cfg)
-    pair = {s: _endpoint(settings, edge_dir, repeat, s, f, end, run) for s, f in folders.items()}
+    settings = {s: _settings(cfg, s) for s in folders}
+    if manual:
+        # Check both index sets against the actual physical systems before either endpoint starts.
+        for side, config in settings.items():
+            rc = config.restraints
+            problems = workflow.restraint_anchor_problems(rc.host_atoms, rc.guest_atoms, end[side])
+            if problems:
+                raise WorkflowError(f"SepTop {side.upper()} manual anchors: " + ", ".join(problems))
+            try:
+                workflow.check_manual_pose(config, end[side])
+            except WorkflowError as exc:
+                raise WorkflowError(f"SepTop {side.upper()} manual anchors: {exc}") from exc
+    pair = {s: _endpoint(settings[s], edge_dir, repeat, s, f, end, run) for s, f in folders.items()}
     if eq_file.exists():
         with np.load(eq_file) as eq:
             _verify_digest(eq, workflow.record_digest(pair), eq_file)

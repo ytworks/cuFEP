@@ -52,16 +52,19 @@ is omitted. Both methods require
 The [relative protocol](rbfe.md#charge)
 supports equal nonzero charges and selects water-to-ion compensation for charge
 changes across a pair or a network. Every edge keeps its chosen topology throughout
-the calculation. A nonempty atom mapping keeps the hybrid route, including partial
-ring mappings. Only an empty mapping can trigger automatic [separated topologies](septop.md)
-at preflight. This requires overlapping heavy atoms within the mapping distance and
+the calculation. Existing nonempty mappings keep the hybrid route by default,
+including partial ring mappings. Empty mappings can trigger automatic
+[separated topologies](septop.md) at preflight. Hydrogen-only mappings also
+qualify on new bridges between disconnected components or with
+`mapping.hydrogen_only: septop`. This requires overlapping heavy atoms within the mapping distance and
 at least one common protein residue within the pocket cutoff of both poses. These
 checks guard against a coordinate mismatch when the mapper gives no correspondence.
 They do not assess pose quality. An explicit protocol takes precedence.
 
 For automatic SepTop, each physical complex undergoes independent MD for restraint
 selection using the ABFE interaction method. Explicit SepTop retains the original
-pose selection unless MD is requested. A failure during preparation, sampling or
+pose selection unless MD is requested, including an explicit `selection: auto`.
+A failure during preparation, sampling or
 analysis never changes the topology.
 
 ## Water-Swap

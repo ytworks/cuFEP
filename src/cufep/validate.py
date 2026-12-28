@@ -256,3 +256,170 @@ def _compare(resolved, ligand, protein, lig_dir, device: int, echo) -> bool:
         echo("FAILED: the comparison asked for was not made for " + "; ".join(f"the {leg} leg ({why})"
                                                                               for leg, why in not_compared.items()))
     return verdict(results)
+
+
+def _hybrid_states(cfg, edge, leg):
+    """Validation uses the requested fixed grid, or the grid before a precalculation."""
+    from cufep.alchemy.schedule import first_iteration_states, schedule_from_windows
+    from cufep.rbfe.leg import STAGES, external_windows
+
+    ls = cfg.lambda_schedule
+    if ls.file is not None:
+        return external_windows(cfg, edge, leg, 0).states
+    peak = cfg.sampling.rest2.scale
+    if ls.mode == "adaptive":
+        a = ls.adaptive
+        return first_iteration_states(STAGES, {"morph": a.initial_windows}, a.candidates, peak)
+    values = ls.length_start(leg) if ls.placed_legs() else ls.windows_of(leg)
+    return schedule_from_windows(STAGES, {"morph": values}, {"morph": values}, peak).states
+
+
+def _hybrid_comparison(cfg, built, states, device, stock_only):
+    """On identical positions compare each state's direct energy, re-evaluation and atomic forces.
+
+    Process a single state at a time so retaining all forces never costs a states-by-atoms array.
+    """
+    import openmm as mm
+    import openmm.unit as u
+
+    from cufep.backends import get_backend
+    from cufep.backends.base import backend_precision
+    from cufep.rbfe.states import HybridEnergyEvaluator
+    from cufep.sampling.states import R_GAS, set_state
+
+    temperature = cfg.thermodynamics.temperature_K
+    system = built.hybrid.system
+    platform = cfg.backend.platform if stock_only else "CUDA"
+    precision = backend_precision("cupotential", cfg.backend.precision)
+    ref = "OpenMM " + platform + (" double" if platform in {"CUDA", "OpenCL"} else "")
+    backends = {ref: get_backend("openmm", precision="double", platform=platform,
+                                 cpu_threads=cfg.resources.cpu_threads_per_worker)}
+    if not stock_only:
+        backends["OpenMM " + precision] = get_backend("openmm", precision=precision)
+        backends["cuPotential " + precision] = get_backend("cupotential", precision=precision)
+    contexts = {}
+    for name, backend in backends.items():
+        integ = backend.make_integrator(temperature * u.kelvin, 1 / u.picosecond,
+                                        min(2.0, cfg.dynamics.timestep_fs) * u.femtoseconds, seed=1)
+        ctx = backend.make_context(backend.prepare_system(system, device), integ, device)
+        ctx.setPeriodicBoxVectors(*[mm.Vec3(*row) for row in built.prep["box"]])
+        contexts[name] = ctx
+
+    stock = contexts[ref]
+    stock.setPositions(built.prep["positions"])
+    set_state(stock, states[0])
+    mm.LocalEnergyMinimizer.minimize(stock, 10.0, 2000)
+    if cfg.sampling.gamd.enabled:
+        states = gamd_probe(stock, states, cfg.sampling.gamd.sigma0_kcal_per_mol)
+    evaluators = {name: HybridEnergyEvaluator(ctx, states, temperature, None) for name, ctx in contexts.items()}
+    direct = {name: [] for name in contexts}
+    fast = {name: [] for name in contexts}
+    forces = {name: 0.0 for name in contexts if name != ref}
+    own = sorted({0, len(states) // 2, len(states) - 1})
+    for i in own:
+        set_state(stock, states[i])
+        if i:
+            mm.LocalEnergyMinimizer.minimize(stock, 10.0, 2000)
+        positions = stock.getState(getPositions=True).getPositions(asNumpy=True)
+        for name, ctx in contexts.items():
+            ctx.setPositions(positions)
+            fast[name].append(evaluators[name].reduced_potentials()[0])
+            direct[name].append([])
+        for state in states:
+            for name, ctx in contexts.items():
+                set_state(ctx, state)
+                s = ctx.getState(getEnergy=True, getForces=True)
+                value = s.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole) / (R_GAS * temperature)
+                f = s.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer)
+                if not np.isfinite(value) or not np.isfinite(f).all():
+                    raise ValueError(f"{name}: non-finite energy or force at lambda {state.lambda_hybrid}")
+                direct[name][-1].append(float(value))
+                if name == ref:
+                    reference_force = f
+                else:
+                    forces[name] = max(forces[name], float(np.linalg.norm(f - reference_force, axis=1).max()))
+    compared = {name: between_state_differences(direct[ref], rows, own)
+                for name, rows in direct.items() if name != ref}
+    fast_error = {name: between_state_differences(direct[name], rows, own) for name, rows in fast.items()}
+    pairs = len(own) * (len(states) - 1)
+    if any(v["compared"] != pairs for v in [*compared.values(), *fast_error.values()]):
+        raise ValueError("could not compare every pair of hybrid states")
+    return {"reference": ref, "states": [s.to_dict() for s in states], "minimized_at": own,
+            "direct_vs_reference_kT": compared, "fast_vs_direct_kT": fast_error,
+            "largest_force_difference_kJ_mol_nm": forces}
+
+
+def validate_rbfe(cfg, edge=None, device=0, echo=print, *, stock_only=False):
+    """Prepare a directed edge in isolation, including both physical searches for automatic SepTop."""
+    from tempfile import mkdtemp
+
+    import yaml
+
+    from cufep.backends.cupotential import CuPotentialBackend
+    from cufep.engine.leg import open_leg
+    from cufep.files import publish_text
+    from cufep.rbfe.leg import EdgeLegJob, build_leg, hybrid_gcmc
+    from cufep.rbfe.mapping import edge_config
+    from cufep.rbfe.prep import edge_name, prepare_edge
+    from cufep.rbfe.run import check_edge_selections, edges_of, ligands_of, resolve_single_edge
+    from cufep.rbfe.septop_md import enabled, run_endpoints
+    from cufep.run import check_protein_selectors, prepare_protein_and_settings
+
+    if not stock_only:
+        ok, why = CuPotentialBackend.available()
+        if not ok:
+            echo(f"cuPotential is not available ({why}). No backend comparison was made.")
+            return False
+    else:
+        echo("Stock OpenMM only. No cuPotential or force comparison requested.")
+    cfg = cfg.model_copy(deep=True)
+    if stock_only and "platform" not in cfg.backend.model_fields_set:
+        cfg.backend.platform = "CPU"
+    cfg = resolve_single_edge(cfg, echo)
+    ligands = ligands_of(cfg)
+    edges, _ = edges_of(cfg, ligands, echo)
+    names = {edge_name(a, b): (a, b) for a, b in edges}
+    if edge is None and names:
+        edge = next(iter(names))
+    if edge not in names:
+        raise ValueError(f"--edge: {edge} is not a directed edge of this run. Choose from {', '.join(names)}")
+    a, b = names[edge]
+    check_edge_selections(cfg, ligands, [(a, b)])
+    if not stock_only:
+        cfg.backend.platform = "CUDA"
+    cfg.resources.gpus = [device] if cfg.backend.platform in ("CUDA", "OpenCL") else []
+    if stock_only:
+        cfg.backend.name = "openmm"
+    resolved, _, protein = prepare_protein_and_settings(cfg, cfg.system.protein, echo)
+    check_protein_selectors(resolved, protein)
+    root = Path(resolved.output.dir)
+    root.mkdir(parents=True, exist_ok=True)
+    folder = Path(mkdtemp(prefix="rbfe-validation-", dir=root))
+    echo(f"{edge} repeat 0: writing diagnostics under {folder}")
+    if resolved.sampling.gamd.enabled:
+        echo("GaMD uses a synthetic probe at the relaxed structure without production calibration.")
+    resolved.output.dir = folder
+    publish_text(folder / "resolved_config.yaml", yaml.safe_dump(resolved.model_dump(mode="json"), sort_keys=False))
+    cfg = edge_config(resolved, a, b)
+    by_name = {lig.name: lig for lig in ligands}
+    edge_dir = folder / "edges" / edge
+    prepare_edge(cfg, by_name[a], by_name[b], protein, edge_dir, cfg.solvation.box_shape, echo)
+    results = {}
+    for leg in ("complex", "solvent"):
+        selections = None
+        if enabled(cfg, leg):
+            job = EdgeLegJob(edge=edge, leg=leg, repeat=0, edge_dir=str(edge_dir),
+                             devices=cfg.resources.gpus or [None], inline=True,
+                             config=cfg.model_dump(mode="json"), production_ns=cfg.sampling.production(leg))
+            selections = run_endpoints(cfg, edge_dir, 0, open_leg(job, cfg))
+        built = build_leg(cfg, edge_dir, leg, echo, selections=selections)
+        hybrid_gcmc(cfg, built, leg, echo)
+        states = _hybrid_states(cfg, edge, leg)
+        echo(f"{edge} {leg}: comparing {len(states)} morph states at the initial or supplied windows")
+        results[leg] = _hybrid_comparison(cfg, built, states, device, stock_only)
+        echo(json.dumps({k: v for k, v in results[leg].items() if k != "states"}, allow_nan=False))
+    report = {"edge": edge, "repeat": 0, "stock_only": stock_only,
+              "gamd_probe": bool(cfg.sampling.gamd.enabled), "legs": results}
+    publish_text(folder / "comparison.json", json.dumps(report, indent=2, allow_nan=False))
+    echo("The differences are reported without a numerical verdict.")
+    return True

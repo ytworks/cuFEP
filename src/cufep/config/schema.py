@@ -65,6 +65,7 @@ class _Section(BaseModel):
 class SystemConfig(_Section):
     protein: Path
     ligand: Path
+    experiment: Path | None = Field(default=None, exclude_if=lambda value: value is None)
     use_sdf_experiment: bool = Field(default=True, exclude_if=lambda value: value)
     #: optional cofactors as SDF files (kept in both end states of the complex leg)
     cofactors: list[Path] = Field(default_factory=list)
@@ -952,6 +953,7 @@ class ProtonationPair(_Section):
 
 
 class AnalysisConfig(_Section):
+    compound_experiment: Path | None = Field(default=None, exclude_if=lambda value: value is None)
     state_populations: list[FixedPopulations | ProtonationPair] = Field(default_factory=list,
                                                                       exclude_if=lambda value: not value)
 
@@ -1038,6 +1040,11 @@ def input_auto_settings(data, *, relative: bool):
         for section, field in (("rest2", "region"), ("gcmc", "enabled")):
             part = sampling.get(section)
             if isinstance(part, dict) and part.get(field) == "auto":
+                if section == "gcmc" and not relative:
+                    import warnings
+
+                    warnings.warn("ABFE sampling.gcmc.enabled: auto uses false. Set true to request GCMC.",
+                                  UserWarning, stacklevel=2)
                 sampling = {**sampling, section: {k: v for k, v in part.items() if k != field}}
         data["sampling"] = sampling
     return data
@@ -1186,6 +1193,11 @@ def common_problems(cfg: "CommonConfig") -> list[str]:
     from cufep.steps import barostat_segment_problem
 
     problems = []
+    if cfg.analysis.compound_experiment is not None and not cfg.analysis.state_populations:
+        problems.append("analysis.compound_experiment requires analysis.state_populations")
+    if cfg.analysis.state_populations and cfg.system.experiment is not None:
+        problems.append("system.experiment is for individual states, incompatible with state_populations. "
+                        "Use analysis.compound_experiment")
     if cfg.forcefield.phosphorylated and cfg.forcefield.protein != ForceFieldConfig.model_fields["protein"].default:
         problems.append("forcefield.phosphorylated requires amber14/protein.ff14SB.xml")
     links = cfg.forcefield.coordination_bonds
@@ -1750,6 +1762,7 @@ def read_settings(path: str | Path) -> dict | None:
 #: the settings of an absolute configuration that name input files or directories: a relative one is relative to the
 #: file it is written in (:func:`absolute_input_paths`)
 INPUT_PATHS = (("system", "protein"), ("system", "ligand"), ("system", "cofactors"),
+               ("system", "experiment"), ("analysis", "compound_experiment"),
                ("forcefield", "residue_templates"), ("lambda_schedule", "file"), ("output", "reuse_solvent_from"))
 
 

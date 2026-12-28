@@ -68,6 +68,24 @@ def test_ambiguous_original_chain_atom_is_rejected(repo, receptor):
         run.check_protein_selectors(cfg)
 
 
+@pytest.mark.needs("openff.toolkit", "rdkit", "kartograf")
+def test_rest2_residues_checked_before_planning_and_rescheduling(repo, receptor, tmp_path):
+    data = load_rbfe_config(repo / "examples/rbfe_tyk2/one_edge.yaml").model_dump(mode="json")
+    out = tmp_path / "new"
+    data["output"]["dir"] = str(out)
+    hot = data["sampling"]["rest2"] = {"region": "auto", "residues": ["R:17B"]}
+    assert run.check_protein_selectors(RbfeConfig.model_validate(data)) is receptor
+    hot["residues"] = ["R:17"]  # Missing the input PDB insertion code.
+    path = tmp_path / "in.yaml"
+    path.write_text(yaml.safe_dump(data))
+    for action in (["plan"], ["run", "--reschedule"]):
+        result = CliRunner().invoke(main, ["rbfe", *action, str(path)])
+        assert result.exit_code and "no protein residue 'R:17'" in result.output, result.output
+        assert not out.exists()
+    hot["scale"] = 1
+    assert run.check_protein_selectors(RbfeConfig.model_validate(data)) is None
+
+
 @pytest.mark.parametrize("override,why", [
     ({"axes": [["A", 0, 1]]}, "only one"),
     ({"enabled": False}, "enabled"),
@@ -125,6 +143,9 @@ def test_benchmark_previews_validate_receptor_selectors(tmp_path, receptor, prot
     args = ["benchmark", "plan", "tyk2", "--protocol", protocol, "--tier", "smoke", "--settings", str(settings)]
     result = CliRunner().invoke(main, args)
     assert result.exit_code and "matches 0" in result.output, result.output
+    settings.write_text('sampling: {rest2: {residues: ["X:17B"]}}')
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code and "no protein residue 'X:17B'" in result.output, result.output
 
 
 def _pair_yaml(tmp_path, repo, *, no_core=False):

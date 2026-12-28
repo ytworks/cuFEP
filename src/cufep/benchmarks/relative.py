@@ -53,6 +53,8 @@ def benchmark_rbfe_data(name: str, tier: str, out_dir: str | Path | None) -> dic
     entry, root = _entry(name), data_root()
     example = load_rbfe_config(example_path(name))
     data = benchmark_example_data(example)
+    if "region" not in example.sampling.rest2.model_fields_set:
+        data["sampling"]["rest2"].pop("region", None)
     # Preserve the example's explicit choices through the merge. Otherwise
     # even an enabled: auto override would inherit apparently explicit trials.
     moves = example.sampling.gcmc.model_dump(mode="json", exclude_unset=True)

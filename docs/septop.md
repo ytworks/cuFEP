@@ -11,8 +11,12 @@ cuFEP selects SepTop automatically when the topology is omitted and Kartograf
 returns no mapped atoms, provided both poses share a protein contact and
 overlap in the supplied coordinate frame. It disables the default complex GCMC moves if the
 input contains no GCMC settings. An explicit `alchemy.topology: hybrid` requires
-a mapping. A partial mapping still selects the hybrid, even for a ring change.
-To choose SepTop for such an edge, give the explicit settings below.
+a mapping. On an existing edge a partial mapping keeps the hybrid by default,
+even for a ring change. A new bridge with no shared heavy atom can use SepTop.
+For hydrogen-only mappings, `mapping.hydrogen_only: septop` applies both
+pose checks before choosing SepTop. For other partial mappings, give the
+explicit settings below. With a mixed network, supply just the required
+directions in `alchemy.septop_edges` to [plan the remaining edges](rbfe.md#what-cufep-chooses-for-two-poses).
 
 The [one-edge TYK2 example](../examples/rbfe_tyk2/one_edge_septop.yaml)
 selects ejm_31 → ejm_46 from an existing three-ligand SDF. It demonstrates
@@ -51,9 +55,12 @@ Hamiltonian. The GPU comparison still requires a machine with the plugin.
 ## How the two complex restraints are selected
 
 An automatically selected SepTop edge uses `interactions`. An explicit
-`alchemy.topology: septop` keeps the existing single-pose search. To use
-MD on an explicit edge, add the following to the same `alchemy` section.
-To request the single-pose search explicitly, set `selection: pose`.
+`alchemy.topology: septop` or `alchemy.septop_edges` with no restraint options
+keeps the original single-pose search. Writing `selection: auto` explicitly
+requests independent endpoint MD, just like `selection: interactions`.
+Use `selection: pose` to request the single-pose search, including for a
+directory started with an earlier template that wrote `selection: auto`.
+Inspect the resolved choice with `cufep rbfe plan` before running.
 
 ```yaml
 alchemy:
@@ -87,6 +94,78 @@ anchors in the hybrid pose and after hybrid pre-equilibration. A restart
 reuses completed stages only with matching input files, settings, seeds
 and starting configurations. Changing the selection or its settings
 after starting the restraint MD requires a new output directory.
+
+### Springs and optional search filters
+
+These settings belong under `alchemy.septop_restraints` and apply to both
+physical endpoints of every selected SepTop edge. The complex restraints
+use the same springs for sampling and for calculating the two standard-state
+terms. The solvent spring is independent of these settings.
+
+```yaml
+alchemy:
+  topology: septop
+  septop_restraints:
+    selection: interactions
+    force_constants: custom
+    k_r_kcal_per_A2: 12.0
+    k_angle_kcal_per_rad2: 90.0
+    host_min_distance_nm: 0.4
+    host_max_distance_nm: 1.4
+    dssp_filter: true
+```
+
+- `force_constants: openfe` (default) and `custom` use the supplied positive
+  radial and angular constants, defaulting to 10 and 80. The angular value
+  applies to both angles and all three dihedrals. `auto` estimates six
+  separate constants from coordinate fluctuations, using the same bounds
+  and flat-angle check as [ABFE](configuration.md). It requires
+  `interactions` or `manual` and cannot take custom spring values.
+- The pose search uses the H0–G0 distance in the input pose. The range
+  defaults to 0.5–1.5 nm. The MD search has no extra distance filter by
+  default. A supplied minimum must hold in every analysed frame and a
+  supplied maximum bounds the mean distance. Both searches use periodic
+  displacements. These controls are separate from the contact cutoff for
+  the distance fallback.
+- The MD search ranks interactions using DSSP by default. Setting
+  `dssp_filter: true` also requires the host residue to have stable secondary
+  structure for more than `interactions.stable_structure_fraction` of
+  analysed frames. Setting it to `false` skips DSSP. Both distance and
+  stability filters apply to fallback candidates as well.
+- Giving MD settings, search filters or non-default springs without a
+  selection requests `interactions`. Use `selection: pose` to adjust pose
+  distances or fixed springs without MD.
+
+### Manual anchors
+
+Use the atom numbers of the two prepared physical complexes, starting at
+zero. Replace these example indices for each input. The triples are in
+H0, H1, H2 and G0, G1, G2 order. Neither SDF atom numbers nor hybrid system
+indices are suitable.
+
+```yaml
+alchemy:
+  topology: septop
+  septop_restraints:
+    selection: manual
+    force_constants: auto
+    a:
+      host_atoms: [42, 43, 44]
+      guest_atoms: [2000, 2001, 2002]
+    b:
+      host_atoms: [51, 52, 53]
+      guest_atoms: [2002, 2004, 2005]
+```
+
+Both triples must belong to the protein and ligand respectively in each
+physical complex. cuFEP checks both endpoints before starting their MD.
+Manual selection measures the six reference values in the last frame of
+each endpoint's independent pre-equilibration, including its unrestrained
+`sampling.pre_equilibration.complex.md_ns` segment. The stored frames and
+their periodic boxes supply the fluctuations. There is no ProLIF search or
+extra set of trajectories. Distance and DSSP filters apply only to searches.
+The same remapping and hybrid geometry checks apply to manual and MD-selected
+anchors. A change to the anchors, springs or filters requires a new directory.
 
 ## Thermodynamic cycle
 

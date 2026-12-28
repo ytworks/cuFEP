@@ -699,6 +699,35 @@ def test_a_candidate_is_held_to_the_flat_angle_rule_with_the_force_constants_it_
 
 
 @pytest.mark.needs("rdkit", "prolif", "MDAnalysis")
+def test_septop_endpoint_filters_apply_to_contacts_and_interactions(monkeypatch):
+    from cufep import workflow
+    from cufep.rbfe.config import RbfeConfig, SepTopRestraints
+    from cufep.rbfe.septop_md import _settings
+
+    n = 100
+    world = World(n + 1).residue(0)
+    cfg = RbfeConfig(system={"protein": "p", "ligands": "l"}, alchemy={"topology": "septop"})
+    records = world.records((0, "HBAcceptor", range(n)))[:n]
+    _, *sources = leg_of(world, records, monkeypatch)
+
+    def select(**filters):
+        cfg.alchemy.septop_restraints = SepTopRestraints(selection="auto", interactions={"discard_ns": 0},
+                                                        force_constants="custom", k_r_kcal_per_A2=21, **filters)
+        return workflow.interaction_restraint(_settings(cfg), *sources, 298.15)
+
+    r, info, _ = select(dssp_filter=False)
+    assert info["method"] == "interactions"
+    assert r.k_r == pytest.approx(418.4 * 21)
+    with pytest.raises(workflow.WorkflowError, match="DSSP"):
+        select(dssp_filter=True)
+    with pytest.raises(workflow.WorkflowError, match="host_min_distance_nm"):
+        select(host_min_distance_nm=2)
+    # The distance fallback after a rejected interaction must respect the same limits.
+    with pytest.raises(workflow.WorkflowError, match="host_max_distance_nm"):
+        select(host_max_distance_nm=0.01)
+
+
+@pytest.mark.needs("rdkit", "prolif", "MDAnalysis")
 def test_the_result_names_the_frames_of_the_interaction_it_names(monkeypatch):
     """Review of eb6f89f (P1). One ligand atom and residue with a hydrogen bond in the frames 0 to 299 and an
     ionic interaction in 200 to 399 of 500: the candidate rests on the 400 frames with either and is named

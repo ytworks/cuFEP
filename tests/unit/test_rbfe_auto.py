@@ -74,6 +74,116 @@ def test_hydrogen_only_mapping_is_reported_and_keeps_existing_hybrid(tmp_path):
     assert any("hydrogen" in line for line in lines)
 
 
+def test_two_ligands_without_a_lomap_edge_resolve_before_the_run(tmp_path):
+    # Kartograf maps a hydrogen, but a zero LOMAP score leaves these two
+    # ligands disconnected. A second planning pass must not drop the pair.
+    cfg = load_rbfe_config(_ring_case(tmp_path, size=7))
+    chosen = run.resolve_single_edge(cfg)
+    assert run.edges_of(chosen, run.ligands_of(chosen))[0] == [("ring", "chain")]
+    assert chosen.alchemy.topology == "septop"
+    assert chosen.alchemy.septop_restraints.selection == "interactions"
+    cfg.alchemy.topology = "hybrid"
+    requested = run.resolve_single_edge(cfg)
+    assert requested.alchemy.topology == "hybrid"
+    assert run.edges_of(requested, run.ligands_of(requested))[0] == [("ring", "chain")]
+
+
+def test_single_septop_edge_keeps_the_planned_direction(tmp_path, monkeypatch):
+    from cufep.rbfe import mapping
+
+    cfg = load_rbfe_config(_ring_case(tmp_path))
+    monkeypatch.setattr(mapping, "plan_network", lambda *args, **kw: [("chain", "ring")])
+    chosen = run.resolve_single_edge(cfg)
+    assert chosen.alchemy.topology == "septop"
+    assert run.edges_of(chosen, run.ligands_of(chosen))[0] == [("chain", "ring")]
+
+
+def test_hydrogen_only_can_use_septop_with_the_same_site_check(tmp_path):
+    path = _ring_case(tmp_path, size=4)
+    with path.open("a") as stream:
+        stream.write("mapping: {hydrogen_only: septop}\n")
+    cfg = load_rbfe_config(path)
+    chosen = run.resolve_single_edge(cfg)
+    assert chosen.alchemy.topology == "septop" and not chosen.sampling.gcmc.enabled
+    assert chosen.alchemy.septop_restraints.selection == "interactions"
+    assert run.resolve_single_edge(RbfeConfig.model_validate(chosen.model_dump())) == chosen
+    _ring_case(tmp_path, size=4, shift=(65, 63, 64))
+    with pytest.raises(WorkflowError, match="common protein"):
+        run.resolve_single_edge(cfg)
+    cfg.alchemy.topology = "hybrid"
+    assert run.resolve_single_edge(cfg).alchemy.topology == "hybrid"
+
+
+def test_hydrogen_constraints_cannot_publish_or_resume_an_empty_hybrid_core(tmp_path):
+    import openmm as mm
+
+    from cufep.rbfe import mapping, prep
+
+    # The X atoms are not shared in an H-only mapping. The X-H constraints
+    # therefore do not eliminate the sole shared H even when their lengths differ.
+    a, b = mm.System(), mm.System()
+    for system, length in ((a, 0.10), (b, 0.11)):
+        system.addParticle(12)
+        system.addParticle(1)
+        system.addConstraint(0, 1, length)
+    index = {0: 0, 1: 1}
+    assert mapping.constrained_bond_rule({1: 1}, a, b, index, index, {1}, {1}) == {1: 1}
+    assert mapping.constrained_bond_rule(index, a, b, index, index, {1}, {1}) == {0: 0}
+    cfg = load_rbfe_config(_ring_case(tmp_path, size=4))
+    aa, bb = run.ligands_of(cfg)
+    folder = tmp_path / "ring~chain"
+    marker = folder / "prep" / "prep.json"
+    marker.parent.mkdir(parents=True)
+    record = {"made_from": prep.edge_made_from(cfg, aa, bb, "cube"), "legs": {}}
+    for leg in ({"mapping": {}, "core_atoms": 0}, {"core_atoms": 0}, {"mapping": {}},
+                {"mapping": {"1": 1}, "core_atoms": 0}):
+        record["legs"]["complex"] = leg
+        marker.write_text(json.dumps(record))
+        with pytest.raises(WorkflowError, match="empty hybrid core"):
+            prep.prepared_edge(cfg, aa, bb, folder, "cube")
+        assert json.loads(marker.read_text()) == record
+
+
+@pytest.mark.parametrize("shift", [(3.7, 1.75, 4.5), (10.1, 0.25, 1.0)], ids=["lowercase-sep", "custom-terminal"])
+def test_automatic_separation_recognizes_only_the_modified_residue_near_the_poses(tmp_path, shift):
+    from xml.etree import ElementTree as ET
+
+    from test_receptor_parameters import _peptide
+
+    from cufep.prep.forcefield import ForceFieldSpec, make_forcefield
+
+    # With two adjacent non-standard residues and no CONECT, PDBFile cannot
+    # recover even the peptide C-N bond from the *next* standard residue.
+    cfg = load_rbfe_config(_ring_case(tmp_path, shift=shift))
+    cfg.sampling.rest2.pocket_cutoff_nm = 0.29
+    pdb = _peptide(cfg.system.protein, "SEP")
+    pdb.write_text(pdb.read_text().replace("SEP", "sep").replace("GLY A   3", "XGG A   3"))
+    base = make_forcefield(ForceFieldSpec(phosphorylated=True))._templates["CGLY"]
+    xml = ET.Element("ForceField")
+    res = ET.SubElement(ET.SubElement(xml, "Residues"), "Residue", name="XGG")
+    for a in base.atoms:
+        ET.SubElement(res, "Atom", name=a.name, type=a.type, charge=str(a.parameters["charge"]))
+    for i, j in base.bonds:
+        ET.SubElement(res, "Bond", atomName1=base.atoms[i].name, atomName2=base.atoms[j].name)
+    for i in base.externalBonds:
+        ET.SubElement(res, "ExternalBond", atomName=base.atoms[i].name)
+    template = tmp_path / "terminal.xml"
+    ET.ElementTree(xml).write(template)
+    cfg.forcefield.residue_templates = [template]
+    assert run.resolve_single_edge(cfg).alchemy.topology == "septop"
+
+
+def test_empty_binding_site_rejected_without_creating_output(tmp_path):
+    from test_receptor_parameters import _atom
+
+    cfg = load_rbfe_config(_ring_case(tmp_path))
+    cfg.system.protein.write_text(_atom(1, "O", "HOH", "A", 1, (15, 13, 14)) + "\nEND\n")
+    cfg.output.dir = tmp_path / "new"
+    with pytest.raises(WorkflowError, match="no protein heavy atoms"):
+        run.run_rbfe(cfg)
+    assert not cfg.output.dir.exists()
+
+
 def test_hybrid_network_does_not_silently_ignore_requested_septop_settings(tmp_path):
     cfg = load_rbfe_config(_ring_case(tmp_path, size=4))
     cfg.alchemy.septop_restraints.selection = "interactions"
@@ -112,11 +222,12 @@ def test_lomap_keeps_directions_and_the_planned_mapping_of_every_edge(tmp_path):
         assert (row["mapped"] == 0) == ("ring" in pair)
 
 
-def test_disconnected_network_needs_an_eligible_unmapped_pair(tmp_path, monkeypatch):
+@pytest.mark.parametrize("size", [4, 6], ids=["hydrogen-only", "empty"])
+def test_disconnected_network_without_a_heavy_core_needs_an_eligible_septop_pair(tmp_path, monkeypatch, size):
     from cufep import workflow
     from cufep.rbfe import mapping
 
-    initial = load_rbfe_config(_ring_case(tmp_path, third=True))
+    initial = load_rbfe_config(_ring_case(tmp_path, size=size, third=True))
     monkeypatch.setattr(mapping, "plan_network", lambda *a, **kw: [("chain", "second")])
     monkeypatch.setattr(workflow, "has_guest_anchors", lambda ligand: ligand.name != "chain")
     resolved = run.resolve_single_edge(initial)
@@ -130,9 +241,58 @@ def test_disconnected_network_needs_an_eligible_unmapped_pair(tmp_path, monkeypa
     initial.alchemy.topology = "hybrid"
     with pytest.raises(WorkflowError, match="do not connect"):
         run.resolve_single_edge(initial)
-    bad = load_rbfe_config(_ring_case(tmp_path, shift=(65, 63, 64), third=True))
+    bad = load_rbfe_config(_ring_case(tmp_path, size=size, shift=(65, 63, 64), third=True))
     with pytest.raises(WorkflowError, match="no safe SepTop"):
         run.resolve_single_edge(bad)
+
+
+def test_automatic_bridges_select_mapped_hybrids_and_pin_the_network(repo, monkeypatch):
+    from cufep.rbfe import mapping
+
+    initial = load_rbfe_config(repo / "examples/rbfe_tyk2/config.yaml")
+    initial.network.edges = None
+    a, b, c = run.ligands_of(initial)
+    first = (b.name, a.name)
+    monkeypatch.setattr(mapping, "plan_network", lambda *args, **kw: [first])
+    resolved = run.resolve_single_edge(initial)
+    choices = [(lig, c) for lig in (a, b)]
+    best = max(choices, key=lambda pair: mapping.edge_mapping(initial, *pair)[1])
+    assert resolved.network.edges == [first, tuple(lig.name for lig in best)]
+    assert not resolved.alchemy.septop_edges and resolved.sampling.gcmc.enabled
+    assert run.resolve_single_edge(RbfeConfig.model_validate(resolved.model_dump())) == resolved
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_explicit_septop_pairs_participate_in_network_planning(tmp_path, monkeypatch, reverse):
+    from cufep.rbfe import mapping
+
+    initial = load_rbfe_config(_ring_case(tmp_path, third=True))
+    initial.alchemy.septop_edges = [("chain", "ring")]
+    given = [("second", "chain")]
+    if reverse:
+        given.append(("ring", "chain"))
+    monkeypatch.setattr(mapping, "plan_network", lambda *args, **kw: given.copy())
+    resolved = run.resolve_single_edge(initial)
+    assert resolved.network.edges == [("second", "chain"), ("chain", "ring")]
+    assert resolved.alchemy.septop_edges == [("chain", "ring")]
+    assert run.resolve_single_edge(RbfeConfig.model_validate(resolved.model_dump())) == resolved
+    initial.system.ligand_names = ["ring", "chain"]
+    assert run.resolve_single_edge(initial).network.edges == [("chain", "ring")]
+    initial.alchemy.septop_edges = [("unknown", "ring")]
+    with pytest.raises(WorkflowError, match="unknown"):
+        run.resolve_single_edge(initial)
+
+
+def test_explicit_septop_edges_do_not_force_additional_unmapped_lomap_pairs(tmp_path):
+    cfg = load_rbfe_config(_ring_case(tmp_path, third=True))
+    cfg.alchemy.septop_edges = [("chain", "ring")]
+    selected = run.resolve_single_edge(cfg)
+    assert selected.network.edges == [("chain", "second"), ("chain", "ring")]
+    assert selected.alchemy.septop_edges == [("chain", "ring")]
+    # A user-supplied map, on the other hand, must be kept in full.
+    cfg.network.edges = [*selected.network.edges, ("ring", "second")]
+    with pytest.raises(ValueError, match="maps no atom"):
+        run.resolve_single_edge(cfg)
 
 
 @pytest.mark.parametrize("explicit", [False, True])
@@ -144,8 +304,10 @@ def test_auto_charge_applies_to_the_full_network_and_preserves_arrows(repo, expl
                                      "network": {"edges": supplied if explicit else None}})
     ligands = run.ligands_of(cfg)
     before, _ = run.edges_of(cfg, ligands)
-    selected = run.resolve_single_edge(cfg)
+    messages = []
+    selected = run.resolve_single_edge(cfg, log=messages.append)
     assert selected.alchemy.charge_change == "water_to_ion" and not selected.sampling.gcmc.enabled
+    assert sum("alchemy.charge_change" in row for row in messages) == 1
     assert run.edges_of(selected, ligands)[0] == before
     assert all(row["mapped"] for row in run.mapped_edges(selected, ligands, before))
     assert cfg.alchemy.charge_change == "reject" and cfg.sampling.gcmc.enabled

@@ -28,18 +28,14 @@ class _BindingSite:
 
     @cached_property
     def protein(self):
-        import openmm.app as app
-        import openmm.unit as unit
         from scipy.spatial import cKDTree
 
-        from cufep.prep.protein import peptide_residues
+        from cufep.prep.protein import input_peptide_atoms
 
-        pdb = app.PDBFile(str(self.cfg.system.protein))
-        atoms = [atom for residue in peptide_residues(pdb.topology)
-                 if residue.chain.id not in self.cfg.system.cofactor_chains
-                 for atom in residue.atoms() if atom.element and atom.element.atomic_number > 1]
-        positions = np.asarray(pdb.positions.value_in_unit(unit.nanometer))
-        return cKDTree(positions[[atom.index for atom in atoms]]), [atom.residue.index for atom in atoms]
+        positions, residues = input_peptide_atoms(self.cfg)
+        if not residues:
+            raise WorkflowError(f"{self.cfg.system.protein}: no protein heavy atoms for a binding site check")
+        return cKDTree(positions), residues
 
     def pocket(self, name):
         if name not in self.contacts:
@@ -60,10 +56,16 @@ class _BindingSite:
         return distance
 
 
-def _connect(cfg, ligands, edges, site, explicit):
-    """Keep every LOMAP edge, adding a minimum spanning forest over its components."""
+def _heavy_core(a, b, core):
+    heavy_a, heavy_b = set(a.heavy_atom_indices()), set(b.heavy_atom_indices())
+    return any(i in heavy_a and j in heavy_b for i, j in core.items())
+
+
+def _connect(cfg, ligands, edges, site, explicit, gcmc_given, auto_topology):
+    """Join components with mapped heavy cores first, then eligible SepTop pairs."""
     import networkx as nx
 
+    from cufep.rbfe.charge import check_edge_charge
     from cufep.workflow import has_guest_anchors
 
     groups = nx.utils.UnionFind(lig.name for lig in ligands)
@@ -71,35 +73,101 @@ def _connect(cfg, ligands, edges, site, explicit):
         groups.union(a, b)
     if len(list(groups.to_sets())) == 1:
         return []
+    if len(ligands) == 2:
+        # Report a required hybrid's mapping failure before looking for a
+        # shared pocket. No pose check can repair an explicit protocol.
+        if not auto_topology:
+            mapping.kartograf_mapping(*ligands, cfg.mapping.settings())
+        pair = (ligands[0].name, ligands[1].name)
+        site.distance(*pair)
+        return [pair]
+    # Test the same charge protocol each potential bridge would use if selected.
+    charged = cfg.model_copy(deep=True)
+    if "charge_change" not in explicit:
+        charged.alchemy.charge_change = "water_to_ion"
+    if not gcmc_given:
+        charged.sampling.gcmc.enabled = False
+    allow_sep = auto_topology and not (charged.sampling.gcmc.enabled or cfg.sampling.water_swap.enabled
+                                       or cfg.sampling.gamd.enabled)
     candidates, anchors = [], {}
-    max_change = 0 if "charge_change" in explicit and cfg.alchemy.charge_change == "reject" else 2
     for a, b in combinations(ligands, 2):
-        if groups[a.name] == groups[b.name] or abs(a.formal_charge - b.formal_charge) > max_change:
+        if groups[a.name] == groups[b.name]:
             continue
+        if a.formal_charge != b.formal_charge:
+            if cfg.sampling.water_swap.enabled:
+                continue
+            try:
+                check_edge_charge(charged, a, b)
+            except WorkflowError:
+                continue  # ineligible bridge, try other pairs
         try:
             distance = site.distance(a.name, b.name)
         except _UnsafePose:
             continue
         try:
-            mapping.kartograf_mapping(a, b, cfg.mapping.settings())
+            core = mapping.kartograf_mapping(a, b, cfg.mapping.settings())
         except mapping.NoAtomMapping:
-            if cfg.alchemy.septop_restraints.selection != "pose":
-                for ligand in (a, b):
-                    if ligand.name not in anchors:
-                        anchors[ligand.name] = has_guest_anchors(ligand)
-                if not (anchors[a.name] and anchors[b.name]):
-                    continue
-            candidates.append((distance, a.name, b.name))
+            core = {}
+        if _heavy_core(a, b, core):
+            if any(cfg.alchemy.septop_multiplicity.get(lig.name, 1) != 1 for lig in (a, b)):
+                continue
+            score = mapping.lomap_score(a, b, core)
+            if np.isfinite(score):
+                candidates.append((False, -score, distance, a.name, b.name))
+            continue
+        if not allow_sep:
+            continue
+        if cfg.alchemy.septop_restraints.selection in ("interactions", "auto"):
+            for ligand in (a, b):
+                if ligand.name not in anchors:
+                    anchors[ligand.name] = has_guest_anchors(ligand)
+            if not (anchors[a.name] and anchors[b.name]):
+                continue
+        candidates.append((True, 0, distance, a.name, b.name))
     bridges = []
     # Stable sorting breaks ties by the original ligand order.
-    for _, a, b in sorted(candidates, key=lambda item: item[0]):
+    for _, _, _, a, b in sorted(candidates, key=lambda item: item[:3]):
         if groups[a] != groups[b]:
             bridges.append((a, b))
             groups.union(a, b)
     if len(list(groups.to_sets())) != 1:
-        raise WorkflowError("LOMAP did not connect all ligands and no safe SepTop edges connect the components. "
-                            "Check that all poses share a coordinate frame and a common protein binding site.")
+        raise WorkflowError("Mapped bridges do not connect all ligands and no safe SepTop edges can complete "
+                            "the network. Check pose alignment, the common binding site and charge settings.")
     return bridges
+
+
+def _planned_edges(cfg, ligands, decision):
+    """Explicit SepTop pairs are mandatory, including their orientation."""
+    required = {frozenset(pair): pair for pair in cfg.alchemy.septop_edges}
+    unknown = {n for pair in required for n in pair} - {lig.name for lig in ligands}
+    if unknown:
+        raise WorkflowError(f"alchemy.septop_edges names unknown ligands: {', '.join(sorted(unknown))}")
+    if len(ligands) == 2 and required:
+        return list(required.values())
+    n = cfg.network
+    planned = mapping.plan_network(ligands, cfg.mapping.settings(), n.distance_cutoff, n.max_path_length,
+                                   n.require_cycle_covering, allow_disconnected=True)
+    if not required:
+        return planned
+    by_name = {lig.name: lig for lig in ligands}
+    edges = []
+    for a, b in planned:
+        specified = required.pop(frozenset((a, b)), None)
+        if specified:
+            edges.append(specified)
+            continue
+        # LOMAP can suggest unmappable pairs to close a cycle. With an explicit
+        # SepTop list the rest must be viable hybrids. Recheck connectivity below.
+        if any(cfg.alchemy.septop_multiplicity.get(name, 1) != 1 for name in (a, b)):
+            decision("network.edges", f"omitted {a} -> {b}", "a hybrid requires multiplicity one")
+            continue
+        try:
+            mapping.kartograf_mapping(by_name[a], by_name[b], cfg.mapping.settings())
+        except mapping.NoAtomMapping:
+            decision("network.edges", f"omitted {a} -> {b}", "unmapped LOMAP pair outside alchemy.septop_edges")
+            continue
+        edges.append((a, b))
+    return edges + list(required.values())
 
 
 def resolve_network(cfg, ligands, edges, explicit, gcmc_given, decision):
@@ -108,14 +176,15 @@ def resolve_network(cfg, ligands, edges, explicit, gcmc_given, decision):
 
     site = _BindingSite(cfg, ligands)
     auto_topology = "topology" not in explicit and not cfg.alchemy.septop_edges
+    bridges = []
     if edges is None:
-        n = cfg.network
-        edges = mapping.plan_network(ligands, cfg.mapping.settings(), n.distance_cutoff, n.max_path_length,
-                                     n.require_cycle_covering, allow_disconnected=True)
-        bridges = _connect(cfg, ligands, edges, site, explicit)
+        edges = _planned_edges(cfg, ligands, decision)
+        bridges = _connect(cfg, ligands, edges, site, explicit, gcmc_given, auto_topology)
         if bridges:
             edges += bridges
-            decision("network.edges", str(bridges), "added only the SepTop edges needed to connect LOMAP components")
+            decision("network.edges", str(bridges), "connected LOMAP components, preferring mapped heavy atoms")
+        if bridges or cfg.alchemy.septop_edges:
+            cfg.network.edges = edges  # do not rerun LOMAP and lose bridges or the requested directions
     if not set(cfg.alchemy.septop_edges) <= set(edges):
         raise WorkflowError("alchemy.septop_edges must match the direction and selection of the planned network")
     if cfg.alchemy.septop_edges:
@@ -126,15 +195,12 @@ def resolve_network(cfg, ligands, edges, explicit, gcmc_given, decision):
                                 + ", ".join(sorted(conflicts)))
     by_name = {lig.name: lig for lig in ligands}
     separated = []
-    charge_change = False
+    changes = []
     for left, right in edges:
         a, b = by_name[left], by_name[right]
         delta = b.formal_charge - a.formal_charge
         if delta:
-            charge_change = True
-            if "charge_change" not in explicit:
-                cfg.alchemy.charge_change = "water_to_ion"
-                decision("alchemy.charge_change", "water_to_ion", f"{left} -> {right} changes charge by {delta:+d} e")
+            changes.append(f"{left} -> {right} changes charge by {delta:+d} e")
         if mapping.edge_config(cfg, left, right).alchemy.topology == "septop":
             continue
         try:
@@ -142,19 +208,26 @@ def resolve_network(cfg, ligands, edges, explicit, gcmc_given, decision):
         except mapping.NoAtomMapping:
             if not auto_topology:
                 raise
-            distance = site.distance(left, right)
-            separated.append((left, right))
-            decision("alchemy.topology" if len(edges) == 1 else "alchemy.septop_edges", "septop",
-                     f"{left} -> {right}: no mapped atoms, shared contact and heavy atoms {distance:.3f} A apart")
+            reason = "no mapped atoms"
         else:
-            heavy_a, heavy_b = set(a.heavy_atom_indices()), set(b.heavy_atom_indices())
-            if not any(i in heavy_a and j in heavy_b for i, j in core.items()):
-                decision("alchemy.topology", "hybrid", f"{left} -> {right}: only hydrogen atoms map")
+            if _heavy_core(a, b, core):
+                continue
+            reason = "only hydrogen atoms map"
+            if not auto_topology or (cfg.mapping.hydrogen_only == "hybrid" and (left, right) not in bridges):
+                decision("alchemy.topology", "hybrid", f"{left} -> {right}: {reason}")
+                continue
+        distance = site.distance(left, right)
+        separated.append((left, right))
+        decision("alchemy.topology" if len(edges) == 1 else "alchemy.septop_edges", "septop",
+                 f"{left} -> {right}: {reason}, shared contact and heavy atoms {distance:.3f} A apart")
+    if changes and "charge_change" not in explicit:
+        cfg.alchemy.charge_change = "water_to_ion"
+        decision("alchemy.charge_change", "water_to_ion", "; ".join(changes))
     if separated:
+        cfg.network.edges = edges  # pin the directed pairs used by the per-edge decisions on replay
         if len(edges) == 1:
             cfg.alchemy.topology = "septop"
         else:
-            cfg.network.edges = edges  # pin the directed pairs used by the per-edge decisions on replay
             cfg.alchemy.septop_edges = separated
         if cfg.alchemy.septop_restraints.selection == "auto":
             cfg.alchemy.septop_restraints.selection = "interactions"
@@ -163,9 +236,9 @@ def resolve_network(cfg, ligands, edges, explicit, gcmc_given, decision):
             and cfg.alchemy.septop_restraints.selection != "auto"):
         raise WorkflowError("alchemy.septop_restraints requires at least one SepTop edge")
     check_ion_distance(cfg, ligands, edges)
-    if (charge_change or separated) and cfg.sampling.gcmc.enabled and not gcmc_given:
+    if (changes or separated) and cfg.sampling.gcmc.enabled and not gcmc_given:
         cfg.sampling.gcmc.enabled = False
-        reason = "charge-changing edge" if charge_change else "separated topologies"
+        reason = "charge-changing edge" if changes else "separated topologies"
         decision("sampling.gcmc.enabled", "false", reason)
     for a, b in edges:
         check_edge_charge(cfg, by_name[a], by_name[b])

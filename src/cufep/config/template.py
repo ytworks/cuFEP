@@ -17,6 +17,8 @@ _ORDER = ("version", "system", "network", "mapping", "alchemy", "restraints", "r
 _AUTO = {"alchemy.charge_change", "alchemy.topology", "forcefield.phosphorylated", "sampling.rest2.region"}
 
 _HINTS = {
+    "system.experiment": "Optional ligand,dg CSV in kcal/mol. Overrides the SDF values.",
+    "analysis.compound_experiment": "Optional compound,dg CSV in kcal/mol for state_populations only.",
     "system.cofactors": "One SDF per cofactor, e.g. [cofactor.sdf]",
     "system.cofactor_chains": "Complete PDB chains, e.g. [C]",
     "system.ligand_names": "SDF titles, e.g. [A, B]. Null selects all poses.",
@@ -30,7 +32,7 @@ _HINTS = {
     "sampling.rest2.residues": 'PDB residues, e.g. ["H:189"]',
     "sampling.water_swap.center_atom": 'Nearest protein C-alpha or an atom such as "H:189:CA"',
     "sampling.water_swap.steps_per_stage": "Null chooses the step count for the time step.",
-    "sampling.terminal_flip.axes": "Endpoint and zero-based SDF indices, e.g. [[B, 19, 20]]",
+    "sampling.terminal_flip.axes": "[] aromatic only | auto adds nonaromatic axes | [[B, 19, 20]] manual",
     "sampling.terminal_flip.axes_by_edge": 'Example [{edge: ["5", "2d pose 2"], axes: [[B, 19, 20]]}]',
     "output.reuse_solvent_from": "Directory of a matching completed control",
     "lambda_schedule.adaptive.bar_iterations": "At zero, auto uses overlap and either BAR method runs one round.",
@@ -42,8 +44,10 @@ def _guidance(relative: bool) -> dict[str, str]:
     example = "gcmc: " + yaml.safe_dump(trial, default_flow_style=True, sort_keys=False, width=200).strip()
     return {
         "alchemy.septop_restraints": (
-            "Auto uses endpoint MD for automatic SepTop and the prepared poses for explicit SepTop.\n"
-            "Uncomment interactions to configure endpoint MD."
+            "Omit selection for MD on automatic SepTop and pose on explicit SepTop.\n"
+            "Explicit auto or interactions requests independent endpoint MD.\n"
+            "For manual selection replace a and b with zero-based indices in each physical complex,\n"
+            "e.g. a: {host_atoms: [0, 1, 2], guest_atoms: [500, 501, 502]}."
         ),
         "lambda_schedule.adaptive.bar_options": "Uncomment to tune BAR placement when using a BAR method.",
         "sampling.gamd": "Set rest2.scale to 1 before enabling GaMD.",
@@ -66,6 +70,10 @@ def _guidance(relative: bool) -> dict[str, str]:
 
 
 def _hint(path, annotation, relative):
+    if relative and path == "lambda_schedule.file":
+        return "Schedule file or directory with <A~B>/<leg>_r<repeat>.yaml"
+    if relative and path == "sampling.rest2.region":
+        return "auto (ligand with atoms/residues, else perturbed) | perturbed | ligand | pocket | protein | sidechains"
     if path == "sampling.gcmc.enabled" and relative:
         return "auto | true | false"
     if path == "forcefield.phosphorylated":
@@ -114,6 +122,7 @@ def full_template(cfg: Config | RbfeConfig) -> str:
                     block += "  # " + hint
             # These sections opt in even if the user supplies only their defaults.
             if ((relative and parent == "sampling.gcmc" and name != "enabled" and not model.model_fields_set)
+                    or (path == "alchemy.septop_restraints.selection" and value == "auto")
                     or (path == "alchemy.septop_restraints.interactions" and model.selection != "interactions")
                     or (path == "lambda_schedule.adaptive.bar_options" and not value.model_fields_set)):
                 block = indent(block, "# ")

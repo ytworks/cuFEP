@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import io
 import json
 import math
 from pathlib import Path
@@ -11,7 +13,79 @@ import numpy as np
 from cufep import jsonio
 from cufep.benchmarks.populations import compounds, pair_populations
 from cufep.config.schema import FixedPopulations
-from cufep.files import publish_text, publish_with
+from cufep.files import publish_new, publish_text, publish_with
+
+_TABLE_PREFIX = ".cufep-experiment-"
+
+
+def _snapshot_name(content: bytes) -> str:
+    return _TABLE_PREFIX + hashlib.sha256(content).hexdigest() + ".csv"
+
+
+def read_experiment(path, names, *, parents=False):
+    """Read a ligand table or a complete parent table, in kcal/mol."""
+    key = "compound" if parents else "ligand"
+    label = "analysis.compound_experiment" if parents else "system.experiment"
+    names, values = set(names), {}
+    try:
+        path = Path(path)
+        content = path.read_bytes()
+        if path.name.startswith(_TABLE_PREFIX) and (path.is_symlink() or path.name != _snapshot_name(content)):
+            raise ValueError("the recorded experiment table has changed")
+        with io.StringIO(content.decode("utf-8-sig"), newline="") as handle:
+            rows = csv.DictReader(handle, strict=True)
+            fields = rows.fieldnames or []
+            if fields.count(key) != 1 or fields.count("dg") != 1:
+                raise ValueError(f"expected unique {key},dg columns (kcal/mol)")
+            for row in rows:
+                name = (row[key] or "").strip()
+                value = float(row["dg"] or "")
+                if not name or name in values or not math.isfinite(value) or None in row:
+                    raise ValueError(f"invalid or duplicate {key} at line {rows.line_num}")
+                values[name] = value
+        if parents and names != set(values):
+            raise ValueError(f"missing {sorted(names - values.keys())}, unknown {sorted(values.keys() - names)}")
+        if not names.intersection(values):
+            raise ValueError(f"no matching {key} names")
+    except (OSError, ValueError, csv.Error) as exc:
+        raise ValueError(f"{label} {path}: {exc}") from exc
+    return {name: dg for name, dg in values.items() if name in names}
+
+
+def record_experiment(root: Path, cfg, ligands=None, *, verify_only=False):
+    """Keep the measurements used for scoring and reanalysis alongside the resolved YAML.
+
+    RBFE already stores individual ligand values in network.json. Keep only selected rows
+    and the two relevant columns for other tables, leaving the user's input untouched.
+    """
+    source = cfg.analysis.compound_experiment
+    if source is not None:
+        key = "compound"
+        values = read_experiment(source, (g.compound for g in cfg.analysis.state_populations), parents=True)
+    elif cfg.system.experiment is not None and not hasattr(cfg, "network"):
+        if ligands is None:
+            from cufep.workflow import ligands_of_run
+
+            ligands = [lig.name for lig in ligands_of_run(cfg)]
+        key = "ligand"
+        values = read_experiment(cfg.system.experiment, ligands)
+    else:
+        return cfg
+    text = io.StringIO(newline="")
+    writer = csv.writer(text, lineterminator="\n")
+    writer.writerow((key, "dg"))
+    writer.writerows(sorted(values.items()))
+    content = text.getvalue().encode("utf-8")
+    path = root.resolve() / _snapshot_name(content)
+    if verify_only or not publish_new(path, text.getvalue()):
+        if path.is_symlink() or not path.is_file() or path.read_bytes() != content:
+            raise ValueError(f"conflicting experiment record at {path}")
+    recorded = cfg.model_copy(deep=True)
+    if key == "compound":
+        recorded.analysis.compound_experiment = path
+    else:
+        recorded.system.experiment = path
+    return recorded
 
 
 def population_model(cfg, ligands):
@@ -36,11 +110,18 @@ def population_model(cfg, ligands):
             if charges[acid] != charges[base] + 1:
                 raise ValueError(f"state_populations for {group.compound} requires charge({acid}) = charge({base}) + 1")
             logs[base], logs[acid] = pair_populations(thermo.ph, group.pka)
+    source = cfg.analysis.compound_experiment
+    if source is not None:
+        measured = read_experiment(source, (g.compound for g in groups), parents=True)
+        for item in table.values():
+            item["exp_dg_kcal_mol"] = measured[item["parent"]]
     return table, logs
 
 
 def _record(cfg, ligands, reference):
     table, logs = population_model(cfg, ligands)
+    if reference == "network" and cfg.analysis.compound_experiment is not None:
+        reference = "experiment"
     return {"complete": False, "units": "kcal/mol", "reference": reference,
             "temperature_K": cfg.thermodynamics.temperature_K, "ph": cfg.thermodynamics.ph,
             "state_populations": [group.model_dump(mode="json") for group in cfg.analysis.state_populations],
@@ -52,6 +133,14 @@ def _estimates(record, states, dg, covariance, table, logs):
                                     reference=record["reference"])
     rows = [{"compound": name, "dg_kcal_mol": float(d), "standard_error": math.sqrt(max(0, var))}
             for name, d, var in zip(names, values, np.diag(cov), strict=True)]
+    if all("exp_dg_kcal_mol" in item for item in table.values()):
+        from cufep.benchmarks.stats import metrics
+
+        measured = {item["parent"]: item["exp_dg_kcal_mol"] for item in table.values()}
+        for row in rows:
+            exp = measured[row["compound"]]
+            row.update(exp_dg_kcal_mol=exp, error_kcal_mol=row["dg_kcal_mol"] - exp)
+        record["comparison"] = metrics(values, [measured[name] for name in names])
     return dict(record, complete=True, compounds=rows, covariance_order=names, covariance=cov.tolist())
 
 
@@ -135,9 +224,11 @@ def analyse_absolute_directory(root: Path) -> dict:
 def compound_lines(record):
     if not record["complete"]:
         return [f"Compound estimates withheld. {record['withheld']}"]
-    heading = "absolute" if record["reference"] == "absolute" else "relative to the compound mean"
+    heading = {"absolute": "absolute", "experiment": "relative to the experimental compound mean",
+               "network": "relative to the compound mean"}[record["reference"]]
     return [f"Compound dG {row['compound']} = {row['dg_kcal_mol']:+.3f} ± {row['standard_error']:.3f} kcal/mol "
-            f"({heading})" for row in record["compounds"]]
+            f"({heading})" + (f", experiment {row['exp_dg_kcal_mol']:+.3f}, error {row['error_kcal_mol']:+.3f}"
+                              if "exp_dg_kcal_mol" in row else "") for row in record["compounds"]]
 
 
 def write_compounds(root: Path, record: dict | None) -> None:
@@ -150,7 +241,10 @@ def write_compounds(root: Path, record: dict | None) -> None:
         record = {"complete": False, "withheld": "analysis.state_populations is disabled", "compounds": []}
 
     def table(fh):
-        writer = csv.DictWriter(fh, fieldnames=["compound", "dg_kcal_mol", "standard_error", "reference"])
+        columns = ["compound", "dg_kcal_mol", "standard_error", "reference"]
+        if "comparison" in record:
+            columns.extend(["exp_dg_kcal_mol", "error_kcal_mol"])
+        writer = csv.DictWriter(fh, fieldnames=columns)
         writer.writeheader()
         writer.writerows(dict(row, reference=record["reference"]) for row in record["compounds"])
 

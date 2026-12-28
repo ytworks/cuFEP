@@ -503,25 +503,14 @@ def _preparation_platform():
     return mm.Platform.getPlatformByName("Reference")
 
 
-def prepare_protein(pdb_path: str | Path, forcefield: app.ForceField | None = None, ph: float = 7.4,
-                    keep_water: bool = True, seed: int = PREPARATION_SEED, cofactor_chains=()) -> PreparedProtein:
-    """Prepare a protein PDB for simulation. See the module docstring for the rules. The result is
-    the same every time for one input: the minimisations that place missing atoms, caps and
-    hydrogens run on the Reference platform with the integrator seed ``seed`` (never 0)."""
+def _input_topology(pdb_path, forcefield, cofactor_chains, report):
+    """Read the receptor and restore template bonds before rebuilding or moving any atoms."""
     from pdbfixer import PDBFixer
 
     from cufep.prep import coordination
 
-    if int(seed) == 0:
-        raise ValueError("the seed of the preparation must not be 0: OpenMM reads 0 as a new seed every time")
-    pdb_path = Path(pdb_path)
     if not pdb_path.exists():
         raise ProteinError(f"protein file not found: {pdb_path}")
-    report = ProteinReport()
-    if forcefield is None:
-        from cufep.prep.forcefield import ForceFieldSpec, make_forcefield
-
-        forcefield = make_forcefield(ForceFieldSpec())
 
     # ---- 1. read; replace non-standard residues PDBFixer knows (e.g. MSE -> MET) -------------
     fixer0 = PDBFixer(filename=str(pdb_path))
@@ -570,6 +559,38 @@ def prepare_protein(pdb_path: str | Path, forcefield: app.ForceField | None = No
         _check_template_links(pdb_path, top, templates, links)
     for metal, donor in bond_names:
         report.notes.append(f"ffxml coordination bond between {metal} and {donor}")
+    return top, pos, templates, links, peptides
+
+
+def input_peptide_atoms(cfg):
+    """Heavy-atom positions (nm) and residue indices for input-pose contact checks."""
+    from cufep.prep.forcefield import ForceFieldSpec, make_forcefield
+
+    ff = make_forcefield(ForceFieldSpec.from_config(cfg.forcefield))
+    top, positions, _, _, _ = _input_topology(cfg.system.protein, ff, cfg.system.cofactor_chains, ProteinReport())
+    residues = peptide_residues(top)
+    atoms = [a for a in top.atoms() if a.residue in residues and a.element and a.element.atomic_number > 1]
+    return positions[[a.index for a in atoms]], [a.residue.index for a in atoms]
+
+
+def prepare_protein(pdb_path: str | Path, forcefield: app.ForceField | None = None, ph: float = 7.4,
+                    keep_water: bool = True, seed: int = PREPARATION_SEED, cofactor_chains=()) -> PreparedProtein:
+    """Prepare a protein PDB for simulation. See the module docstring for the rules. The result is
+    the same every time for one input: the minimisations that place missing atoms, caps and
+    hydrogens run on the Reference platform with the integrator seed ``seed`` (never 0)."""
+    from pdbfixer import PDBFixer
+
+    from cufep.prep import coordination
+
+    if int(seed) == 0:
+        raise ValueError("the seed of the preparation must not be 0: OpenMM reads 0 as a new seed every time")
+    pdb_path = Path(pdb_path)
+    report = ProteinReport()
+    if forcefield is None:
+        from cufep.prep.forcefield import ForceFieldSpec, make_forcefield
+
+        forcefield = make_forcefield(ForceFieldSpec())
+    top, pos, templates, links, peptides = _input_topology(pdb_path, forcefield, cofactor_chains, report)
     nbrs = _bonded(top)
     atoms_by_index = {a.index: a for a in top.atoms()}
 

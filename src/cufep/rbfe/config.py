@@ -81,6 +81,8 @@ class MappingConfig(_Section):
     """Kartograf's settings (its defaults, OpenFE's)."""
 
     atom_max_distance_A: float = Field(default=0.95, gt=0.0)
+    #: Automatic topology of an existing edge on which only hydrogens map.
+    hydrogen_only: Literal["hybrid", "septop"] = Field(default="hybrid", exclude_if=lambda value: value == "hybrid")
     map_hydrogens_on_hydrogens_only: bool = True
     map_exact_ring_matches_only: bool = True
     allow_partial_fused_rings: bool = True
@@ -97,18 +99,65 @@ class MappingConfig(_Section):
                                allow_bond_breaks=self.allow_bond_breaks)
 
 
+class SepTopAnchors(_Section):
+    """Zero-based indices in one physical complex, before the two endpoints are merged."""
+
+    host_atoms: tuple[StrictInt, StrictInt, StrictInt]
+    guest_atoms: tuple[StrictInt, StrictInt, StrictInt]
+
+    @model_validator(mode="after")
+    def _indices(self):
+        atoms = self.host_atoms + self.guest_atoms
+        if len(set(atoms)) != 6 or min(atoms) < 0:
+            raise ValueError("SepTop needs six distinct nonnegative indices in each physical complex")
+        return self
+
+
 class SepTopRestraints(_Section):
     """Use the supplied pose for explicit legacy SepTop, or independent physical endpoint MD."""
 
-    selection: Literal["auto", "pose", "interactions"] = "auto"
+    selection: Literal["auto", "pose", "interactions", "manual"] = "auto"
     interactions: InteractionsConfig = Field(default_factory=InteractionsConfig)
+    force_constants: Literal["openfe", "auto", "custom"] = Field(default="openfe", exclude_if=lambda v: v == "openfe")
+    k_r_kcal_per_A2: float = Field(default=10.0, gt=0, allow_inf_nan=False, exclude_if=lambda v: v == 10)
+    k_angle_kcal_per_rad2: float = Field(default=80.0, gt=0, allow_inf_nan=False, exclude_if=lambda v: v == 80)
+    host_min_distance_nm: float | None = Field(default=None, ge=0, allow_inf_nan=False, exclude_if=lambda v: v is None)
+    host_max_distance_nm: float | None = Field(default=None, gt=0, allow_inf_nan=False, exclude_if=lambda v: v is None)
+    dssp_filter: bool | None = Field(default=None, exclude_if=lambda v: v is None)
+    a: SepTopAnchors | None = Field(default=None, exclude_if=lambda v: v is None)
+    b: SepTopAnchors | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @property
+    def custom_springs(self):
+        return self.k_r_kcal_per_A2 != 10 or self.k_angle_kcal_per_rad2 != 80
+
+    @property
+    def pose_settings(self):
+        return self.custom_springs or self.host_min_distance_nm is not None or self.host_max_distance_nm is not None
 
     @model_validator(mode="after")
     def _selection(self):
-        if self.interactions.model_fields_set and self.selection == "auto":
+        if self.selection == "auto" and (self.interactions.model_fields_set or self.force_constants != "openfe"
+                                         or self.pose_settings or self.dssp_filter is not None):
             self.selection = "interactions"
-        if self.selection == "pose" and self.interactions != InteractionsConfig():
+        if self.selection != "interactions" and self.interactions != InteractionsConfig():
             raise ValueError("septop_restraints.interactions requires selection: interactions")
+        if self.selection != "interactions" and self.dssp_filter is not None:
+            raise ValueError("septop_restraints.dssp_filter requires selection: interactions")
+        if self.selection == "manual":
+            if self.a is None or self.b is None:
+                raise ValueError("septop_restraints.selection: manual needs both a and b anchor sets")
+            if self.host_min_distance_nm is not None or self.host_max_distance_nm is not None:
+                raise ValueError("manual SepTop anchors cannot use distance search filters")
+        elif self.a is not None or self.b is not None:
+            raise ValueError("septop_restraints.a and b require selection: manual")
+        if self.force_constants == "auto" and (self.selection == "pose" or self.custom_springs):
+            raise ValueError("septop_restraints.force_constants: auto requires MD and no custom spring values")
+        lo, hi = self.host_min_distance_nm, self.host_max_distance_nm
+        if self.selection == "pose":
+            lo, hi = (0.5 if lo is None else lo), (1.5 if hi is None else hi)
+        if lo is not None and hi is not None and lo >= hi:
+            raise ValueError("septop_restraints.host_min_distance_nm must be less than host_max_distance_nm")
         return self
 
 
@@ -138,6 +187,16 @@ class HybridAlchemyConfig(_Section):
     #: contribution depend on physical coordinates go to zero towards that end (Fleck, Wieder and Boresch 2021;
     #: cufep.rbfe.junctions). all: every term is kept (OpenFE's hybrid topology; the default until 2026-11-30)
     dummy_bonded_terms: Literal["all", "separated"] = "separated"
+
+    @model_validator(mode="after")
+    def _endpoint_selection(self):
+        # On explicit SepTop, only the written value 'auto' opts into endpoint MD.
+        # A legacy full template can also supply 'auto' for a wholly mapped network.
+        rc = self.septop_restraints
+        if ((self.topology == "septop" or self.septop_edges)
+                and rc.selection == "auto" and "selection" in rc.model_fields_set):
+            self.septop_restraints = rc.model_copy(update={"selection": "interactions"})
+        return self
 
 
 DEFAULT_RBFE_WINDOWS = 12
@@ -199,8 +258,10 @@ class LegWindows(_Section):
 
 
 class HybridLambdaSchedule(_Section):
-    #: adaptive: adaptive lambda scheduling; fixed: the windows below
-    mode: Literal["adaptive", "fixed"] = "adaptive"
+    #: thermodynamic_length redistributes the given windows once, independently in each leg.
+    mode: Literal["adaptive", "fixed", "thermodynamic_length"] = "adaptive"
+    #: A frozen morph schedule or a directory of <edge>/<leg>_r<repeat>.yaml files.
+    file: Path | None = Field(default=None, exclude_if=lambda path: path is None)
     #: fixed mode: a number of evenly spaced windows or the lambda values, for both legs or
     #: {complex: ..., solvent: ...}
     windows: int | list[float] | LegWindows = DEFAULT_RBFE_WINDOWS
@@ -218,9 +279,20 @@ class HybridLambdaSchedule(_Section):
 
     def precalculated_legs(self) -> list[str]:
         """The legs that run a precalculation of adaptive lambda scheduling."""
-        if self.mode != "adaptive":
+        if self.file is not None or self.mode != "adaptive":
             return []
         return ["complex", "solvent"] if self.adaptive.legs == "each" else ["solvent"]
+
+    def placed_legs(self) -> list[str]:
+        """Both legs use the two half-length placements checked by md_segments."""
+        return ["complex", "solvent"] if self.mode == "thermodynamic_length" else []
+
+    def length_start(self, leg: str) -> list[float]:
+        """Use exactly the candidates checked at input, including for unevenly spaced values."""
+        from cufep.alchemy.candidates import initial_window_indices
+
+        count = self.adaptive.candidates
+        return [i / (count - 1) for i in initial_window_indices(self.windows_of(leg), count)]
 
     def window_md_legs(self) -> list[str]:
         """The legs whose windows get the MD of a window of the precalculation (``adaptive.equilibration_ps`` and
@@ -263,10 +335,26 @@ def initial_window_problems(schedule: HybridLambdaSchedule, gamd: bool = False, 
         # A point so close to an endpoint that the scale rounds to 1 does not heat the replica.
         return any(rest2_scale_along_leg(["morph"], "morph", x, rest2_scale) > 1 for x in values)
 
+    if schedule.file is not None:
+        if schedule.mode == "thermodynamic_length":
+            return ["lambda_schedule.file supplies the final windows and cannot use mode thermodynamic_length"]
+        return []  # The file supplies the states to be checked for REST2 and GaMD before the run.
     if schedule.mode != "adaptive":
         problems = []
+        if schedule.placed_legs():
+            if gamd:
+                problems.append("sampling.gamd.enabled cannot use lambda_schedule.mode: thermodynamic_length")
+            if schedule.adaptive.legs != "each" or schedule.adaptive.start_configurations != "walk":
+                problems.append("thermodynamic_length requires adaptive.legs: each and "
+                                "adaptive.start_configurations: walk")
         for leg in ("complex", "solvent"):
             windows = schedule.windows_of(leg)
+            if leg in schedule.placed_legs():
+                try:
+                    windows = schedule.length_start(leg)
+                except ValueError as exc:
+                    problems.append(f"lambda_schedule.windows.{leg} for thermodynamic_length: {exc}")
+                    continue
             n = windows if isinstance(windows, int) else len(windows)
             if gamd and n < 3:
                 problems.append(f"sampling.gamd.enabled needs an intermediate window in the {leg} leg. "
@@ -327,7 +415,7 @@ class TerminalFlipConfig(_Section):
     #: own (not in SOMD2's implementation)
     opposite_substituent_stays: bool = True
     #: [endpoint, anchor, pivot]. Empty keeps automatic aromatic selection and old records.
-    axes: list[FlipAxis] = Field(default_factory=list, exclude_if=lambda axes: not axes)
+    axes: list[FlipAxis] | Literal["auto"] = Field(default_factory=list, exclude_if=lambda axes: not axes)
     axes_by_edge: list[EdgeFlipAxes] = Field(default_factory=list, exclude_if=lambda entries: not entries)
 
     @model_validator(mode="after")
@@ -339,6 +427,8 @@ class TerminalFlipConfig(_Section):
         if len({frozenset(item.edge) for item in self.axes_by_edge}) != len(self.axes_by_edge):
             raise ValueError("terminal_flip.axes_by_edge lists an edge twice")
         for axes in [self.axes, *(item.axes for item in self.axes_by_edge)]:
+            if axes == "auto":
+                continue
             seen = set()
             for endpoint, a, b in axes:
                 key = (endpoint, frozenset((a, b)))
@@ -357,7 +447,7 @@ class TerminalFlipConfig(_Section):
                 why = "reversed" if (b, a) in directed else "unknown"
                 raise ValueError(f"terminal_flip.axes_by_edge: {why} edge {a} -> {b}")
 
-    def axes_for(self, a: str, b: str) -> list[FlipAxis]:
+    def axes_for(self, a: str, b: str) -> list[FlipAxis] | Literal["auto"]:
         """An unlisted edge uses automatic selection."""
         return next((item.axes for item in self.axes_by_edge if item.edge == (a, b)), self.axes)
 
@@ -371,6 +461,14 @@ class RbfeRest2Config(Rest2Config):
     of a relative run until 2026-11-30) also the residues around it in the complex leg."""
 
     region: Literal["ligand", "pocket", "perturbed", "protein", "sidechains"] = "perturbed"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _selected_protein(cls, data):
+        # Only add atoms explicitly requested, with no extra pocket residues.
+        if isinstance(data, dict) and "region" not in data and (data.get("atoms") or data.get("residues")):
+            return {**data, "region": "ligand"}
+        return data
 
     @field_validator("scale")
     @classmethod
@@ -469,8 +567,6 @@ class RbfeConfig(CommonConfig):
         if self.analysis.state_populations:
             if len(self.analysis.state_populations) < 2:
                 problems.append("relative state_populations requires at least two compounds")
-            if self.system.experiment is not None:
-                problems.append("system.experiment is for individual states, incompatible with state_populations")
         if self.network.edges is not None:
             self.sampling.terminal_flip.check_edges(self.network.edges)
         if edges:
@@ -494,7 +590,7 @@ class RbfeConfig(CommonConfig):
         rest2 = self.sampling.rest2
         problems += initial_window_problems(self.lambda_schedule, gamd=self.sampling.gamd.enabled,
                                             rest2_scale=rest2.scale)
-        if self.lambda_schedule.mode == "fixed":
+        if self.lambda_schedule.mode == "fixed" and self.lambda_schedule.file is None:
             for leg in ("complex", "solvent"):
                 problems += self.sampling.gamd.window_problems(leg, [self.lambda_schedule.windows_of(leg)])
         schedule = self.lambda_schedule
@@ -523,7 +619,8 @@ class RbfeConfig(CommonConfig):
 #: the settings of a relative configuration that name input files: a relative one is relative to the file it is
 #: written in (:func:`cufep.config.schema.absolute_input_paths`)
 INPUT_PATHS = (("system", "protein"), ("system", "ligands"), ("system", "experiment"), ("system", "cofactors"),
-               ("forcefield", "residue_templates"), ("output", "reuse_solvent_from"))
+               ("analysis", "compound_experiment"),
+               ("forcefield", "residue_templates"), ("lambda_schedule", "file"), ("output", "reuse_solvent_from"))
 
 
 def load_rbfe_config(path: str | Path) -> RbfeConfig:

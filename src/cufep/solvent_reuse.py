@@ -108,13 +108,18 @@ def _files_digest(folder):
 
 
 def _control(source, cfg, identity):
+    from cufep.analysis.populations import record_experiment
+
     for name in (ORIGIN, "resolved_config.yaml", "network.json", "summary.json", "not_run.json"):
         if (source / name).is_symlink():
             raise WorkflowError(f"{source / name}: cannot reuse a link")
     if not (source / ORIGIN).is_file() or json.loads((source / ORIGIN).read_text()) != identity:
         raise WorkflowError(f"{source}: missing or different implementation or input files")
     saved = type(cfg).model_validate(yaml.safe_load((source / "resolved_config.yaml").read_text()))
-    if reuse._settings(saved) != reuse._settings(cfg):
+    # The original paths and file hashes were checked above. The saved YAML points
+    # at the selected measurements in the control. Verify them without writing.
+    expected = record_experiment(source, cfg, verify_only=True)
+    if reuse._settings(saved) != reuse._settings(expected):
         raise WorkflowError("different inputs or solvent settings. Only the complex water moves may differ")
     if saved.output.reuse_solvent_from is not None:
         raise WorkflowError("use the original control as the source")

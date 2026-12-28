@@ -258,6 +258,10 @@ def plan(config: str) -> None:
 
 
 def _optional_sampling(cfg):
+    if cfg.analysis.compound_experiment is not None:
+        click.echo(f"Compound experiment from {cfg.analysis.compound_experiment}")
+    if cfg.system.experiment is not None:
+        click.echo(f"Ligand experiment from {cfg.system.experiment}")
     if cfg.analysis.state_populations:
         groups = cfg.analysis.state_populations
         click.echo(f"Solution populations at pH {cfg.thermodynamics.ph:g} for "
@@ -405,6 +409,7 @@ def rbfe() -> None:
     \b
         cufep rbfe init protein.pdb ligands.sdf --full
         cufep rbfe plan config.yaml     # ligands, edges and mappings, without simulating
+        cufep rbfe validate config.yaml # compare the backends on both hybrid legs
         cufep rbfe run config.yaml      # run (or resume) every edge
         cufep rbfe analyze OUTPUT_DIR   # the ddG and dG from the results the legs have
     """
@@ -467,14 +472,15 @@ def rbfe_plan(config: str, suggest_flip_axes: bool) -> None:
     try:
         rcfg = resolve_single_edge(rcfg, click.echo)
         ligands = ligands_of(rcfg)
+        experiment = experiment_of(rcfg, ligands)
         edges, _how = edges_of(rcfg, ligands, click.echo)
         rows = mapped_edges(rcfg, ligands, edges)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(str(exc)) from exc
-    experiment = experiment_of(rcfg, ligands)
     for lig in ligands:
         exp = experiment.get(lig.name)
-        click.echo(f"ligand {lig.name}: {lig.n_atoms} atoms" + (f", experiment {exp:.2f} kcal/mol" if exp else ""))
+        click.echo(f"ligand {lig.name}: {lig.n_atoms} atoms"
+                   + (f", experiment {exp:.2f} kcal/mol" if exp is not None else ""))
     click.echo("Each edge keeps its topology throughout both legs. No switching during simulation.")
     for r in rows:
         if r["lomap_score"] is None:
@@ -485,6 +491,8 @@ def rbfe_plan(config: str, suggest_flip_axes: bool) -> None:
                 click.echo(f"SepTop Boresch selection from MD of each physical endpoint: "
                            f"2 × {md.trajectories} × {md.length_ns:g} ns per repeat "
                            f"(discard {md.discard_ns:g} ns per trajectory), plus pre-equilibration")
+            elif anchors.selection == "manual":
+                click.echo("SepTop manual Boresch anchors, measured from each physical endpoint's pre-equilibration")
             else:
                 click.echo("SepTop Boresch selection from the two prepared poses")
             continue
@@ -508,18 +516,58 @@ def rbfe_plan(config: str, suggest_flip_axes: bool) -> None:
     for item in rcfg.sampling.terminal_flip.axes_by_edge:
         click.echo(f"terminal flip axes in both legs of {item.edge[0]} -> {item.edge[1]}: {item.axes}")
     ls = rcfg.lambda_schedule
-    if ls.mode == "adaptive":
+    if ls.file is not None:
+        from cufep.rbfe.leg import external_windows
+        from cufep.rbfe.prep import edge_name
+
+        click.echo(f"lambda windows: given by {ls.file}")
+        for a, b in edges:
+            name = edge_name(a, b)
+            for r in range(rcfg.sampling.repeats):
+                for leg in ("complex", "solvent"):
+                    windows = external_windows(rcfg, name, leg, r)
+                    click.echo(f"  {name} repeat {r} {leg}: {windows.stage_lambda}")
+    elif ls.mode == "thermodynamic_length":
+        click.echo("lambda windows: thermodynamic_length, two placements per leg from these candidates")
+        for leg in ls.placed_legs():
+            click.echo(f"  {leg}: {ls.length_start(leg)}")
+    elif ls.mode == "adaptive":
         a = ls.adaptive
         threshold = "" if a.placement_method == "bar" else f", overlap threshold {a.overlap_threshold:g}"
         click.echo(f"lambda windows: adaptive from {a.initial_windows}{threshold} ({a.legs} leg decides)")
     else:
         click.echo(f"lambda windows: {ls.mode}, {ls.windows_text()}")
-    exp = experiment_of(rcfg, ligands)
     click.echo(f"per window {rcfg.sampling.equilibration('complex'):g} ns equilibration and "
                f"{rcfg.sampling.production_text()} ns production; dG of every ligand from the edges, relative to the "
-               + ("mean of the experimental values of " + ", ".join(exp) if exp else "mean of the network"))
+               + ("mean of the experimental values of " + ", ".join(experiment) if experiment
+                  else "mean of the network"))
+    if rcfg.analysis.compound_experiment is not None:
+        click.echo("Compound estimates will be aligned to the experimental mean after state integration.")
+    if rcfg.sampling.terminal_flip.axes == "auto":
+        click.echo("Automatic nonaromatic flips supplement the aromatic moves. "
+                   "Only eligible distinct bonds are used after preparation.")
     if suggest_flip_axes:
         _suggest_flip_axes(rcfg, ligands, edges)
+
+
+@rbfe.command("validate")
+@click.argument("config", type=click.Path(exists=True, dir_okay=False))
+@click.option("--edge", help="Directed A~B label. The default is the first planned edge.")
+@click.option("--device", type=click.IntRange(min=0), default=0, show_default=True)
+@click.option("--stock-only", is_flag=True, help="Compare direct and fast energies on stock OpenMM only.")
+@click.option("-o", "--output", help="Parent directory for a new validation directory.")
+def rbfe_validate(config: str, edge, device: int, stock_only: bool, output) -> None:
+    """Compare direct energies, forces and fast energy evaluations on both legs of an edge."""
+    from cufep.validate import validate_rbfe
+
+    cfg = _load_rbfe(config)
+    if output is not None:
+        cfg.output.dir = Path(output)
+    try:
+        ok = validate_rbfe(cfg, edge, device, click.echo, stock_only=stock_only)
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(str(exc)) from exc
+    sys.exit(0 if ok else 1)
 
 
 @rbfe.command("run")

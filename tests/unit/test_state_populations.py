@@ -116,6 +116,14 @@ def test_absolute_compounds_and_read_only_reanalysis(repo, tmp_path, repeats):
     assert calc["dg_kcal_mol"] == pytest.approx(-5.0 + (repeats - 1) / 2 - kt * np.log(2))
     state_variance = 2 * (0.4 / KCAL) ** 2 if repeats == 1 else 1 / 3
     assert calc["standard_error"] ** 2 == pytest.approx((0.25 ** 2 + 0.75 ** 2) * state_variance)
+    path_exp = tmp_path / "experiment.csv"
+    path_exp.write_text("compound,dg\n19a,-10.0\n")
+    comparison = cfg.model_copy(deep=True)
+    comparison.analysis.compound_experiment = path_exp
+    scored = absolute_compounds(tmp_path, comparison, ligands, summary)
+    assert scored["reference"] == "absolute"
+    assert scored["compounds"][0]["dg_kcal_mol"] == calc["dg_kcal_mol"]
+    assert scored["comparison"]["rmse"] == pytest.approx(abs(calc["dg_kcal_mol"] + 10.0))
     runner = CliRunner()
     out = runner.invoke(main, ["analyze", str(tmp_path)])
     assert out.exit_code == 0, out.output

@@ -130,9 +130,11 @@ def _check_benchmark_settings(data: dict) -> None:
         # Public maps skip the ordinary topology resolver, so a request for
         # endpoint MD cannot implicitly convert a benchmark to SepTop.
         options = alchemy.get("septop_restraints")
-        if (alchemy.get("topology") != "septop" and isinstance(options, dict)
-                and (options.get("selection", "auto") != "auto" or options.get("interactions"))):
-            raise BenchmarkFilesError("alchemy.septop_restraints requires topology: septop in a benchmark")
+        if alchemy.get("topology") != "septop" and isinstance(options, dict):
+            from cufep.rbfe.config import SepTopRestraints
+
+            if SepTopRestraints.model_validate(options).selection != "auto":
+                raise BenchmarkFilesError("alchemy.septop_restraints requires topology: septop in a benchmark")
 
 
 def set_configuration(name: str, protocol: str, tier: str, out_dir, settings: dict) -> dict:
@@ -165,6 +167,16 @@ def set_configuration(name: str, protocol: str, tier: str, out_dir, settings: di
     # A set and all of its compound files record the same resolved choices. No
     # later selection or one-edge file makes a new decision about the receptor.
     data["forcefield"]["phosphorylated"] = config.forcefield.phosphorylated
+    if protocol == "rbfe":
+        data["sampling"]["rest2"]["region"] = config.sampling.rest2.region
+        if (config.alchemy.charge_change == "water_to_ion"
+                and config.sampling.gcmc.enabled and not config.sampling.gcmc.model_fields_set):
+            from cufep.rbfe.run import ligands_of
+
+            # A connected selection with multiple formal charges must contain a
+            # charge-changing edge. Pin the protocol before splitting the map.
+            if len({lig.formal_charge for lig in ligands_of(config)}) > 1:
+                config.sampling.gcmc.enabled = False
     data["sampling"]["gcmc"] = config.sampling.gcmc.model_dump(mode="json")
     if protocol == "rbfe":
         start = config.lambda_schedule.adaptive.initial_windows

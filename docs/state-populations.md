@@ -10,8 +10,10 @@ The defaults are `analysis.state_populations: []` and
 `system.use_sdf_experiment: true`. Existing YAML files need no changes.
 A run without populations keeps its usual tables. It reads experimental dG
 from the SDF tags `r_exp_dg`, `exp_dg` or `dG_exp` unless you set
-`system.use_sdf_experiment: false`. For RBFE an explicit `system.experiment`
-CSV takes precedence over those tags.
+`system.use_sdf_experiment: false`. For both ABFE and RBFE an explicit
+`system.experiment` CSV with columns `ligand,dg` takes precedence over those
+tags. Use SDF titles and finite dG values in kcal/mol. The file may cover a
+subset of the ligands and must include at least one selected ligand.
 
 ## Choose the calculation
 
@@ -26,7 +28,7 @@ One state cannot supply the affinity of another state. An edge between two
 states of the same compound cannot determine a relative affinity between
 compounds. If an SDF repeats a parent measurement on each state, disable the
 tags even for a single-state or single-edge calculation. With populations
-enabled, cuFEP automatically ignores SDF measurements and rejects an RBFE
+enabled, cuFEP automatically ignores SDF measurements and rejects a
 `system.experiment` CSV. Compare experimental affinities at the compound level.
 
 ## Specify solution populations
@@ -49,6 +51,29 @@ exactly. Quote numeric titles in YAML. Cover every selected state once,
 including single-state compounds. The selection comes from the SDF and
 `system.ligand_names`. RBFE needs at least two compounds in one connected
 state network.
+
+To compare the combined estimates to experiment, add
+`compound_experiment: parents.csv` alongside `state_populations` under
+`analysis`. Give exactly one finite value in kcal/mol per compound.
+For the JNK1 example the table reads
+
+```csv
+compound,dg
+6a,-7.41
+19a,-5.86
+19b,-6.30
+```
+
+cuFEP checks membership before the run. Only the combined estimates enter
+the comparison. The two compound tables include `exp_dg_kcal_mol` and
+`error_kcal_mol` (prediction minus experiment). The JSON also includes
+`comparison` statistics. No measurement is assigned to an individual state.
+
+For compound tables and ABFE ligand measurements, the resolved YAML points
+to a copy of the selected values in the run directory. Its filename includes
+a checksum. Keep this file with the run for reanalysis. Editing the original
+CSV leaves recorded results unchanged. RBFE records individual ligand
+measurements in `network.json`.
 
 * `fractions` maps state names to positive solution fractions that sum to one
   for the compound. For example, `fractions: {tautomer_A: 0.75, tautomer_B: 0.25}`
@@ -116,6 +141,8 @@ as fixed.
 * **RBFE** fits the full state network by maximum likelihood and propagates
   its covariance, including correlations between states. The compound
   estimates are then centred on their own mean (`reference: network`).
+  With `compound_experiment`, cuFEP shifts this mean to the experimental
+  compound mean (`reference: experiment`) after combining states.
   For a difference B − A use variance C[B,B] + C[A,A] − 2 C[A,B] from the
   compound covariance matrix. The [JNK1 benchmark](../benchmarks/README.md)
-  instead aligns the compound mean with the experimental mean for scoring.
+  uses the same experimental alignment for scoring.

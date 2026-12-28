@@ -77,6 +77,15 @@ def system_mapping(mapping: dict[int, int], ligand_a_atoms: list[int], ligand_b_
     return {ligand_a_atoms[i]: ligand_b_atoms[j] for i, j in mapping.items()}
 
 
+def _check_core(protocol, ligand_a, ligand_b, leg, mapping):
+    """Only SepTop can be prepared or resumed without a common atom."""
+    from cufep.workflow import WorkflowError
+
+    if not mapping and "septop" not in protocol:
+        raise WorkflowError(f"{ligand_a.name} -> {ligand_b.name}: empty hybrid core after applying constraints "
+                            f"in the {leg} leg. Check the mapping or request SepTop before starting a new run.")
+
+
 def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: str, log=print) -> dict:
     """Build and write the end states of both legs of the edge A -> B and its mapping. ``cfg`` is the
     configuration of the run (:class:`cufep.rbfe.config.RbfeConfig`)."""
@@ -201,6 +210,7 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
         hydrogens_b = {i for i, a in enumerate(ligand_b.offmol.atoms) if a.atomic_number == 1}
         kept = constrained_bond_rule(mapping, system_a, system_b, dict(enumerate(atoms_a)), dict(enumerate(atoms_b)),
                                      hydrogens_a, hydrogens_b)
+        _check_core(made_from, ligand_a, ligand_b, leg, kept)
         receptor = protein if with_protein else None
         _write_end_state(prep_dir, f"{leg}_a", modeller_a, system_a, atoms_a, receptor)
         _write_end_state(prep_dir, f"{leg}_b", modeller_b, system_b, atoms_b, receptor)
@@ -240,6 +250,13 @@ def prepared_edge(cfg, ligand_a, ligand_b, edge_dir: Path, box_shape: str) -> di
     if info.get("made_from") != edge_made_from(cfg, ligand_a, ligand_b, box_shape):
         raise WorkflowError(f"the prepared systems in {prep_dir} were made from other inputs or settings; "
                             "remove the directory of the edge to prepare it again")
+    for leg, record in info.get("legs", {}).items():
+        # A metadata-only record does not establish a zero-sized core. The
+        # physical end states still require the mapping itself when loaded.
+        if "mapping" in record or "mapping_kartograf" in info:
+            _check_core(info["made_from"], ligand_a, ligand_b, leg, record.get("mapping"))
+        if "core_atoms" in record:
+            _check_core(info["made_from"], ligand_a, ligand_b, leg, record["core_atoms"])
     return info
 
 

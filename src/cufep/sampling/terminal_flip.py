@@ -358,7 +358,7 @@ def hybrid_flip_groups(mol_a, mol_b, mapping: dict[int, int], to_hybrid_a: dict[
     for i, j in bonds:
         neighbours.setdefault(int(i), set()).add(int(j))
         neighbours.setdefault(int(j), set()).add(int(i))
-    if axes:
+    if axes and axes != "auto":
         return _explicit_groups(axes, mol_a, mol_b, mapping, to_hybrid_a, to_hybrid_b, neighbours, constraints)
     core_a, core_b = set(mapping), set(mapping.values())
     b_to_a = {j: i for i, j in mapping.items()}
@@ -433,6 +433,19 @@ def hybrid_flip_groups(mol_a, mol_b, mapping: dict[int, int], to_hybrid_a: dict[
                 continue
             groups.append(FlipGroup(anchor=int(axis[0]), pivot=int(axis[1]), mobile=tuple(sorted(mobile)),
                                     second_axis=(int(y), int(x)), second=tuple(sorted(int(i) for i in second))))
+    if axes == "auto":
+        # Retain both aromatic moves. The other end of an aromatic axis can also
+        # be an sp3 pivot, so de-duplicate by the undirected hybrid bond.
+        taken = {frozenset((g.anchor, g.pivot)) for g in groups}
+        extra = []
+        for (side, anchor, pivot), _ in suggested_axes(mol_a, mol_b, mapping):
+            to = to_hybrid_a if side == "A" else to_hybrid_b
+            if frozenset((to[anchor], to[pivot])) not in taken:
+                extra.append((side, anchor, pivot))
+        added, decisions = _explicit_groups(extra, mol_a, mol_b, mapping, to_hybrid_a, to_hybrid_b,
+                                             neighbours, constraints)
+        groups.extend(added)
+        record.extend(decisions)
     return groups, record
 
 

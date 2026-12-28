@@ -16,6 +16,44 @@ from test_rbfe_run import _config, _protein
 pytestmark = pytest.mark.needs("openff.toolkit", "rdkit", "openmmforcefields")
 
 
+def test_explicit_auto_requests_endpoint_md_omission_keeps_the_legacy_pose():
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.mapping import edge_config
+    from cufep.rbfe.septop_md import enabled
+
+    # Older full templates wrote auto even when the whole map could be built with hybrid edges.
+    legacy = RbfeConfig(system={"protein": "p", "ligands": "l"},
+                        alchemy={"septop_restraints": {"selection": "auto"}})
+    assert "septop_restraints" not in legacy.alchemy.model_dump()
+    shared = legacy.alchemy.septop_restraints
+    other = RbfeConfig(system=legacy.system, alchemy={"topology": "septop", "septop_restraints": shared})
+    assert enabled(other, "complex")
+    assert "septop_restraints" not in legacy.alchemy.model_dump()
+    for topology in ({"topology": "septop"}, {"septop_edges": [["A", "B"]]}):
+        for options, md in (({}, False), ({"selection": "auto"}, True), ({"selection": "pose"}, False)):
+            cfg = RbfeConfig(system={"protein": "p", "ligands": "l"}, network={"edges": [["A", "B"]]},
+                             alchemy={**topology, "septop_restraints": options})
+            restored = RbfeConfig.model_validate_json(cfg.model_dump_json())
+            for c in (cfg, restored):
+                edge = edge_config(c, "A", "B")
+                assert enabled(edge, "complex") is md
+                assert not enabled(edge, "solvent")
+
+
+@pytest.mark.parametrize("options", [
+    {"selection": "pose", "force_constants": "auto"},
+    {"selection": "manual", "a": {"host_atoms": [0, 1, 2], "guest_atoms": [3, 4, 5]}},
+    {"selection": "interactions", "k_r_kcal_per_A2": -1},
+    {"selection": "pose", "host_min_distance_nm": 1.6},
+    {"selection": "interactions", "force_constants": "auto", "k_angle_kcal_per_rad2": 75},
+])
+def test_unsatisfiable_septop_restraints_are_refused_at_input(options):
+    from cufep.rbfe.config import SepTopRestraints
+
+    with pytest.raises(ValueError):
+        SepTopRestraints.model_validate(options)
+
+
 def _ring(tmp_path, monkeypatch, size=5, closing=False):
     from rdkit import Chem
     from rdkit.Chem import AllChem
@@ -47,6 +85,103 @@ def _ring(tmp_path, monkeypatch, size=5, closing=False):
     edge = cfg.output.dir / "edges" / edge_name(*edges[0])
     prepare_edge(cfg, *ligands, _protein(), edge, "cube")
     return cfg, edge, ligands
+
+
+def test_invalid_manual_b_rejected_before_any_fresh_jobs_except_solvent_only(tmp_path, monkeypatch):
+    from cufep import run, workflow
+    from cufep.config.auto import AutoReport
+    from cufep.rbfe.config import SepTopRestraints
+    from cufep.rbfe.leg import build_leg
+    from cufep.rbfe.run import run_rbfe
+
+    cfg, edge, _ = _ring(tmp_path, monkeypatch)
+    built = build_leg(cfg, edge, "complex")
+    anchors = {}
+    for side, forward in (("a", built.hybrid.a_to_hybrid), ("b", built.hybrid.b_to_hybrid)):
+        inverse = {new: int(old) for old, new in forward.items()}
+        anchors[side] = {key: [inverse[i] for i in built.septop[f"restraint_{side}"][key]]
+                         for key in ("host_atoms", "guest_atoms")}
+    anchors["b"]["guest_atoms"][0] = 99999
+    cfg.alchemy.septop_restraints = SepTopRestraints(selection="manual", **anchors)
+    cfg.output.dir = tmp_path / "fresh"
+    monkeypatch.setattr(run, "prepare_protein_and_settings", lambda c, *args: (c, AutoReport(), _protein()))
+
+    def started(jobs, *_args, **_kwargs):
+        assert [job.leg for job in jobs] == ["solvent"]
+        raise RuntimeError("started solvent alone")
+
+    monkeypatch.setattr(run, "execute_jobs", started)
+    with pytest.raises(workflow.WorkflowError, match="SepTop B manual anchors"):
+        run_rbfe(cfg)
+    assert not (cfg.output.dir / "not_run.json").exists()
+    assert not (cfg.output.dir / "edges" / edge.name / "repeat_0").exists()
+    with pytest.raises(RuntimeError, match="started solvent alone"):
+        run_rbfe(cfg, only_legs=["solvent"])
+
+
+def test_manual_physical_anchors_and_pose_filters_are_checked_for_both_endpoints(tmp_path, monkeypatch):
+    from cufep import workflow
+    from cufep.engine.leg import LegRun
+    from cufep.rbfe.config import RbfeConfig, SepTopRestraints
+    from cufep.rbfe.leg import EdgeLegJob, build_leg
+    from cufep.rbfe.septop_md import check_endpoints, run_endpoints
+
+    cfg, edge, _ = _ring(tmp_path, monkeypatch)
+    cfg.alchemy.septop_restraints = SepTopRestraints(selection="pose", host_min_distance_nm=1.9,
+                                                    host_max_distance_nm=2.0)
+    with pytest.raises(workflow.WorkflowError, match="no valid SepTop"):
+        build_leg(cfg, edge, "complex")
+    cfg.alchemy.septop_restraints = SepTopRestraints(selection="pose", force_constants="custom",
+                                                    k_r_kcal_per_A2=12, k_angle_kcal_per_rad2=88)
+    built = build_leg(cfg, edge, "complex")
+    assert "septop_digest" in built.prep
+    assert "septop_digest" not in build_leg(cfg, edge, "solvent").prep
+    anchors = {}
+    for side, forward in (("a", built.hybrid.a_to_hybrid), ("b", built.hybrid.b_to_hybrid)):
+        r = built.septop[f"restraint_{side}"]
+        assert r["k_r"] == pytest.approx(12 * 418.4)
+        assert r["k_theta_b"] == pytest.approx(88 * 4.184)
+        inverse = {new: int(old) for old, new in forward.items()}
+        anchors[side] = {key: [inverse[i] for i in r[key]] for key in ("host_atoms", "guest_atoms")}
+    cfg.alchemy.septop_restraints = SepTopRestraints(selection="manual", force_constants="custom",
+                                                    k_r_kcal_per_A2=11, k_angle_kcal_per_rad2=90, **anchors)
+    cfg = RbfeConfig.model_validate_json(cfg.model_dump_json())
+    job = EdgeLegJob(edge=edge.name, edge_dir=str(edge), leg="complex", repeat=0, devices=[None], inline=True,
+                     production_ns=0.005, config=cfg.model_dump(mode="json"))
+    run = LegRun(job, cfg, job.leg_dir, print, workflow.leg_seed(cfg, 0, "complex"))
+    wrong = cfg.model_copy(deep=True)
+    guest = wrong.alchemy.septop_restraints.b.guest_atoms
+    wrong.alchemy.septop_restraints.b.guest_atoms = (99999, *guest[1:])
+    with pytest.raises(workflow.WorkflowError, match="SepTop B manual anchors"):
+        run_endpoints(wrong, edge, 0, run)
+    assert not job.leg_dir.exists()
+
+    def frames(settings, leg, prep, _system, _barostat, _membrane_info, seed, path, *_args, **_kwargs):
+        # Use a known reference geometry across a periodic boundary. A short random trajectory can
+        # leave a hand-picked triple collinear and cannot test the expected manual coordinates.
+        assert not settings.holds_solute(leg)
+        xyz, box = prep["positions"], prep["box"]
+        wrapped = xyz.copy()
+        wrapped[list(prep["ligand"])] += box[0]
+        np.savez(path, positions=wrapped, box=box, frame_atoms=np.arange(len(xyz)), frames=[xyz, wrapped],
+                 frame_boxes=[box, box], septop_digest=prep["septop_digest"],
+                 made_with=json.dumps(workflow.equil_made_with(settings, leg, False, seed)))
+
+    monkeypatch.setattr(workflow, "run_pre_equilibration", frames)
+    pair = run_endpoints(cfg, edge, 0, run)
+    assert pair == check_endpoints(cfg, edge, 0)
+    manual = build_leg(cfg, edge, "complex", selections=pair)
+    assert manual.septop["selection"] == "manual"
+    for side in ("a", "b"):
+        r = manual.septop[f"restraint_{side}"]
+        assert r["guest_atoms"] == built.septop[f"restraint_{side}"]["guest_atoms"]
+        assert r["r0"] == pytest.approx(built.septop[f"restraint_{side}"]["r0"])
+        assert r["k_r"] == pytest.approx(11 * 418.4)
+        assert r["k_theta_a"] == pytest.approx(90 * 4.184)
+        assert not pair[side]["trajectories"]
+    cfg.alchemy.septop_restraints.k_r_kcal_per_A2 += 1
+    with pytest.raises(workflow.WorkflowError, match="different SepTop"):
+        check_endpoints(cfg, edge, 0)
 
 
 @pytest.mark.needs("prolif", "MDAnalysis")

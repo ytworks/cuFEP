@@ -10,7 +10,8 @@ The lambda windows (``lambda_schedule``)
         windows of an iteration at the same time on the GPUs it is granted (as the ABFE).
     adaptive, ``legs: solvent``: the solvent leg runs the precalculation and the complex leg takes its windows, as
         Midgley et al. 2025 decide the windows of a relative transformation from the ligand in solution.
-    fixed: the windows of ``windows``.
+    fixed: the windows of ``windows``. A schedule file instead supplies frozen windows.
+    thermodynamic_length: place the specified number of windows in two passes on each leg.
     Windows that a leg does not choose itself start, all of them, from the end of its pre-equilibration, minimised in
     their own state (OpenFE minimises every replica, 5000 steps) and 10 ps of MD in it, all windows at the same time
     on the GPUs of the leg; the equilibration of the replica exchange then relaxes them further.
@@ -182,10 +183,10 @@ def build_leg(rcfg, edge_dir: Path, leg: str, log=None, *, selections=None) -> H
     topology = hybrid_topology(a["topology"], b["topology"], unique_b)
     record = None
     if separated:
-        from cufep.rbfe.septop import install
+        from cufep.rbfe.septop import install, pose_options
 
         record = install(hybrid, topology, a["box"], leg, info["made_from"]["septop"],
-                         selections=selections, protein=a["protein"])
+                         selections=selections, protein=a["protein"], pose=pose_options(rcfg, leg))
     gamd = None
     if rcfg.sampling.gamd.enabled:
         from cufep.alchemy.gamd import install_gamd
@@ -198,6 +199,8 @@ def build_leg(rcfg, edge_dir: Path, leg: str, log=None, *, selections=None) -> H
             "solute": sorted(set(a["solute"]) | set(hybrid.unique_new)), "protein": list(a["protein"])}
     if selections is not None:
         prep["septop_digest"] = record["endpoints_digest"]
+    elif record and "pose_settings" in record:
+        prep["septop_digest"] = record_digest(record["pose_settings"])
     leg_info = info["legs"][leg]
     built = HybridLeg(hybrid=hybrid, xml=xml, prep=prep, hot_atoms=hot_atoms, hot_residues=hot_residues,
                      barostat=leg_info["barostat"], membrane_info=leg_info.get("membrane_info") or {}, info=info,
@@ -301,7 +304,7 @@ def hybrid_flip_spec(rcfg, edge_dir: Path, built: HybridLeg, leg: str, log=print
             + (f" ({'; '.join(left)})" if left else " (it has none)") + "; the leg is sampled without the moves")
         return None
     plain = [g for g in groups if not g.second]
-    turn = f"angles {[g.explicit_degrees for g in plain]} degrees" if axes else "half a turn"
+    turn = f"angles {[g.explicit_degrees or 180 for g in plain]} degrees" if axes else "half a turn"
     log(f"terminal flip moves: {len(plain)} group(s) of {[len(g.mobile) for g in plain]} atoms, {turn} about "
         f"the bond of atoms {[(g.anchor, g.pivot) for g in plain]}, one attempt per replica every "
         f"{rcfg.sampling.terminal_flip.interval_ps:g} ps"
@@ -320,6 +323,7 @@ def hybrid_settings(rcfg, leg: str | None = None, edge_dir: Path | None = None, 
     for a leg of ``edge_dir`` with terminal flip moves those (:func:`flip_settings`). Settings that came after the
     first records are in the record only where they change the samples, so that the samples made before them are
     those of their defaults."""
+    from cufep.rbfe.septop import pose_options
     from cufep.rbfe.septop_md import enabled
     from cufep.workflow import water_move_settings
 
@@ -330,7 +334,7 @@ def hybrid_settings(rcfg, leg: str | None = None, edge_dir: Path | None = None, 
     # A bulk-water distance changes preparation only on charge-changing edges.
     # Those preparations already pin the distance and the identities of the sites.
     alchemy.pop("ion_min_distance_nm", None)
-    if not enabled(rcfg, leg):
+    if not enabled(rcfg, leg) and not pose_options(rcfg, leg):
         alchemy.pop("septop_restraints", None)
     if alchemy.get("topology") == "hybrid":
         del alchemy["topology"]
@@ -436,6 +440,72 @@ def check_rest2_windows(schedule, source) -> None:
                             "Use --reschedule with at least 3 windows including the two endpoints")
 
 
+def external_windows(cfg, edge, leg, repeat):
+    """Read a frozen morph file as data only. A production leg always creates its own starts."""
+    from cufep.workflow import _check_external_gamd, given_schedule, given_schedule_file
+
+    src = given_schedule_file(cfg, edge, leg, repeat)
+    if not src.is_file():
+        raise WorkflowError(f"lambda_schedule.file is set but there is no schedule at {src}")
+    schedule = given_schedule(src, leg, STAGES, cfg.sampling.rest2.scale)
+    _check_external_gamd(schedule, cfg.sampling.gamd.enabled)
+    check_rest2_windows(schedule, src)
+    values = [s.lambda_hybrid for s in schedule.states]
+    if (values != schedule.stage_lambda or values[0] != 0 or values[-1] != 1
+            or any(a >= b for a, b in zip(values, values[1:]))):
+        raise WorkflowError(f"{src}: morph lambdas must match the states and increase from 0 to 1")
+    return schedule
+
+
+def check_requested_windows(cfg, schedule, leg, path: Path):
+    """An explicit file or length placement cannot inherit another calculation's windows."""
+    from cufep.alchemy.gamd_schedule import without_calibration
+    from cufep.workflow import check_placement
+
+    ls = cfg.lambda_schedule
+    if ls.file is not None:
+        edge = path.parents[2].name
+        repeat = int(path.parents[1].name.removeprefix("repeat_"))
+        wanted = external_windows(cfg, edge, leg, repeat)
+        if (without_calibration(schedule).states != wanted.states or schedule.state_ids != wanted.state_ids
+                or schedule.stage_lambda != wanted.stage_lambda):
+            raise WorkflowError(f"{path}: different windows in lambda_schedule.file. Use --reschedule")
+    elif ls.mode == "thermodynamic_length":
+        a = ls.adaptive
+        expected = {"first_lambda": {"morph": [round(x, 6) for x in ls.length_start(leg)]},
+                    "candidates": a.candidates, "window_ps": a.window(leg), "equilibration_ps": a.equilibration(leg),
+                    "sample_interval_ps": a.sample_interval_ps, "walk_ps": a.walk_ps}
+        if schedule.mode != ls.mode or any(schedule.provenance.get(k) != v for k, v in expected.items()):
+            raise WorkflowError(f"{path}: different thermodynamic_length placement. Use --reschedule")
+    else:
+        check_placement(cfg, schedule, leg, path)
+
+
+def check_schedule_inputs(cfg, selected, out_dir=None, reschedule=False):
+    """Check every requested file before a run archives even one leg, including cross-leg sources."""
+    from cufep.workflow import FAILED_BACKEND_DIR, LEG_RUN_FILES, _schedule_of_this_leg, given_schedule_file
+
+    if cfg.lambda_schedule.file is None:
+        return
+    selected = list(selected)
+    dirs = {(name, repeat, leg): Path(out_dir) / "edges" / name / f"repeat_{repeat}" / leg
+            for name, repeat, leg in selected} if out_dir is not None else {}
+    moving = {d.resolve() for d in dirs.values()} if reschedule else set()
+    for key in selected:
+        name, repeat, leg = key
+        src = given_schedule_file(cfg, name, leg, repeat).resolve()
+        for parent in src.parents:
+            if parent in moving:
+                part = src.relative_to(parent).parts[0]
+                if (part in LEG_RUN_FILES or part.startswith(FAILED_BACKEND_DIR)
+                        or (part.startswith(".previous_") and part.endswith(".partial"))):
+                    raise WorkflowError(f"lambda_schedule.file names {src}, which --reschedule moves. Give a copy")
+        if not reschedule and key in dirs and (path := dirs[key] / "schedule.yaml").is_file():
+            check_requested_windows(cfg, _schedule_of_this_leg(path, leg, STAGES), leg, path)
+        else:
+            external_windows(cfg, name, leg, repeat)
+
+
 def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     """Before a run writes or samples anything: the lambda windows and the samples (or the checkpoint of their
     start) that the directory of a leg holds must be ones this run can go on from. The checks the leg makes where
@@ -447,13 +517,13 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     after the run had replaced ``resolved_config.yaml`` and the legs had set their results aside. Raises
     WorkflowError or ConditionsError."""
     from cufep.engine.leg import check_kept_windows, start_conditions
+    from cufep.rbfe.septop import pose_options
     from cufep.rbfe.septop_md import check_endpoints
     from cufep.sampling.storage import other_conditions, stored_conditions
     from cufep.workflow import (
         _choose_backend,
         _schedule_of_this_leg,
         check_no_unfinished_archive,
-        check_placement,
         check_windows_settings,
         has_starts_of,
         kept_time_step,
@@ -468,7 +538,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     check_no_unfinished_archive(leg_dir, leg, repeat, False, "--edge and --leg restrict a run to it")
     rcfg = _edge_config(rcfg, edge_dir)
     selections = check_endpoints(rcfg, edge_dir, repeat) if leg == "complex" else None
-    digest = record_digest(selections)
+    digest = record_digest(selections or pose_options(rcfg, leg))
     sched_file, start_file, hrex = leg_dir / "schedule.yaml", leg_dir / "start_configs.npz", leg_dir / "hrex"
     if not sched_file.exists():
         return                 # no windows yet (samples without their windows: check_samples_have_their_windows)
@@ -477,7 +547,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     from cufep.alchemy.gamd_schedule import check_config
 
     schedule = _schedule_of_this_leg(sched_file, leg, STAGES)
-    check_placement(rcfg, schedule, leg, sched_file)
+    check_requested_windows(rcfg, schedule, leg, sched_file)
     try:
         check_config(schedule, rcfg.sampling.gamd)
     except ValueError as exc:
@@ -673,6 +743,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         goes_on_from_its_samples,
         kept_start_record,
         leg_context,
+        length_windows,
         open_leg,
         pre_equilibrated,
         precalculation_start_record,
@@ -820,6 +891,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         stored = stored_windows(leg_dir, job.leg, STAGES, settings, log)
         if stored is not None:
             schedule, configs, _made = stored
+            check_requested_windows(rcfg, schedule, job.leg, leg_dir / "schedule.yaml")
             check_scale(schedule)
             check_reuse(run, schedule, timestep_fs)
             log(f"lambda schedule ({schedule.mode}): the {len(schedule.states)} windows this leg already has")
@@ -832,6 +904,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                 # again, whatever lambda_schedule asks now (review of PR #18). A schedule that is not one of this
                 # leg stops the run here, before anything of the leg is written
                 schedule = _schedule_of_this_leg(leg_dir / "schedule.yaml", job.leg, STAGES)
+                check_requested_windows(rcfg, schedule, job.leg, leg_dir / "schedule.yaml")
                 check_scale(schedule)
                 check_reuse(run, schedule, timestep_fs)
                 production = spec_of([st.to_dict() for st in schedule.states], backend, seed=seed + 17,
@@ -850,6 +923,10 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                                         log)
             elif goes_on_from_its_samples(leg_dir):
                 refuse_samples_without_windows(leg_dir)
+            elif ls.file is not None:
+                schedule = external_windows(rcfg, job.edge, job.leg, job.repeat)
+                cfgs, made = starts_of_given_windows(schedule, backend)
+                how = {**made, "windows": "given", "lambda_schedule_file": str(ls.file)}
             elif ls.mode == "fixed":
                 values = ls.windows_of(job.leg)
                 schedule = schedule_from_windows(STAGES, {"morph": values},
@@ -863,7 +940,11 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                 # the Context of this process, which walks through the windows of the first iteration
                 ctx, integ = leg_context(pool_spec, hybrid.system, start[1], start[0], start[2], run.device0, seed,
                                          start=start_of_the_process(run.job), log=log)
-                schedule, cfgs = adaptive_windows(run, pool_spec, ctx, integ, STAGES, als, n_atoms)
+                if ls.mode == "thermodynamic_length":
+                    first = {"morph": ls.length_start(job.leg)}
+                    schedule, cfgs = length_windows(run, pool_spec, ctx, integ, STAGES, als, first, n_atoms)
+                else:
+                    schedule, cfgs = adaptive_windows(run, pool_spec, ctx, integ, STAGES, als, n_atoms)
                 del ctx, integ
                 how = {"start_configurations": als.start_configurations,
                        **({"walk_ps": float(als.walk_ps)} if als.start_configurations == "walk" else {}),
@@ -1112,12 +1193,17 @@ def md_of_leg(leg_dir: Path, schedule, samples: dict) -> dict:
             ps += boost["n_calibrated"] * boost["calibration_ps"]
         if made.get("windows") == "chosen by this precalculation":
             p = schedule.provenance
-            first = sum(int(v) for v in p["initial_windows"].values()) - (len(p["initial_windows"]) - 1)
-            if p.get("start_configurations") == "walk":
+            if "placement_md_ps_integrated" in p:
                 dt = float(samples["attrs"]["conditions"]["timestep_fs"])
-                ps += first * md_steps(float(p["walk_ps"]), dt) * dt / 1000.0
-            ps += int(p["windows_simulated"]) * (float(p["window_ps_integrated"])
-                                                 + float(p["equilibration_ps_integrated"]))
+                walk = md_steps(float(p["walk_ps"]), dt) * dt / 1000.0
+                ps += n * (walk + 2 * float(p["placement_md_ps_integrated"]))
+            else:
+                first = sum(int(v) for v in p["initial_windows"].values()) - (len(p["initial_windows"]) - 1)
+                if p.get("start_configurations") == "walk":
+                    dt = float(samples["attrs"]["conditions"]["timestep_fs"])
+                    ps += first * md_steps(float(p["walk_ps"]), dt) * dt / 1000.0
+                ps += int(p["windows_simulated"]) * (float(p["window_ps_integrated"])
+                                                     + float(p["equilibration_ps_integrated"]))
         # the start of windows the leg did not choose, or start configurations made again for the windows it chose
         # (the record then holds how they were made, cufep.engine.leg.record_the_start_used)
         if "window_md_ps" in made:
@@ -1172,7 +1258,8 @@ def hybrid_leg_result(leg_dir: Path, analysis, run_record: dict, built: HybridLe
     # are subtracted (cufep.rbfe.run.edge_result; review of f3559f6)
     result["dummy_bonded_terms"] = dummy_terms_of(of["conditions"])
     digest = (of["conditions"] or {}).get("settings", {}).get("septop_digest")
-    if digest != record_digest((run_record.get("septop") or {}).get("endpoints")):
+    restraint = run_record.get("septop") or {}
+    if digest != record_digest(restraint.get("endpoints") or restraint.get("pose_settings")):
         raise WorkflowError(f"SepTop endpoint restraints in {leg_dir} differ from the samples")
     if run_record.get("septop") is not None:
         result["septop"] = run_record["septop"]

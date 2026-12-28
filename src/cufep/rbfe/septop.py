@@ -23,7 +23,7 @@ from cufep.alchemy.restraints import (
     flat_rule_problem,
     measure_anchors,
 )
-from cufep.workflow import WorkflowError, record_digest, restraint_anchor_problems, restraint_in_system
+from cufep.workflow import KCAL, WorkflowError, record_digest, restraint_anchor_problems, restraint_in_system
 
 CHARGE = "septop_charge"
 INSERT = "septop_insert"
@@ -50,7 +50,15 @@ def _central_heavy(topology, positions, atoms):
     return sorted(heavy, key=lambda i: (np.linalg.norm(positions[i] - centre), i))
 
 
-def _restraint(topology, positions, box, ligand, temperature):
+def pose_options(cfg, leg):
+    """Only non-default settings enter the pose record so legacy samples remain usable."""
+    rc = cfg.alchemy.septop_restraints
+    if leg == "complex" and cfg.alchemy.topology == "septop" and rc.selection == "pose" and rc.pose_settings:
+        return rc.model_dump(mode="json", exclude={"interactions"})
+    return None
+
+
+def _restraint(topology, positions, box, ligand, temperature, options):
     """Choose two bonded triples deterministically from the supplied complex pose.
 
     A guest atom near the centre and the closest backbone triple that pass the
@@ -59,6 +67,11 @@ def _restraint(topology, positions, box, ligand, temperature):
     from cufep.alchemy.lrc import minimum_image
 
     settings = RestraintSearchSettings()
+    if options:
+        settings.k_r = options.get("k_r_kcal_per_A2", 10.0) * KCAL * 100.0
+        settings.k_angle = options.get("k_angle_kcal_per_rad2", 80.0) * KCAL
+        settings.host_min_distance_nm = options.get("host_min_distance_nm", settings.host_min_distance_nm)
+        settings.host_max_distance_nm = options.get("host_max_distance_nm", settings.host_max_distance_nm)
     margin = anchor_margins(settings, temperature)
     atoms = _central_heavy(topology, positions, ligand)
     bonds = {i: [] for i in atoms}
@@ -81,7 +94,8 @@ def _restraint(topology, positions, box, ligand, temperature):
                 indices = list(host + guest)
                 measured = measure_anchors(host, guest, ligand, positions[indices][None], indices, box[None], margin)
                 if measured.problem is None and np.isfinite(measured.values).all():
-                    return BoreschRestraint(host, guest, *map(float, measured.values[0]))
+                    return BoreschRestraint(host, guest, *map(float, measured.values[0]),
+                                            settings.k_r, *([settings.k_angle] * 5))
     raise WorkflowError("no valid SepTop Boresch anchors in the prepared pose of this ligand")
 
 
@@ -100,7 +114,7 @@ def check_geometry(record, hybrid, protein, positions, box):
             raise WorkflowError(f"SepTop {side.upper()} hybrid: {problem or 'non-finite anchor geometry'}")
 
 
-def install(hybrid, topology, box, leg: str, settings: dict, *, selections=None, protein=None) -> dict:
+def install(hybrid, topology, box, leg: str, settings: dict, *, selections=None, protein=None, pose=None) -> dict:
     """Install the restraint and any standard-state or symmetry offset before serialization."""
     from cufep.rbfe.hybrid import HYBRID_GROUP, LAMBDA_STERICS_CORE
 
@@ -122,11 +136,13 @@ def install(hybrid, topology, box, leg: str, settings: dict, *, selections=None,
         return {"spring_atoms": [i, j], "k_r": K_R_DEFAULT, "offset_kj_mol": 0.0}
     temperature = settings["temperature_K"]
     if selections is None:
-        ra, rb = [_restraint(topology, pos, box, atoms, temperature) for atoms in (a, b)]
+        ra, rb = [_restraint(topology, pos, box, atoms, temperature, pose) for atoms in (a, b)]
+        if pose:
+            settings = dict(settings, selection="pose", pose_settings=pose)
     else:
         ra, rb = [restraint_in_system(BoreschRestraint.from_dict(selections[side]["restraint"]), mapping)
                   for side, mapping in (("a", hybrid.a_to_hybrid), ("b", hybrid.b_to_hybrid))]
-        settings = dict(settings, selection="interactions", endpoints=selections,
+        settings = dict(settings, selection=selections["a"]["info"]["selection"], endpoints=selections,
                         endpoints_digest=record_digest(selections))
         check_geometry(dict(settings, restraint_a=ra.to_dict(), restraint_b=rb.to_dict()), hybrid, protein, pos, box)
     release_a, release_b = [r.release_free_energy(temperature) for r in (ra, rb)]

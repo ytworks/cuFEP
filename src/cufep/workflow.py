@@ -291,6 +291,32 @@ def restraint_in_system(restraint, atom_map: dict[int, int]):
                    guest_atoms=tuple(atom_map[int(i)] for i in restraint.guest_atoms))
 
 
+def check_manual_pose(cfg, prep) -> None:
+    """Check the prepared, periodic geometry before running either kind of physical complex."""
+    from cufep.alchemy.restraints import (
+        K_ANGLE_DEFAULT,
+        BoreschRestraint,
+        anchor_geometry_problem,
+        as_the_force_measures,
+        flat_margin_of,
+    )
+
+    rc = cfg.restraints
+    host, guest = tuple(int(i) for i in rc.host_atoms), tuple(int(i) for i in rc.guest_atoms)
+    # the six anchors as the force of the restraint sees them
+    pose = as_the_force_measures(np.asarray(prep["positions"], dtype=float)[[*reversed(host), *guest]][None],
+                                 np.asarray(prep["box"], dtype=float))
+    # with force constants from the fluctuations the constant is not known yet: a pose that breaks the rule
+    # with the strongest one it can get breaks it with every one; the leg asks again with the one it gets
+    k_angle = 4.0 * K_ANGLE_DEFAULT if rc.force_constants == "auto" else rc.k_angle_kcal_per_rad2 * KCAL
+    problem = anchor_geometry_problem(BoreschRestraint((2, 1, 0), (3, 4, 5), 0, 0, 0, 0, 0, 0), pose,
+                                      flat_margin_of(k_angle, cfg.thermodynamics.temperature_K),
+                                      trajectory=False)
+    if problem:
+        raise WorkflowError(f"restraints.host_atoms {list(host)} / guest_atoms {list(guest)} in the prepared pose: "
+                            f"{problem}. Choose other anchors; nothing was changed")
+
+
 def check_before_jobs(cfg: Config, lig_dir: Path, legs) -> None:
     """Refuse, before any job starts and before an earlier result of a leg is set aside, what the job
     of a complex leg would refuse from the prepared systems and the files of its leg: manual restraint
@@ -311,29 +337,7 @@ def check_before_jobs(cfg: Config, lig_dir: Path, legs) -> None:
         # rule of every frame). The rule of a trajectory (on a line in every frame) and the reference frame
         # are checked when the restraint is made from the frames of the pre-equilibration (review of
         # 7b49066). A run whose legs all have their restraint is not checked here (review of PR 1)
-        from cufep.alchemy.restraints import (
-            K_ANGLE_DEFAULT,
-            BoreschRestraint,
-            anchor_geometry_problem,
-            as_the_force_measures,
-            flat_margin_of,
-        )
-
-        prep = load_prepared(Path(lig_dir) / "prep", "complex")
-        rc = cfg.restraints
-        host, guest = tuple(int(i) for i in rc.host_atoms), tuple(int(i) for i in rc.guest_atoms)
-        # the six anchors as the force of the restraint sees them
-        pose = as_the_force_measures(np.asarray(prep["positions"], dtype=float)[[*reversed(host), *guest]][None],
-                                     np.asarray(prep["box"], dtype=float))
-        # with force constants from the fluctuations the constant is not known yet: a pose that breaks the rule
-        # with the strongest one it can get breaks it with every one; the leg asks again with the one it gets
-        k_angle = 4.0 * K_ANGLE_DEFAULT if rc.force_constants == "auto" else rc.k_angle_kcal_per_rad2 * KCAL
-        problem = anchor_geometry_problem(BoreschRestraint((2, 1, 0), (3, 4, 5), 0, 0, 0, 0, 0, 0), pose,
-                                          flat_margin_of(k_angle, cfg.thermodynamics.temperature_K),
-                                          trajectory=False)
-        if problem:
-            raise WorkflowError(f"restraints.host_atoms {list(host)} / guest_atoms {list(guest)} in the prepared pose: "
-                                f"{problem}. Choose other anchors; nothing was changed")
+        check_manual_pose(cfg, load_prepared(Path(lig_dir) / "prep", "complex"))
     rest2 = cfg.sampling.rest2
     if rest2.scale > 1.0 and (rest2.residues or rest2.atoms):
         prep = load_prepared(Path(lig_dir) / "prep", "complex")
@@ -365,6 +369,10 @@ def ligands_of_run(cfg: Config, only_ligands=()) -> list:
         raise WorkflowError("ligand names in the SDF are not unique; give every record a distinct title line")
     ligand_directories(cfg.output.dir, names)
     select_names(names, only_ligands, "--ligand")
+    if cfg.system.experiment is not None:
+        from cufep.analysis.populations import read_experiment
+
+        read_experiment(cfg.system.experiment, names)
     if cfg.analysis.state_populations:
         from cufep.analysis.populations import population_model
 
@@ -3238,7 +3246,11 @@ def interaction_restraint(cfg: Config, prep: dict, rdmol, eq, trajectories, temp
     xyz = ligand_next_to_protein(analysed.frames, np.array([row[i] for i in ligand], dtype=int), protein_rows,
                                  np.asarray(analysed.boxes, dtype=float))
     records = interactions_of_frames(topology, xyz, frame_atoms, ligand, rdmol)
-    stable = stable_structure_fractions(topology, xyz, frame_atoms)
+    # An explicit SepTop filter applies to the interaction and distance searches alike.
+    # Omission retains DSSP as a ranking feature without excluding loop contacts.
+    filters = getattr(cfg, "anchor_filters", {})
+    dssp = filters.get("dssp_filter")
+    stable = {} if dssp is False else stable_structure_fractions(topology, xyz, frame_atoms)
     # the backbone atoms of the protein residues that are no hosts (caps), which the distance method looks at too
     from cufep.prep.protein import CAPS, peptide_residues
 
@@ -3274,6 +3286,13 @@ def interaction_restraint(cfg: Config, prep: dict, rdmol, eq, trajectories, temp
         frame)."""
         m = measured(host, guest)
         problem = m.problem or reference_values_problem(m.values, ri.angle_range_deg)
+        if not problem and dssp and stable.get(atoms[host[0]].residue.index, 0.0) <= ri.stable_structure_fraction:
+            problem = "host fails the requested DSSP stable-structure fraction"
+        # Same distance convention as the fluctuation search, using the periodic anchor distances.
+        if not problem and "host_min_distance_nm" in filters and m.values[:, 0].min() < rc.host_min_distance_nm:
+            problem = "host closer than host_min_distance_nm"
+        if not problem and "host_max_distance_nm" in filters and m.values[:, 0].mean() > rc.host_max_distance_nm:
+            problem = "mean host distance exceeds host_max_distance_nm"
         if problem:
             return None, m, problem
         reference = reference_values_from_histograms(m.values, ri.angle_range_deg)
@@ -6028,44 +6047,16 @@ def named_protein_atom(spec, atoms, protein, input_chains, option):
     return found[0]
 
 
-def rest2_region(rest2, topology, positions_nm, ligand, protein,
-                 input_chains: dict[str, str] | None = None) -> tuple[list[int], list[str]]:
-    """Protein atoms of the REST2 hot region (whole residues) and the names of their residues.
-
-    ``region: pocket`` takes the residues with a heavy atom within ``pocket_cutoff_nm`` of a
-    heavy atom of the ligand in the prepared structure; ``residues`` adds residues named as in
-    the input PDB: ``"960"``, ``"B:960"`` or with an insertion code ``"B:898A"``. The
-    preparation gives every peptide segment a chain of its own, named A, B, ... in order, so the
-    chain of the input is found through ``input_chains`` (prepared chain -> input chain, recorded
-    in prep.json); a number without a chain must name one residue of the input. A preparation of
-    an earlier version recorded no such map, and residues are then refused rather than guessed
-    (review of PR 1: with only chain B in the input, "B:960" found nothing, and with several
-    chains it could take a residue of another chain).
-    """
+def named_rest2_residues(specs, protein_residues, input_chains) -> set[int]:
+    """Resolve input-PDB selectors identically before preparation of the complex and in a leg."""
     import re
 
-    atoms = list(topology.atoms())
-    protein = set(int(i) for i in protein)
-    positions = np.asarray(positions_nm)
-
-    def heavy(i: int) -> bool:
-        return atoms[i].element is not None and atoms[i].element.symbol != "H"
-
     chosen: set[int] = set()
-    if rest2.region in ("pocket", "sidechains"):
-        ligand_heavy = positions[[i for i in ligand if heavy(i)]]
-        for i in sorted(protein):
-            if heavy(i) and atoms[i].residue.index not in chosen:
-                if np.min(np.linalg.norm(ligand_heavy - positions[i], axis=1)) < rest2.pocket_cutoff_nm:
-                    chosen.add(atoms[i].residue.index)
-    protein_residues = {atoms[i].residue.index: atoms[i].residue for i in protein}
-    if rest2.region == "protein":
-        chosen.update(protein_residues)
-    if rest2.residues and input_chains is None:
+    if specs and input_chains is None:
         raise WorkflowError("sampling.rest2.residues names residues of the input PDB, and the prepared systems of this "
                             "ligand were made by an earlier version that did not record the chains of the input. "
                             "Nothing was changed; run the calculation in a new output.dir")
-    for spec in rest2.residues:
+    for spec in specs:
         chain, _, number = str(spec).strip().rpartition(":")
         m = re.fullmatch(r"(-?\d+)([A-Za-z]?)", number.strip())
         if m is None:
@@ -6084,6 +6075,41 @@ def rest2_region(rest2, topology, positions_nm, ligand, protein,
                                 f"{', '.join(sorted(set(found.values())))} of the input PDB; give the chain, e.g. "
                                 f"'{sorted(set(found.values()))[0]}:{number.strip()}'")
         chosen.update(found)
+    return chosen
+
+
+def rest2_region(rest2, topology, positions_nm, ligand, protein,
+                 input_chains: dict[str, str] | None = None) -> tuple[list[int], list[str]]:
+    """Protein atoms of the REST2 hot region (whole residues) and the names of their residues.
+
+    ``region: pocket`` takes the residues with a heavy atom within ``pocket_cutoff_nm`` of a
+    heavy atom of the ligand in the prepared structure; ``residues`` adds residues named as in
+    the input PDB: ``"960"``, ``"B:960"`` or with an insertion code ``"B:898A"``. The
+    preparation gives every peptide segment a chain of its own, named A, B, ... in order, so the
+    chain of the input is found through ``input_chains`` (prepared chain -> input chain, recorded
+    in prep.json); a number without a chain must name one residue of the input. A preparation of
+    an earlier version recorded no such map, and residues are then refused rather than guessed
+    (review of PR 1: with only chain B in the input, "B:960" found nothing, and with several
+    chains it could take a residue of another chain).
+    """
+    atoms = list(topology.atoms())
+    protein = set(int(i) for i in protein)
+    positions = np.asarray(positions_nm)
+
+    def heavy(i: int) -> bool:
+        return atoms[i].element is not None and atoms[i].element.symbol != "H"
+
+    chosen: set[int] = set()
+    if rest2.region in ("pocket", "sidechains"):
+        ligand_heavy = positions[[i for i in ligand if heavy(i)]]
+        for i in sorted(protein):
+            if heavy(i) and atoms[i].residue.index not in chosen:
+                if np.min(np.linalg.norm(ligand_heavy - positions[i], axis=1)) < rest2.pocket_cutoff_nm:
+                    chosen.add(atoms[i].residue.index)
+    protein_residues = {atoms[i].residue.index: atoms[i].residue for i in protein}
+    if rest2.region == "protein":
+        chosen.update(protein_residues)
+    chosen.update(named_rest2_residues(rest2.residues, protein_residues, input_chains))
     hot = {i for i in protein if atoms[i].residue.index in chosen}
     if rest2.region == "sidechains":
         # Keep backbone hydrogens cold even with nonstandard hydrogen names.

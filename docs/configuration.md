@@ -36,9 +36,10 @@ automatic selection. Replace the indicated block when choosing an alternative.
 | [Receptor preparation](receptor-parameters.md) | `system.cofactors`, `system.cofactor_chains`, `forcefield.cofactor_charges`, `phosphorylated`, `residue_templates`, `coordination_bonds` | Both |
 | [Water proposals](#one-ligand-and-optional-water-swap) | `sampling.water_swap` or `sampling.gcmc` with optional `ncmc` | Both, complex only |
 | [Heated atoms](#optional-sampling-and-placement) | `sampling.rest2.region`, `residues`, `atoms` | Both |
-| [Binding states](state-populations.md) | `analysis.state_populations`, `system.use_sdf_experiment` | Both |
+| [Binding states and experimental dG](state-populations.md) | `analysis.state_populations`, `analysis.compound_experiment`, `system.experiment`, `system.use_sdf_experiment` | Both |
 | [Paired solvent data](solvent-reuse.md) | `output.reuse_solvent_from` | Both |
-| [Topology and restraints](septop.md) | `alchemy.topology`, `septop_edges`, `septop_restraints.selection`, `septop_restraints.interactions`, `septop_multiplicity` | RBFE |
+| [Topology and restraints](septop.md) | `mapping.hydrogen_only`, `alchemy.topology`, `septop_edges`, `septop_restraints` (selection, springs, filters, A and B anchors), `septop_multiplicity` | RBFE |
+| [Frozen windows, thermodynamic length and validation](rbfe-validation.md) | `lambda_schedule.file`, `lambda_schedule.mode`, `cufep rbfe validate` | RBFE |
 | [Rotation moves](#suggested-terminal-flip-axes) | `sampling.terminal_flip.axes` or `axes_by_edge` | RBFE |
 
 ## All settings and their defaults
@@ -47,7 +48,10 @@ A unit test keeps the block below identical to the defaults in the code. As inpu
 omission or `auto` lets cuFEP choose `alchemy.charge_change`, `forcefield.phosphorylated`,
 `sampling.rest2.region` and `sampling.gcmc.enabled`. For RBFE this also applies to
 `alchemy.topology`. Other GCMC settings such as `attempts` or `ncmc` count as an
-explicit protocol. Incompatible explicit choices are errors.
+explicit protocol. Incompatible explicit choices are errors. In ABFE the GCMC
+default is always off. Writing `enabled: auto` reports that choice with a warning.
+In RBFE an automatic REST2 region with explicit protein residues or atoms
+uses `ligand` plus the requested selections. Otherwise it uses `perturbed`.
 
 `cufep init --full` writes `auto` for the charge method, phosphorylation and REST2 region
 so a generated ABFE template retains the same choices as a minimal input. Older templates
@@ -409,12 +413,17 @@ topologies and ring transformations.
 
 ### Suggested terminal flip axes
 
+Set `sampling.terminal_flip.axes: auto` to add the eligible nonaromatic
+rotations to the usual aromatic moves on mapped edges. The resolver skips
+bonds already covered by the aromatic moves. The default `[]` keeps aromatic
+selection alone. Leave `axes_by_edge` empty with `auto`.
+
 Run `cufep rbfe plan input.yaml --suggest-flip-axes` to list nonaromatic
 rotation candidates. The final YAML fragment uses `sampling.terminal_flip.axes`
 for a single pair or `axes_by_edge` for a network. The endpoint letter and
 zero-based atom indices refer to each SDF record including hydrogens.
 The command checks the mapped groups and prints the proposed angles. It does
-not enable any new move or write files. Review the choices and copy the desired
+not enable any new move or write files. For manual control, copy the desired
 entries into your input. On each named edge these replace automatic aromatic
 flips. Other edges keep the aromatic search. Both legs check the selected
 axes against the constraints of the prepared system.

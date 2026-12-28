@@ -24,7 +24,8 @@ def _check_keys(model, section, path=""):
         field = f"{path}.{key}" if path else key
         if path == "sampling.gcmc" and section["enabled"] == "auto" and key != "enabled":
             continue
-        if field in ("alchemy.septop_restraints.interactions", "lambda_schedule.adaptive.bar_options"):
+        if field in ("alchemy.septop_restraints.interactions", "alchemy.septop_restraints.selection",
+                     "lambda_schedule.adaptive.bar_options"):
             continue
         assert key in section, field
         if isinstance(value, BaseModel):
@@ -65,7 +66,8 @@ def test_expanded_template_includes_defaults_and_round_trips_as_automatic_input(
         assert not restored.sampling.gcmc.model_fields_set
         assert data["alchemy"]["topology"] == "auto" and "topology" not in restored.alchemy.model_fields_set
         assert data["alchemy"]["septop_edges"] == []
-        assert data["alchemy"]["septop_restraints"] == {"selection": "auto"}
+        assert "selection" not in data["alchemy"]["septop_restraints"]
+        assert "# selection: auto" in text
         assert "# interactions:" in text and "#   trajectories: 4" in text
         assert data["sampling"]["terminal_flip"]["axes_by_edge"] == []
 

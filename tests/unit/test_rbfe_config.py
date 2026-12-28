@@ -44,7 +44,6 @@ def test_documented_defaults_are_the_defaults_of_the_code(repo):
     ({"sampling": {"rest2": {"scale": float("inf")}}}, "finite"),
     # the perturbed region of REST2 heats atoms of the ligand only; it is the default
     ({"sampling": {"rest2": {"region": "perturbed", "residues": ["B:960"]}}}, "heats atoms of the ligand only"),
-    ({"sampling": {"rest2": {"residues": ["B:960"]}}}, "heats atoms of the ligand only"),
 ])
 def test_settings_a_relative_run_cannot_take_are_refused_when_read(more, message):
     with pytest.raises(ValueError, match=message):

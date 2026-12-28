@@ -109,10 +109,8 @@ def resolve_single_edge(rcfg: RbfeConfig, log=print, *, report=None) -> RbfeConf
     ligands = ligands_of(cfg)
     if len(ligands) < 2:
         raise WorkflowError("a relative calculation requires at least two ligands")
-    if cfg.network.edges is None and len(ligands) == 2:
-        edges = [(ligands[0].name, ligands[1].name)]
-    elif cfg.network.edges is None and "topology" not in explicit and not cfg.alchemy.septop_edges:
-        edges = None  # allow a disconnected LOMAP network only when automatic repair is possible
+    if cfg.network.edges is None and cfg.alchemy.topology == "hybrid":
+        edges = None  # LOMAP can leave even two ligands disconnected
     else:
         edges, _ = edges_of(cfg, ligands, log=lambda _line: None)
     resolve_network(cfg, ligands, edges, explicit, gcmc_given, decision)
@@ -124,10 +122,9 @@ def experiment_of(rcfg: RbfeConfig, ligands) -> dict[str, float]:
     ``system.experiment`` or the tags of the SDF records."""
     out: dict[str, float] = {}
     if rcfg.system.experiment is not None:
-        with open(rcfg.system.experiment, newline="") as fh:
-            for row in csv.DictReader(fh):
-                out[row["ligand"].strip()] = float(row["dg"])
-        return {lig.name: out[lig.name] for lig in ligands if lig.name in out}
+        from cufep.analysis.populations import read_experiment
+
+        return read_experiment(rcfg.system.experiment, (lig.name for lig in ligands))
     if not rcfg.system.use_sdf_experiment or rcfg.analysis.state_populations:
         return {}
     for lig in ligands:
@@ -192,8 +189,13 @@ def _check_flip_axes(cfg, a, b, mapping=None) -> None:
 def check_edge_selections(rcfg, ligands, edges, only_edges=None, only_legs=None):
     """Validate directed axes and physical endpoint inputs before a run or benchmark writes."""
     from cufep.rbfe.charge import check_edge_charge
+    from cufep.rbfe.leg import check_schedule_inputs
     from cufep.rbfe.septop_md import check_interaction_ligands
 
+    check_schedule_inputs(rcfg, ((edge_name(a, b), r, leg) for a, b in edges
+                                 if not only_edges or edge_name(a, b) in only_edges
+                                 for r in range(rcfg.sampling.repeats)
+                                 for leg in (only_legs or ("complex", "solvent"))))
     by_name = {lig.name: lig for lig in ligands}
     for a, b in edges:
         if not only_edges or edge_name(a, b) in only_edges:
@@ -208,10 +210,13 @@ def mapped_edges(rcfg: RbfeConfig, ligands, edges) -> list[dict]:
     """The atom mapping of every edge as the preparation makes it (Kartograf with the settings of the run), its
     counts and its LOMAP score: what `cufep rbfe plan` and `cufep benchmark plan` show before anything runs."""
     from cufep.rbfe.charge import check_edge_charge
+    from cufep.rbfe.leg import check_schedule_inputs
     from cufep.rbfe.mapping import edge_mapping
     from cufep.rbfe.septop_md import check_interaction_ligands
     from cufep.run import check_protein_selectors
 
+    check_schedule_inputs(rcfg, ((edge_name(a, b), r, leg) for a, b in edges
+                                 for r in range(rcfg.sampling.repeats) for leg in ("complex", "solvent")))
     check_protein_selectors(rcfg)
     by_name = {lig.name: lig for lig in ligands}
     out = []
@@ -243,7 +248,8 @@ def check_windows_of_the_solvent_leg(rcfg: RbfeConfig, out_dir: Path, edges, onl
     from cufep.workflow import _kind_of, _schedule_of_this_leg, check_placement, leg_state, link_on_the_way
 
     s = rcfg.lambda_schedule
-    if not only_legs or "solvent" in only_legs or s.mode != "adaptive" or s.adaptive.legs != "solvent":
+    if (not only_legs or "solvent" in only_legs or s.mode != "adaptive" or s.adaptive.legs != "solvent"
+            or getattr(s, "file", None) is not None):
         return
     rest2 = getattr(getattr(rcfg, "sampling", None), "rest2", None)
     scale = None if rest2 is None else (rest2.scale if rest2.scale > 1.0 else 1.0)
@@ -733,11 +739,14 @@ def run_rbfe(rcfg: RbfeConfig, reschedule: bool = False, log=None, only_edges=No
     rcfg = resolve_single_edge(rcfg, log=None, report=automatic)
     flip = rcfg.sampling.terminal_flip
     separated = rcfg.alchemy.topology == "septop" or rcfg.alchemy.septop_edges
-    if flip.axes or flip.axes_by_edge or (separated and (not only_legs or "complex" in only_legs)):
+    if (rcfg.lambda_schedule.file is not None or flip.axes or flip.axes_by_edge
+            or (separated and (not only_legs or "complex" in only_legs))):
         ligands = ligands_of(rcfg)
         edges, _ = edges_of(rcfg, ligands, lambda _line: None)
         check_edge_selections(rcfg, ligands, edges, only_edges, only_legs)
     receptor = check_protein_selectors(rcfg) if not only_legs or "complex" in only_legs else None
+    if experiment is None and rcfg.system.experiment is not None:
+        experiment = experiment_of(rcfg, ligands_of(rcfg))
     if rcfg.analysis.state_populations:
         if experiment:
             raise WorkflowError("state_populations cannot use state-level experiment values")
@@ -790,12 +799,14 @@ def check_before_writing(rcfg: RbfeConfig, out_dir: Path, ligands, edges, select
              for name in (edge_name(a, b) for a, b in combined) if name in chosen or name in had]
     # (and the directory of the logs of the MPS daemon, which the run writes: the owner's review of 1e5f569)
     from cufep.mps import LOG_DIR
+    from cufep.rbfe.leg import check_schedule_inputs
 
     refuse_links_on_the_way(out_dir, [*(out_dir / "edges" / edge_name(a, b) / "prep" for a, b in selected),
                                       *(out_dir / "edges" / name / f"repeat_{r}" / leg
                                         for name, r, leg in sorted(ran)),
                                       out_dir / LOG_DIR],
                             units=units, repeats=repeats)
+    check_schedule_inputs(rcfg, sorted(ran), out_dir, reschedule)
     by_name = {lig.name: lig for lig in ligands}
     prepared = {edge_name(a, b): prepared_edge(rcfg, by_name[a], by_name[b], out_dir / "edges" / edge_name(a, b),
                                                rcfg.solvation.box_shape) for a, b in combined}
@@ -878,14 +889,20 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
         from cufep.solvent_reuse import record_inputs
 
         record_inputs(out_dir, rcfg)
-        write_run_files(out_dir, rcfg, [lig.name for lig in ligands], edges, how, experiment)
+        scoring = write_run_files(out_dir, rcfg, [lig.name for lig in ligands], edges, how, experiment)
         publish_text(out_dir / "auto_report.md", report.to_markdown())
         protein.write_pdb(out_dir / "protein_prepared.pdb")
     infos, configs = {}, {}
     for a, b in selected:
         cfg = edge_config(rcfg, a, b)
-        infos[edge_name(a, b)] = prepare_edge(cfg, by_name[a], by_name[b], protein,
-                                              out_dir / "edges" / edge_name(a, b), box_shape, log)
+        edge_dir = out_dir / "edges" / edge_name(a, b)
+        infos[edge_name(a, b)] = prepare_edge(cfg, by_name[a], by_name[b], protein, edge_dir, box_shape, log)
+        if (cfg.alchemy.topology == "septop" and cfg.alchemy.septop_restraints.selection == "manual"
+                and (not only_legs or "complex" in only_legs)):
+            from cufep.rbfe.septop_md import check_endpoints
+
+            # All repeats share both physical complexes. Validate the fresh indices before any solvent job.
+            check_endpoints(cfg, edge_dir, 0)
         configs[a, b] = cfg.model_dump(mode="json")
     repeats = rcfg.sampling.repeats
     jobs = [EdgeLegJob(edge=edge_name(a, b), leg=leg, repeat=r, edge_dir=str(out_dir / "edges" / edge_name(a, b)),
@@ -985,7 +1002,7 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
             if rcfg.analysis.state_populations:
                 from cufep.analysis.populations import relative_compounds
 
-                summary["state_populations"] = relative_compounds(rcfg, ligands, edges, summary)
+                summary["state_populations"] = relative_compounds(scoring, ligands, edges, summary)
             write_results(out_dir, summary)
         for line in result_lines(summary):
             log(line)
@@ -1049,13 +1066,17 @@ def _settle_the_record(out_dir: Path, record: NotRunRecord, log) -> None:
 
 
 def write_run_files(out_dir: Path, rcfg: RbfeConfig, ligands: list[str], edges, how: str,
-                    experiment: dict[str, float]) -> None:
+                    experiment: dict[str, float]) -> RbfeConfig:
     """The record of a run that its results are made from again (:func:`analyse_directory`): the configuration
     and the network."""
+    from cufep.analysis.populations import record_experiment
+
+    rcfg = record_experiment(out_dir, rcfg, ligands)
     publish_text(out_dir / "resolved_config.yaml", yaml.safe_dump(rcfg.model_dump(mode="json"), sort_keys=False))
     publish_text(out_dir / "network.json", json.dumps({"ligands": list(ligands), "edges": [list(e) for e in edges],
                                                        "edges_from": how, "experiment_kcal_mol": experiment},
                                                       indent=1))
+    return rcfg
 
 
 #: how the treatment of the bonded terms of the dummies is named where it differs

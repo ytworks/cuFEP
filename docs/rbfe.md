@@ -78,6 +78,9 @@ settings, including the optional controls and alternatives. For [adaptive window
 placement](configuration.md#adaptive-window-placement), choose `overlap`, `bar`
 or `bar_then_overlap` under `lambda_schedule.adaptive.method`. Leaving the method
 on `auto` preserves the default and the behavior of older inputs.
+To use frozen windows, redistribute a fixed number of windows by thermodynamic
+length or check the energies of a pair with `cufep rbfe validate`, see
+[RBFE windows and validation](rbfe-validation.md).
 
 For an SDF containing exactly two poses the minimal file is
 
@@ -117,7 +120,7 @@ specified protocols.
 
 | Input | Choice when the setting is omitted |
 |---|---|
-| At least one mapped atom | Keep the mapped hybrid. The plan flags mappings limited to hydrogens. |
+| An existing edge with at least one mapped atom | Keep the mapped hybrid. The plan flags mappings limited to hydrogens. |
 | Change of ±1 or ±2 e | Use `alchemy.charge_change: water_to_ion` subject to the [charge restrictions](#charge). |
 | Kartograf returns no shared atoms and the poses pass both checks below | Use [SepTop](septop.md) with MD of both physical endpoints to choose the complex restraints. |
 | Any charge change, any SepTop edge or Water-Swap | Turn off default complex GCMC across the network if no `sampling.gcmc` options were given. |
@@ -126,23 +129,34 @@ For automatic SepTop, a heavy atom of A and a heavy atom of B must be
 within `mapping.atom_max_distance_A` (0.95 Å by default). Both poses must
 also have a heavy atom near a heavy atom of the same protein residue in
 the input PDB, using `sampling.rest2.pocket_cutoff_nm` (0.4 nm by default).
-cuFEP uses the original coordinates. A failed check or another mapping error
+cuFEP uses the original coordinates, normalises phosphorylation names and
+uses the supplied residue templates to identify peptide contacts. A failed check or another mapping error
 stops the calculation. Check the pose alignment if the plan reports a problem.
 
-cuFEP keeps the direction of every supplied or LOMAP edge. If automatic
-LOMAP planning leaves disconnected components, cuFEP tries to connect them
-using the fewest eligible unmapped SepTop pairs. For endpoint MD, a candidate
-must also have suitable guest anchors in both ligands. cuFEP considers the closest
-heavy atoms first and breaks ties by ligand order. A bridge may lack cycle
-coverage. Planning fails if the network remains disconnected. A supplied
-`network.edges` must already be connected.
+To request the same SepTop checks for a hydrogen-only mapping on an existing
+edge, set `mapping.hydrogen_only: septop` and leave the topology automatic.
+The default `hybrid` preserves existing calculations. Preparation rejects an
+empty core after constraint handling. Topology is fixed before simulation.
+
+With no `network.edges`, each directed `alchemy.septop_edges` pair is
+mandatory. It overrides the direction of that pair from LOMAP. The other
+edges must support hybrid mapping. With no explicit choices, automatic
+planning also considers SepTop. To connect separate components, cuFEP
+checks both pose criteria above. It prefers mapped heavy cores by descending
+LOMAP score and then considers eligible empty or hydrogen-only mappings
+for SepTop. Shorter heavy-atom distances and then SDF order break ties.
+Endpoint MD also needs suitable guest anchors in both ligands. A bridge
+may lack cycle coverage. Planning fails if the network remains disconnected.
+A supplied `network.edges` must already be connected and contain all named
+SepTop edges in their stated direction.
 
 An explicit `alchemy.charge_change: reject` blocks changes of formal charge.
 An explicit `alchemy.topology: hybrid` requires a mapping on every edge
 except any directed pairs specified in `alchemy.septop_edges`. With
 `alchemy.topology: septop` all edges use SepTop. Explicit SepTop uses
 the prepared poses for restraints by default. To request endpoint MD
-set `alchemy.septop_restraints.selection: interactions`. For example,
+set `alchemy.septop_restraints.selection: interactions` or write `selection: auto`.
+See [endpoint settings](septop.md) for manual anchors, springs and filters. For example,
 this network uses endpoint MD on A → B and a mapped hybrid on B → C.
 Ligands on any hybrid edge must have multiplicity 1. Here only A can have a
 larger `alchemy.septop_multiplicity` without giving one node two corrections.
@@ -187,7 +201,8 @@ when comparing complex water moves with `output.reuse_solvent_from`.
   for every selected state of a connected network. This disables SDF
   measurements and requires omitting `system.experiment`. The compound
   results in `compounds.json` and `compounds.csv` use the compound mean as
-  reference and retain the correlations between state estimates.
+  reference and retain the correlations between state estimates. To align
+  that mean to measured compounds, use `analysis.compound_experiment`.
 - For an explicit rotation, set `sampling.terminal_flip.axes` to a list of
   `[endpoint, anchor, pivot]` triples using the selected SDF's **zero-based**
   indices, including hydrogens. The indices depend on the molecule.
@@ -517,10 +532,12 @@ and `sidechains` all heat the whole ligand. In the complex, `protein` adds
 the whole protein and `sidechains` adds just the side chains of pocket
 residues and any extra `residues`. With these four regions and a scale
 above one, `sampling.rest2.atoms` can add individual protein atoms.
-The default `perturbed` region excludes protein selections. For both
+When `region` is omitted or `auto`, giving protein residues or atoms
+selects `ligand` plus the named sites. Explicit `perturbed` excludes protein selections. For both
 `atoms` and Water-Swap's explicit `center_atom`, give the original PDB chain,
 residue number with any insertion code, and atom name. The plan prepares
-the receptor for these selectors and requires exactly one match per entry.
+the receptor for these selectors, including REST2 residue names, and checks
+each entry against the prepared structure.
 An ordinary run checks them before writing a complex calculation.
 
 Terminal flip moves (`sampling.terminal_flip`, on by default since 2026-11-30 by the owner's decision;
@@ -571,6 +588,11 @@ and the bond Y-X lies near the axis, so those atoms end close to where they were
 move done twice gives the configuration it started from, so it is accepted by the same criterion. The two moves of
 a group are chosen with the same probability; a leg in which no group has the second move is sampled, and
 recorded, as without the setting.
+
+**Additional automatic axes.** Set `sampling.terminal_flip.axes: auto` to
+add eligible nonaromatic rotations to the default aromatic moves. The
+[candidate list](configuration.md#suggested-terminal-flip-axes) uses
+zero-based SDF indices. No atom indices are required for automatic selection.
 
 **Explicit rotation axes.** With `sampling.terminal_flip.axes: [[B, 1, 2]]`, atom 1 of ligand B
 is the fixed anchor and atom 2 is the pivot. Choose A for the source of a directed edge or B
@@ -730,6 +752,8 @@ The saved configuration omits the following options at their defaults.
 | Option | Default |
 |---|---|
 | `system.use_sdf_experiment` | `true` |
+| `mapping.hydrogen_only` | `hybrid` |
+| `lambda_schedule.file` | `null` |
 | `alchemy.septop_edges` | `[]` |
 | `alchemy.ion_min_distance_nm` | `0.8` |
 | `alchemy.septop_restraints.selection` | `auto` |
@@ -739,6 +763,7 @@ The saved configuration omits the following options at their defaults.
 | `sampling.gcmc.ncmc` | `null` |
 | `sampling.terminal_flip.axes`, `sampling.terminal_flip.axes_by_edge` | `[]` |
 | `analysis.state_populations` | `[]` |
+| `analysis.compound_experiment` | `null` |
 | `output.reuse_solvent_from` | `null` |
 
 ```yaml
