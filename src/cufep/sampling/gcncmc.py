@@ -16,6 +16,7 @@ import numpy as np
 import openmm as mm
 import openmm.unit as u
 
+from cufep.alchemy.lrc import nearest_image
 from cufep.sampling.gcmc import COUNTS, GcmcError, GcmcMover, WaterSwitch, every_water_on
 from cufep.sampling.relocation_mc import check_cell, random_rotations
 from cufep.sampling.water_swap import WaterSwapMover, endpoint_difference
@@ -55,12 +56,15 @@ class GrandCanonicalMover(GcmcMover):
         order = np.arange(len(x))
         order[self.waters] = self.waters[indices]
         coords = x[order]
+        slot = self.waters[0]
+        relative = nearest_image(coords[slot] - coords[slot[0]], box)
         if insert:
-            slot = self.waters[0]
             direction = self.rng.normal(size=3)
             centre = self.centre(x, box)
             offset = self.spec.radius_nm * np.cbrt(self.rng.random()) * direction / np.linalg.norm(direction)
-            coords[slot] = centre + offset + (coords[slot] - coords[slot[0]]) @ random_rotations(self.rng, 1)[0]
+            coords[slot] = centre + offset + relative @ random_rotations(self.rng, 1)[0]
+        else:
+            coords[slot] = coords[slot[0]] + relative
         self.path._start(box, coords, self.spec.radius_nm, insert)
         _, delta_k = self.path._propagate()
         if not math.isfinite(delta_k):

@@ -37,6 +37,7 @@ import openmm as mm
 import openmm.unit as u
 
 from cufep.alchemy.factory import REST2_DS, SOFTCORE_FORCE_NAME, SOFTCORE_POWERS, softcore_energy
+from cufep.alchemy.lrc import nearest_image
 from cufep.sampling.relocation_mc import (
     KB_KJ_PER_MOL_K,
     check_cell,
@@ -350,31 +351,33 @@ class WaterSwapMover:
         if not math.isfinite(before):
             raise ValueError("nonfinite initial water-swap Hamiltonian")
         steps = 0
-        for k in range(self.stages + 1):
-            self._switch(k)
-            block = self.steps_per_stage // 2 if k in (0, self.stages) else self.steps_per_stage
-            # Convert simultaneous velocities to the Verlet integrator's v(t-dt/2),
-            # then back with the force of the *same* Hamiltonian before switching again.
-            if not self._half_kick(-1):
-                return steps, math.nan
-            for _ in range(1 if self.grand else block):
-                n = block if self.grand else 1
-                try:
+        try:
+            for k in range(self.stages + 1):
+                self._switch(k)
+                block = self.steps_per_stage // 2 if k in (0, self.stages) else self.steps_per_stage
+                # Convert simultaneous velocities to the Verlet integrator's v(t-dt/2),
+                # then back with the force of the *same* Hamiltonian before switching again.
+                if not self._half_kick(-1):
+                    return steps, math.nan
+                for _ in range(1 if self.grand else block):
+                    n = block if self.grand else 1
                     self.md.step(n)
-                except mm.OpenMMException as exc:
-                    if "coordinate is NaN" in str(exc):
-                        return steps, math.nan
-                    raise
-                steps += n
-                if self.grand:
-                    continue
-                monitor = self.trial.getState(getParameterDerivatives=True, groups={_MONITOR_GROUP})
-                if monitor.getEnergyParameterDerivatives()["ws_monitor"]:
-                    return steps, None
-            if not self._half_kick(1):
+                    steps += n
+                    if self.grand:
+                        continue
+                    monitor = self.trial.getState(getParameterDerivatives=True, groups={_MONITOR_GROUP})
+                    if monitor.getEnergyParameterDerivatives()["ws_monitor"]:
+                        return steps, None
+                if not self._half_kick(1):
+                    return steps, math.nan
+                self.trial.applyVelocityConstraints(self.md.getConstraintTolerance())
+            return steps, self._energy() - before
+        except mm.OpenMMException as exc:
+            # OpenMM may first report a failed trial step on the next force or monitor read.
+            # Leave the physical replica unchanged as for any other nonfinite proposal.
+            if "coordinate is NaN" in str(exc):
                 return steps, math.nan
-            self.trial.applyVelocityConstraints(self.md.getConstraintTolerance())
-        return steps, self._energy() - before
+            raise
 
     def _anchor(self, box, centre, radius, into_site):
         if into_site:
@@ -407,8 +410,11 @@ class WaterSwapMover:
         order = np.arange(len(x))
         order[slot], order[chosen] = chosen, slot
         anchor = self._anchor(box, x[self.centre], radius, into_site)
-        new = anchor + (x[chosen] - x[chosen[0]]) @ random_rotations(self.rng, 1)[0]
-        self._start(box, np.vstack((x[order], new)), radius, into_site)
+        relative = nearest_image(x[chosen] - x[chosen[0]], box)
+        new = anchor + relative @ random_rotations(self.rng, 1)[0]
+        coords = x[order]
+        coords[slot] = x[chosen[0]] + relative
+        self._start(box, np.vstack((coords, new)), radius, into_site)
         steps, work = self._propagate()
         if work is None:
             return WaterSwapResult(into_site, False, steps, "region crossing")

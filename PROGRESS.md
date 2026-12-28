@@ -112,6 +112,16 @@ Open items:
 
 ## Change Log
 
+### 2026-12-29 — [amendment] Periodic water geometry and failed switching trials
+- What: Water-Swap and GCNCMC reconstruct the O–H vectors across a box face before
+  rotation. A NaN reported on a trial monitor or force read rejects the proposal,
+  as it already did when reported by the integrator. Other errors propagate.
+- Why: a water straddling a periodic boundary could be rotated with a box-length
+  bond. A short ABFE trial also stopped on a delayed OpenMM error.
+- Verification: stock OpenMM, all 15 water-swap tests passed, including the split
+  water and a failed monitor read with unchanged live coordinates and velocities.
+- Refs: PR #47, docs/protocol.md (Water-Swap).
+
 ### 2026-12-29 — [progress] Optional binding protocols and complete published maps
 - What: Charged ABFE, separate RBFE ligand topologies for ring changes, receptor parameters, water
   insertion and deletion by NCMC, additional REST2 regions and BAR placement through YAML. Check

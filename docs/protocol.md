@@ -61,7 +61,12 @@ This experimental move follows the fixed-number exchange of
 After an ordinary NPT interval, select a direction with probability one half,
 a uniform water from the source region and a uniform new position and orientation in
 the other region. In a private Context the selected water is decoupled while an auxiliary
-one is coupled in 80 perturbations over 12.8 ps at the current lambda and REST2 scale.
+one is coupled at the current lambda and REST2 scale, by default in 80 perturbations
+over 12.8 ps. Water-Swap and GCNCMC reconstruct each water from nearest-image
+O–H vectors before rotation, including when it straddles a box face.
+If OpenMM reports a NaN coordinate during propagation or a subsequent force
+or monitor read, the private trial is rejected. Errors in the initial
+Hamiltonian or in the live replica still stop the calculation.
 The proposal is rejected if either water crosses the boundary. Other waters can diffuse.
 The logarithm of the acceptance ratio is
 `log(N_source(start) V_target / (N_target(end) V_source)) − work / kT`.

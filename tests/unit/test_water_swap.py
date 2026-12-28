@@ -44,10 +44,65 @@ def _snapshot(ctx):
             dict(state.getParameters()), state.getStepCount())
 
 
+@pytest.mark.parametrize("grand", [False, True])
+def test_rotation_of_a_water_split_across_the_cell(monkeypatch, grand):
+    from test_optional_protocols import _ideal_mover
+
+    mover = _ideal_mover() if grand else _small()[0]
+    path = mover.path if grand else mover
+    x, _, box, *_ = _snapshot(mover.context)
+    waters = mover.waters
+    expect = np.linalg.norm(x[waters[0]] - x[waters[0, 0]], axis=1)
+    x[waters[:, 1]] += box[0]
+    x[waters[:, 2]] -= box[1]
+    seen = []
+
+    def inspect(box, coords, radius, insert):
+        sites = coords[waters[0]] if grand else coords[-3:]
+        np.testing.assert_allclose(np.linalg.norm(sites - sites[0], axis=1), expect, atol=1e-9)
+        seen.append(True)
+
+    monkeypatch.setattr(path, "_start", inspect)
+    monkeypatch.setattr(path, "_propagate", lambda: (0, math.nan))
+    if grand:
+        mover._proposal(x, box, 0, True)
+    else:
+        mover.context.setPositions(x)
+        for _ in range(10):
+            mover.attempt()
+            if seen:
+                break
+    assert seen
+
+
 def _forces(ctx):
     state = ctx.getState(getEnergy=True, getForces=True)
     return (state.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole),
             state.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer))
+
+
+def test_nan_reported_by_the_trial_monitor_rejects_only_the_proposal(monkeypatch):
+    mover, _, _ = _small(stages=2, steps_per_stage=2)
+    read = mover.trial.getState
+    errors = iter(["Particle coordinate is NaN", "different error"])
+
+    def delayed_error(*args, **kwargs):
+        if kwargs.get("getParameterDerivatives"):
+            raise mm.OpenMMException(next(errors))
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(mover.trial, "getState", delayed_error)
+    before = _snapshot(mover.context)
+    for _ in range(10):
+        result = mover.attempt()
+        if result.reason != "empty source":
+            break
+    assert not result.accepted and result.reason == "nonfinite work"
+    for initial, final in zip(before[:3], _snapshot(mover.context)[:3]):
+        np.testing.assert_array_equal(initial, final)
+    with pytest.raises(mm.OpenMMException, match="different error"):
+        for _ in range(10):
+            mover.attempt()
 
 
 def test_fixed_particle_number_and_unchanged_live_state_on_rejection():
