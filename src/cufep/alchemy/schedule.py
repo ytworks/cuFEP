@@ -29,6 +29,10 @@ Adaptive mode: adaptive lambda scheduling (ALS)
     So one window is added per iteration, only where neighbouring windows overlap too
     little, and windows are never removed.
 
+    Optionally use neighbouring BAR errors for a fixed number of windows before
+    applying the overlap rule (bar_then_overlap), or on their own (bar). The
+    latter never inserts a window. Both use the same production analysis.
+
     The paper does not say what to do in the cases below; cuFEP's rules are:
     evenly spaced values are rounded to the nearest candidate, halves to the even candidate
     (0.125 becomes 0.12, the value that appears in the paper); a section that cannot take
@@ -631,6 +635,9 @@ class AlsSettings:
     path: dict | None = None
     gamd: dict | None = None
     bar_iterations: int = 0
+    #: None preserves calls predating method: positive bar_iterations means BAR then overlap.
+    method: str | None = None
+    bar_options: dict | None = None
 
 
 def state_at(stage: str, lam: float, stages=None, rest2_scale: float = 1.0, path: dict | None = None):
@@ -1017,6 +1024,14 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
     """
 
     s = settings or AlsSettings()
+    method = s.method if s.method is not None else ("bar_then_overlap" if s.bar_iterations else "overlap")
+    if method not in ("overlap", "bar", "bar_then_overlap"):
+        raise ValueError(f"unknown adaptive placement method {method!r}")
+    if method == "overlap" and (s.bar_iterations or s.bar_options):
+        raise ValueError("overlap placement does not use bar_iterations or bar_options")
+    if method != "overlap" and (type(s.bar_iterations) is not int or s.bar_iterations < 1):
+        raise ValueError(f"{method} placement requires a positive integer bar_iterations")
+    bar_only = method == "bar"
     if s.overlap_matrix not in ("stage", "pair"):
         raise ValueError(f"overlap_matrix is 'stage' or 'pair', not {s.overlap_matrix!r}")
     if s.start_configurations not in START_CONFIGURATIONS:
@@ -1123,13 +1138,19 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
     #: the persistent ID of every window the precalculation has made: those of its start 0, 1, ... in their
     #: order, each window an iteration adds the next number (a window that is taken up again has the one it had)
     ids: dict[tuple[int, int], int] = {}
-    iteration = 0
+    iteration = simulated = 0
+    previous = set()
     while True:
         iteration += 1
-        todo = sorted({node(k, i) for k in windows for i in windows[k]} - set(runs), key=path)
+        # A pure BAR move back to a discarded window gets fresh samples and retains its state ID.
+        current = {node(k, i) for k in windows for i in windows[k]}
+        todo = sorted(current - (previous if bar_only else set(runs)), key=path)
+        previous = current
         for nd in todo:
-            ids[nd] = new_state_id(ids.values())
+            if nd not in ids:
+                ids[nd] = new_state_id(ids.values())
         run_all(todo)
+        simulated += len(todo)
         changed = False
         for k, name in enumerate(stages):
             if status[k] != "running":
@@ -1139,10 +1160,14 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
                 energies = gamd_schedule.cross_energies(name, windows[k], members, 1 / (R_GAS * temperature_K))
             else:
                 energies = [run["energies"][name] for run in members]
-            if remaining[k] and len(windows[k]) > 2:
-                from cufep.alchemy.bar_placement import bar_placement
+            if bar_only or (remaining[k] and len(windows[k]) > 2):
+                from cufep.alchemy.bar_placement import bar_only_step, bar_placement
 
-                proposed, detail = bar_placement(energies, windows[k])
+                options = s.bar_options or {}
+                if bar_only:
+                    proposed, detail = bar_only_step(energies, windows[k], name, remaining[k], **options)
+                else:
+                    proposed, detail = bar_placement(energies, windows[k], **options)
                 bar_history.append({"stage": name, "iteration": iteration, **detail})
                 if proposed != windows[k]:
                     remaining[k] -= 1
@@ -1151,6 +1176,14 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
                     log(f"lambda schedule, {name}: BAR redistribution on candidate grid: {proposed}")
                     continue
                 remaining[k] = 0
+                if bar_only:
+                    status[k] = detail["status"]
+                    records.append({"iteration": iteration, "stage": name, "status": status[k],
+                                    "lambda": [round(i / top, 6) for i in windows[k]],
+                                    "max_over_mean": detail["max_over_mean"]})
+                    log(f"lambda schedule, {name}: BAR {status[k]}, {len(windows[k])} windows, "
+                        f"max/mean uncertainty {detail['max_over_mean']:.3f}")
+                    continue
             # the element of the matrix of the windows of the stage is always recorded (from the
             # samples of the precalculation; the analysis of the production checks the matrix of all
             # windows of the leg from its own samples); the rule reads it, or each pair alone
@@ -1181,7 +1214,9 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
             break
     notes = []
     for k, name in enumerate(stages):
-        if status[k] == "saturated":
+        if bar_only and status[k] != "balanced":
+            notes.append(f"BAR placement in {name} stopped before the uncertainties were balanced: {status[k]}")
+        elif status[k] == "saturated":
             notes.append(f"adaptive lambda scheduling could not reach the overlap threshold in the {name} stage: "
                          f"the windows there are already one candidate apart")
         elif status[k] == "max_windows":
@@ -1190,12 +1225,13 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
     values = {name: [i / top for i in windows[k]] for k, name in enumerate(stages)}
     # the windows of the schedule in its order (the window at the end of a stage is the first of the next)
     final = [node(k, i) for k in range(len(stages)) for j, i in enumerate(windows[k]) if not (k > 0 and j == 0)]
+    placement = ({"method": "bar"} if bar_only else
+                 {"method": "adaptive lambda scheduling", "overlap_threshold": s.overlap_threshold,
+                  "overlap_matrix": s.overlap_matrix})
     schedule = _assemble(stages, values, "adaptive", s.rest2_scale, path=_path_of(s), notes=notes,
                          state_ids=[ids[nd] for nd in final],
-                         provenance={"method": "adaptive lambda scheduling", "overlap_threshold": s.overlap_threshold,
-                                     # the matrix the threshold was compared with (a schedule written
-                                     # before this key existed: that of the stage)
-                                     "overlap_matrix": s.overlap_matrix,
+                         provenance={**placement,
+                                     **({"bar_options": dict(s.bar_options)} if s.bar_options else {}),
                                      **({"bar_iterations": s.bar_iterations, "bar_history": bar_history}
                                         if s.bar_iterations else {}),
                                      "candidates": s.candidates, "window_ps": s.window_ps,
@@ -1219,13 +1255,13 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
                                      "initial_windows": {n: len(first[k]) for k, n in enumerate(stages)},
                                      "initial_lambda": {n: [round(i / top, 6) for i in first[k]]
                                                         for k, n in enumerate(stages)},
-                                     "windows_simulated": len(runs), "iterations": records})
+                                     "windows_simulated": simulated, "iterations": records})
     if s.gamd:
-        gamd_schedule.freeze(schedule, s.gamd, [runs[nd] for nd in final], len(runs) - 2)
+        gamd_schedule.freeze(schedule, s.gamd, [runs[nd] for nd in final], simulated - 2)
     configs = [runs[nd]["config"] for nd in final]
     log(f"lambda schedule: {len(schedule.states)} windows ("
         + ", ".join(f"{name} {len(windows[k])}" for k, name in enumerate(stages))
-        + f"), {len(runs)} window runs of {s.window_ps:g} ps in {iteration} iteration(s)")
+        + f"), {simulated} window runs of {s.window_ps:g} ps in {iteration} iteration(s)")
     return schedule, configs
 
 
