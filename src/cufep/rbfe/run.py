@@ -171,8 +171,9 @@ def check_windows_of_the_solvent_leg(rcfg: RbfeConfig, out_dir: Path, edges, onl
             try:
                 from cufep.alchemy.gamd_schedule import check_config
 
-                schedule = _schedule_of_this_leg(solvent / "schedule.yaml", "solvent", STAGES)
-                check_rest2_windows(schedule, solvent / "schedule.yaml")
+                schedule = _schedule_of_this_leg(solvent / "schedule.yaml", "solvent", STAGES,
+                                                 None if rest2 is None else rest2.path())
+                check_rest2_windows(schedule, solvent / "schedule.yaml", rest2)
                 if hasattr(getattr(rcfg, "sampling", None), "gamd"):
                     check_config(schedule, rcfg.sampling.gamd)
             except Exception as exc:  # noqa: BLE001  (what it cannot be read as is said)
@@ -186,7 +187,7 @@ def check_windows_of_the_solvent_leg(rcfg: RbfeConfig, out_dir: Path, edges, onl
                             f"solvent leg: {'; '.join(problems[:5])}. Nothing was changed: run the solvent leg too")
 
 
-def check_legs_have_their_windows(out_dir: Path, edges, repeats: int, only_legs) -> None:
+def check_legs_have_their_windows(out_dir: Path, edges, repeats: int, only_legs, rest2=None) -> None:
     """Before a run moves or writes anything: every leg it runs that has samples (or the checkpoint of their start)
     has the schedule of their windows (:func:`cufep.engine.leg.check_samples_have_their_windows`), so that a leg is
     not refused after its result was set aside (fifth review of PR #18, the class of the ABFE's)."""
@@ -204,7 +205,7 @@ def check_legs_have_their_windows(out_dir: Path, edges, repeats: int, only_legs)
                 states = None
                 if sched.exists():
                     schedule = read_schedule(sched, leg)
-                    check_rest2_windows(schedule, sched)
+                    check_rest2_windows(schedule, sched, rest2)
                     states = [state.to_dict() for state in schedule.states]
                 check_samples_have_their_windows(leg_dir, states)
 
@@ -681,7 +682,8 @@ def check_before_writing(rcfg: RbfeConfig, out_dir: Path, ligands, edges, select
     check_pre_equilibrations(rcfg, out_dir, selected, prepared, only_legs)
     if not reschedule:
         # (with --reschedule the windows and samples of the legs are set aside: they start anew)
-        check_legs_have_their_windows(out_dir, selected, rcfg.sampling.repeats, only_legs)
+        check_legs_have_their_windows(out_dir, selected, rcfg.sampling.repeats, only_legs,
+                                      getattr(rcfg.sampling, "rest2", None))
         check_legs_reuse(rcfg, out_dir, selected, prepared, only_legs, log)
     # (an edge a stopped run left with legs that this run settles is combined at its end, all its legs: they are held
     # to the summary as those of an edge not left out; review of 8913d6d)

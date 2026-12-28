@@ -69,6 +69,16 @@ directory, its record of the configuration and the results of its legs then stay
 - Neutral ligands; an edge that changes the net charge is refused before anything is written (this version
   has no treatment of a charge change).
 
+The default `forcefield.ligand_charges: am1bcc` uses the input pose. Use `am1bcc-nagl` for the graph
+model. For the [P3 comparison](plans/2026-12-28-rbfe-accuracy.md), run
+`scripts/in_docker.sh python spikes/rbfe_charges.py` to generate charges for TYK2 and A2A. The experimental
+RBFE option `forcefield.ligand_charges: am1bcc-multiconformer` requires `forcefield.multiconformer_file`
+to point to the target's `runs/rbfe_accuracy/charges/<target>/multiconformer.json`. Relative paths start
+at the configuration file. This option uses the same arithmetic mean of the selected conformers' AM1-BCC
+charges on every edge and repeat, with the original bound pose. Preparation checks each molecule, atom
+order, input coordinates and mean against the file and records its SHA-256 digest. Missing or failed
+charge calculations cannot be replaced by other charges. Changing the file requires fresh preparation.
+
 ## The calculation of an edge
 
 An edge A -> B has two legs, the complex and the ligand in solvent, each a transformation of A into B along
@@ -226,7 +236,19 @@ for i = 0 through 11. Fixed windows do not round to the adaptive candidate grid.
 your own, set `lambda_schedule.windows` to a count or list of λ values for both legs, or give
 each leg its own with `{complex: ..., solvent: ...}`.
 
-Both modes require at least one intermediate window in each leg when REST2 or GaMD is enabled.
+For the [accuracy comparison](plans/2026-12-28-rbfe-accuracy.md), `lambda_schedule.mode: thermodynamic_length`
+redistributes the count in `lambda_schedule.windows` independently in each leg. A count starts on
+the nearest candidates as in adaptive mode. An explicit list must lie on the candidate grid.
+Each leg walks through its first windows and runs half the precalculation MD in each. cuFEP then
+uses the same length calculation as in [ABFE](configuration.md). It integrates the standard
+deviation of the reduced energy gradient along the morph coordinate by the trapezoidal rule
+and interpolates λ at equal steps of that integral. The gradient includes the change in REST2 scale.
+The two endpoints stay in place. Each new window runs the other half of the MD from the nearest
+first window. The defaults give 500 ps per placement in the complex leg and 25 ps in solvent.
+`schedule.yaml` records both grids, the gradients' standard deviations and the MD per placement.
+This mode requires `adaptive.legs: each`, `adaptive.start_configurations: walk` and GaMD off.
+
+All modes require at least one intermediate window in each leg when REST2 or GaMD is enabled.
 With REST2 the scale must exceed 1 in at least one intermediate window. Both endpoints always
 have scale 1. On the default adaptive grid all ten intermediate windows have a scale above 1.
 The fixed grid reaches about 1.4545 at λ = 5/11 and 6/11. On resume, cuFEP checks the actual
@@ -299,6 +321,28 @@ hot atoms carries s, a pair of a hot and a cold atom sqrt(s), a pair of two cold
 carries s if its four atoms are hot; the first and the last window are not scaled. If the rule finds every atom of
 the ligand, the System is that of `region: ligand`. If it finds no atoms with REST2 enabled,
 the leg stops before sampling. Set `sampling.rest2.region: ligand` to heat the entire ligand.
+
+To test the alternative selection of perturbed atoms, set `sampling.rest2.normalize_improper_order: true`
+with `region: perturbed` and `scale` above 1. For an improper with phase 0 or π, exchanging the middle two
+atoms reverses the sign of the angle and gives the same energy. With this option the selection treats the
+two orders as equivalent when the periodicity, phase, force constant and number of occurrences match.
+The underlying force terms keep their original order. The default is off. Switching the option requires
+new window starts and samples. Pre-equilibration takes place at the unheated endpoint.
+
+The default REST2 temperature ladder is linear. With `h = 1 − 2|λ − 0.5|` and peak setting
+`scale`, it gives `1 + (scale − 1)h`. For the [accuracy comparison](plans/2026-12-28-rbfe-accuracy.md),
+cuFEP also offers `sampling.rest2.ladder: geometric` with `scale` above 1. This gives `scale^h`
+for both candidate and production states. Both ladders reach the peak only at λ = 0.5.
+The geometric ladder is recorded in the schedule and in the sampling conditions. Use
+`--reschedule` to change ladders in an existing run.
+
+Set `sampling.record_amides: true` (default off) to record O=C–N–C angles of both input ligands at each
+iteration in both legs. The `site` array holds radians by window before exchange. Its columns are listed
+under `sampling.record_amides` in the conditions of the samples, with each ligand's own atom indices and
+input angle. In `result.json`, `amides` reports the fraction of production observations displaced by more
+than 90° from that angle in each window and the number of changes between consecutive observations of each
+replica. An endpoint with a dummy atom or a different chemical group has no fraction and interrupts the
+count. Intermediate windows include partially coupled atoms. A shared amide can have two input references.
 
 To use [selective dihedral GaMD](protocol.md#selective-dihedral-gamd), set `sampling.rest2.scale: 1`
 and `sampling.gamd.enabled: true`. Each leg boosts the proper torsions of the entire hybrid ligand as

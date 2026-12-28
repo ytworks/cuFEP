@@ -114,15 +114,19 @@ def stage_parameter(stage: str) -> str:
     return protocol(protocol_of_stages([stage])).stage_parameter[stage]
 
 
-def rest2_scale_along_leg(stages, stage: str, lam: float, peak: float) -> float:
+def rest2_scale_along_leg(stages, stage: str, lam: float, peak: float, *, ladder: str = "linear") -> float:
     """REST2 temperature scale at lambda ``lam`` of ``stage`` of a leg with the given stages.
 
     The leg is one path from 0 to 1 on which every stage takes an equal part. The scale is 1 at
     both ends and ``peak`` in the middle, linear in between: SOMD2's rule
-    1 + (peak - 1) * (1 - 2 |x - 0.5|) with x the position on that path.
+    1 + (peak - 1) * (1 - 2 |x - 0.5|) with x the position on that path. For the opt-in geometric
+    ladder of a relative run the logarithm of the scale follows the same ramp.
     """
+    if ladder not in ("linear", "geometric"):
+        raise ValueError(f"unknown REST2 ladder {ladder!r}")
     if peak == 1.0:
         return 1.0
     names = [canonical_stage(n) for n in stages]
     x = (names.index(canonical_stage(stage)) + float(lam)) / len(names)
-    return 1.0 + (float(peak) - 1.0) * (1.0 - 2.0 * abs(x - 0.5))
+    h = 1.0 - 2.0 * abs(x - 0.5)
+    return float(peak) ** h if ladder == "geometric" else 1.0 + (float(peak) - 1.0) * h

@@ -1,7 +1,7 @@
 """Configuration of a relative binding free energy run (``cufep rbfe``): its own YAML.
 
 Only ``system.protein`` and ``system.ligands`` are required. The sections that mean what they mean in the
-ABFE (``membrane``, ``forcefield``, ``backend``, ``thermodynamics``, ``dynamics``, ``solvation``,
+ABFE (``membrane``, ``backend``, ``thermodynamics``, ``dynamics``, ``solvation``,
 ``resources``) are those the two configurations share (:class:`cufep.config.schema.CommonConfig`);
 ``sampling`` and ``analysis`` too, with the defaults of a relative calculation. The rest is of the relative
 calculation alone: the ligands and their network, the mapping, the hybrid topology and the lambda windows of its
@@ -16,11 +16,12 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_serializer, model_validator
 
 from cufep.config.schema import (
     AnalysisConfig,
     CommonConfig,
+    ForceFieldConfig,
     GcmcConfig,
     LegLengths,
     OutputConfig,
@@ -32,6 +33,7 @@ from cufep.config.schema import (
     common_problems,
     gcmc_problems,
 )
+from cufep.rbfe.charges import TRIAL
 
 
 class RbfeSystem(_Section):
@@ -43,6 +45,28 @@ class RbfeSystem(_Section):
     #: experimental binding free energies (kcal/mol): a CSV with the columns ``ligand`` and ``dg``; without it
     #: the tags ``r_exp_dg`` or ``exp_dg`` of the SDF records
     experiment: Path | None = None
+
+
+class RbfeForceField(ForceFieldConfig):
+    """The common force fields, with the option to use the saved charge averages of the P3 comparison."""
+
+    ligand_charges: Literal["am1bcc", "am1bcc-nagl", TRIAL] = "am1bcc"
+    multiconformer_file: Path | None = None
+
+    @model_serializer(mode="wrap")
+    def _record(self, handler):
+        # The records of previously prepared systems omit this setting.
+        record = handler(self)
+        if self.multiconformer_file is None:
+            record.pop("multiconformer_file", None)
+        return record
+
+    @model_validator(mode="after")
+    def _charge_file(self):
+        if (self.ligand_charges == TRIAL) != (self.multiconformer_file is not None):
+            raise ValueError(f"forcefield.ligand_charges: {TRIAL} and forcefield.multiconformer_file must be "
+                             "given together")
+        return self
 
 
 class NetworkConfig(_Section):
@@ -161,10 +185,10 @@ class LegWindows(_Section):
 
 
 class HybridLambdaSchedule(_Section):
-    #: adaptive: adaptive lambda scheduling; fixed: the windows below
-    mode: Literal["adaptive", "fixed"] = "adaptive"
-    #: fixed mode: a number of evenly spaced windows or the lambda values, for both legs or
-    #: {complex: ..., solvent: ...}
+    #: adaptive: adaptive lambda scheduling. fixed and thermodynamic_length keep the count given below.
+    mode: Literal["adaptive", "fixed", "thermodynamic_length"] = "adaptive"
+    #: A count or lambda values for both legs or {complex: ..., solvent: ...}. The first placement by
+    #: thermodynamic length starts on candidates, as adaptive lambda scheduling does.
     windows: int | list[float] | LegWindows = DEFAULT_RBFE_WINDOWS
     #: what the replicas of windows start from that a leg does not choose itself: the windows of fixed mode, those
     #: the complex leg takes from the solvent leg (``adaptive.legs: solvent``), and windows a leg keeps whose start
@@ -194,11 +218,22 @@ class HybridLambdaSchedule(_Section):
         return self.precalculated_legs()
 
     def windows_of(self, leg: str) -> int | list[float]:
-        """The windows of ``leg`` in fixed mode."""
+        """The given windows of ``leg``."""
         return getattr(self.windows, leg) if isinstance(self.windows, LegWindows) else self.windows
 
+    def placed_legs(self) -> list[str]:
+        """Each placement by thermodynamic length must allow a barostat move (cufep.config.schema.md_segments)."""
+        return ["complex", "solvent"] if self.mode == "thermodynamic_length" else []
+
+    def placement_values(self, leg: str) -> list[float]:
+        """First placement on the candidate grid, shared by configuration validation and the run."""
+        from cufep.alchemy.candidates import initial_window_indices
+
+        count = self.adaptive.candidates
+        return [i / (count - 1) for i in initial_window_indices(self.windows_of(leg), count)]
+
     def windows_text(self) -> str:
-        """The windows of fixed mode as a run says them: one value, or that of each leg."""
+        """The given windows as a run says them: one value, or that of each leg."""
         if isinstance(self.windows, LegWindows):
             return f"{self.windows.complex} (complex leg) and {self.windows.solvent} (solvent leg)"
         return str(self.windows)
@@ -211,7 +246,8 @@ class HybridLambdaSchedule(_Section):
         return v if isinstance(v, LegWindows) else _check_stage(v)
 
 
-def initial_window_problems(schedule: HybridLambdaSchedule, gamd: bool = False, rest2_scale: float = 1.0) -> list[str]:
+def initial_window_problems(schedule: HybridLambdaSchedule, gamd: bool = False, rest2_scale: float = 1.0,
+                            ladder: str = "linear") -> list[str]:
     """REST2 and GaMD need an interior window on the single morph stage of each leg, including the first
     placement of an adaptive schedule. Why adaptive lambda scheduling could not start from
     ``initial_windows`` (review of PR #17: nine windows to
@@ -223,12 +259,26 @@ def initial_window_problems(schedule: HybridLambdaSchedule, gamd: bool = False, 
 
     def heated(values):
         # A point so close to an endpoint that the scale rounds to 1 does not heat the replica.
-        return any(rest2_scale_along_leg(["morph"], "morph", x, rest2_scale) > 1 for x in values)
+        return any(rest2_scale_along_leg(["morph"], "morph", x, rest2_scale, ladder=ladder) > 1 for x in values)
 
     if schedule.mode != "adaptive":
         problems = []
+        if schedule.mode == "thermodynamic_length":
+            if gamd:
+                problems.append("sampling.gamd.enabled cannot use lambda_schedule.mode: thermodynamic_length. "
+                                "The first placement measures gradients without a boost")
+            if schedule.adaptive.start_configurations != "walk" or schedule.adaptive.legs != "each":
+                problems.append("lambda_schedule.mode: thermodynamic_length needs lambda_schedule.adaptive."
+                                "start_configurations: walk and lambda_schedule.adaptive.legs: each")
         for leg in ("complex", "solvent"):
             windows = schedule.windows_of(leg)
+            if leg in schedule.placed_legs():
+                try:
+                    windows = schedule.placement_values(leg)
+                except ValueError as exc:
+                    problems.append(f"lambda_schedule.windows of the {leg} leg: {exc} "
+                                    f"(lambda_schedule.adaptive.candidates = {schedule.adaptive.candidates})")
+                    continue
             n = windows if isinstance(windows, int) else len(windows)
             if gamd and n < 3:
                 problems.append(f"sampling.gamd.enabled needs an intermediate window in the {leg} leg. "
@@ -289,6 +339,26 @@ class RbfeRest2Config(Rest2Config):
     of a relative run until 2026-11-30) also the residues around it in the complex leg."""
 
     region: Literal["ligand", "pocket", "perturbed"] = "perturbed"
+    normalize_improper_order: bool = False
+    ladder: Literal["linear", "geometric"] = "linear"
+
+    def path(self):
+        """Only the geometric ladder needs a path record."""
+        if self.ladder == "linear":
+            return None
+        from cufep.rbfe.states import GeometricPath
+
+        return GeometricPath()
+
+    @model_serializer(mode="wrap")
+    def _record(self, handler):
+        # Keep the exact settings of earlier samples and window starts with the default selection rule.
+        record = handler(self)
+        if not self.normalize_improper_order:
+            record.pop("normalize_improper_order", None)
+        if self.ladder == "linear":
+            record.pop("ladder", None)
+        return record
 
     @field_validator("scale")
     @classmethod
@@ -308,6 +378,15 @@ class RbfeSampling(SamplingConfig):
     rest2: RbfeRest2Config = Field(default_factory=RbfeRest2Config)
     gcmc: RbfeGcmcConfig = Field(default_factory=RbfeGcmcConfig)
     terminal_flip: TerminalFlipConfig = Field(default_factory=TerminalFlipConfig)
+    #: Per-iteration, per-state O=C-N-C angles of both ligands, for the REST2 diagnostic.
+    record_amides: bool = False
+
+    @model_serializer(mode="wrap")
+    def _record(self, handler):
+        record = handler(self)
+        if not self.record_amides:
+            record.pop("record_amides", None)
+        return record
 
     @model_validator(mode="after")
     def _no_water_moves(self):
@@ -353,6 +432,7 @@ class RbfeConfig(CommonConfig):
     relative calculation) and its own."""
 
     system: RbfeSystem
+    forcefield: RbfeForceField = Field(default_factory=RbfeForceField)
     network: NetworkConfig = Field(default_factory=NetworkConfig)
     mapping: MappingConfig = Field(default_factory=MappingConfig)
     alchemy: HybridAlchemyConfig = Field(default_factory=HybridAlchemyConfig)
@@ -368,8 +448,10 @@ class RbfeConfig(CommonConfig):
             problems.append("membrane.complex_leg: water is a setting of the ABFE; a relative calculation runs the "
                             "complex leg in the bilayer")
         rest2 = self.sampling.rest2
+        if rest2.ladder == "geometric" and rest2.scale <= 1:
+            problems.append("sampling.rest2.ladder: geometric requires sampling.rest2.scale above 1")
         problems += initial_window_problems(self.lambda_schedule, gamd=self.sampling.gamd.enabled,
-                                            rest2_scale=rest2.scale)
+                                            rest2_scale=rest2.scale, ladder=rest2.ladder)
         if self.lambda_schedule.mode == "fixed":
             for leg in ("complex", "solvent"):
                 problems += self.sampling.gamd.window_problems(leg, [self.lambda_schedule.windows_of(leg)])
@@ -381,6 +463,8 @@ class RbfeConfig(CommonConfig):
                             f"its first windows; with {schedule.adaptive.start_configurations} there is no such "
                             "start for given windows")
         problems += gcmc_problems(self)
+        if rest2.normalize_improper_order and (rest2.region != "perturbed" or rest2.scale <= 1):
+            problems.append("sampling.rest2.normalize_improper_order requires region: perturbed and scale > 1")
         if rest2.region == "perturbed" and rest2.residues:
             problems.append("sampling.rest2.region: perturbed heats atoms of the ligand only, and "
                             f"sampling.rest2.residues names {len(rest2.residues)} residue(s) of the protein; "
@@ -398,7 +482,8 @@ class RbfeConfig(CommonConfig):
 
 #: the settings of a relative configuration that name input files: a relative one is relative to the file it is
 #: written in (:func:`cufep.config.schema.absolute_input_paths`)
-INPUT_PATHS = (("system", "protein"), ("system", "ligands"), ("system", "experiment"))
+INPUT_PATHS = (("system", "protein"), ("system", "ligands"), ("system", "experiment"),
+               ("forcefield", "multiconformer_file"))
 
 
 def load_rbfe_config(path: str | Path) -> RbfeConfig:

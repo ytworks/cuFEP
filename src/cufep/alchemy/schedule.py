@@ -77,6 +77,7 @@ from cufep.alchemy import gamd_schedule
 from cufep.alchemy.candidates import initial_indices, initial_window_indices
 from cufep.engine.protocol import (
     ABFE,
+    HYBRID,
     STAGE_ALIASES,
     canonical_stage,
     make_state_evaluator,
@@ -132,6 +133,8 @@ def _leg_path(stages, path: dict | None):
 
     try:
         if path is not None:
+            if path.get("protocol") == HYBRID:
+                return None  # The hybrid morph has no ABFE reference table.
             leg_path = LegPath.from_dict(path)
         else:
             leg = {STAGES_COMPLEX: "complex", STAGES_SOLVENT: "solvent"}.get(tuple(stages))
@@ -158,7 +161,7 @@ class Schedule:
     rest2_scale: float = 1.0
     #: the leg the schedule was written for, if the file says so
     leg: str | None = None
-    #: the path of the leg (cufep.alchemy.paths.LegPath.to_dict()) if it is not the path of every run
+    #: the path of the leg (the record read by _path_from_dict) if it is not the path of every run
     #: before paths existed; a schedule of that path does not name one
     path: dict | None = None
     #: the persistent ID of every state, in the order of the states (module docstring): whole numbers, no two
@@ -297,6 +300,12 @@ class Schedule:
                                  f"REST2 scale of {scale_named(scale)}; a leg without REST2 has none")
             if not math.isfinite(scale) or scale < 1.0:
                 raise ValueError(f"the REST2 scale of its state {k} is {scale!r}, not a finite number of at least 1")
+        # Geometric morph schedules promise a specific scale at every lambda, including inserted windows.
+        if self.path is not None and self.path.get("protocol") == HYBRID:
+            path = _path_from_dict(self.path)
+            for k, (state, lam) in enumerate(zip(self.states, self.stage_lambda)):
+                if state != path.state(self.stages[self.stage_of_state[k]], lam, self.rest2_scale):
+                    raise ValueError(f"state {k} differs from the geometric REST2 ladder")
 
     def check_leg(self, leg: str, stages: list[str], path=None) -> None:
         """Raise ValueError unless this is a schedule of the given leg, and of the given path
@@ -632,24 +641,31 @@ class AlsSettings:
     gamd: dict | None = None
 
 
+def _path_from_dict(path: dict):
+    """The path sent to a window worker and used for the production states of the same schedule."""
+    if path.get("protocol") == HYBRID:
+        from cufep.rbfe.states import GeometricPath
+
+        if path != GeometricPath.to_dict():
+            raise ValueError(f"unknown hybrid path {path}")
+        return GeometricPath()
+    from cufep.alchemy.paths import LegPath
+
+    return LegPath.from_dict(path)
+
+
 def state_at(stage: str, lam: float, stages=None, rest2_scale: float = 1.0, path: dict | None = None):
     """The state at lambda ``lam`` of ``stage`` of a leg: on the path of the leg (``path``:
     ``LegPath.to_dict()``), or without one that of the protocol of the stage (the path of the first versions,
     and every leg of another protocol). The one place where a precalculation makes a state."""
     if path is None:
         return stage_state(stage, lam, stages, rest2_scale)
-    from cufep.alchemy.paths import LegPath
-
-    return LegPath.from_dict(path).state(stage, lam, rest2_scale)
+    return _path_from_dict(path).state(stage, lam, rest2_scale)
 
 
 def _path_of(settings: AlsSettings):
-    """The path of the leg of these settings as a ``LegPath``, None for the path of the first versions."""
-    if settings.path is None:
-        return None
-    from cufep.alchemy.paths import LegPath
-
-    return LegPath.from_dict(settings.path)
+    """The path of these settings, None for the path of the first versions."""
+    return None if settings.path is None else _path_from_dict(settings.path)
 
 
 def candidate_energies(context, stage: str, grid: np.ndarray, beta: float, leg_stages=None,

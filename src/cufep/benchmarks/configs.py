@@ -367,8 +367,9 @@ def prefetch(protocol: str, data: dict, log) -> str:
     by_name = {lig.name: lig for lig in ligands}
     out_dir = _Path(rcfg.output.dir)
     if rcfg.membrane.enabled:
-        for lig in ligands:
-            assign_partial_charges(lig, rcfg.forcefield.ligand_charges, cache_dir=out_dir / "cache")
+        from cufep.rbfe.charges import assign_charges, charge_inputs
+
+        assign_charges(rcfg, ligands, charge_inputs(rcfg.forcefield, ligands)[1])
         return "charges"
     _same, _report, protein = prepare_protein_and_settings(rcfg, rcfg.system.protein, log)   # the protein only
     for a, b in rcfg.network.edges:

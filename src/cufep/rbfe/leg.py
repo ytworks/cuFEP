@@ -11,6 +11,7 @@ The lambda windows (``lambda_schedule``)
     adaptive, ``legs: solvent``: the solvent leg runs the precalculation and the complex leg takes its windows, as
         Midgley et al. 2025 decide the windows of a relative transformation from the ligand in solution.
     fixed: the windows of ``windows``.
+    thermodynamic_length: each leg measures the length on its first grid and redistributes the same window count.
     Windows that a leg does not choose itself start, all of them, from the end of its pre-equilibration, minimised in
     their own state (OpenFE minimises every replica, 5000 steps) and 10 ps of MD in it, all windows at the same time
     on the GPUs of the leg; the equilibration of the replica exchange then relaxes them further.
@@ -159,7 +160,8 @@ def build_leg(rcfg, edge_dir: Path, leg: str, log=None) -> HybridLeg:
                                 mm.XmlSerializer.deserialize(b["system_xml"]), b["positions"], b["ligand"],
                                 end["core_map"], softcore_alpha=rcfg.alchemy.softcore_alpha, rest2=rest2_on,
                                 rest2_atoms=hot_atoms, dummy_bonded_terms=rcfg.alchemy.dummy_bonded_terms,
-                                rest2_region="perturbed" if rest2.region == "perturbed" else "ligand")
+                                rest2_region="perturbed" if rest2.region == "perturbed" else "ligand",
+                                normalize_improper_order=rest2.normalize_improper_order)
     unique_b = sorted(j for j in b["ligand"] if j not in set(end["core_map"].values()))
     topology = hybrid_topology(a["topology"], b["topology"], unique_b)
     gamd = None
@@ -302,6 +304,12 @@ def hybrid_settings(rcfg, leg: str | None = None, edge_dir: Path | None = None) 
     flips = flip_settings(rcfg, edge_dir, leg)
     if flips is not None:
         settings["terminal_flip"] = flips
+    if rcfg.sampling.record_amides and edge_dir is not None and leg is not None:
+        from cufep.rbfe.amides import amide_columns
+
+        # Keep column order and references with the samples for restarts and independent re-analysis.
+        # Precalculation windows and their starts (edge_dir is None) do not record angles.
+        settings["sampling.record_amides"] = amide_columns(*edge_ligands(edge_dir, leg))
     return settings
 
 
@@ -348,10 +356,13 @@ def hybrid_leg_spec(rcfg, built: HybridLeg, gcmc, leg: str, name: str, states: l
     (:func:`check_leg_reuse`) make it here, in one place. ``timestep_fs`` is the time step of the pre-equilibration,
     ``more`` what only a run needs (seed, frame atoms, the share of the GPU)."""
     from cufep.engine.protocol import HYBRID
+    from cufep.rbfe.amides import amide_site
     from cufep.sampling.worker import LegSpec
     from cufep.workflow import _precision
 
     barostat = built.barostat
+    settings = hybrid_settings(rcfg, leg, built.edge_dir)
+    site = amide_site(settings.get("sampling.record_amides"), built)
     return LegSpec(name=name, system_xml=built.xml, states=states, n_atoms=built.hybrid.system.getNumParticles(),
                    protocol=HYBRID, backend=backend, precision=_precision(rcfg, backend),
                    platform=rcfg.backend.platform, temperature_K=rcfg.thermodynamics.temperature_K,
@@ -361,17 +372,22 @@ def hybrid_leg_spec(rcfg, built: HybridLeg, gcmc, leg: str, name: str, states: l
                    friction_per_ps=rcfg.dynamics.friction_per_ps, timestep_fs=timestep_fs,
                    steps_per_iteration=steps_per_iteration, cpu_threads=rcfg.resources.cpu_threads_per_worker,
                    box_safety=1.3 if barostat == "membrane" and gcmc is None else None,
-                   settings=hybrid_settings(rcfg, leg, built.edge_dir), gcmc=gcmc, flip=built.flip, **more)
+                   settings=settings, site=site, gcmc=gcmc, flip=built.flip, **more)
 
 
-def check_rest2_windows(schedule, source) -> None:
-    """The peak in the settings alone does not imply that any replica is heated."""
+def check_rest2_windows(schedule, source, rest2=None) -> None:
+    """Check the actual heating and, for the optional geometric ladder, the scale of each window.
+    Linear schedules predate path records and can have per-window scales of their own."""
     from cufep.engine.protocol import HYBRID
 
     if schedule.protocol != HYBRID:
         return  # The leg checks the protocol separately.
     try:
         schedule.check_arrays()
+        if rest2 is not None:
+            path = rest2.path()
+            if schedule.path != (None if path is None else path.to_dict()):
+                raise ValueError(f"the windows do not use the requested {rest2.ladder} REST2 ladder")
     except ValueError as exc:
         raise WorkflowError(f"Invalid lambda schedule for {source}: {exc}. Use --reschedule") from exc
     if schedule.rest2_scale > 1 and not any(
@@ -415,7 +431,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     settings = hybrid_settings(rcfg, leg, edge_dir)
     from cufep.alchemy.gamd_schedule import check_config
 
-    schedule = _schedule_of_this_leg(sched_file, leg, STAGES)
+    schedule = _schedule_of_this_leg(sched_file, leg, STAGES, rcfg.sampling.rest2.path())
     try:
         check_config(schedule, rcfg.sampling.gamd)
     except ValueError as exc:
@@ -428,7 +444,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
                             f"{scale_named(schedule.rest2_scale)} but sampling.rest2.scale is "
                             f"{scale_named(rcfg.sampling.rest2.scale)}. Nothing was changed. Use the same value, or "
                             "start the leg anew with --reschedule.")
-    check_rest2_windows(schedule, sched_file)
+    check_rest2_windows(schedule, sched_file, rcfg.sampling.rest2)
     if "gamd" in schedule.provenance:
         has_starts_of(leg_dir, schedule)
     if start_file.exists():
@@ -577,7 +593,8 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
             unreadable = restarting = 0
             if _windows_there(solvent):
                 schedule = Schedule.load(solvent / "schedule.yaml")
-                check_rest2_windows(schedule, solvent / "schedule.yaml")
+                rest2 = getattr(getattr(rcfg, "sampling", None), "rest2", None)
+                check_rest2_windows(schedule, solvent / "schedule.yaml", rest2)
                 schedule.notes.append("the windows of the solvent leg (lambda_schedule.adaptive.legs: solvent)")
                 return schedule
             if alone:
@@ -599,9 +616,40 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
 
 
 
+def hybrid_als_settings(rcfg, leg: str):
+    """One leg's precalculation. Workers receive the same ladder for the candidate and simulated states."""
+    from cufep.alchemy.schedule import AlsSettings
+
+    a = rcfg.lambda_schedule.adaptive
+    rest2 = rcfg.sampling.rest2
+    path = rest2.path()
+    return AlsSettings(overlap_threshold=a.overlap_threshold, overlap_matrix=a.overlap_matrix,
+                       candidates=a.candidates, initial_windows={"morph": a.initial_windows},
+                       window_ps=a.window(leg), equilibration_ps=a.equilibration(leg),
+                       sample_interval_ps=a.sample_interval_ps, start_configurations=a.start_configurations,
+                       walk_ps=a.walk_ps, max_windows=a.max_windows, rest2_scale=max(1.0, float(rest2.scale)),
+                       path=None if path is None else path.to_dict())
+
+
+def placed_hybrid_windows(run, pool_spec, ctx, integ, als, n_atoms: int):
+    """Place the morph windows of this leg by thermodynamic length. Record the walk and both placements as
+    integrated, since each half of the MD is rounded independently to steps and sample intervals."""
+    from cufep.engine.leg import length_windows
+    from cufep.steps import md_steps
+
+    first = {"morph": run.cfg.lambda_schedule.placement_values(run.job.leg)}
+    schedule, configs = length_windows(run, pool_spec, ctx, integ, STAGES, als, first, n_atoms)
+    dt = pool_spec.timestep_fs
+    stretch = schedule.provenance["placement_md_ps_integrated"]
+    how = {"start_configurations": f"walk before two placements of {stretch:g} ps each",
+           "walk_ps": md_steps(als.walk_ps, dt) * dt / 1000.0, "window_md_ps": 2 * stretch,
+           "windows": "placed by thermodynamic length in this precalculation"}
+    return schedule, configs, how
+
+
 def run_hybrid_leg(job: EdgeLegJob) -> dict:
     """Run (or resume, or extend) one leg of an edge and return its result."""
-    from cufep.alchemy.schedule import AlsSettings, schedule_from_windows
+    from cufep.alchemy.schedule import schedule_from_windows
     from cufep.engine.leg import (
         adaptive_windows,
         check_kept_windows,
@@ -644,6 +692,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
     n_atoms = hybrid.system.getNumParticles()
     is_complex = job.leg == "complex"
     rest2 = rcfg.sampling.rest2
+    leg_path = rest2.path()
     rest2_scale = rest2.scale if rest2.scale > 1.0 else 1.0
     log(f"hybrid: {len(hybrid.core)} core atoms, {len(hybrid.unique_old)} unique to "
         f"{built.info['ligand_a']}, {len(hybrid.unique_new)} unique to {built.info['ligand_b']}; "
@@ -700,15 +749,6 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         return starts_from(run, spec_of(ends, "openmm", seed=seed + 29), schedule, start, hybrid.system, n_atoms,
                            MINIMIZE_STEPS, START_MD_PS)
 
-    def als_of_leg() -> AlsSettings:
-        """The settings of a precalculation of this leg (``lambda_schedule.adaptive``)."""
-        a = rcfg.lambda_schedule.adaptive
-        return AlsSettings(overlap_threshold=a.overlap_threshold, overlap_matrix=a.overlap_matrix,
-                           candidates=a.candidates, initial_windows={"morph": a.initial_windows},
-                           window_ps=a.window(job.leg), equilibration_ps=a.equilibration(job.leg),
-                           sample_interval_ps=a.sample_interval_ps, start_configurations=a.start_configurations,
-                           walk_ps=a.walk_ps, max_windows=a.max_windows, rest2_scale=float(rest2_scale))
-
     def starts_of_given_windows(schedule, backend: str) -> tuple[list, dict]:
         """The start configurations of windows that the leg does not choose itself, and how they were made
         (``lambda_schedule.start_configurations``): from the end of the pre-equilibration
@@ -718,7 +758,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         differ in their lambda values alone."""
         if rcfg.lambda_schedule.start_configurations == "pre_equilibration":
             return from_pre_equilibration(schedule), dict(starting)
-        als = als_of_leg()
+        als = hybrid_als_settings(rcfg, job.leg)
         pool_spec = spec_of(ends, backend, seed=seed + 23)
         ctx, integ = leg_context(pool_spec, hybrid.system, start[1], start[0], start[2], run.device0, seed,
                                  start=start_of_the_process(run.job), log=log)
@@ -733,7 +773,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
             raise WorkflowError("the lambda schedule of this leg was made with a REST2 scale of "
                                 f"{scale_named(schedule.rest2_scale)} but sampling.rest2.scale is "
                                 f"{scale_named(rest2.scale)}")
-        check_rest2_windows(schedule, job.leg)
+        check_rest2_windows(schedule, job.leg, rest2)
 
     def run_with(backend: str):
         from cufep.alchemy.gamd_schedule import check_reuse, without_calibration
@@ -741,7 +781,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
 
         ls = rcfg.lambda_schedule
         # ---- 3. lambda windows ---------------------------------------------------------------
-        stored = stored_windows(leg_dir, job.leg, STAGES, settings, log)
+        stored = stored_windows(leg_dir, job.leg, STAGES, settings, log, leg_path)
         if stored is not None:
             schedule, configs, _made = stored
             check_scale(schedule)
@@ -755,7 +795,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                 # samples are of these windows, so they are kept and only their start configurations are made
                 # again, whatever lambda_schedule asks now (review of PR #18). A schedule that is not one of this
                 # leg stops the run here, before anything of the leg is written
-                schedule = _schedule_of_this_leg(leg_dir / "schedule.yaml", job.leg, STAGES)
+                schedule = _schedule_of_this_leg(leg_dir / "schedule.yaml", job.leg, STAGES, leg_path)
                 check_scale(schedule)
                 check_reuse(run, schedule, timestep_fs)
                 production = spec_of([st.to_dict() for st in schedule.states], backend, seed=seed + 17,
@@ -778,20 +818,23 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                 values = ls.windows_of(job.leg)
                 schedule = schedule_from_windows(STAGES, {"morph": values},
                                                  {"morph": values if isinstance(values, int) else len(values)},
-                                                 rest2_scale)
+                                                 rest2_scale, path=leg_path)
                 cfgs, made = starts_of_given_windows(schedule, backend)
                 how = {**made, "windows": "given"}
             elif a.legs == "each" or job.leg == "solvent":
-                als = als_of_leg()
+                als = hybrid_als_settings(rcfg, job.leg)
                 pool_spec = spec_of(ends, backend, seed=seed + 23)
                 # the Context of this process, which walks through the windows of the first iteration
                 ctx, integ = leg_context(pool_spec, hybrid.system, start[1], start[0], start[2], run.device0, seed,
                                          start=start_of_the_process(run.job), log=log)
-                schedule, cfgs = adaptive_windows(run, pool_spec, ctx, integ, STAGES, als, n_atoms)
+                if ls.mode == "thermodynamic_length":
+                    schedule, cfgs, how = placed_hybrid_windows(run, pool_spec, ctx, integ, als, n_atoms)
+                else:
+                    schedule, cfgs = adaptive_windows(run, pool_spec, ctx, integ, STAGES, als, n_atoms)
+                    how = {"start_configurations": als.start_configurations,
+                           **({"walk_ps": float(als.walk_ps)} if als.start_configurations == "walk" else {}),
+                           "windows": "chosen by this precalculation"}
                 del ctx, integ
-                how = {"start_configurations": als.start_configurations,
-                       **({"walk_ps": float(als.walk_ps)} if als.start_configurations == "walk" else {}),
-                       "windows": "chosen by this precalculation"}
             else:
                 placement = _schedule_from_solvent(rcfg, edge_dir, job.repeat, log, job.control)
                 schedule = without_calibration(placement)
@@ -827,6 +870,10 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                             "hot_residues": built.hot_residues, "torsion_terms_scaled": hybrid.rest2_torsions,
                             "scale_of_window": [float(st.rest2_scale) for st in schedule.states],
                             **rest2_ligand_record(hybrid)}}
+    if rest2.normalize_improper_order:
+        run_record["rest2"]["normalize_improper_order"] = True
+    if leg_path is not None:
+        run_record["rest2"]["ladder"] = rest2.ladder
     result = hybrid_leg_result(leg_dir, rcfg, run_record, built, samples=samples, schedule=schedule)
     run.timed("analysis", t_analysis)
     finish_leg(run, result, backend_name, n_atoms, {"edge": job.edge})
@@ -1060,6 +1107,7 @@ def hybrid_leg_result(leg_dir: Path, analysis, run_record: dict, built: HybridLe
     free energy along the path (``delta_g``) is that of transforming A into B in the leg, and what the hybrid
     topology is made of."""
     from cufep.engine.leg import path_result
+    from cufep.rbfe.amides import amide_numbers
     from cufep.workflow import gcmc_numbers, water_moves_of
 
     result, of = path_result(leg_dir, analysis, run_record, {"edge": run_record.get("edge")}, samples=samples,
@@ -1078,6 +1126,9 @@ def hybrid_leg_result(leg_dir: Path, analysis, run_record: dict, built: HybridLe
     # the terminal flip moves of the production that is analysed, by lambda window, and what the samples record of
     # the moves (None: the leg made none)
     result["terminal_flip"] = flip_numbers(of["samples"], of["first"], of["conditions"])
+    amides = amide_numbers(of["samples"], of["first"], of["conditions"])
+    if amides is not None:
+        result["amides"] = amides
     # how the samples treated the bonded terms of the dummies: the two legs of an edge must agree in it before they
     # are subtracted (cufep.rbfe.run.edge_result; review of f3559f6)
     result["dummy_bonded_terms"] = dummy_terms_of(of["conditions"])

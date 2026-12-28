@@ -324,11 +324,12 @@ class _Hybrid:
         return (MORPH,)
 
     @staticmethod
-    def stage_state(stage: str, lam: float, stages=None, rest2_scale: float = 1.0) -> HybridState:
+    def stage_state(stage: str, lam: float, stages=None, rest2_scale: float = 1.0, *,
+                    ladder: str = "linear") -> HybridState:
         if canonical_stage(stage) != MORPH:
             raise ValueError(f"'{stage}' is not the stage of a relative transformation")
         lam = float(min(1.0, max(0.0, lam)))
-        scale = 1.0 if rest2_scale == 1.0 else rest2_scale_along_leg(stages or [MORPH], MORPH, lam, rest2_scale)
+        scale = rest2_scale_along_leg(stages or [MORPH], MORPH, lam, rest2_scale, ladder=ladder)
         return HybridState(lam, scale)
 
     @staticmethod
@@ -346,5 +347,29 @@ class _Hybrid:
 
 PROTOCOL = _Hybrid()
 
+
+class GeometricPath:
+    """The optional geometric REST2 ladder on the ordinary hybrid path.
+
+    The same path record travels to workers evaluating candidate energies and into schedule.yaml.
+    The default linear ladder has no path record, as in every earlier run.
+    """
+
+    stages = PROTOCOL.stages
+    is_first_path = False
+
+    @staticmethod
+    def to_dict() -> dict:
+        return {"protocol": HYBRID, "rest2_ladder": "geometric"}
+
+    @staticmethod
+    def state(stage: str, lam: float, rest2_scale: float = 1.0) -> HybridState:
+        return PROTOCOL.stage_state(stage, lam, rest2_scale=rest2_scale, ladder="geometric")
+
+    @staticmethod
+    def ends() -> tuple[HybridState, HybridState]:
+        return HybridState(0.0), HybridState(1.0)
+
+
 __all__ = ["HybridState", "HybridEnergyEvaluator", "lambda_functions", "validate_hybrid_states", "MORPH",
-           "STERIC_LAMBDAS", "PROTOCOL"]
+           "STERIC_LAMBDAS", "PROTOCOL", "GeometricPath"]

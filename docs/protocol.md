@@ -930,6 +930,13 @@ dispersion correction when an epsilon offset changes, the cuPotential plugin doe
 therefore differ by a constant per window in the scaled windows; the end states and the
 free energy are not affected, and a leg is sampled by one backend.
 
+For relative calculations the [RBFE protocol](rbfe.md) also specifies experimental options
+for the [accuracy comparison](plans/2026-12-28-rbfe-accuracy.md). An edge can use a saved
+multi-conformer mean charge vector per ligand. The perturbed REST2 region can treat equivalent
+improper orders alike when selecting atoms. The temperature ratio can follow a geometric
+ladder. Each leg can redistribute its windows by thermodynamic length. Optional amide
+observations use the window assignment before exchange. All five options default to off.
+
 ## Selective dihedral GaMD
 
 [Gaussian accelerated molecular dynamics](https://doi.org/10.1021/acs.jctc.5b00436)

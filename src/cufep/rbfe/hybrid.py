@@ -334,7 +334,8 @@ def perturbed_atoms(core: set[int], unique: set[int], terms_with_unique, core_te
 
 def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.System, positions_b, ligand_b,
                        core_map: dict[int, int], softcore_alpha: float = SOFTCORE_ALPHA, rest2: bool = False,
-                       rest2_atoms=(), dummy_bonded_terms: str = "all", rest2_region: str = "ligand") -> HybridSystem:
+                       rest2_atoms=(), dummy_bonded_terms: str = "all", rest2_region: str = "ligand", *,
+                       normalize_improper_order: bool = False) -> HybridSystem:
     """The hybrid System of two end states.
 
     ``system_a`` and ``system_b`` hold the same environment, atom for atom in the same order, and the
@@ -342,12 +343,15 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     to atoms of ligand B (indices of the Systems). ``positions_*`` are in nm; the hybrid has the positions
     of A and, for the unique new atoms, those of B. ``rest2_atoms`` are environment atoms (indices of A,
     which are those of the hybrid) of the hot region; with ``rest2_region`` "ligand" the whole ligand is in it,
-    with "perturbed" the atoms of :func:`perturbed_atoms` and no atom of the environment.
+    with "perturbed" the atoms of :func:`perturbed_atoms` and no atom of the environment. In the latter region
+    ``normalize_improper_order`` considers equivalent listings of impropers when selecting hot atoms only.
     """
     if rest2_region not in ("ligand", "perturbed"):
         raise AlchemyError(f"rest2_region is ligand or perturbed, not {rest2_region!r}")
     if rest2_region == "perturbed" and len(tuple(rest2_atoms)):
         raise AlchemyError("the perturbed region of REST2 has no atoms of the environment")
+    if normalize_improper_order and (not rest2 or rest2_region != "perturbed"):
+        raise AlchemyError("normalize_improper_order requires REST2 with the perturbed region")
     lig_a, lig_b = sorted(int(i) for i in ligand_a), sorted(int(i) for i in ligand_b)
     set_a, set_b = set(lig_a), set(lig_b)
     core_map = {int(i): int(j) for i, j in core_map.items()}
@@ -658,15 +662,25 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     # A and on for B, with the same energy in every configuration.)
     def either_way(key):
         atoms, per, phase, kk = key
+        # SMIRNOFF lists the three neighbours of an improper centre in either cyclic sense. Swapping the
+        # middle two atoms negates the dihedral, preserving cos(n*phi - phase) for phases 0 and pi. Check
+        # at the same precision as torsion_terms and count each occurrence. Keep the force terms as listed.
+        if normalize_improper_order and atoms[0] in core_set and phase in (0.0, round(math.pi, 12)) and any(
+                all(_pair(c, j) in bonds_hybrid for j in atoms if j != c) for c in atoms):
+            i, j, m, n = atoms
+            swapped = (i, m, j, n)
+            return (min(atoms, atoms[::-1], swapped, swapped[::-1]), per, phase, kk)
         return (min(atoms, atoms[::-1]), per, phase, kk)
 
     listed = {}
     for end, terms in (("old", old_terms), ("new", new_terms)):
         for key, same in terms.items():
-            listed[end, either_way(key)] = listed.get((end, either_way(key)), 0) + len(same)
+            term = end, either_way(key)
+            listed[term] = listed.get(term, 0) + len(same)
 
     def both_have(key) -> bool:
-        return listed.get(("old", either_way(key)), 0) == listed.get(("new", either_way(key)), 0)
+        term = either_way(key)
+        return listed.get(("old", term), 0) == listed.get(("new", term), 0)
 
     # a term both ends have (as many times as both have it) is standard; the others go from one end to the other
     for key in sorted(old_terms.keys() & new_terms.keys()):

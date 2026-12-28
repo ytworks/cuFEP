@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from cufep.files import publish_text
+from cufep.rbfe.charges import assign_charges, charge_inputs
 
 
 def edge_name(a: str, b: str) -> str:
@@ -68,21 +69,20 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
     """Build and write the end states of both legs of the edge A -> B and its mapping. ``cfg`` is the
     configuration of the run (:class:`cufep.rbfe.config.RbfeConfig`)."""
     from cufep.prep.forcefield import ForceFieldSpec, SystemSpec, create_system, make_forcefield
-    from cufep.prep.ligand import assign_partial_charges
     from cufep.prep.solvate import SolvationSpec, combine, ligand_atom_indices, min_box_height_nm, solvate
     from cufep.rbfe.mapping import constrained_bond_rule, kartograf_mapping, lomap_score
     from cufep.workflow import WorkflowError, _check_box, _remove_clashing_waters, check_ligand
 
     prep_dir = Path(edge_dir) / "prep"
     done = prep_dir / "prep.json"
-    made_from = edge_made_from(cfg, ligand_a, ligand_b, box_shape)
-    info = prepared_edge(cfg, ligand_a, ligand_b, edge_dir, box_shape)
+    made_from, charges = _edge_inputs(cfg, ligand_a, ligand_b, box_shape)
+    info = _matching_preparation(edge_dir, made_from)
     if info is not None:
         return info
     prep_dir.mkdir(parents=True, exist_ok=True)
     for lig in (ligand_a, ligand_b):
         check_ligand(lig)
-        assign_partial_charges(lig, cfg.forcefield.ligand_charges, cache_dir=Path(cfg.output.dir) / "cache")
+    assign_charges(cfg, (ligand_a, ligand_b), charges)
     if ligand_a.formal_charge != ligand_b.formal_charge:
         raise WorkflowError(f"{ligand_a.name} -> {ligand_b.name} changes the net charge; this version has no "
                             "treatment of a charge change")
@@ -176,13 +176,17 @@ def prepared_edge(cfg, ligand_a, ligand_b, edge_dir: Path, box_shape: str) -> di
     """The record of the prepared systems of an edge if they exist and this run can take them, None if there are
     none yet; WorkflowError if they were made from other inputs or settings. Writes nothing: a run checks every edge
     it runs with it before it writes anything (review of PR #17)."""
+    return _matching_preparation(edge_dir, edge_made_from(cfg, ligand_a, ligand_b, box_shape))
+
+
+def _matching_preparation(edge_dir, made_from):
     from cufep.workflow import WorkflowError
 
     prep_dir = Path(edge_dir) / "prep"
     info = prep_record(edge_dir)
     if info is None:
         return None
-    if info.get("made_from") != edge_made_from(cfg, ligand_a, ligand_b, box_shape):
+    if info.get("made_from") != made_from:
         raise WorkflowError(f"the prepared systems in {prep_dir} were made from other inputs or settings; "
                             "remove the directory of the edge to prepare it again")
     return info
@@ -210,16 +214,21 @@ def prep_record(edge_dir: Path) -> dict | None:
 
 def edge_made_from(cfg, ligand_a, ligand_b, box_shape: str) -> dict:
     """What the prepared systems of an edge are made from: the inputs (digests) and the settings that enter."""
+    return _edge_inputs(cfg, ligand_a, ligand_b, box_shape)[0]
+
+
+def _edge_inputs(cfg, ligand_a, ligand_b, box_shape):
     import hashlib
 
     digest = hashlib.sha256(Path(cfg.system.protein).read_bytes()).hexdigest()
+    field, charges = charge_inputs(cfg.forcefield, (ligand_a, ligand_b))
     return {"protein_sha256": digest, "ligand_a": ligand_a.digest(), "ligand_b": ligand_b.digest(),
-            "forcefield": cfg.forcefield.model_dump(mode="json"), "membrane": cfg.membrane.model_dump(mode="json"),
+            "forcefield": field, "membrane": cfg.membrane.model_dump(mode="json"),
             "solvation": cfg.solvation.model_dump(mode="json"), "box_shape": box_shape,
             "mapping": cfg.mapping.model_dump(mode="json"), "backend": cfg.backend.name,
             # the pH sets the protonation states of a protein given without hydrogens (review of PR #17)
             "thermodynamics": {"ionic_strength_M": cfg.thermodynamics.ionic_strength_M, "ph": cfg.thermodynamics.ph},
-            "dynamics": {k: getattr(cfg.dynamics, k) for k in ("cutoff_nm", "hmr_mass_amu", "constraints")}}
+            "dynamics": {k: getattr(cfg.dynamics, k) for k in ("cutoff_nm", "hmr_mass_amu", "constraints")}}, charges
 
 
 def load_end_states(edge_dir: Path, leg: str) -> dict:
