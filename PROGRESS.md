@@ -40,7 +40,7 @@ The comparison stopped on request after 67 new calculations. TYK2 is complete. A
 at 9 and 12 windows, with only two pilot edges at 16. No GPU jobs remain from this comparison.
 Plan: docs/plans/2026-12-25-rbfe-initial-windows.md.
 In progress: docs/plans/2026-12-28-binding-benchmark-coverage.md. CPU checks cover all 72 directed
-edges at plan time and 11 holo complexes after short MD. Default study planned (2026-12-29-binding-defaults.md). GPU validation and production accuracy remain open.
+edges at plan time and 11 holo complexes after short MD. Parameter comparisons planned for 72 RBFE edges and 44 ABFE ligands (2026-12-29-binding-defaults.md). GPU validation and production accuracy remain open.
 
 | item | status |
 |---|---|
@@ -111,6 +111,12 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-29 — [design] Compare binding parameters on complete series
+- What: check both GPU backends before short integration runs and paired full-map studies.
+  Include JNK1 ion selection and population sensitivity. Production accuracy is still open.
+- Why: separate the effects of new sampling parameters before deciding on ordinary defaults.
+- Refs: PR #47, docs/plans/2026-12-29-binding-defaults.md.
 
 ### 2026-12-29 — [amendment] Resolve disconnected networks and expose ordinary protocol settings
 - What: plan directed bridges in a shared pocket, preserve working mapped edges and resolve
