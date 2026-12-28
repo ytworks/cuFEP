@@ -39,7 +39,7 @@ PR #43: each new RBFE leg defaults to 12 initial adaptive windows or 12 fixed wi
 The comparison stopped on request after 67 new calculations. TYK2 is complete. A2A is complete
 at 9 and 12 windows, with only two pilot edges at 16. No GPU jobs remain from this comparison.
 PR #46, docs/plans/2026-12-28-rbfe-accuracy.md, phase 1 in progress. Saved w12 results reproduced.
-P1–P3 opt-in settings implemented. Short GPU checks on TYK2 and A2A complete. Pilot MD pending.
+P1–P3 pilot ready in spikes/rbfe_accuracy.sh. Short GPU checks on both targets complete. Pilot MD pending.
 
 | item | status |
 |---|---|
@@ -110,6 +110,14 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-28 — [progress] Prepare independent pilot runs and paired reports
+- What: A frozen pilot runs only selected edges. It shares complete, verified preparation
+  by charge source and checks input hashes, individual leg records and move attempts on resume.
+  Three independent repeats feed the error, uncertainty, warning and per-leg comparison tables.
+  Verified TYK2 preparation under all three charge methods and the reuse of the control systems.
+  GPU tests passed for all 138 cases. Focused CPU tests passed for 86 cases including the harness.
+- Refs: PR #46, docs/plans/2026-12-28-rbfe-accuracy.md, spikes/rbfe_accuracy.py.
 
 ### 2026-12-28 — [progress] Implement the RBFE comparisons for Phase 1
 - What: Added opt-in charge averages, improper equivalence, geometric REST2, amide observations
