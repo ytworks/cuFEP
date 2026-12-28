@@ -39,7 +39,7 @@ PR #43: each new RBFE leg defaults to 12 initial adaptive windows or 12 fixed wi
 The comparison stopped on request after 67 new calculations. TYK2 is complete. A2A is complete
 at 9 and 12 windows, with only two pilot edges at 16. No GPU jobs remain from this comparison.
 PR #46, docs/plans/2026-12-28-rbfe-accuracy.md, phase 1 in progress. Saved w12 results reproduced.
-P1–P3 pilot ready in spikes/rbfe_accuracy.sh. Short GPU checks on both targets complete. Pilot MD pending.
+P1–P3 pilot running on eight GPUs (rbfe45-8ae10a274fb8). Review the pilot before any full rollout.
 
 | item | status |
 |---|---|
@@ -110,6 +110,14 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-28 — [progress] Launch the Phase 1 RBFE pilot
+- What: Verified all 33 charge triples from 245 selected conformers plus the input poses.
+  The frozen image reproduced both charge files. Started the 96 batches at TYK2 w12 r0,
+  with three repeats of 16 conditions and only the selected edges. No accuracy estimates yet.
+  The queue stops for review. Check the Docker exit status and state.json before resuming.
+- Refs: PR #46, docs/plans/2026-12-28-rbfe-accuracy.md, 8ae10a274fb8,
+  runs/rbfe_accuracy/8ae10a274fb8/ in the pilot archive on the GPU host.
 
 ### 2026-12-28 — [progress] Prepare independent pilot runs and paired reports
 - What: A frozen pilot runs only selected edges. It shares complete, verified preparation
