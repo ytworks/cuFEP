@@ -8,6 +8,10 @@
 | `thrombin_grandfep` | Thrombin, RBFE | Hui and de Groot | 21 states, 21 edges |
 | `thrombin_abfep_holo` | Thrombin, experimental ABFE | Chen et al., holo | 11 ligands, 3 repeats each |
 
+For choosing defaults, follow the [paired comparison plan](../docs/plans/2026-12-29-binding-defaults.md).
+The public NPT control, the manually centred water move and the 5 ns absolute
+benchmark each differ from an ordinary calculation.
+
 ## Published maps
 
 The three new entries use the published input states and directed maps with cuFEP's

@@ -40,7 +40,7 @@ The comparison stopped on request after 67 new calculations. TYK2 is complete. A
 at 9 and 12 windows, with only two pilot edges at 16. No GPU jobs remain from this comparison.
 Plan: docs/plans/2026-12-25-rbfe-initial-windows.md.
 In progress: docs/plans/2026-12-28-binding-benchmark-coverage.md. CPU checks cover all 72 directed
-edges at plan time and 11 holo complexes after short MD. GPU validation and production accuracy remain open.
+edges at plan time and 11 holo complexes after short MD. Default study planned (2026-12-29-binding-defaults.md). GPU validation and production accuracy remain open.
 
 | item | status |
 |---|---|
@@ -111,6 +111,14 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-29 — [design] Compare ordinary defaults against one frozen candidate
+- What: generate the full Thrombin water by placement design, the JNK1 controls, independent
+  paired confirmation inputs and ordinary single-edge checks. Keep the ABFE study on hold.
+- Why: the public controls differ from ordinary inputs. Select on one map and confirm elsewhere.
+- Verification: stock Docker read all 15 screening arms, all 11 candidate designs and their
+  single-edge files. No production, no changes to defaults.
+- Refs: docs/plans/2026-12-29-binding-defaults.md, spikes/binding_default_plans.py, PR #47.
 
 ### 2026-12-29 — [amendment] Full inputs and placement methods for both protocols
 - What: generate editable ABFE and RBFE inputs with automatic choices and optional blocks.
