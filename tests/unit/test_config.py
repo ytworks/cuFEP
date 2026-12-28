@@ -130,9 +130,10 @@ def test_every_setting_has_a_default():
     """Only the two input files are required; nothing else is left undefined."""
     dumped = Config.model_validate(BASE).model_dump(mode="json")
     # null where a setting names nothing of its own: all ligands, anchors that are chosen, no file of windows,
-    # no well of the representative frame, and the water model of the bilayer, which is then forcefield.water
+    # no well of the representative frame, and inherited water model and cofactor charge method
     optional = {("system", "ligand_names"), ("restraints", "host_atoms"), ("restraints", "guest_atoms"),
-                ("lambda_schedule", "file"), ("lambda_schedule", "start_well"), ("membrane", "water")}
+                ("lambda_schedule", "file"), ("lambda_schedule", "start_well"), ("membrane", "water"),
+                ("forcefield", "cofactor_charges")}
 
     def walk(node, path=()):
         for key, value in node.items():
@@ -535,7 +536,9 @@ def test_rest2_is_on_by_default_and_can_be_set(tmp_path):
         write(tmp_path, {**BASE, "sampling": {"rest2": {"scale": 2, "region": "pocket", "residues": ["A:960"]}}})
     )
     assert "protein residues within 0.4 nm of it (A:960)" in lambda_window_table(cfg)
-    for bad in ({"scale": 0.9}, {"region": "protein"}, {"pocket_cutoff_nm": 0}):
+    cfg = load_config(write(tmp_path, {**BASE, "sampling": {"rest2": {"region": "protein"}}}))
+    assert "the ligand and the entire protein" in lambda_window_table(cfg)
+    for bad in ({"scale": 0.9}, {"region": "unknown"}, {"pocket_cutoff_nm": 0}):
         with pytest.raises(ValidationError):
             load_config(write(tmp_path, {**BASE, "sampling": {"rest2": bad}}))
 

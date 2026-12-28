@@ -158,14 +158,16 @@ def apo_made_from(cfg, ligand, membrane: bool, box_shape: str) -> dict:
 def check_apo(cfg, ligand, lig_dir: Path, membrane: bool, box_shape: str, log=print) -> dict | None:
     """The record of the prepared receptor without the ligand, if it is there and this run can use it (None:
     not prepared yet); WorkflowError if it was made from other input or settings."""
-    from cufep.workflow import check_made_from
+    from cufep.workflow import check_made_from, legacy_receptor_contradictions
 
     done = Path(lig_dir) / "prep" / "apo.json"
     if not done.exists():
         return None
     info = json.loads(done.read_text())
-    check_made_from("the prepared receptor without the ligand", done, info.get("made_from"),
-                    apo_made_from(cfg, ligand, membrane, box_shape), log)
+    stored = info.get("made_from")
+    check_made_from("the prepared receptor without the ligand", done, stored,
+                    {} if stored is None else apo_made_from(cfg, ligand, membrane, box_shape), log,
+                    contradictions=legacy_receptor_contradictions(cfg) if stored is None else [])
     return info
 
 

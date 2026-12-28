@@ -30,6 +30,11 @@ class AutoReport:
         return "\n".join(lines) + "\n"
 
 
+def automatic_box_shape(cfg) -> str:
+    """Shape for the alchemical complex, also used to verify recorded runs."""
+    return "cube" if cfg.membrane.in_complex_leg else "dodecahedron"
+
+
 def resolve(cfg: Config, protein=None) -> tuple[Config, AutoReport]:
     """Return a copy of ``cfg`` without static ``auto`` values, and the reasons."""
     from cufep.scheduler import check_gpus, detect_gpus
@@ -46,7 +51,7 @@ def resolve(cfg: Config, protein=None) -> tuple[Config, AutoReport]:
         # (cufep.prep.membrane), so with membrane.complex_leg: water the complex of the alchemical run gets the
         # box of a complex in water
         in_leg = bool(out.membrane.in_complex_leg)
-        out.solvation.box_shape = "cube" if in_leg else "dodecahedron"
+        out.solvation.box_shape = automatic_box_shape(out)
         report.add("solvation.box_shape", out.solvation.box_shape,
                    "bilayers need a rectangular box" if in_leg else
                    "fewest atoms for a complex in water (OpenFE's default); the bilayer of the MD for the "

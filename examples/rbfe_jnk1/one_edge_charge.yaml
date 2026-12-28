@@ -1,0 +1,20 @@
+# One transformation between specified microstates (0 -> +1). For the full map use the benchmark command.
+system:
+  protein: ../../benchmarks/jnk1_charge/inputs/jnk1_protein.pdb
+  ligands: ../../benchmarks/jnk1_charge/inputs/jnk1_ligands.sdf
+  ligand_names: [6a, 19a_charg]
+network:
+  edges: [[6a, 19a_charg]]
+backend:
+  name: openmm
+thermodynamics:
+  ph: 7.2
+alchemy:
+  charge_change: water_to_ion
+sampling:
+  gcmc:
+    enabled: false
+  rest2:
+    region: ligand
+output:
+  dir: runs/jnk1_6a_to_19a_charg

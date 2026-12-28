@@ -1,0 +1,16 @@
+# The same edge, with a fixed number of waters in the complex.
+system:
+  protein: protein.pdb
+  ligands: ligands.sdf
+  ligand_names: [ejm_31, ejm_46]
+network:
+  edges: [[ejm_31, ejm_46]]
+backend:
+  name: openmm
+sampling:
+  gcmc:
+    enabled: false
+  water_swap:
+    enabled: true
+output:
+  dir: runs/tyk2_31_to_46_swap

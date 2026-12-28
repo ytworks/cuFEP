@@ -26,6 +26,86 @@ def _mol(smiles: str):
     return Chem.AddHs(Chem.MolFromSmiles(smiles))
 
 
+@pytest.mark.parametrize("smiles, axis, degrees", [
+    ("C=CCC", (1, 2), 60), ("CCCC", (1, 2), 120), ("Cc1ccccc1", (0, 1), 180),
+])
+def test_selected_axes_use_the_pivot_side_and_reverse_with_the_opposite_sign(smiles, axis, degrees):
+    from cufep.sampling.terminal_flip import proposed
+
+    mol = _mol(smiles)
+    core = {i: i for i in range(mol.GetNumAtoms())}
+    (group,), _ = hybrid_flip_groups(mol, mol, core, *ligand_graph(mol, mol, core), axes=[("A", *axis)])
+    anchor, pivot = axis
+    assert pivot in group.mobile and anchor not in group.mobile
+    positions = np.random.default_rng(11).normal(size=(mol.GetNumAtoms(), 3))
+    positions[anchor], positions[pivot] = [-1, 0, 0], [0, 0, 0]
+    atom = pivot + 1
+    positions[atom] = [0, 1, 0]
+    box = np.eye(3)
+    y, matrix, second = proposed(positions, box, group)
+    assert second is None
+    assert np.allclose(y[atom], [0, np.cos(np.radians(degrees)), np.sin(np.radians(degrees))])
+    assert np.linalg.det(matrix) == pytest.approx(1)
+    assert np.allclose(proposed(y, box, group, sign=-1)[0], positions)
+
+
+@pytest.mark.parametrize("axes", [
+    [["A", 2, 2]], [["A", 1, -1]], [["B", 1, 2], ["B", 2, 1]], [["A", True, 2]], [["C", 0, 1]],
+])
+def test_invalid_axes_are_refused_in_the_configuration(axes):
+    from cufep.rbfe.config import TerminalFlipConfig
+
+    with pytest.raises(ValueError, match="axes"):
+        TerminalFlipConfig(axes=axes)
+
+
+def test_an_explicit_axis_must_match_both_ligands_and_the_hybrid_constraints():
+    a, b = _mol("CCCC"), _mol("C=CCC")
+    core = {i: i for i in range(4)}
+    with pytest.raises(ValueError, match="angle class"):
+        hybrid_flip_groups(a, b, core, *ligand_graph(a, b, core), axes=[("A", 1, 2)])
+    with pytest.raises(ValueError, match="outside ligand"):
+        hybrid_flip_groups(a, b, core, *ligand_graph(a, b, core), axes=[("A", 1, 23)])
+    ring = _mol("C1CCC1")
+    with pytest.raises(ValueError, match="outside rings"):
+        hybrid_flip_groups(ring, ring, core, *ligand_graph(ring, ring, core), axes=[("A", 1, 2)])
+    to_a, to_b, bonds, constraints = ligand_graph(a, a, core)
+    with pytest.raises(ValueError, match="constraint"):
+        hybrid_flip_groups(a, a, core, to_a, to_b, bonds, constraints | {(1, 2)}, axes=[("A", 1, 2)])
+    with pytest.raises(ValueError, match="repeats a hybrid bond"):
+        hybrid_flip_groups(a, a, core, to_a, to_b, bonds, constraints, axes=[("A", 1, 2), ("B", 1, 2)])
+
+
+def test_explicit_axis_on_a_separately_mapped_ring_turns_only_the_chosen_endpoint():
+    a, b = _mol("CCc1ccccc1"), _mol("CCc1ccccc1F")
+    core = {0: 0, 1: 1}
+    to_a, to_b, bonds, constraints = ligand_graph(a, b, core)
+    (group,), _ = hybrid_flip_groups(a, b, core, to_a, to_b, bonds, constraints, axes=[("B", 1, 2)])
+    assert group.explicit_degrees == 180 and group.pivot == to_b[2]
+    assert {to_b[i] for i in range(2, 9)} <= set(group.mobile)
+    assert set(group.mobile).isdisjoint(to_a.values())
+    with pytest.raises(ValueError, match="rotate the core"):
+        hybrid_flip_groups(a, b, core, to_a, to_b, bonds, constraints, axes=[("B", 2, 1)])
+
+
+def test_explicit_axes_are_part_of_the_sample_conditions(monkeypatch, tmp_path):
+    from cufep.rbfe import leg
+    from cufep.rbfe.config import RbfeConfig
+
+    mol = _mol("CCCC")
+    core = {i: i for i in range(mol.GetNumAtoms())}
+    monkeypatch.setattr(leg, "edge_ligands", lambda *_: (mol, mol, core))
+    cfg = RbfeConfig.model_validate({"system": {"protein": "p.pdb", "ligands": "l.sdf"},
+                                     "sampling": {"terminal_flip": {"axes": [["A", 1, 2]]}}})
+    stored = leg.flip_settings(cfg, tmp_path, "solvent")
+    assert stored["groups"][0]["degrees"] == 120
+    assert leg.flip_settings(RbfeConfig.model_validate(cfg.model_dump(mode="json")), tmp_path, "solvent") == stored
+    cfg.sampling.terminal_flip.axes = [("A", 2, 1)]
+    assert leg.flip_settings(cfg, tmp_path, "solvent") != stored
+    cfg.sampling.terminal_flip.axes = []
+    assert leg.flip_settings(cfg, tmp_path, "solvent") is None
+
+
 def _groups(smiles: str) -> list[tuple[str, int, bool]]:
     """(element of the anchor, heavy atoms beyond the pivot with the pivot, whether the orientations differ)."""
     mol = _mol(smiles)
@@ -221,6 +301,30 @@ def _context(k_kj_per_nm: float, constraint: bool = False):
     context = mm.Context(system, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
     context.setPositions(_positions())
     return context
+
+
+@pytest.mark.parametrize("degrees", [60, 120])
+def test_signed_moves_sample_both_directions_and_turn_pivot_velocity(degrees):
+    import openmm.unit as u
+
+    group = FlipGroup(0, 1, (1, 2, 3), explicit_degrees=degrees)
+    context = _context(1000.0, constraint=True)
+    mover = FlipMover(FlipSpec([group], 300.0, 1.0), context, seed=7)
+    v = np.array([[0.1, 0.2, 0.3], [0.5, -0.4, 0.3], [0.5, -0.4, 0.3], [0.5, -0.4, 0.3]])
+    signs = set()
+    for _ in range(16):
+        context.setPositions(_positions())
+        context.setVelocities(v)
+        move = mover.attempt()
+        assert move["accepted"]
+        assert move["log_r"] == pytest.approx(120.0 * (1 - np.cos(np.radians(degrees))) / KT)
+        state = context.getState(getPositions=True, getVelocities=True)
+        x = state.getPositions(asNumpy=True).value_in_unit(u.nanometer)
+        w = state.getVelocities(asNumpy=True).value_in_unit(u.nanometer / u.picosecond)
+        signs.add(np.sign(x[2, 2] - 1))
+        assert np.allclose(w[1], w[2]) and np.allclose(w[0], v[0])
+        assert np.linalg.norm(w) == pytest.approx(np.linalg.norm(v))
+    assert signs == {-1, 1}
 
 
 def test_the_flips_alone_keep_the_distribution_of_two_orientations_of_unequal_energy():

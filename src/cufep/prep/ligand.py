@@ -144,7 +144,22 @@ def assign_partial_charges(ligand: Ligand, method: str = "am1bcc", cache_dir: st
                                    toolkit_registry=AmberToolsToolkitWrapper())
     elif method == "am1bcc-nagl":
         from openff.toolkit.utils.nagl_wrapper import NAGLToolkitWrapper
-        mol.assign_partial_charges(NAGL_DEFAULT_MODEL, toolkit_registry=NAGLToolkitWrapper())
+        try:
+            mol.assign_partial_charges(NAGL_DEFAULT_MODEL, toolkit_registry=NAGLToolkitWrapper())
+        except PermissionError:
+            # The wrapper creates its download cache even for the bundled model. With a
+            # read-only home (the Docker image as the caller), load that same verified model
+            # locally with the wrapper's domain check. Charge normalization follows below.
+            from openff.nagl import GNNModel
+            from openff.nagl_models import validate_nagl_model_path
+            from openff.nagl_models._dynamic_fetch import KNOWN_HASHES, assert_hash_equal
+
+            path = Path(validate_nagl_model_path(NAGL_DEFAULT_MODEL))
+            assert_hash_equal(path, KNOWN_HASHES[NAGL_DEFAULT_MODEL])
+            model = GNNModel.load(str(path), eval_mode=True)
+            values = model.compute_property(mol, as_numpy=True, readout_name="am1bcc_charges",
+                                            check_domains=True, error_if_unsupported=True)
+            mol.partial_charges = values.astype(float) * off_unit.elementary_charge
     else:
         raise LigandError(f"unknown ligand charge method '{method}' (am1bcc, am1bcc-nagl)")
 

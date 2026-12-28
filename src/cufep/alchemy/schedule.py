@@ -630,6 +630,7 @@ class AlsSettings:
     #: states of that path
     path: dict | None = None
     gamd: dict | None = None
+    bar_iterations: int = 0
 
 
 def state_at(stage: str, lam: float, stages=None, rest2_scale: float = 1.0, path: dict | None = None):
@@ -1047,7 +1048,7 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
 
     windows = {k: initial_window_indices(s.initial_windows.get(name, 3), s.candidates)
                for k, name in enumerate(stages)}
-    first = {k: list(v) for k, v in windows.items()}        # the start: the rule only adds to it
+    first = {k: list(v) for k, v in windows.items()}
     runs: dict[tuple[int, int], dict] = {}
     start = _snapshot(context, mover)
 
@@ -1118,6 +1119,7 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
         return len({node(k, i) for k in windows for i in windows[k]})
 
     records, status = [], {k: "running" for k in windows}
+    bar_history, remaining = [], dict.fromkeys(windows, s.bar_iterations)
     #: the persistent ID of every window the precalculation has made: those of its start 0, 1, ... in their
     #: order, each window an iteration adds the next number (a window that is taken up again has the one it had)
     ids: dict[tuple[int, int], int] = {}
@@ -1137,6 +1139,18 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
                 energies = gamd_schedule.cross_energies(name, windows[k], members, 1 / (R_GAS * temperature_K))
             else:
                 energies = [run["energies"][name] for run in members]
+            if remaining[k] and len(windows[k]) > 2:
+                from cufep.alchemy.bar_placement import bar_placement
+
+                proposed, detail = bar_placement(energies, windows[k])
+                bar_history.append({"stage": name, "iteration": iteration, **detail})
+                if proposed != windows[k]:
+                    remaining[k] -= 1
+                    windows[k] = proposed
+                    changed = True
+                    log(f"lambda schedule, {name}: BAR redistribution on candidate grid: {proposed}")
+                    continue
+                remaining[k] = 0
             # the element of the matrix of the windows of the stage is always recorded (from the
             # samples of the precalculation; the analysis of the production checks the matrix of all
             # windows of the leg from its own samples); the rule reads it, or each pair alone
@@ -1182,6 +1196,8 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
                                      # the matrix the threshold was compared with (a schedule written
                                      # before this key existed: that of the stage)
                                      "overlap_matrix": s.overlap_matrix,
+                                     **({"bar_iterations": s.bar_iterations, "bar_history": bar_history}
+                                        if s.bar_iterations else {}),
                                      "candidates": s.candidates, "window_ps": s.window_ps,
                                      "equilibration_ps": s.equilibration_ps,
                                      "sample_interval_ps": s.sample_interval_ps,

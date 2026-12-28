@@ -1,0 +1,16 @@
+# Two complete ligands in each leg. No atom mapping is needed.
+system:
+  protein: protein.pdb
+  ligands: ligands.sdf
+  ligand_names: [ejm_31, ejm_46]
+network:
+  edges: [[ejm_31, ejm_46]]
+alchemy:
+  topology: septop
+backend:
+  name: openmm
+sampling:
+  gcmc:
+    enabled: false
+output:
+  dir: runs/tyk2_31_to_46_septop

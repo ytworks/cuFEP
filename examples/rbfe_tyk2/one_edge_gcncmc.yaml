@@ -1,0 +1,23 @@
+# The number of interacting waters can change in the complex. GCNCMC uses one trial per interval.
+system:
+  protein: protein.pdb
+  ligands: ligands.sdf
+  ligand_names: [ejm_31, ejm_46]
+network:
+  edges: [[ejm_31, ejm_46]]
+backend:
+  name: openmm
+lambda_schedule:
+  adaptive:
+    bar_iterations: 2
+sampling:
+  rest2:
+    region: sidechains
+  gcmc:
+    enabled: true
+    interval_ps: 5.0
+    ncmc:
+      stages: 80
+      steps_per_stage: 40
+output:
+  dir: runs/tyk2_31_to_46_gcncmc

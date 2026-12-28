@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, StrictInt, field_validator, model_validator
 
 from cufep.config.schema import (
     AnalysisConfig,
@@ -36,6 +36,8 @@ from cufep.config.schema import (
 
 class RbfeSystem(_Section):
     protein: Path
+    cofactors: list[Path] = Field(default_factory=list)
+    cofactor_chains: list[str] = Field(default_factory=list)
     #: every ligand of the network, each with its pose in the pocket, all in one frame (an SDF)
     ligands: Path
     #: the ligands of the run, by name (default: every record of the SDF)
@@ -93,6 +95,12 @@ class MappingConfig(_Section):
 
 
 class HybridAlchemyConfig(_Section):
+    #: Two complete ligands, independent Boresch restraints and no common atom mapping.
+    topology: Literal["hybrid", "septop"] = "hybrid"
+    #: Equivalent binding orientations omitted by a single-pose SepTop calculation (one per ligand by default).
+    septop_multiplicity: dict[str, StrictInt] = Field(default_factory=dict)
+    #: A change of ligand charge needs an explicit protocol in both legs.
+    charge_change: Literal["reject", "water_to_ion"] = "reject"
     #: alpha of the soft-core Lennard-Jones of Gapsys et al. 2012 (OpenFE's softcore_alpha)
     softcore_alpha: float = Field(default=0.85, gt=0.0, le=1.0)
     #: the bonded terms between the atoms that are dummies at an end and the physical atoms. separated (the default;
@@ -113,6 +121,7 @@ class HybridAdaptiveConfig(_Section):
 
     overlap_threshold: float = Field(default=0.04, gt=0.0, lt=0.5)
     overlap_matrix: Literal["stage", "pair"] = "stage"
+    bar_iterations: int = Field(default=0, ge=0, strict=True, exclude_if=lambda n: not n)
     candidates: int = Field(default=101, ge=3)
     #: the windows of the first iteration: a number of evenly spaced windows or the lambda values
     initial_windows: int | list[float] = DEFAULT_RBFE_WINDOWS
@@ -278,6 +287,21 @@ class TerminalFlipConfig(_Section):
     #: first (a hydroxyl group in the para position): the ring turns and those atoms stay where they are. cuFEP's
     #: own (not in SOMD2's implementation)
     opposite_substituent_stays: bool = True
+    #: [endpoint, anchor, pivot]. Empty keeps automatic aromatic selection and old records.
+    axes: list[tuple[Literal["A", "B"], StrictInt, StrictInt]] = Field(default_factory=list,
+                                                                       exclude_if=lambda axes: not axes)
+
+    @model_validator(mode="after")
+    def _check_axes(self):
+        if self.axes and not self.enabled:
+            raise ValueError("terminal_flip.axes requires terminal_flip.enabled")
+        seen = set()
+        for endpoint, a, b in self.axes:
+            key = (endpoint, frozenset((a, b)))
+            if min(a, b) < 0 or a == b or key in seen:
+                raise ValueError("terminal_flip.axes needs distinct bonds of two different nonnegative atom indices")
+            seen.add(key)
+        return self
 
 
 class RbfeRest2Config(Rest2Config):
@@ -288,7 +312,7 @@ class RbfeRest2Config(Rest2Config):
     the protein; ``ligand`` and ``pocket`` heat the whole hybrid ligand, ``pocket`` (the default of the ABFE, and
     of a relative run until 2026-11-30) also the residues around it in the complex leg."""
 
-    region: Literal["ligand", "pocket", "perturbed"] = "perturbed"
+    region: Literal["ligand", "pocket", "perturbed", "protein", "sidechains"] = "perturbed"
 
     @field_validator("scale")
     @classmethod
@@ -364,6 +388,14 @@ class RbfeConfig(CommonConfig):
     @model_validator(mode="after")
     def _agree(self):
         problems = common_problems(self)
+        if self.alchemy.topology == "septop":
+            if self.sampling.gcmc.enabled or self.sampling.water_swap.enabled or self.sampling.gamd.enabled:
+                problems.append("septop requires sampling.gcmc.enabled, sampling.water_swap.enabled and "
+                                "sampling.gamd.enabled false")
+            if any(n < 1 for n in self.alchemy.septop_multiplicity.values()):
+                problems.append("alchemy.septop_multiplicity requires a positive integer per ligand")
+        elif self.alchemy.septop_multiplicity:
+            problems.append("alchemy.septop_multiplicity requires alchemy.topology: septop")
         if self.membrane.enabled and self.membrane.complex_leg != "bilayer":
             problems.append("membrane.complex_leg: water is a setting of the ABFE; a relative calculation runs the "
                             "complex leg in the bilayer")
@@ -398,7 +430,8 @@ class RbfeConfig(CommonConfig):
 
 #: the settings of a relative configuration that name input files: a relative one is relative to the file it is
 #: written in (:func:`cufep.config.schema.absolute_input_paths`)
-INPUT_PATHS = (("system", "protein"), ("system", "ligands"), ("system", "experiment"))
+INPUT_PATHS = (("system", "protein"), ("system", "ligands"), ("system", "experiment"), ("system", "cofactors"),
+               ("forcefield", "residue_templates"))
 
 
 def load_rbfe_config(path: str | Path) -> RbfeConfig:

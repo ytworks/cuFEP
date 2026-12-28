@@ -117,8 +117,7 @@ LAMBDA_BONDS = "lambda_bonds"
 LAMBDA_ANGLES = "lambda_angles"
 LAMBDA_TORSIONS = "lambda_torsions"
 ELECTROSTATIC_LAMBDAS = (LAMBDA_ELECTROSTATICS_CORE, LAMBDA_ELECTROSTATICS_DELETE, LAMBDA_ELECTROSTATICS_INSERT)
-#: the lambda of the charges of core atoms outside the hot region of REST2 (``rest2_region="perturbed"``): that of
-#: the core without sqrt(s)
+#: the lambda of cold core charges (perturbed region of REST2 or a co-alchemical water), without sqrt(s)
 LAMBDA_ELECTROSTATICS_CORE_COLD = "lambda_electrostatics_core_cold"
 STERIC_LAMBDAS = (LAMBDA_STERICS_CORE, LAMBDA_STERICS_INSERT, LAMBDA_STERICS_DELETE)
 BONDED_LAMBDAS = (LAMBDA_BONDS, LAMBDA_ANGLES, LAMBDA_TORSIONS)
@@ -334,7 +333,8 @@ def perturbed_atoms(core: set[int], unique: set[int], terms_with_unique, core_te
 
 def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.System, positions_b, ligand_b,
                        core_map: dict[int, int], softcore_alpha: float = SOFTCORE_ALPHA, rest2: bool = False,
-                       rest2_atoms=(), dummy_bonded_terms: str = "all", rest2_region: str = "ligand") -> HybridSystem:
+                       rest2_atoms=(), dummy_bonded_terms: str = "all", rest2_region: str = "ligand",
+                       alchemical_waters=(), septop: bool = False) -> HybridSystem:
     """The hybrid System of two end states.
 
     ``system_a`` and ``system_b`` hold the same environment, atom for atom in the same order, and the
@@ -342,7 +342,8 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     to atoms of ligand B (indices of the Systems). ``positions_*`` are in nm; the hybrid has the positions
     of A and, for the unique new atoms, those of B. ``rest2_atoms`` are environment atoms (indices of A,
     which are those of the hybrid) of the hot region; with ``rest2_region`` "ligand" the whole ligand is in it,
-    with "perturbed" the atoms of :func:`perturbed_atoms` and no atom of the environment.
+    with "perturbed" the atoms of :func:`perturbed_atoms` and no atom of the environment. The only
+    allowed changes in the environment are the OHH triples (indices of A) of alchemical_waters.
     """
     if rest2_region not in ("ligand", "perturbed"):
         raise AlchemyError(f"rest2_region is ligand or perturbed, not {rest2_region!r}")
@@ -351,7 +352,9 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     lig_a, lig_b = sorted(int(i) for i in ligand_a), sorted(int(i) for i in ligand_b)
     set_a, set_b = set(lig_a), set(lig_b)
     core_map = {int(i): int(j) for i, j in core_map.items()}
-    if not core_map:
+    if septop and (core_map or not set_a or not set_b):
+        raise AlchemyError("SepTop requires two complete ligands without a shared core")
+    if not septop and not core_map:
         raise AlchemyError("the atom mapping is empty")
     if not set(core_map) <= set_a or not set(core_map.values()) <= set_b:
         raise AlchemyError("the atom mapping has atoms that are not atoms of the ligands")
@@ -386,8 +389,24 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     core_set, old_set, new_set = set(core), set(unique_old), set(unique_new)
     ligand = sorted(core_set | old_set | new_set)
     ligand_set = set(ligand)
+    waters = [tuple(w) for w in alchemical_waters]
+    sites = {i for w in waters for i in w}
+    if waters:
+        if (len(waters) > 2 or any(len(w) != 3 for w in waters) or len(sites) != 3 * len(waters)
+                or not sites <= set(env) or len(tuple(rest2_atoms))):
+            raise AlchemyError("expected one or two distinct cold water triples and no hot environment")
+        difference = math.fsum(particles_a[i][0] for i in lig_a) - math.fsum(particles_b[j][0] for j in lig_b)
+        if not math.isclose(abs(difference), len(waters), abs_tol=1e-8):
+            raise AlchemyError("one alchemical water is required per unit change of charge")
+        for oxygen, h1, h2 in waters:
+            if (not math.isclose(sum(particles_a[i][0] for i in (oxygen, h1, h2)), 0.0, abs_tol=1e-8)
+                    or particles_a[oxygen][2] <= 0 or particles_b[h_to_b[oxygen]][2] <= 0
+                    or particles_b[h_to_b[oxygen]][0] != math.copysign(1, difference)
+                    or any(particles_a[h][2] or particles_b[h_to_b[h]][2] or particles_b[h_to_b[h]][0]
+                           for h in (h1, h2))):
+                raise AlchemyError("alchemical water must become one opposite ion and two noninteracting hydrogens")
     for i, j in zip(env_a, env_b):
-        if particles_a[i] != particles_b[j]:
+        if i not in sites and particles_a[i] != particles_b[j]:
             raise AlchemyError(f"environment atom {i} of A and {j} of B have other parameters")
 
     out = mm.System()
@@ -502,7 +521,7 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     torsions_off: dict[str, set] = {"old": set(), "new": set()}
     #: dihedrals that anchor a dummy at the end at which it is one: (atoms, periodicity, phase, k)
     torsions_added: dict[str, list] = {"old": [], "new": []}
-    if dummy_bonded_terms == "separated":
+    if dummy_bonded_terms == "separated" and not septop:
         from cufep.rbfe.junctions import end_terms
 
         def terms_of(system, forces, to_h, members, unique: str) -> tuple:
@@ -700,6 +719,10 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     nb.setExceptionsUsePeriodicBoundaryConditions(nb_a.getExceptionsUsePeriodicBoundaryConditions())
     for name in ELECTROSTATIC_LAMBDAS:
         nb.addGlobalParameter(name, 0.0)
+    if septop:
+        from cufep.rbfe.septop import CHARGE, DELETE, INSERT
+
+        nb.addGlobalParameter(CHARGE, 0.0)
     #: charges of the ligand: base, and the offsets under core, delete and insert
     charge = {}
     params_a, params_b = {}, {}
@@ -720,6 +743,9 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
             charge[h] = (0.0, 0.0, 0.0, qb)
             params_b[h] = (qb, sb, eb)
             nb.addParticle(0.0, sb, 0.0)
+        elif h in sites:
+            qa, sa, _ = particles_a[h]
+            nb.addParticle(qa, sa, 0.0)          # LJ in the alchemical forces, with no dispersion tail
         else:
             nb.addParticle(*particles_a[h])
     # ---- REST2: the hot atoms of the ligand ----------------------------------------------------
@@ -734,10 +760,15 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     #: cold atoms in the ligand: only then the System differs from that of the whole-ligand region
     partial = hot_ligand != ligand_set
     cold_charge_change = max((abs(charge[h][1]) for h in ligand_set - hot_ligand), default=0.0)
-    if partial:
+    if partial or waters:
         nb.addGlobalParameter(LAMBDA_ELECTROSTATICS_CORE_COLD, 0.0)
     for h in ligand:
         _q0, dc, dd, di = charge[h]
+        if septop:
+            # Both ligands are at full steric coupling throughout the charge swap.
+            if dd or di:
+                nb.addParticleParameterOffset(CHARGE, h, dd + di, 0.0, 0.0)
+            continue
         names = ELECTROSTATIC_LAMBDAS if h in hot_ligand else (LAMBDA_ELECTROSTATICS_CORE_COLD,
                                                                *ELECTROSTATIC_LAMBDAS[1:])
         for name, d in zip(names, (dc, dd, di)):
@@ -818,7 +849,15 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
                 continue                                            # never interact
             pair_kind = kind((i, j))
             end_a, end_b = end_pair(i, j, "a"), end_pair(i, j, "b")
-            if pair_kind == "core":
+            if septop:
+                # Vacuum intramolecular interactions at both ends, retaining
+                # every force-field exception including scaled 1-4 pairs.
+                qq, sigma, epsilon, _ = end_a if pair_kind == "old" else end_b
+                coulomb_terms = [0.0, *[0.0] * 8, qq, 0.0, 0.0, 0.0]
+                sig_a = sig_b = sigma
+                eps_a = eps_b = epsilon
+                flags = (0.0, 0.0)
+            elif pair_kind == "core":
                 exception = end_a[3] or end_b[3]
                 if exception:
                     # an exception at one end at least: charge product and LJ interpolated linearly
@@ -882,12 +921,33 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
             if n_hot and (qq != 0.0 or e != 0.0):
                 nb.addExceptionParameterOffset(REST2_DS if n_hot == 2 else REST2_DQ, k, qq, 0.0, e)
 
+    if waters:
+        from cufep.rbfe.charge import charge_offsets
+
+        # The two H charges vanish linearly in x. Their opposite on O removes the water dipole.
+        # Split the negative of every actual ligand offset over the oxygens, including the
+        # independent insert/delete and REST2 terms. At B each O therefore has its ion charge.
+        offsets = charge_offsets(nb)
+        cold = LAMBDA_ELECTROSTATICS_CORE_COLD
+        for oxygen, h1, h2 in waters:
+            for h in (h1, h2):
+                nb.addParticleParameterOffset(cold, h, -particles_a[h][0], 0.0, 0.0)
+            opposite = {name: -dq / len(waters) for name, dq in offsets.items()}
+            opposite[cold] = opposite.get(cold, 0.0) - particles_a[oxygen][0]
+            for name, delta in opposite.items():
+                nb.addParticleParameterOffset(name, oxygen, delta, 0.0, 0.0)
+
     # ---- Lennard-Jones of the ligand with the environment ------------------------------------
     sc = mm.CustomNonbondedForce(HYBRID_LJ_ENERGY_REST2 if rest2 else HYBRID_LJ_ENERGY)
     sc.setName(HYBRID_LJ_FORCE_NAME)
     sc.addGlobalParameter("softcore_alpha", float(softcore_alpha))
     for name in STERIC_LAMBDAS:
         sc.addGlobalParameter(name, 0.0)
+    if septop:
+        expression = sc.getEnergyFunction().replace(LAMBDA_STERICS_INSERT, INSERT)
+        sc.setEnergyFunction(expression.replace(LAMBDA_STERICS_DELETE, DELETE))
+        sc.addGlobalParameter(INSERT, 0.0)
+        sc.addGlobalParameter(DELETE, 0.0)
     for name in ("sigmaA", "epsilonA", "sigmaB", "epsilonB", "unique_old", "unique_new"):
         sc.addPerParticleParameter(name)
     if rest2:
@@ -902,7 +962,7 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
             row = [params_b[h][1], 0.0, params_b[h][1], params_b[h][2], 0.0, 1.0]
         else:
             _q, s, e = particles_a[h]
-            row = [s, e, s, e, 0.0, 0.0]
+            row = [s, e, *particles_b[h_to_b[h]][1:], 0.0, 0.0]
         sc.addParticle(row + ([1.0 if h in region else 0.0] if rest2 else []))
     sc.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic)
     sc.setCutoffDistance(nb.getCutoffDistance())
@@ -911,12 +971,20 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     # (`use_dispersion_correction: False` for the hybrid; analysis.lrc: none)
     sc.setUseLongRangeCorrection(False)
     environment = set(env)
-    for group in (core_set, old_set, new_set):
-        if group:
-            sc.addInteractionGroup(group, environment)
     for k in range(nb.getNumExceptions()):
         i, j, *_ = nb.getExceptionParameters(k)
         sc.addExclusion(i, j)
+    if waters:
+        # A second group of pairs, all cold. O-O pairs within the one interaction group count once.
+        # The ligand-water pairs belong to sc alone. No x-dependent LJ in the quadratic PME group.
+        ions = mm.XmlSerializer.clone(sc)
+        ions.setName("cufep_ion_lj")
+        ions.addInteractionGroup({w[0] for w in waters}, environment)
+        ions.setForceGroup(HYBRID_GROUP)
+        out.addForce(ions)
+    for group in (core_set, old_set, new_set):
+        if group:
+            sc.addInteractionGroup(group, environment)
 
     # ---- assemble -------------------------------------------------------------------------------
     nb.setForceGroup(MAIN_GROUP)

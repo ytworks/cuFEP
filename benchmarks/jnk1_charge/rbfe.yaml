@@ -1,0 +1,17 @@
+# All five states are retained. The registry supplies the directed map.
+system:
+  protein: inputs/jnk1_protein.pdb
+  ligands: inputs/jnk1_ligands.sdf
+backend:
+  name: openmm
+thermodynamics:
+  ph: 7.2
+alchemy:
+  charge_change: water_to_ion
+sampling:
+  rest2:
+    region: ligand
+  gcmc:
+    enabled: false
+output:
+  dir: runs/benchmark_rbfe_jnk1_charge_full

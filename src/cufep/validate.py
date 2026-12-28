@@ -119,7 +119,7 @@ def verdict(results: dict[str, bool | None]) -> bool:
 def validate(cfg, ligand_name: str | None = None, device: int = 0, echo=print) -> bool:
     from cufep import run as driver
     from cufep.backends.cupotential import CuPotentialBackend
-    from cufep.workflow import ligand_directories, ligands_of_run, select_ligands
+    from cufep.workflow import check_ligand, ligand_directories, ligands_of_run, select_ligands
 
     ok_plugin, why = CuPotentialBackend.available()
     if not ok_plugin:
@@ -127,8 +127,10 @@ def validate(cfg, ligand_name: str | None = None, device: int = 0, echo=print) -
         return False
     # the first ligand only when none is named; a name that is not there is an error, before anything is prepared
     ligands = ligands_of_run(cfg, [ligand_name] if ligand_name else [])
-    resolved, _report, protein, ligands = driver.plan(cfg, echo, ligands)
     ligand = select_ligands(ligands, [ligand_name], "--ligand")[0] if ligand_name else ligands[0]
+    if getattr(ligand, "formal_charge", 0):
+        check_ligand(ligand, cfg)
+    resolved, _report, protein, _ = driver.plan(cfg, echo, [ligand])
     out_dir = Path(resolved.output.dir)
     lig_dir = ligand_directories(out_dir, [ligand.name])[ligand.name]
     # the prepared systems are those of `cufep run` in the same directory: the lock of the directory

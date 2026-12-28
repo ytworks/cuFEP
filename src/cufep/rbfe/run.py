@@ -58,8 +58,12 @@ from cufep.workflow import (
 def ligands_of(rcfg: RbfeConfig) -> list:
     from cufep.prep.ligand import load_ligands
 
-    ligands = select_ligands(load_ligands(rcfg.system.ligands), rcfg.system.ligand_names, "system.ligand_names")
+    records = load_ligands(rcfg.system.ligands)
+    ligands = select_ligands(records, rcfg.system.ligand_names, "system.ligand_names")
     names = [lig.name for lig in ligands]
+    unknown = set(rcfg.alchemy.septop_multiplicity) - {lig.name for lig in records}
+    if unknown:
+        raise WorkflowError(f"alchemy.septop_multiplicity names unknown ligands: {', '.join(sorted(unknown))}")
     if len(set(names)) != len(names):
         raise WorkflowError("ligand names in the SDF are not unique; give every record a distinct title line")
     if any("~" in name or "/" in name for name in names):
@@ -96,6 +100,10 @@ def edges_of(rcfg: RbfeConfig, ligands, log=print) -> tuple[list[tuple[str, str]
         if unknown:
             raise WorkflowError(f"network.edges names ligands that are not ligands of the run: {', '.join(unknown)}")
         how = "given (network.edges)"
+    elif rcfg.alchemy.topology == "septop":
+        if len(names) != 2:
+            raise WorkflowError("give network.edges for a SepTop network with more than two ligands")
+        edges, how = [(names[0], names[1])], "two separated ligands in SDF order"
     else:
         from cufep.rbfe.mapping import plan_network
 
@@ -117,15 +125,17 @@ def edges_of(rcfg: RbfeConfig, ligands, log=print) -> tuple[list[tuple[str, str]
 def mapped_edges(rcfg: RbfeConfig, ligands, edges) -> list[dict]:
     """The atom mapping of every edge as the preparation makes it (Kartograf with the settings of the run), its
     counts and its LOMAP score: what `cufep rbfe plan` and `cufep benchmark plan` show before anything runs."""
-    from cufep.rbfe.mapping import kartograf_mapping, lomap_score
+    from cufep.rbfe.charge import check_edge_charge
+    from cufep.rbfe.mapping import edge_mapping
 
     by_name = {lig.name: lig for lig in ligands}
     out = []
     for a, b in edges:
-        mapping = kartograf_mapping(by_name[a], by_name[b], rcfg.mapping.settings())
+        check_edge_charge(rcfg, by_name[a], by_name[b])
+        mapping, score = edge_mapping(rcfg, by_name[a], by_name[b])
         out.append({"ligand_a": a, "ligand_b": b, "mapped": len(mapping),
                     "unique_a": by_name[a].n_atoms - len(mapping), "unique_b": by_name[b].n_atoms - len(mapping),
-                    "lomap_score": lomap_score(by_name[a], by_name[b], mapping)})
+                    "lomap_score": score})
     return out
 
 
@@ -623,6 +633,8 @@ def run_rbfe(rcfg: RbfeConfig, reschedule: bool = False, log=None, only_edges=No
     the place of ``system.experiment`` and the tags of the SDF: a benchmark gives the values of its table."""
     from cufep.run import lock_output_directory
 
+    # The command line may have changed nested fields after YAML validation.
+    RbfeConfig.model_validate(rcfg)
     out_dir = Path(rcfg.output.dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     lock = lock_output_directory(out_dir)
@@ -1108,6 +1120,9 @@ def edge_result(edge_dir: Path, a: str, b: str, repeats: int, failed_now: dict |
         # with the values of the water from a repeat that records them; and the repeats that do not, which stay
         # named whatever the others record
         merged = {"enabled": bool(moves[0][1].get("enabled"))}
+        for option in ("water_swap", "ncmc"):
+            if option in moves[0][1]:
+                merged[option] = moves[0][1][option]
         for key in WATER_VALUES:
             recorded = [value[key] for _repeat, value in moves if value.get(key) is not None]
             if recorded and merged["enabled"]:
@@ -1181,14 +1196,19 @@ def network_differences(out_dir: Path, results: list[dict]) -> list[str]:
     treated = [(edge, value) for edge, value in treated if value is not None]
     if len({value for _edge, value in treated}) > 1:
         out.append(f"{DUMMY_TERMS}: " + ", ".join(f"{edge} {value}" for edge, value in treated))
-    made, molecules = [], {}
+    made, molecules, multiplicities = [], {}, {}
     for r in done:
         record = (prep_record(Path(out_dir) / "edges" / r["edge"]) or {}).get("made_from")
         if record is not None:
             made.append((r["edge"], {key: record.get(key) for key in SHARED_PREPARATION}))
             # the molecule (digest of its record) that each end of the edge is (third review of PR #17)
-            for end in ("ligand_a", "ligand_b"):
+            for i, end in enumerate(("ligand_a", "ligand_b")):
                 molecules.setdefault(r[end], {}).setdefault(record.get(end), []).append(r["edge"])
+                count = record["septop"]["multiplicity"][i] if "septop" in record else 1
+                multiplicities.setdefault(r[end], set()).add(count)
+    for name, counts in multiplicities.items():
+        if len(counts) > 1:
+            out.append(f"ligand {name} has different binding pose multiplicities: {sorted(counts)}")
     for name, digests in molecules.items():
         if len(digests) > 1:
             out.append(f"ligand {name} is another molecule in " + " than in ".join(

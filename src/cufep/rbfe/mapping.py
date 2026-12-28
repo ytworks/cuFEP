@@ -68,6 +68,14 @@ def lomap_score(ligand_a, ligand_b, mapping: dict[int, int]) -> float:
                                                        componentA_to_componentB=dict(mapping))))
 
 
+def edge_mapping(cfg, a, b) -> tuple[dict[int, int], float | None]:
+    """The calculation's mapping and score. Separated topologies share no ligand atoms."""
+    if cfg.alchemy.topology == "septop":
+        return {}, None
+    mapping = kartograf_mapping(a, b, cfg.mapping.settings())
+    return mapping, lomap_score(a, b, mapping)
+
+
 def constrained_bond_rule(mapping: dict[int, int], system_a, system_b, to_system_a: dict[int, int],
                           to_system_b: dict[int, int], hydrogens_a: set[int], hydrogens_b: set[int]) -> dict[int, int]:
     """OpenFE's ``_remove_constraints``: a mapping (ligand indices) without the hydrogens of constrained bonds

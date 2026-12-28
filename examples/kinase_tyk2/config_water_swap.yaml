@@ -1,0 +1,11 @@
+# One neutral ligand. The complex samples water exchanges. All lengths and repeats keep their defaults.
+system:
+  protein: protein.pdb
+  ligand: ligand.sdf
+backend:
+  name: openmm
+sampling:
+  water_swap:
+    enabled: true
+output:
+  dir: runs/tyk2_ejm_31_swap

@@ -1,0 +1,9 @@
+# Only the selected A -> B pair in the three-record SDF. Keep every sampling default.
+system:
+  protein: protein.pdb
+  ligands: ligands.sdf
+  ligand_names: [ejm_31, ejm_46]
+network:
+  edges: [[ejm_31, ejm_46]]
+output:
+  dir: runs/tyk2_31_to_46

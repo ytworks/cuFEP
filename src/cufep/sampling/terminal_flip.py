@@ -9,8 +9,7 @@ Why
 
 The published method and what is taken from it
     Terminal flip Monte Carlo as SOMD2 implements it (OpenBioSim/somd2, ``runner/_samplers/_terminal_flip.py``,
-    read 2026-11-28; the two papers on it, doi:10.1021/acs.jctc.6c00177 and doi:10.1021/acs.jctc.6c00593, could
-    not be read here). SOMD2: the anchor is a non-ring atom with at least two connections, the pivot a ring atom
+    read 2026-11-28). SOMD2: the anchor is a non-ring atom with at least two connections, the pivot a ring atom
     bonded to it, the mobile atoms everything reached from the pivot without crossing the anchor; the angle is
     360/n degrees from the geometry of the ring (180 for a planar ring); one group is chosen uniformly and turned
     by a uniformly chosen multiple of the angle that is not a full turn; the Metropolis criterion on the total
@@ -38,9 +37,16 @@ cuFEP's rule (:func:`terminal_groups`, :func:`hybrid_flip_groups`)
       atom lies in the plane of its ring, so half a turn about it maps the plane of the ring onto itself. No
       angle is taken from the configuration.
 
-The move (:class:`FlipMover`)
+Explicit axes (opt-in)
+    Hui and de Groot, doi:10.1021/acs.jctc.6c00593, section 2.4: a terminal phenyl turns by 180 degrees,
+    sp3-sp3 by ±120 and sp2(fixed)-sp3 by ±60, choosing either sign with equal probability. Eq. 15 accepts
+    by the potential difference. They redraw velocities on acceptance. cuFEP instead rotates velocities with
+    the moving group, including the pivot to keep the velocity constraints of bonds to its hydrogens. Each
+    rotation and its inverse have equal probability. Directed axes replace automatic detection and second moves.
+
+The default move (:class:`FlipMover`)
     One group is chosen uniformly. Its mobile atoms are turned by half a turn about the line through anchor and
-    pivot (positions relative to the pivot by the nearest image), and their velocities by the same rotation, so
+    pivot (positions in the coordinates of the Context), and their velocities by the same rotation, so
     that constrained bonds inside the group keep their length and the velocities no component along them, and the
     kinetic energy is what it was. The move is its own reverse and is proposed with the same probability from
     both configurations, so it is accepted with min(1, exp(-(U' - U)/kT)), U the potential energy of the Context
@@ -80,6 +86,8 @@ FLIP_RULE = ("aromatic terminal groups whose two orientations differ; half a tur
              "velocities turned with it")
 #: the same with the second move of a group whose ring atom opposite the pivot carries a substituent
 FLIP_RULE_STAYS = FLIP_RULE + "; and the same with the substituent opposite the pivot turned back about its bond"
+EXPLICIT_FLIP_RULE = ("directed ligand axes, 180 or equiprobable signed 60/120 degrees in the coordinates of the "
+                      "Context, velocities including the pivot turned with the group")
 
 
 @dataclass(frozen=True)
@@ -95,11 +103,15 @@ class FlipGroup:
     #: the whole group turns
     second_axis: tuple[int, ...] = ()
     second: tuple[int, ...] = ()
+    #: explicit axes include the pivot in mobile (its velocity rotates, its position stays)
+    explicit_degrees: int | None = None
 
     def to_dict(self) -> dict:
         out = {"anchor": int(self.anchor), "pivot": int(self.pivot), "mobile": [int(i) for i in self.mobile]}
         if self.second:
             out.update(second_axis=[int(i) for i in self.second_axis], second=[int(i) for i in self.second])
+        if self.explicit_degrees is not None:
+            out["degrees"] = self.explicit_degrees
         return out
 
 
@@ -121,6 +133,8 @@ class FlipSpec:
 
 def rule_of(groups) -> str:
     """The rule as the conditions of the samples name it, for these groups."""
+    if any(g.explicit_degrees is not None for g in groups):
+        return EXPLICIT_FLIP_RULE
     return FLIP_RULE_STAYS if any(g.second for g in groups) else FLIP_RULE
 
 
@@ -235,9 +249,64 @@ def ligand_graph(mol_a, mol_b, mapping: dict[int, int]) -> tuple[dict[int, int],
     return to_a, to_b, bonds, with_hydrogen
 
 
+def _axis_degrees(mol, anchor: int, pivot: int) -> int:
+    """The turn on one endpoint, for an oriented single bond outside rings."""
+    from rdkit import Chem
+
+    bond = mol.GetBondBetweenAtoms(anchor, pivot)
+    if bond is None or bond.GetBondType() != Chem.BondType.SINGLE or bond.IsInRing():
+        raise ValueError(f"terminal_flip axis {anchor}->{pivot} must be a single bond outside rings")
+    a, p = mol.GetAtomWithIdx(anchor), mol.GetAtomWithIdx(pivot)
+    if a.GetAtomicNum() > 1 and p.GetIsAromatic():
+        return 180
+    if p.GetHybridization() == Chem.HybridizationType.SP3:
+        if a.GetHybridization() == Chem.HybridizationType.SP3:
+            return 120
+        if a.GetHybridization() == Chem.HybridizationType.SP2:
+            return 60
+    raise ValueError(f"unsupported terminal_flip axis {anchor}->{pivot}: expected aromatic pivot, sp3-sp3 or sp2-sp3")
+
+
+def _explicit_groups(axes, mol_a, mol_b, mapping, to_hybrid_a, to_hybrid_b, neighbours, constraints):
+    """A selected branch can be unique to one end, for example a separately mapped terminal ring."""
+    groups, record = [], []
+    seen = set()
+    core = {to_hybrid_a[i] for i in mapping}
+    inverse = {j: i for i, j in mapping.items()}
+    for endpoint, anchor, pivot in axes:
+        if endpoint == "A":
+            mol, to, other, match = mol_a, to_hybrid_a, mol_b, mapping
+        else:
+            mol, to, other, match = mol_b, to_hybrid_b, mol_a, inverse
+        if anchor not in to or pivot not in to:
+            raise ValueError(f"terminal_flip axis {anchor}->{pivot} outside ligand {endpoint}")
+        degrees = _axis_degrees(mol, anchor, pivot)
+        shared = anchor in match and pivot in match
+        if shared and degrees != _axis_degrees(other, match[anchor], match[pivot]):
+            raise ValueError(f"terminal_flip axis {anchor}->{pivot} changes angle class between endpoints")
+        a, p = int(to[anchor]), int(to[pivot])
+        key = frozenset((a, p))
+        if key in seen:
+            raise ValueError(f"terminal_flip axis {anchor}->{pivot} repeats a hybrid bond")
+        seen.add(key)
+        mobile = _beyond(neighbours, p, a)
+        if not mobile or a not in neighbours[p]:
+            raise ValueError(f"terminal_flip axis {anchor}->{pivot} must separate a moving group in the hybrid")
+        # C-H constraints at an sp3 pivot require its velocity to turn with the hydrogens.
+        mobile.add(p)
+        if not shared and mobile & core:
+            raise ValueError(f"terminal_flip axis {anchor}->{pivot} would rotate the core around a unique bond")
+        if any((i in mobile) != (j in mobile) for i, j in constraints):
+            raise ValueError(f"terminal_flip axis {anchor}->{pivot} would cross a constraint")
+        groups.append(FlipGroup(a, p, tuple(sorted(mobile)), explicit_degrees=degrees))
+        record.append({"found_in": endpoint, "anchor": anchor, "pivot": pivot, "hybrid_axis": [a, p],
+                       "degrees": degrees, "used": True, "why_not": None, "mobile_atoms": len(mobile)})
+    return groups, record
+
+
 def hybrid_flip_groups(mol_a, mol_b, mapping: dict[int, int], to_hybrid_a: dict[int, int],
                        to_hybrid_b: dict[int, int], bonds, constraints=(),
-                       opposite_substituent_stays: bool = False) -> tuple[list[FlipGroup], list[dict]]:
+                       opposite_substituent_stays: bool = False, axes=()) -> tuple[list[FlipGroup], list[dict]]:
     """The groups of a hybrid of ligands A and B that the moves turn, and a record of every terminal group of
     either ligand with what was decided of it (``used``, or ``why_not``).
 
@@ -249,14 +318,16 @@ def hybrid_flip_groups(mol_a, mol_b, mapping: dict[int, int], to_hybrid_a: dict[
     atoms beyond it are those of the hybrid (the unique atoms of both ligands), and no constraint joins one of
     them to an atom other than X that is not one of them. The record of the group says whether it has the move.
     """
-    core_a, core_b = set(mapping), set(mapping.values())
-    b_to_a = {j: i for i, j in mapping.items()}
-    of_a = {(g["anchor"], g["pivot"]): g for g in terminal_groups(mol_a)}
-    of_b = {(g["anchor"], g["pivot"]): g for g in terminal_groups(mol_b)}
     neighbours: dict[int, set[int]] = {}
     for i, j in bonds:
         neighbours.setdefault(int(i), set()).add(int(j))
         neighbours.setdefault(int(j), set()).add(int(i))
+    if axes:
+        return _explicit_groups(axes, mol_a, mol_b, mapping, to_hybrid_a, to_hybrid_b, neighbours, constraints)
+    core_a, core_b = set(mapping), set(mapping.values())
+    b_to_a = {j: i for i, j in mapping.items()}
+    of_a = {(g["anchor"], g["pivot"]): g for g in terminal_groups(mol_a)}
+    of_b = {(g["anchor"], g["pivot"]): g for g in terminal_groups(mol_b)}
     groups, record, seen = [], [], set()
 
     def note(ligand: str, g: dict, hybrid_axis, why_not: str | None, mobile=()) -> None:
@@ -367,10 +438,20 @@ def second_turn(positions: np.ndarray, box: np.ndarray, group: FlipGroup) -> tup
     return x, rotation
 
 
-def proposed(positions: np.ndarray, box: np.ndarray, group: FlipGroup) -> tuple:
-    """What a move of ``group`` proposes from ``positions``: the configuration, the matrix the group was turned
-    with, and the matrix of the second turn (None for a group without one). The move is its own inverse: both turns
-    are rigid half turns in the coordinates as they are, the second about a line that the first carries along."""
+def proposed(positions: np.ndarray, box: np.ndarray, group: FlipGroup, *, sign: int = 1) -> tuple:
+    """Return the new positions and the one or two rotations. For ±60/120 the inverse has opposite sign."""
+    if group.explicit_degrees in (60, 120):
+        x = np.array(positions, dtype=float)
+        pivot = x[group.pivot]
+        axis = pivot - x[group.anchor]
+        axis /= np.linalg.norm(axis)
+        angle = np.deg2rad(sign * group.explicit_degrees)
+        # Rodrigues' formula. cross(axis, I).T maps a column vector v to axis cross v.
+        c = np.cos(angle)
+        rotation = c * np.eye(3) + (1 - c) * np.outer(axis, axis) + np.sin(angle) * np.cross(axis, np.eye(3)).T
+        mobile = np.asarray(group.mobile, dtype=np.int64)
+        x[mobile] = pivot + (x[mobile] - pivot) @ rotation.T
+        return x, rotation, None
     y, rotation = half_turn(positions, box, group)
     if not group.second:
         return y, rotation, None
@@ -406,7 +487,9 @@ class FlipMover:
         box = np.asarray(st.getPeriodicBoxVectors(asNumpy=True).value_in_unit(u.nanometer), dtype=float)
         k = int(self.rng.integers(len(self.spec.groups)))
         group = self.spec.groups[k]
-        y, rotation, rotation_back = proposed(x, box, group)
+        signed = group.explicit_degrees in (60, 120)
+        sign = -1 if signed and self.rng.integers(2) else 1
+        y, rotation, rotation_back = proposed(x, box, group, sign=sign)
         u_x = self._potential()
         self.context.setPositions(y)
         log_r = -self.beta * (self._potential() - u_x)

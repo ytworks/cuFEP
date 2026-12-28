@@ -1,0 +1,16 @@
+# One specified +1 microstate from the public map. This does not apply a population correction.
+system:
+  protein: ../../benchmarks/jnk1_charge/inputs/jnk1_protein.pdb
+  ligand: ../../benchmarks/jnk1_charge/inputs/jnk1_ligands.sdf
+  ligand_names: [19a_charg]
+backend:
+  name: openmm
+thermodynamics:
+  ph: 7.2
+alchemy:
+  charge_change: counterion
+sampling:
+  rest2:
+    region: ligand
+output:
+  dir: runs/jnk1_abfe_19a_charg

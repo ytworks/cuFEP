@@ -1,5 +1,34 @@
 # cuFEP examples
 
+## One ligand or one edge
+
+Use the files below with the usual commands. You can check the selection with
+`cufep plan` or `cufep rbfe plan` before running any MD. The JNK1 example reads
+the original files from `benchmarks/jnk1_charge/inputs`.
+
+| Calculation | YAML | Production per window |
+|---|---|---|
+| One neutral ligand with experimental Water-Swap | [TYK2 ejm_31](kinase_tyk2/config_water_swap.yaml) | 10 ns × 3 repeats |
+| One directed edge with all defaults | [TYK2 ejm_31 → ejm_46](rbfe_tyk2/one_edge.yaml) | 5 ns × 1 |
+| One edge using separate ligand topologies | [TYK2 ejm_31 → ejm_46](rbfe_tyk2/one_edge_septop.yaml) | 5 ns × 1 |
+| The same edge with experimental Water-Swap | [TYK2 ejm_31 → ejm_46](rbfe_tyk2/one_edge_water_swap.yaml) | 5 ns × 1 |
+| One charge-changing edge with water-to-ion compensation | [JNK1 6a → 19a_charg](rbfe_jnk1/one_edge_charge.yaml) | 5 ns × 1 |
+| One charged ligand with a co-discharged counterion | [JNK1 19a_charg](kinase_jnk1/one_ligand_charge.yaml) | 10 ns × 3 |
+| One ligand with GCNCMC, BAR placement and side-chain REST2 | [TYK2 ejm_31](kinase_tyk2/config_gcncmc.yaml) | 10 ns × 3 |
+| One edge with the same three options | [TYK2 ejm_31 → ejm_46](rbfe_tyk2/one_edge_gcncmc.yaml) | 5 ns × 1 |
+
+These inputs select individual calculations. Use the [benchmark commands](../benchmarks/README.md#published-maps)
+for evaluation across the entire map.
+
+To return to the defaults, start from the original input in a fresh output directory.
+In particular, remove the entire `sampling.gcmc` override when switching back from
+GCNCMC. A resolved YAML contains the chosen `attempts` and `batch_size` as well as
+`ncmc`. The ordinary absolute protocol leaves GCMC off and the relative protocol
+enables instantaneous GCMC. See [receptor parameters](../docs/receptor-parameters.md)
+for both protocols' cofactor, residue template and metal coordination settings.
+
+## Original examples
+
 Each directory holds the only two inputs cuFEP needs, a protein PDB and a ligand SDF with
 the ligand in the pocket, plus a configuration that names them and an output directory.
 Both structures come from the Schrödinger public binding free energy benchmark (MIT

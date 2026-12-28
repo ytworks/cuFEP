@@ -66,10 +66,52 @@ directory, its record of the configuration and the results of its legs then stay
 - Experimental values (optional): `system.experiment` (a CSV with the columns `ligand` and `dg`, kcal/mol)
   or the SDF tags `r_exp_dg` or `exp_dg`. They set the one constant of the dG that the edges leave, and are
   given next to the results.
-- Neutral ligands; an edge that changes the net charge is refused before anything is written (this version
-  has no treatment of a charge change).
+- Ligands may have the same formal charge, including a nonzero one. Changing the net charge requires
+  explicit `alchemy.charge_change: water_to_ion`. Otherwise preparation refuses the edge before writing it.
+
+## One directed edge
+
+For one transformation in a many-record SDF, select two titles and supply one ordered
+pair. A two-record SDF needs only the ordered pair. In the example, A is `ejm_31`
+and B is `ejm_46`. The sign is ΔG(bind, B) − ΔG(bind, A). Both the complex and
+solvent legs run. A single edge has no cycle to test for closure.
+
+```yml
+system:
+  protein: protein.pdb
+  ligands: ligands.sdf
+  ligand_names: [ejm_31, ejm_46]
+network:
+  edges: [[ejm_31, ejm_46]]
+```
+
+[This input](../examples/rbfe_tyk2/one_edge.yaml) keeps one repeat, 5 ns per window,
+12 initial windows per leg, GCMC on in the complex and automatic terminal flips.
+Use `cufep rbfe plan` to inspect the direction and atom counts before `cufep rbfe run`.
+For a new method use a different output directory.
+
+- [Water-Swap on this edge](../examples/rbfe_tyk2/one_edge_water_swap.yaml)
+  uses `backend.name: openmm`, `sampling.gcmc.enabled: false` and
+  `sampling.water_swap.enabled: true`. Its [site and interval settings](configuration.md#one-ligand-and-optional-water-swap)
+  are common to ABFE and RBFE. It keeps the barostat active during ordinary MD.
+- [Nonequilibrium GCMC on this edge](../examples/rbfe_tyk2/one_edge_gcncmc.yaml)
+  also illustrates [BAR placement and extended REST2 regions](configuration.md#optional-sampling-and-placement).
+  Cofactor SDFs, cofactor chains, template files and optional `forcefield.coordination_bonds`
+  use the same [receptor parameters](receptor-parameters.md) as ABFE.
+- [One charge-changing edge](../examples/rbfe_jnk1/one_edge_charge.yaml) shows the
+  separate `water_to_ion` option and ligand-only REST2. A single edge gives the
+  difference between the two specified microstates. Population averaging requires
+  the other states and their relative energies in the complete map.
+- For an explicit rotation, set `sampling.terminal_flip.axes` to a list of
+  `[endpoint, anchor, pivot]` triples using the selected SDF's **zero-based**
+  indices, including hydrogens. The indices depend on the molecule.
 
 ## The calculation of an edge
+
+For ring opening, ring closure, macrocycles or a change of scaffold, see
+[separated topologies](septop.md). Set `alchemy.topology: septop` and
+`sampling.gcmc.enabled: false` to calculate with two intact ligands and
+independent orientational restraints. The mapped hybrid below remains the default.
 
 An edge A -> B has two legs, the complex and the ligand in solvent, each a transformation of A into B along
 one coordinate lambda from 0 (A) to 1 (B): ddG = dG(complex) - dG(solvent), with the standard error
@@ -78,6 +120,34 @@ conditions (temperature, pressure, prepared systems, correction of the dispersio
 and each must have its standard error; otherwise the edge has no ddG, says why, and the network is made from the
 other edges. The end states A and B are each built in a force field that holds its own ligand alone (two ligands
 of one bonded graph in one force field would share the template of one, with its charges).
+
+### Charge
+
+Each leg is solvated and neutralised with A present. If B has the same formal charge, the very same
+counterions neutralise B. The two physical end states are checked against the formal charges and for
+neutrality. The intermediate states can have a net charge from the separate insertion and deletion
+stages or REST2. A charged leg records the total charge in elementary charges at every sampled lambda
+and REST2 scale in `result.json` under `run.charge.windows`.
+
+For a change of ±1 or ±2 e, `water_to_ion` changes one or two added bulk waters in **each** leg.
+It requires `amber14/tip3p.xml`, a soluble system and water moves off. REST2 can heat
+the ligand or its perturbed atoms. The protein and solvent stay cold.
+[OpenFE's water selection and conversion](https://github.com/OpenFreeEnergy/openfe/blob/d0741e03a97fa49d55bf2d52a3b86a09d507850a/src/openfe/protocols/openmm_rfe/_rfe_utils/topologyhelpers.py#L171-L345)
+use a default distance of 0.8 nm and one water per unit charge. At B the oxygen takes the force field's
+Na+ parameters when the ligand loses positive charge, Cl- when it gains it. Both H atoms lose their
+charge and have no Lennard-Jones interactions. Masses, constraints and internal exclusions stay in place.
+The residue still reads HOH in the topology. The System holds the ion parameters.
+
+cuFEP uses the first added waters in topology order with **all three** sites initially at least 0.8 nm
+from both solutes and from the other selected water under periodic boundaries. It keeps input waters.
+The chosen indices in A and the ion are recorded in `prep.json` for each leg. There is no positional
+restraint on the ion. The two-water application and the interpolation with REST2 are cuFEP's own.
+The H charges decrease linearly with lambda. Each O cancels the remaining H charges of its water,
+then takes an equal share of the negative of the actual change in ligand charge, including all
+electrostatic and REST2 offsets. Thus the entire cell stays neutral at every state. The ion's
+Lennard-Jones pairs are interpolated as core pairs, with the same cutoff and no tail correction as
+other alchemical pairs. Only the remaining environment retains its dispersion correction.
+Endpoint energy and charge tests do not establish the accuracy of a binding free energy.
 
 ### Atom mapping
 
@@ -333,8 +403,7 @@ position, a ring atom of another element) is rarely turned by MD in a pocket; th
 orientation directly. The method is terminal flip Monte Carlo as SOMD2 implements it (OpenBioSim/somd2,
 `runner/_samplers/_terminal_flip.py`: an anchor outside rings, a ring atom as pivot, everything beyond the pivot
 turned by a multiple of 360/n degrees taken from the ring, the Metropolis criterion on the potential energy of the
-Context, one attempt per cycle; its papers, doi:10.1021/acs.jctc.6c00177 and doi:10.1021/acs.jctc.6c00593, were
-not read). cuFEP's rule is narrower, and where it differs it is cuFEP's own (the first scope of issue #27):
+Context, one attempt per cycle). The automatic selection below is cuFEP's own (the first scope of issue #27).
 
 - the axis is a bond in no ring and the pivot an atom of an aromatic ring (the anchor may be an atom of another
   ring, as in a biaryl);
@@ -350,8 +419,7 @@ not read). cuFEP's rule is narrower, and where it differs it is cuFEP's own (the
 - the atoms are turned where they are in the coordinates of the Context, and none is moved to a periodic image:
   OpenMM computes the constraints and the bonded terms of a molecule from those coordinates as they are, so the
   ligand is whole in them also across the edge of the cell, the turn keeps every constrained distance, and the
-  move made twice gives the configuration it started from (accepted by the energies of two configurations alone,
-  a move must be its own inverse).
+  half turn made twice gives the configuration it started from. The forward and reverse proposals are equally likely.
 
 One move per replica is attempted for every `interval_ps` of its MD (2.5 ps: one per iteration), in both legs,
 by the replica exchange (the windows of a precalculation and the start of given windows make none). The moves and
@@ -374,6 +442,28 @@ and the bond Y-X lies near the axis, so those atoms end close to where they were
 move done twice gives the configuration it started from, so it is accepted by the same criterion. The two moves of
 a group are chosen with the same probability; a leg in which no group has the second move is sampled, and
 recorded, as without the setting.
+
+**Explicit rotation axes.** With `sampling.terminal_flip.axes: [[B, 1, 2]]`, atom 1 of ligand B
+is the fixed anchor and atom 2 is the pivot. Choose A for the source of a directed edge or B
+for its destination. Indices start at zero in that ligand's SDF record,
+including hydrogens. Each listed pair applies to every selected directed edge in both legs.
+An empty list (the default) keeps the automatic selection above. A nonempty list replaces that
+selection and its optional second moves. Each attempt chooses one of the listed axes uniformly.
+
+The selected bond must be single and outside rings. For a shared axis the bond and
+angle class must match at both endpoints. For a bond unique to one endpoint the moving
+group must contain no core atoms. This lets a separately mapped phenyl ring turn on
+its own. The pivot side of the hybrid bond must be separable and have no constraint to
+the fixed side. All atoms beyond the pivot turn. Following
+[Hui and de Groot, section 2.4](https://doi.org/10.1021/acs.jctc.6c00593),
+the angle is 180° for a terminal phenyl, ±120° for sp³ to sp³ and ±60° for a fixed sp² anchor
+and an sp³ pivot. In cuFEP any aromatic pivot uses the 180° rule. The two possible signs
+of each smaller turn have equal probability, so the reverse move has the same probability.
+Acceptance uses the potential energy difference in the replica's state (equation 15).
+Hui and de Groot redraw velocities upon acceptance. cuFEP rotates the moving velocities,
+including the pivot's velocity, to conserve kinetic energy and keep the velocity constraints
+on bonds from the pivot to hydrogen. The stored sample conditions include the directed axes,
+angles and moving atoms.
 
 ### Membrane proteins
 
@@ -464,7 +554,7 @@ directory that is not a run of the set named is refused before anything is writt
 
 ## Not in this version
 
-- An edge that changes the net charge (refused before anything is written).
+- A change exceeding two units of charge or a charge change outside the conditions above.
 - A correction of the Lennard-Jones of the ligand with its surroundings beyond the cutoff: none, as OpenFE's
   relative protocol (`use_dispersion_correction: False` for the hybrid); the NonbondedForce of the
   environment keeps its own long-range correction.
@@ -488,6 +578,9 @@ mapping:
   allow_partial_fused_rings: true
   allow_bond_breaks: false
 alchemy:
+  topology: hybrid              # hybrid | septop
+  septop_multiplicity: {}       # unsampled equivalent orientations, by ligand title
+  charge_change: reject          # reject | water_to_ion
   softcore_alpha: 0.85
   dummy_bonded_terms: separated   # separated (the terms of Fleck, Wieder and Boresch 2021) | all (every term kept)
 lambda_schedule:
@@ -524,6 +617,11 @@ sampling:
     sigma0_kcal_per_mol: 6.0
     calibration_ns: 1.0
     pocket_cutoff_nm: 0.4         # used only by the ABFE complex leg
+  water_swap:
+    enabled: false
+    center_atom: auto
+    radius_nm: 0.85
+    interval_ps: 25.6
   gcmc:
     enabled: true
     interval_ps: 4.0
@@ -549,6 +647,9 @@ output:
 |---|---|---|
 | `mapping.*` | Kartograf's defaults | Kartograf (Ries et al. 2024); the defaults of OpenFE's relative protocol (since openfe 1.7) |
 | `alchemy.softcore_alpha` | 0.85 | Gapsys et al. 2012; OpenFE's `softcore_alpha` |
+| `alchemy.topology` | hybrid | Keep the mapped path by default. [SepTop](septop.md) follows Rocklin, Mobley and Dill (2013). |
+| `alchemy.septop_multiplicity` | {} | One sampled pose per ligand. The symmetry term in [SepTop](septop.md) requires an explicit count of equivalent orientations. |
+| `alchemy.charge_change` | reject | Keep the solvent composition unchanged by default. Explicit `water_to_ion` selects the co-alchemical treatment described under Charge. |
 | `alchemy.dummy_bonded_terms` | separated | the owner's decision of 2026-11-30 (plan of 2026-11-28, issue #27): the terms of Fleck, Wieder and Boresch 2021 (three nonredundant terms per dummy), with the dihedral that anchors a dummy of a dual or triple junction counted from an atom on its bridge, which is cuFEP's own ("Hybrid topology" above, with what was measured); `all` keeps every bonded term of a dummy, as OpenFE's hybrid topology does, and was the default until then |
 | `network.*` | LOMAP, score 0.4, every ligand in a cycle, paths of at most 6 edges | lomap2's defaults of `generate_lomap_network`, with which the OpenFE benchmark (Baumann et al. 2026) planned its networks |
 | `lambda_schedule.adaptive.initial_windows` | 12 windows | The owner's choice on 2026-12-26 after [comparing initial window counts](plans/2026-12-25-rbfe-initial-windows.md) at 5 ns per window. Both targets had lower ΔG and ΔΔG RMSE at 12 than at 9. The paired 95% intervals for the changes included zero. |

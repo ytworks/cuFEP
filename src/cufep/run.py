@@ -31,6 +31,7 @@ from cufep.workflow import (
     check_given_schedule,
     check_interaction_inputs,
     check_leg_reuse,
+    check_ligand,
     check_partner_legs,
     check_prepared,
     check_solvent_start_of_the_representative_frame,
@@ -71,12 +72,12 @@ def plan(cfg: Config, log=print, ligands=None) -> tuple[Config, AutoReport, obje
     if ligands is None:
         # the ligands first: what they are called decides where anything is written
         ligands = ligands_of_run(cfg)
+        for ligand in ligands:
+            check_ligand(ligand, cfg)
         # what restraints.selection: interactions needs, before any MD: a plan is of every complex leg.
         # A run gives its ligands and has checked those whose complex leg it runs (:func:`run`)
         check_interaction_inputs(cfg, ligands)
     names = [lig.name for lig in ligands]
-    if cfg.system.cofactors:
-        raise WorkflowError("system.cofactors is not implemented yet in this version")
     resolved, report, protein = prepare_protein_and_settings(cfg, cfg.system.protein, log)
     log(f"{len(ligands)} ligand(s): {', '.join(names[:8])}{' ...' if len(names) > 8 else ''}")
     return resolved, report, protein, ligands
@@ -86,11 +87,15 @@ def prepare_protein_and_settings(cfg: CommonConfig, protein_pdb, log=print):
     """The part of the plan of a run that the absolute and the relative calculation share: the prepared protein
     and the configuration with its ``auto`` settings resolved (:func:`cufep.config.auto.resolve`), with the report
     of both. Returns (the resolved configuration, of the type of ``cfg``; the report; the protein)."""
+    from cufep.prep.cofactors import add_cofactors, load_cofactors
     from cufep.prep.forcefield import ForceFieldSpec, make_forcefield
     from cufep.prep.protein import prepare_protein
 
-    ff = make_forcefield(ForceFieldSpec(protein=cfg.forcefield.protein, water=cfg.forcefield.water), [])
-    protein = prepare_protein(protein_pdb, forcefield=ff, ph=cfg.thermodynamics.ph)
+    ff = make_forcefield(ForceFieldSpec.from_config(cfg.forcefield))
+    cofactors = load_cofactors(cfg.system)
+    protein = prepare_protein(protein_pdb, forcefield=ff, ph=cfg.thermodynamics.ph,
+                              cofactor_chains=cfg.system.cofactor_chains)
+    add_cofactors(protein, cofactors, cfg, ff)
     for line in protein.report.lines():
         log(f"protein: {line}")
     resolved, report = resolve(cfg, protein)
@@ -175,8 +180,13 @@ def run(cfg: Config, reschedule: bool = False, log=None, only_ligands=None, only
     ligands = ligands_of_run(cfg, only_ligands)  # so are the names of the ligands
     # and what restraints.selection: interactions needs, of the ligands whose complex leg this run runs:
     # a ligand that is left out (--ligand), or of which only the solvent leg is run (--leg), needs no restraint
-    with_complex_leg = {name for name, _repeat, leg in select_jobs([lig.name for lig in ligands], 1, only_ligands,
-                                                                    only_legs) if leg == "complex"}
+    selected = select_jobs([lig.name for lig in ligands], 1, only_ligands, only_legs)
+    # Both legs need charge compensation. An unselected record in a mixed SDF never does.
+    names = {name for name, _, _ in selected}
+    for ligand in ligands:
+        if ligand.name in names:
+            check_ligand(ligand, cfg)
+    with_complex_leg = {name for name, _, leg in selected if leg == "complex"}
     check_interaction_inputs(cfg, [lig for lig in ligands if lig.name in with_complex_leg])
     out_dir = Path(cfg.output.dir)
     out_dir.mkdir(parents=True, exist_ok=True)

@@ -66,6 +66,8 @@ class SystemConfig(_Section):
     ligand: Path
     #: optional cofactors as SDF files (kept in both end states of the complex leg)
     cofactors: list[Path] = Field(default_factory=list)
+    #: entire noncovalent PDB chains with explicit bonds, orders and hydrogens, parameterized as molecules
+    cofactor_chains: list[str] = Field(default_factory=list)
     #: restrict a multi-record SDF to these ligand names (default: all records)
     ligand_names: list[str] | None = None
 
@@ -108,6 +110,13 @@ class ForceFieldConfig(_Section):
     lipid: str = "amber19/lipid21.xml"
     ligand: str = "openff-2.2.1"
     ligand_charges: Literal["am1bcc", "am1bcc-nagl"] = "am1bcc"
+    cofactor_charges: Literal["am1bcc", "am1bcc-nagl"] | None = None  # None follows ligand_charges
+    #: ff14SB with the Amber phosaa14SB extension, from openmmforcefields
+    phosphorylated: bool = False
+    #: self-contained OpenMM residue and parameter files (ffxml)
+    residue_templates: list[Path] = Field(default_factory=list)
+    #: Explicit inter-residue (metal, donor) atom pairs in the input PDB, each chain:residue:atom
+    coordination_bonds: list[tuple[str, str]] = Field(default_factory=list)
 
 
 class BackendConfig(_Section):
@@ -263,6 +272,8 @@ class AlchemyConfig(_Section):
     #: both legs (the same decoupled ligand at the end of both). rotatable is the default by the owner's decision
     #: of 2026-12-17, as above
     torsion_softening: Literal["off", "rotatable"] = "rotatable"
+    #: A charged ligand requires a matching discharge of mobile counterions in both legs (docs/charged-abfe.md).
+    charge_change: Literal["reject", "counterion"] = "reject"
 
     @field_validator("torsion_softening", mode="before")
     @classmethod
@@ -437,6 +448,8 @@ class AdaptiveConfig(_Section):
     ``initial_windows`` and ``max_windows`` are always given per leg.
     """
 
+    #: Optional BAR redistribution of initial windows before the ordinary overlap test.
+    bar_iterations: int = Field(default=0, ge=0, strict=True, exclude_if=lambda n: not n)
     #: a pair of neighbouring windows is deficient if its overlap is at or below this value. Not
     #: given, it is for each leg the threshold of the matrix that the leg reads
     #: (DEFAULT_OVERLAP_THRESHOLD): with the default matrices 0.30 in the complex leg and 0.18 in
@@ -695,7 +708,8 @@ class Rest2Config(_Section):
     #: complex leg: ligand = the ligand only; pocket = also the protein residues that have a
     #: heavy atom within pocket_cutoff_nm of a heavy atom of the ligand in the prepared structure.
     #: pocket is the owner's choice of 2026-11-20 (the default of SOMD2 is the ligand)
-    region: Literal["ligand", "pocket"] = "pocket"
+    region: Literal["ligand", "pocket", "protein", "sidechains"] = "pocket"
+    atoms: list[str] = Field(default_factory=list, exclude_if=lambda atoms: not atoms)
     pocket_cutoff_nm: float = Field(default=0.4, gt=0.0)
     #: protein residues added to the hot region, named as in the input PDB: "960", with the chain
     #: of the input "B:960", with an insertion code "B:898A"
@@ -758,6 +772,13 @@ class RelocationMcConfig(_Section):
     radius_margin_nm: float = Field(default=0.3, ge=0.0)
 
 
+class GcncmcConfig(_Section):
+    """Reversible switching of one rigid water in a separate fixed-volume Context."""
+
+    stages: int = Field(default=80, ge=2, multiple_of=2, strict=True)
+    steps_per_stage: int = Field(default=40, ge=2, multiple_of=2, strict=True)
+
+
 class GcmcConfig(_Section):
     """Grand canonical Monte Carlo of water in a sphere around the ligand, in the complex leg: water
     molecules are inserted into the sphere and deleted from it, in equilibrium with bulk water
@@ -784,6 +805,23 @@ class GcmcConfig(_Section):
     #: auto = the values of the water model (``cufep.prep.water``)
     excess_chemical_potential_kcal_per_mol: Literal["auto"] | float = "auto"
     standard_volume_nm3: Literal["auto"] | Annotated[float, Field(gt=0.0)] = "auto"
+    ncmc: GcncmcConfig | None = Field(default=None, exclude_if=lambda x: x is None)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _individual_trials(cls, data):
+        if isinstance(data, dict) and data.get("ncmc") is not None:
+            return {"attempts": 1, "batch_size": 1, **data}
+        return data
+
+
+class WaterSwapConfig(_Section):
+    """An NCMC exchange between a spherical site and bulk water during the complex leg."""
+
+    enabled: bool = False
+    center_atom: str = Field(default="auto", min_length=1)
+    radius_nm: float = Field(default=0.85, gt=0.0, allow_inf_nan=False)
+    interval_ps: float = Field(default=25.6, gt=0.0, allow_inf_nan=False)
 
 
 class SamplingConfig(_Section):
@@ -791,6 +829,7 @@ class SamplingConfig(_Section):
     rest2: Rest2Config = Field(default_factory=Rest2Config)
     gamd: GamdConfig = Field(default_factory=GamdConfig)
     relocation_mc: RelocationMcConfig = Field(default_factory=RelocationMcConfig)
+    water_swap: WaterSwapConfig = Field(default_factory=WaterSwapConfig)
     gcmc: GcmcConfig = Field(default_factory=GcmcConfig)
     #: hrex = Hamiltonian replica exchange between the lambda windows; none = independent windows
     exchange: Literal["hrex", "none"] = "hrex"
@@ -1041,6 +1080,49 @@ def common_problems(cfg: "CommonConfig") -> list[str]:
     from cufep.steps import barostat_segment_problem
 
     problems = []
+    if cfg.forcefield.phosphorylated and cfg.forcefield.protein != ForceFieldConfig.model_fields["protein"].default:
+        problems.append("forcefield.phosphorylated requires amber14/protein.ff14SB.xml")
+    links = cfg.forcefield.coordination_bonds
+    if links:
+        if not cfg.forcefield.residue_templates:
+            problems.append("forcefield.coordination_bonds requires dedicated forcefield.residue_templates")
+        if any(len(name.split(":")) != 3 or not all(name.split(":")[1:]) for pair in links for name in pair):
+            problems.append("forcefield.coordination_bonds entries must be pairs of chain:residue:atom names")
+        if len({frozenset(pair) for pair in links}) != len(links) or any(a == b for a, b in links):
+            problems.append("forcefield.coordination_bonds needs distinct bonds between different atoms")
+    chains = cfg.system.cofactor_chains
+    if cfg.forcefield.cofactor_charges and not (chains or cfg.system.cofactors):
+        problems.append("forcefield.cofactor_charges requires system.cofactors or system.cofactor_chains")
+    if len(chains) != len(set(chains)) or any(len(chain) != 1 or not chain.strip() for chain in chains):
+        problems.append("system.cofactor_chains requires distinct single nonblank PDB chain IDs")
+    if cfg.lambda_schedule.adaptive.bar_iterations and not cfg.lambda_schedule.precalculated_legs():
+        problems.append("lambda_schedule.adaptive.bar_iterations requires an adaptive precalculation")
+    hot = cfg.sampling.rest2
+    if hot.atoms and (hot.scale == 1 or hot.region == "perturbed"):
+        problems.append("sampling.rest2.atoms requires scale > 1 and a region that includes the full ligand")
+    if hot.region in ("protein", "sidechains") and hot.scale == 1:
+        problems.append("sampling.rest2.region protein or sidechains requires scale > 1")
+    if any(len(s.split(":")) != 3 or not all(s.split(":")[1:]) for s in hot.atoms):
+        problems.append("sampling.rest2.atoms entries must be chain:residue:atom")
+    swap = cfg.sampling.water_swap
+    if swap.enabled:
+        if cfg.sampling.gcmc.enabled or cfg.sampling.relocation_mc.enabled:
+            problems.append("sampling.water_swap requires sampling.gcmc.enabled and sampling.relocation_mc.enabled "
+                            "both false")
+        if cfg.forcefield.water != "amber14/tip3p.xml":
+            problems.append("sampling.water_swap requires forcefield.water: amber14/tip3p.xml")
+        if cfg.membrane.enabled or cfg.sampling.gamd.enabled:
+            problems.append("sampling.water_swap requires a soluble system without GaMD")
+        if cfg.dynamics.timestep_fs not in (2, 4):
+            problems.append("sampling.water_swap requires dynamics.timestep_fs of 2 or 4")
+        if getattr(cfg.alchemy, "charge_change", "reject") != "reject":
+            problems.append("sampling.water_swap cannot be combined with alchemy.charge_change: "
+                            f"{cfg.alchemy.charge_change}")
+        if isinstance(cfg, Config) and (cfg.restraints.type != "boresch" or cfg.receptor_reorganization.mode != "off"):
+            problems.append("sampling.water_swap requires Boresch restraints and receptor_reorganization.mode: 'off'")
+        fields = swap.center_atom.split(":")
+        if swap.center_atom != "auto" and (len(fields) != 3 or not all(f.strip() for f in fields[1:])):
+            problems.append("sampling.water_swap.center_atom must be auto or chain:residue:atom")
     if cfg.sampling.gamd.enabled:
         if cfg.sampling.rest2.scale != 1.0:
             problems.append("sampling.gamd.enabled requires sampling.rest2.scale: 1 to switch REST2 off")
@@ -1087,10 +1169,17 @@ def gcmc_problems(cfg) -> list[str]:
     alike."""
     gcmc = cfg.sampling.gcmc
     if not gcmc.enabled:
-        return []
+        return ["sampling.gcmc.ncmc requires sampling.gcmc.enabled"] if gcmc.ncmc else []
     from cufep.prep.water import BULK_WATER_CONDITIONS, bulk_water_values
 
     problems = []
+    if gcmc.ncmc:
+        if gcmc.batch_size != 1 or cfg.forcefield.water != "amber14/tip3p.xml":
+            problems.append("sampling.gcmc.ncmc requires batch_size: 1 and amber14/tip3p.xml")
+        if cfg.dynamics.timestep_fs not in (2, 4) or cfg.sampling.gamd.enabled:
+            problems.append("sampling.gcmc.ncmc requires a 2 or 4 fs time step without GaMD")
+        if isinstance(cfg, Config) and (cfg.restraints.type != "boresch" or cfg.receptor_reorganization.mode != "off"):
+            problems.append("sampling.gcmc.ncmc requires Boresch restraints and receptor_reorganization.mode: 'off'")
     if cfg.sampling.relocation_mc.enabled:
         problems.append("sampling.gcmc and sampling.relocation_mc are both enabled: a complex leg makes one "
                         "kind of water moves")
@@ -1540,7 +1629,8 @@ def read_settings(path: str | Path) -> dict | None:
 
 #: the settings of an absolute configuration that name input files or directories: a relative one is relative to the
 #: file it is written in (:func:`absolute_input_paths`)
-INPUT_PATHS = (("system", "protein"), ("system", "ligand"), ("system", "cofactors"), ("lambda_schedule", "file"))
+INPUT_PATHS = (("system", "protein"), ("system", "ligand"), ("system", "cofactors"),
+               ("forcefield", "residue_templates"), ("lambda_schedule", "file"))
 
 
 def absolute_input_paths(data: dict, fields, base: str | Path) -> dict:

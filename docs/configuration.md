@@ -24,6 +24,7 @@ system:
   protein: protein.pdb            # required
   ligand: ligand.sdf              # required; several molecules = one calculation each
   cofactors: []
+  cofactor_chains: []
   ligand_names: null              # run only these records of the SDF
 membrane:
   enabled: false                  # true builds a lipid bilayer; cuFEP never decides this itself
@@ -35,10 +36,14 @@ membrane:
   water: null                     # water model of the system with the bilayer; null: forcefield.water. Another model only with complex_leg: water
 forcefield:
   protein: amber14/protein.ff14SB.xml
+  phosphorylated: false
+  residue_templates: []
+  coordination_bonds: []         # explicit metal/donor atom pairs with dedicated ffxml templates
   water: amber14/tip3p.xml        # tip3p, tip3pfb, opc3, spce, tip4pew, tip4pfb or opc of amber14/
   lipid: amber19/lipid21.xml
   ligand: openff-2.2.1
   ligand_charges: am1bcc          # am1bcc | am1bcc-nagl
+  cofactor_charges: null          # inherit ligand_charges, or set am1bcc | am1bcc-nagl
 backend:
   name: cupotential               # cupotential | openmm
   fallback: openmm                # openmm | none: what runs a System the plugin cannot run (found before the run)
@@ -90,6 +95,7 @@ alchemy:
   annihilate_electrostatics: false  # true: the electrostatics inside the ligand are switched off with its charges
   restraint_schedule: staged      # sequential | staged | synchronous: how the restraint comes on along the complex leg
   torsion_softening: rotatable    # "off" | rotatable: the proper torsions about the rotatable bonds of the ligand go to zero along both legs
+  charge_change: reject           # reject | counterion
 lambda_schedule:
   mode: adaptive                  # adaptive | fixed | thermodynamic_length | reference_table; one value, or one per leg: {complex: adaptive, solvent: fixed}
   windows:                        # per stage: a number of lambda windows, or the lambda values
@@ -175,6 +181,11 @@ sampling:
     trial_poses: 16384            # K, the trial poses of a move
     inner_fraction: uniform       # uniform = anchors uniform in the whole cell | a number = that share of them in the sphere
     radius_margin_nm: 0.3         # the sphere: half the largest heavy-atom distance of the ligand plus this
+  water_swap:                     # experimental NCMC transfers with a fixed number of waters, complex leg only
+    enabled: false
+    center_atom: auto             # nearest protein CA to the ligand heavy-atom centroid, or "chain:residue:atom"
+    radius_nm: 0.85
+    interval_ps: 25.6
   gcmc:                           # grand canonical Monte Carlo of water in a sphere around the ligand, complex leg
     enabled: false
     interval_ps: 4.0              # one move for every interval of MD of a replica
@@ -202,6 +213,110 @@ resources:
 output:
   dir: runs/cufep
 ```
+
+## One ligand and optional Water-Swap
+
+The two fields under `system` still suffice for an absolute calculation. A one-record
+SDF selects one ligand. With a larger SDF, add `ligand_names: [ejm_31]` under `system`
+to select a title. The example below keeps the three independent repeats and the 10 ns
+production length per window. Omit `backend` and `sampling` for the original defaults.
+
+```yaml
+system:
+  protein: protein.pdb
+  ligand: ligand.sdf
+backend:
+  name: openmm
+sampling:
+  water_swap:
+    enabled: true
+```
+
+See [the executable TYK2 example](../examples/kinase_tyk2/config_water_swap.yaml)
+and [the corresponding single-edge input](rbfe.md#one-directed-edge).
+The following choices apply to both protocols.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `sampling.water_swap.enabled` | false | Enable experimental fixed-number NCMC water transfers in the complex only. The solvent leg keeps its existing settings and sample record. |
+| `center_atom` | auto | Follow the protein Cα nearest the centroid of the prepared ligand heavy atoms (ligand A for RBFE). To fix a common site across a series, supply a unique input chain, residue number including insertion code and atom name, e.g. `"H:189:CG"`. |
+| `radius_nm` | 0.85 | Sphere radius in the prepared cell. It scales with the cube root of the ratio of current to prepared volume, including on restart. |
+| `interval_ps` | 25.6 | MD time per replica between proposals, checked at iteration boundaries. The 12.8 ps switching trajectories contribute no production time or MBAR frames. |
+
+Use soluble protein, rigid `amber14/tip3p.xml` and a 2 or 4 fs time step.
+The trial uses stock OpenMM. With cuPotential for the replicas, both endpoint
+energies are read from the live replica. GPU equivalence still needs physical validation.
+Switch off GCMC (on by default in RBFE), relocation MC and GaMD. ABFE requires a neutral
+ligand, Boresch restraints and `receptor_reorganization.mode: "off"`. RBFE requires equal
+formal charges and `alchemy.charge_change: reject`. Incompatible combinations fail when
+the YAML is read. The site must match exactly one protein atom at system construction.
+The result of the complex leg gives counts by window in `water_swap`. A run with this
+option cannot reuse complex samples that lack the settings record. The solvent can be
+reused after the usual input and restart checks. See
+[the switching protocol](protocol.md#water-swap) for validation limits.
+
+## Optional sampling and placement
+
+The same settings work in a [one-ligand input](../examples/kinase_tyk2/config_gcncmc.yaml)
+and a [one-edge input](../examples/rbfe_tyk2/one_edge_gcncmc.yaml).
+Omitting the three new options preserves previous sample records and defaults.
+
+```yaml
+lambda_schedule:
+  adaptive:
+    bar_iterations: 2
+sampling:
+  rest2:
+    region: sidechains
+  gcmc:
+    enabled: true
+    interval_ps: 5.0
+    ncmc: {stages: 80, steps_per_stage: 40}
+```
+
+- `sampling.rest2.region` can include the whole ligand plus all protein atoms
+  (`protein`) or only the side chains of pocket residues and any additional
+  `residues` (`sidechains`). Side chains exclude N, CA, C, O, OXT and hydrogens
+  bonded to those atoms. In the complex, `sampling.rest2.atoms: ["H:189:CG"]`
+  adds individual atoms by input PDB chain, residue with optional insertion code,
+  and atom name. Each must be unique. With `region: ligand` this heats exactly the
+  ligand and the extra atoms or residues. The default list is empty. RBFE
+  `perturbed` is limited to atoms of the ligand and rejects explicit protein atoms.
+  REST2 uses the same state scaling and unheated endpoints in all regions.
+- `sampling.gcmc.ncmc` is absent by default. Supplying `{}` enables
+  [nonequilibrium insertion and deletion](protocol.md#nonequilibrium-insertion-and-deletion)
+  with the stage counts above, provided GCMC is enabled. This selects individual trials
+  (one attempt per interval unless specified, `batch_size: 1`). Both integers must be
+  positive and even. At 4 fs a trial comprises 12.8 ps, at 2 fs 6.4 ps. Use rigid
+  TIP3P, no GaMD and, for ABFE, Boresch restraints without a receptor cycle.
+  GCMC, fixed-number Water-Swap and relocation MC are mutually exclusive.
+- `lambda_schedule.adaptive.bar_iterations` is zero by default. A positive
+  integer enables up to that many reallocations of each adaptive stage before
+  overlap refinement. It requires an adaptive leg without a supplied schedule.
+  [GrandFEP's LambdaOpt](https://github.com/deGrootLab/GrandFEP/blob/master/grandfep/mdrun/lambda_opt.py)
+  uses the rule `update_flag = ratio > 1.4` for the maximum adjacent BAR standard
+  error divided by the mean. Target widths are proportional to current width
+  divided by error. Move 80% of the way to that cumulative grid, capped at 0.08
+  in lambda and 80% of the interval toward which each point moves, with one
+  common scale factor. cuFEP projects onto its candidate grid, keeps its own
+  alchemical path and REST2 schedule, and skips the move if an error is zero
+  or unavailable or the grid cannot retain distinct windows. Displaced windows
+  are simulated before the next decision. A previously simulated candidate keeps
+  its samples and ID. `bar_history` in the schedule records the errors in kT,
+  candidate indices and decisions. Final refinement and production MBAR retain
+  the existing criteria. A saved schedule is reused on restart.
+
+For a [charged ligand](../examples/kinase_jnk1/one_ligand_charge.yaml), choose
+[`alchemy.charge_change: counterion`](charged-abfe.md) and ligand-only REST2.
+For an [edge that changes charge](../examples/rbfe_jnk1/one_edge_charge.yaml)
+use [`water_to_ion`](rbfe.md#charge). Both require water moves off.
+Use [receptor parameters](receptor-parameters.md) for modified residues, metal
+templates, or fixed cofactors. The optional
+[`forcefield.coordination_bonds`](receptor-parameters.md#explicit-bonds-between-a-metal-and-other-receptor-residues)
+requires explicit metal and donor atom names and dedicated parameters for both.
+An empty list leaves inter-residue metal bonds disabled.
+See [RBFE](rbfe.md#one-directed-edge) for separated
+topologies and ring transformations.
 
 ## Lambda windows
 

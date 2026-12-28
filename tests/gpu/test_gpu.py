@@ -1202,6 +1202,23 @@ def minimised_on_stock_openmm(system, positions, box, state) -> np.ndarray:
 
 
 @needs_plugin
+def test_separated_ligands_agree_with_tight_pme_during_the_charge_swap():
+    """The plugin takes only the Coulomb offsets. Both steric couplings and the spring stay on stock CUDA."""
+    from conftest import build_hybrid_edge
+
+    from cufep.rbfe.hybrid import make_hybrid_system
+    from cufep.rbfe.leg import hybrid_topology
+    from cufep.rbfe.septop import install
+
+    sa, pa, a, sb, pb, b, _, box, tops = build_hybrid_edge(box_nm=3.2, with_topologies=True)
+    hybrid = make_hybrid_system(sa, pa, a, sb, pb, b, {}, septop=True, rest2=True)
+    install(hybrid, hybrid_topology(*tops, b), box, "solvent", {})
+    schedule = fixed_schedule(["morph"], {"morph": 15}, rest2_scale=1.5)
+    assert_backends_give_the_energies_of_a_tight_ewald_sum(hybrid.system, schedule.states, hybrid.positions, box,
+                                                           pressure=1.0)
+
+
+@needs_plugin
 def test_hybrid_backends_agree_at_every_state(hybrid_leg):
     """The states of a hybrid System: each backend gives the differences between the windows that a tight Ewald
     sum gives (the plugin carries the charges of the ligand as offsets under five global parameters, six with the
@@ -1462,6 +1479,53 @@ def hybrid_gcmc_leg():
     ghosts_off(hybrid.system, moves.waters[moves.ghosts].reshape(-1))
     schedule = fixed_schedule(["morph"], {"morph": 6}, rest2_scale=1.5)
     return hybrid, every, schedule, box, moves
+
+
+@needs_cuda
+@pytest.mark.parametrize("backend", ["openmm", pytest.param("cupotential", marks=needs_plugin)])
+@pytest.mark.parametrize("grand", [False, True])
+def test_ncmc_uses_live_endpoints_and_preserves_replica(hybrid_gcmc_leg, backend, grand):
+    """Switching in a private stock Context must leave the production clock and parameters intact."""
+    from dataclasses import replace
+
+    import openmm.unit as u
+
+    from cufep.sampling.gcncmc import GrandCanonicalMover
+    from cufep.sampling.states import set_state
+    from cufep.sampling.water_swap import WaterSwapMover, endpoint_difference
+
+    hybrid, every, schedule, box, moves = hybrid_gcmc_leg
+    system = hybrid.system if grand else every
+    be = get_backend(backend)
+    ctx = be.make_context(be.prepare_system(system),
+                          be.make_integrator(300 * u.kelvin, 1 / u.picosecond, 2 * u.femtoseconds, seed=81), 0)
+    ctx.setPeriodicBoxVectors(*box)
+    ctx.setPositions(hybrid.positions)
+    ctx.setVelocitiesToTemperature(300.0, 14)
+    state = schedule.states[2]
+    set_state(ctx, state)
+    params = dict(ctx.getParameters())
+    x = ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.nanometer)
+    if grand:
+        settings = replace(moves, attempts=1, batch_size=1, ncmc={"stages": 4, "steps_per_stage": 2})
+        mover = GrandCanonicalMover(settings, ctx, 83, mm.XmlSerializer.serialize(system), 2.0)
+        proposal = mover._proposal(x, box, mover.in_sphere(x, box)[0], False)
+        assert proposal is not None and np.isfinite(proposal[2])
+        assert np.array_equal(mover.switch.on, settings.initial_on())
+        trial = mover.path.trial
+    else:
+        swap = WaterSwapMover(ctx, moves.waters, int(moves.ligand_heavy[0]), 300, 81, timestep_fs=2,
+                              stages=4, steps_per_stage=2, trial_source=system, radius_nm=0.75)
+        swap.attempt()
+        trial = swap.trial
+    assert dict(ctx.getParameters()) == params and ctx.getStepCount() == 0
+    assert trial.getStepCount() > 0
+    y = ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.nanometer)
+    z = y.copy()
+    z[moves.waters[0]] += [0.002, 0, 0]
+    delta = endpoint_difference(ctx, y, z)
+    ctx.setPositions(z)
+    assert delta == pytest.approx(-endpoint_difference(ctx, z, y), abs=0.05)
 
 
 @needs_cuda

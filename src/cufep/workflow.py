@@ -29,7 +29,7 @@ from typing import ClassVar
 import numpy as np
 
 from cufep import jsonio
-from cufep.config.schema import CommonConfig, Config, GamdConfig, WindowsConfig
+from cufep.config.schema import CommonConfig, Config, GamdConfig, WaterSwapConfig, WindowsConfig
 from cufep.engine.jobs import Job
 from cufep.files import publish, publish_new, publish_npz, publish_text, publish_with
 
@@ -120,7 +120,7 @@ OUTPUT_ROOT_NAMES = frozenset({
     "not_run.json", "excluded_legs.json",
     # the output of a relative run (cufep.rbfe.run) and of its benchmark report (cufep.benchmarks.relative)
     "edges", "network.json", "edges.csv", "ligands.csv", "rbfe_report.md", "rbfe_report.png",
-    "rbfe_report_edges.csv", "rbfe_report_edges.png", "rbfe_report_ligands.csv",
+    "rbfe_report_edges.csv", "rbfe_report_edges.png", "rbfe_report_ligands.csv", "rbfe_report.json",
     # a benchmark set as configuration files (cufep.benchmarks.configs): its files and the timing of its compounds
     "configs", "timing",
     # the logs of the MPS daemons of the runs (cufep.mps.LOG_DIR; the owner's review of 1e5f569)
@@ -333,7 +333,7 @@ def check_before_jobs(cfg: Config, lig_dir: Path, legs) -> None:
             raise WorkflowError(f"restraints.host_atoms {list(host)} / guest_atoms {list(guest)} in the prepared pose: "
                                 f"{problem}. Choose other anchors; nothing was changed")
     rest2 = cfg.sampling.rest2
-    if rest2.scale > 1.0 and rest2.residues:
+    if rest2.scale > 1.0 and (rest2.residues or rest2.atoms):
         prep = load_prepared(Path(lig_dir) / "prep", "complex")
         rest2_region(
             rest2, prep["topology"], prep["positions"], prep["ligand"], prep["protein"], prep.get("input_chains")
@@ -385,8 +385,8 @@ def check_manual_anchors(cfg: Config, lig_dir: Path) -> None:
 WATER_CLASH_NM = 0.22
 
 
-def check_ligand(ligand) -> None:
-    """Stop on a ligand that cuFEP cannot treat (a net charge).
+def check_ligand(ligand, cfg: Config | None = None) -> None:
+    """Charged ligands require an explicit charge-conserving path in both legs.
 
     Earlier versions also stopped on a ligand with less than half of its heavy atoms near the protein,
     one closer than 0.2 nm to a protein atom or 0.3 nm to a metal ion, and warned of a metal ion within
@@ -395,10 +395,14 @@ def check_ligand(ligand) -> None:
     from cufep.prep.ligand import LigandError
 
     if ligand.formal_charge != 0:
+        if cfg is not None and cfg.alchemy.charge_change == "counterion":
+            from cufep.alchemy.counterion import check_method
+
+            check_method(cfg)
+            return
         raise LigandError(
-            f"ligand '{ligand.name}' has formal charge {ligand.formal_charge:+d}. Charged ligands need a "
-            "finite-size/co-alchemical ion treatment that cuFEP 0.1 does not have. Provide a neutral "
-            "protonation state, or wait for charged-ligand support.")
+            f"ligand '{ligand.name}' has formal charge {ligand.formal_charge:+d}. The absolute calculation requires "
+            "an explicit treatment of the change of net charge (alchemy.charge_change: counterion).")
 
 
 def _remove_clashing_waters(modeller, ligand_xyz_nm: np.ndarray) -> int:
@@ -457,6 +461,7 @@ def load_prepared(prep_dir: Path, name: str) -> dict:
     info_file = Path(prep_dir) / "prep.json"
     info = json.loads(info_file.read_text()) if info_file.exists() else {}
     return {"input_chains": info.get("input_chains"),       # None for a preparation of an earlier version
+            **({"counterion": info["counterion"][name]} if name in info.get("counterion", {}) else {}),
             "ligand_json": Path(prep_dir) / "ligand.json",   # the prepared ligand, where it is (softened_axes_of)
             "system_xml": (prep_dir / f"{name}_system.xml").read_text(),
             "topology": topology_from_dict(json.loads((prep_dir / f"{name}_topology.json").read_text())),
@@ -522,6 +527,15 @@ def check_made_from(what: str, where: Path, stored: dict | None, current: dict, 
             f"that went into it ({'; '.join(differing[:8])}{' ...' if len(differing) > 8 else ''}). Nothing was "
             "changed. A calculation with other input or settings needs a new output.dir.")
     return True
+
+
+def legacy_receptor_contradictions(cfg: Config) -> list[str]:
+    """A version predating preparation records could not build a receptor with these extensions."""
+    return [f"{section}.{name} requires a preparation with a record of its inputs"
+            for section, name in (("system", "cofactors"), ("system", "cofactor_chains"),
+                                  ("forcefield", "phosphorylated"), ("forcefield", "residue_templates"),
+                                  ("forcefield", "coordination_bonds"))
+            if getattr(getattr(cfg, section), name)]
 
 
 def prep_contradictions(info: dict, ligand_name: str, membrane: bool, box_shape: str,
@@ -765,7 +779,7 @@ def leg_seed(cfg: Config, repeat: int, leg: str) -> int:
 #: analysed (recorded whole, the alchemy section would differ from theirs by a key, and every
 #: stored leg would be refused); at another value it is written, and differs from samples that
 #: do not have it.
-ALCHEMY_SETTINGS_ADDED = {"softcore_b": 1, "annihilate_electrostatics": False,
+ALCHEMY_SETTINGS_ADDED = {"softcore_b": 1, "annihilate_electrostatics": False, "charge_change": "reject",
                           # the path of a leg (cufep.alchemy.paths): that of the first versions
                           "restraint_schedule": "sequential", "torsion_softening": "off"}
 
@@ -1117,6 +1131,9 @@ RESTRAINT_SETTINGS_ADDED = {"coordinates": "group_centres"}
 #: the settings added later, by section of the configuration: a record of a configuration that an
 #: earlier version wrote is read with these values where it lacks them (``write_run_record``)
 SETTINGS_ADDED = {"alchemy": ALCHEMY_SETTINGS_ADDED, "analysis": ANALYSIS_SETTINGS_ADDED,
+                  "forcefield": {"phosphorylated": False, "residue_templates": [], "cofactor_charges": None,
+                                 "coordination_bonds": []},
+                  "system": {"cofactor_chains": []},
                   "membrane": MEMBRANE_SETTINGS_ADDED, "lambda_schedule": LAMBDA_SCHEDULE_SETTINGS_ADDED,
                   "restraints": RESTRAINT_SETTINGS_ADDED,
                   # no water relocation moves and no grand canonical moves of water: the sections as
@@ -1128,6 +1145,7 @@ SETTINGS_ADDED = {"alchemy": ALCHEMY_SETTINGS_ADDED, "analysis": ANALYSIS_SETTIN
                                         "excess_chemical_potential_kcal_per_mol": "auto",
                                         "standard_volume_nm3": "auto"},
                                "gamd": GamdConfig().model_dump(mode="json"),
+                               "water_swap": WaterSwapConfig().model_dump(mode="json"),
                                # (no record of the binding site in every lambda window)
                                "record_every_window": False,
                                # (no record of the torsions of the ligand in every lambda window)
@@ -1177,7 +1195,21 @@ def gcmc_record(cfg: Config) -> dict:
     return {**cfg.sampling.gcmc.model_dump(mode="json"), "excess_chemical_potential_kcal_per_mol": mu,
             # the pressure at which the cell the leg is fixed in was equilibrated
             "cell_pressure_bar": float(cfg.thermodynamics.pressure_bar),
-            "standard_volume_nm3": volume, WATER_RULE: INSERTED_WATER_VELOCITIES}
+            "standard_volume_nm3": volume, WATER_RULE: ("thermal refresh after NCMC" if cfg.sampling.gcmc.ncmc
+                                                      else INSERTED_WATER_VELOCITIES)}
+
+
+def water_move_settings(cfg, leg: str | None, *, absolute_starts: bool = False) -> dict:
+    """Conditions of the water trials, shared by window selection, sampling and reporting.
+
+    Older absolute starts omit instantaneous GCMC. Keep that record compatible,
+    while identifying both new switching protocols before production begins.
+    """
+    if gcmc_in(cfg, leg) and (not absolute_starts or cfg.sampling.gcmc.ncmc):
+        return {"gcmc": gcmc_record(cfg)}
+    if leg == "complex" and cfg.sampling.water_swap.enabled:
+        return {"water_swap": cfg.sampling.water_swap.model_dump(mode="json")}
+    return {}
 
 
 def leg_system(cfg: Config, prep: dict, leg: str):
@@ -1204,6 +1236,7 @@ def leg_system(cfg: Config, prep: dict, leg: str):
                          g.radius_margin_nm, mu, volume, None if g.ghost_waters == "auto" else int(g.ghost_waters))
     except GcmcError as exc:
         raise WorkflowError(f"sampling.gcmc cannot be used with this system: {exc}") from exc
+    spec.ncmc = g.ncmc.model_dump() if g.ncmc else None
     ghosts_off(system, spec.waters[spec.ghosts].reshape(-1))
     return system, spec
 
@@ -1300,7 +1333,7 @@ def fixed_cell_of(leg_dir: Path) -> np.ndarray | None:
     return None
 
 
-def samples_settings(cfg: Config, leg: str | None = None) -> dict:
+def samples_settings(cfg: Config, leg: str | None = None, counterion: dict | None = None) -> dict:
     """The settings that the samples of a leg depend on and that their other recorded conditions
     (states, temperature, pressure, dynamics, System checksum) do not name in the words of the
     configuration: the soft-core and the electrostatics inside the ligand, REST2, the length of an
@@ -1310,12 +1343,13 @@ def samples_settings(cfg: Config, leg: str | None = None) -> dict:
     settings = {"alchemy": alchemy_record(cfg, leg), "rest2": cfg.sampling.rest2.model_dump(mode="json"),
                 "time_per_iteration_ps": float(cfg.sampling.time_per_iteration_ps),
                 "tail": None if cfg.analysis.lrc == "none" else {"cutoff_nm": float(cfg.analysis.lrc_cutoff_nm)}}
+    if counterion:
+        settings["counterion"] = counterion
     if cfg.sampling.gamd.enabled:
         settings["gamd"] = cfg.sampling.gamd.model_dump(mode="json")
     if leg == "complex" and cfg.sampling.relocation_mc.enabled:
         settings["relocation_mc"] = cfg.sampling.relocation_mc.model_dump(mode="json")
-    if gcmc_in(cfg, leg):
-        settings["gcmc"] = gcmc_record(cfg)
+    settings.update(water_move_settings(cfg, leg))
     if boosted_end_replicas(cfg, leg):
         settings["boosted_end_replicas"] = boosted_end_replicas(cfg, leg)
     if leg is not None and not path_of(cfg, leg).is_first_path:
@@ -1444,6 +1478,7 @@ def windows_settings(cfg: Config, leg: str | None = None) -> dict:
     (``receptor_reorganization.mode: confine_release``, the complex leg) the settings of its region
     are among them, and only then."""
     settings = {"alchemy": alchemy_record(cfg, leg), "rest2": cfg.sampling.rest2.model_dump(mode="json")}
+    settings.update(water_move_settings(cfg, leg, absolute_starts=True))
     if cfg.sampling.gamd.enabled:
         settings["gamd"] = cfg.sampling.gamd.model_dump(mode="json")
     if receptor_confined(cfg, leg):
@@ -1519,6 +1554,8 @@ def check_windows_settings(made: dict, settings: dict, where: Path, log=print) -
     (:func:`windows_settings` for the ABFE; a relative leg has its own)."""
     stored = made.get("settings")
     if stored is None:
+        if "water_swap" in settings or (settings.get("gcmc") or {}).get("ncmc"):
+            raise WorkflowError(f"{where}: no record of the requested water protocol. Use --reschedule.")
         log(f"the lambda windows of this leg and their start configurations: {where} was written by a version that "
             "did not record the settings they were made with; they are used as they are")
         return False
@@ -1574,6 +1611,21 @@ def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: 
                                   softcore_b=cfg.alchemy.softcore_b,
                                   softened_axes=None if ligand_axes is None else
                                   [(prep["ligand"][i], prep["ligand"][j]) for i, j in ligand_axes])
+    counterion = prep.get("counterion")
+    if (not counterion and cfg.alchemy.charge_change == "counterion"
+            and not math.isclose(math.fsum(p[0] for p in alch.ligand_parameters), 0.0, abs_tol=1e-8)):
+        raise WorkflowError("the charged ligand is missing its prepared counterions")
+    if counterion:
+        from cufep.alchemy.counterion import check_method, install, select_ions
+
+        if cfg.alchemy.charge_change != "counterion":
+            raise WorkflowError("the prepared system requires alchemy.charge_change: counterion")
+        check_method(cfg)
+        actual = select_ions(system, prep["topology"], prep["positions"], prep["box"], prep["ligand"],
+                             counterion["formal_charge_e"])
+        if actual != counterion:
+            raise WorkflowError("the prepared counterions differ from the solvated system")
+        install(alch, counterion)
     if restraint is not None:
         from cufep.alchemy.lddm import SphericalEulerRestraint
 
@@ -1628,7 +1680,11 @@ def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: 
                 moves.radius_margin_nm)
         except RelocationError as exc:
             raise WorkflowError(f"sampling.relocation_mc cannot be used with this system: {exc}") from exc
-    return SimpleNamespace(alch=alch, xml=xml, tail=tail, rest2_on=rest2_on, hot_atoms=hot_atoms,
+    if is_complex and cfg.sampling.water_swap.enabled:
+        from cufep.sampling.swap_spec import water_swap_spec
+
+        relocation = water_swap_spec(cfg.sampling.water_swap, prep)
+    return SimpleNamespace(alch=alch, xml=xml, tail=tail, rest2_on=rest2_on, hot_atoms=hot_atoms, counterion=counterion,
                            hot_residues=hot_residues, relocation=relocation, gcmc=gcmc, gamd=gamd,
                            leg="complex" if is_complex else "solvent", path=leg_path, ligand_axes=ligand_axes)
 
@@ -1669,7 +1725,7 @@ def leg_spec(cfg: Config, built, states: list[dict], barostat: str, timestep_fs:
         seed=seed,
         cpu_threads=cfg.resources.cpu_threads_per_worker,
         lrc=built.tail,
-        settings=samples_settings(cfg, getattr(built, "leg", None)),
+        settings=samples_settings(cfg, getattr(built, "leg", None), getattr(built, "counterion", None)),
         relocation=getattr(built, "relocation", None),
         gcmc=getattr(built, "gcmc", None),
         box_safety=1.3 if barostat == "membrane" and not fixed_cell else None,
@@ -1994,7 +2050,8 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
     differing = [f"{key}: {recorded[key]} -> {value}" for key, value in current.items()
                  if key in recorded and not _same(recorded[key], value)]
     if isinstance(conditions.get("settings"), dict):
-        differing += settings_differences(conditions["settings"], samples_settings(cfg, leg))
+        current_settings = samples_settings(cfg, leg, prep_info.get("counterion", {}).get(leg))
+        differing += settings_differences(conditions["settings"], current_settings)
     elif not differing:
         # samples that record their conditions without the settings behind them: all their conditions,
         # with the checksum of the System, against those this run would sample under
@@ -2009,14 +2066,27 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
 def check_prepared(cfg: Config, ligand, lig_dir: Path, membrane: bool, box_shape: str, log=print) -> dict | None:
     """The record of the prepared systems of a ligand if they exist and this run can use them (None
     if there are none yet); raises WorkflowError if they were made from other input or settings."""
+    if getattr(ligand, "formal_charge", 0):
+        check_ligand(ligand, cfg)
     done = lig_dir / "prep" / "prep.json"
     if not done.exists():
         return None
     info = json.loads(done.read_text())
-    check_made_from(f"the prepared systems of {ligand.name}", lig_dir / "prep", info.get("made_from"),
-                    prep_made_from(cfg, ligand, membrane, box_shape), log,
-                    contradictions=prep_contradictions(info, ligand.name, membrane, box_shape,
-                                                       cfg.membrane.complex_leg))
+    if getattr(ligand, "formal_charge", 0):
+        from cufep.alchemy.counterion import cycle_identity
+
+        charge = info.get("counterion") or {}
+        if (set(charge) != {"complex", "solvent"}
+                or any(row.get("formal_charge_e") != ligand.formal_charge for row in charge.values())
+                or cycle_identity(charge["complex"]) != cycle_identity(charge["solvent"])):
+            raise WorkflowError(f"{ligand.name}: missing or inconsistent counterion preparation")
+    stored = info.get("made_from")
+    conflicts = prep_contradictions(info, ligand.name, membrane, box_shape, cfg.membrane.complex_leg)
+    if stored is None:
+        conflicts.extend(legacy_receptor_contradictions(cfg))
+    check_made_from(f"the prepared systems of {ligand.name}", lig_dir / "prep", stored,
+                    {} if stored is None else prep_made_from(cfg, ligand, membrane, box_shape), log,
+                    contradictions=conflicts)
     from cufep.prep.solvate import box_height_problem
 
     # a box an earlier version made too small for the cutoff: refused before any MD
@@ -2062,13 +2132,16 @@ def prep_made_from(cfg: Config, ligand, membrane: bool, box_shape: str) -> dict:
     """The input and the settings from which the prepared systems of a ligand are built."""
     import hashlib
 
+    from cufep.prep.forcefield import forcefield_record
+
     data = cfg.model_dump(mode="json")
     protein = Path(cfg.system.protein)
     return {
         "protein_sha256": hashlib.sha256(protein.read_bytes()).hexdigest() if protein.exists() else "file not found",
         "ligand": ligand.digest(),                      # chemistry and coordinates of the SDF record
+        **({"charge_change": cfg.alchemy.charge_change} if getattr(ligand, "formal_charge", 0) else {}),
         "cofactors": data["system"]["cofactors"],
-        "forcefield": data["forcefield"],
+        "forcefield": forcefield_record(cfg),
         "dynamics": {k: data["dynamics"][k] for k in ("cutoff_nm", "hmr_mass_amu", "constraints")},
         "solvation": dict(data["solvation"], box_shape=box_shape),
         "thermodynamics": {k: data["thermodynamics"][k] for k in ("ionic_strength_M", "ph")},
@@ -3593,9 +3666,10 @@ def receptor_in_its_environment(cfg: Config, protein, ligand, bilayer: bool, mem
     from cufep.prep.forcefield import ForceFieldSpec, SystemSpec, create_system, make_forcefield
     from cufep.prep.solvate import SolvationSpec, combine, ligand_atom_indices, min_box_height_nm, solvate
 
-    ligands = [] if ligand is None else [ligand]
-    ffspec = ForceFieldSpec(protein=cfg.forcefield.protein, water=cfg.forcefield.water,
-                            lipid=cfg.forcefield.lipid, ligand=cfg.forcefield.ligand)
+    ligands = [*getattr(protein, "cofactors", ())]
+    if ligand is not None:
+        ligands.append(ligand)
+    ffspec = ForceFieldSpec.from_config(cfg.forcefield)
     if forcefield is None:
         forcefield = make_forcefield(ffspec, ligands, include_lipid=membrane)
     sysspec = SystemSpec(cutoff_nm=cfg.dynamics.cutoff_nm, hydrogen_mass_amu=cfg.dynamics.hmr_mass_amu,
@@ -3649,14 +3723,12 @@ def prepare_ligand(cfg: Config, ligand, protein, lig_dir: Path, membrane: bool, 
     if info is not None:
         return info
     prep_dir.mkdir(parents=True, exist_ok=True)
-    check_ligand(ligand)
     warnings: list[str] = []
     t0 = time.perf_counter()
     assign_partial_charges(ligand, cfg.forcefield.ligand_charges, cache_dir=cfg.output.dir / "cache")
     log(f"{ligand.name}: partial charges ({cfg.forcefield.ligand_charges}) in {time.perf_counter() - t0:.0f} s")
-    ffspec = ForceFieldSpec(protein=cfg.forcefield.protein, water=cfg.forcefield.water,
-                            lipid=cfg.forcefield.lipid, ligand=cfg.forcefield.ligand)
-    forcefield = make_forcefield(ffspec, [ligand], include_lipid=membrane)
+    ffspec = ForceFieldSpec.from_config(cfg.forcefield)
+    forcefield = make_forcefield(ffspec, [*getattr(protein, "cofactors", ()), ligand], include_lipid=membrane)
     sysspec = SystemSpec(cutoff_nm=cfg.dynamics.cutoff_nm, hydrogen_mass_amu=cfg.dynamics.hmr_mass_amu,
                          constraints="hbonds" if cfg.dynamics.constraints in ("auto", "hbonds") else "none")
     # Every box height is at least 3 x cutoff for the cuPotential plugin and 2 x cutoff for stock
@@ -3715,6 +3787,18 @@ def prepare_ligand(cfg: Config, ligand, protein, lig_dir: Path, membrane: bool, 
     if restraint_record is not None:
         # the system of the MD from which the restraint is chosen, where it is not the one of the alchemical run
         info["restraint_system"] = restraint_record
+    if ligand.formal_charge:
+        from cufep.alchemy.counterion import cycle_identity, select_ions
+
+        ions = {}
+        for leg, physical in (("complex", built["system"]), ("solvent", system)):
+            prepared = load_prepared(prep_dir, leg)
+            ions[leg] = select_ions(physical, prepared["topology"], prepared["positions"], prepared["box"],
+                                    prepared["ligand"], ligand.formal_charge)
+            log(f"{leg}: discharge {ions[leg]['ion']} atoms {ions[leg]['atoms']} with the ligand")
+        if cycle_identity(ions["complex"]) != cycle_identity(ions["solvent"]):
+            raise WorkflowError("the two legs require matching counterions")
+        info["counterion"] = ions
     publish_text(done, json.dumps(info, indent=1))       # last: the mark that the preparation is complete
     log(f"{ligand.name}: complex {n_complex} atoms, solvent leg {system.getNumParticles()} atoms"
         + (f"; complex in the bilayer, for the MD of the restraint, {restraint_record['n_atoms']} atoms"
@@ -5917,13 +6001,15 @@ def rest2_region(rest2, topology, positions_nm, ligand, protein,
         return atoms[i].element is not None and atoms[i].element.symbol != "H"
 
     chosen: set[int] = set()
-    if rest2.region == "pocket":
+    if rest2.region in ("pocket", "sidechains"):
         ligand_heavy = positions[[i for i in ligand if heavy(i)]]
         for i in sorted(protein):
             if heavy(i) and atoms[i].residue.index not in chosen:
                 if np.min(np.linalg.norm(ligand_heavy - positions[i], axis=1)) < rest2.pocket_cutoff_nm:
                     chosen.add(atoms[i].residue.index)
     protein_residues = {atoms[i].residue.index: atoms[i].residue for i in protein}
+    if rest2.region == "protein":
+        chosen.update(protein_residues)
     if rest2.residues and input_chains is None:
         raise WorkflowError("sampling.rest2.residues names residues of the input PDB, and the prepared systems of this "
                             "ligand were made by an earlier version that did not record the chains of the input. "
@@ -5947,10 +6033,29 @@ def rest2_region(rest2, topology, positions_nm, ligand, protein,
                                 f"{', '.join(sorted(set(found.values())))} of the input PDB; give the chain, e.g. "
                                 f"'{sorted(set(found.values()))[0]}:{number.strip()}'")
         chosen.update(found)
-    hot = sorted(i for i in protein if atoms[i].residue.index in chosen)
+    hot = {i for i in protein if atoms[i].residue.index in chosen}
+    if rest2.region == "sidechains":
+        # Keep backbone hydrogens cold even with nonstandard hydrogen names.
+        backbone = {i for i in hot if atoms[i].name in {"C", "CA", "O", "N", "OXT"}}
+        hot -= backbone | {b.index for bond in topology.bonds() for a, b in (bond, bond[::-1])
+                           if a.index in backbone and b.element and b.element.symbol == "H"}
+        chosen = {atoms[i].residue.index for i in hot}
+    for spec in getattr(rest2, "atoms", ()):
+        if input_chains is None:
+            raise WorkflowError("sampling.rest2.atoms needs the chain map of the prepared protein")
+        chain, number, name = spec.split(":")
+        found = [i for i in protein if atoms[i].name == name
+                 and input_chains.get(atoms[i].residue.chain.id) == chain
+                 and str(atoms[i].residue.id) + (atoms[i].residue.insertionCode or "").strip() == number]
+        if len(found) != 1:
+            raise WorkflowError(f"sampling.rest2.atoms: {spec!r} matches {len(found)} atoms in the input protein")
+        hot.add(found[0])
+        chosen.add(atoms[found[0]].residue.index)
+    if not hot and rest2.region in ("protein", "sidechains"):
+        raise WorkflowError(f"sampling.rest2.region {rest2.region} selects no protein atoms")
     names = [f"{protein_residues[k].name}{protein_residues[k].id}"
              f"{(getattr(protein_residues[k], 'insertionCode', '') or '').strip()}" for k in sorted(chosen)]
-    return hot, names
+    return sorted(hot), names
 
 
 def als_settings(cfg, leg: str, rest2_scale: float = 1.0):
@@ -5961,6 +6066,7 @@ def als_settings(cfg, leg: str, rest2_scale: float = 1.0):
 
     a = cfg.lambda_schedule.adaptive
     return AlsSettings(overlap_threshold=a.threshold(leg), overlap_matrix=a.matrix(leg),
+                       bar_iterations=a.bar_iterations,
                        candidates=a.candidates_of(leg), initial_windows=a.initial_windows.for_leg(leg),
                        window_ps=a.window(leg), equilibration_ps=a.equilibration(leg),
                        sample_interval_ps=a.sample_interval_ps,
@@ -6586,6 +6692,10 @@ def unrecorded_samples_problems(attrs: dict, n_stored: int, leg_dir: Path, cfg: 
         return [state_from_dict(state).to_dict() for state in sequence]
 
     problems = []
+    if leg == "complex" and cfg.sampling.water_swap.enabled:
+        problems.append("sampling.water_swap was not active in samples without recorded conditions")
+    if leg == "complex" and cfg.sampling.gcmc.ncmc:
+        problems.append("sampling.gcmc.ncmc was not active in samples without recorded conditions")
     if "temperature_K" in attrs and not _same(float(attrs["temperature_K"]), float(cfg.thermodynamics.temperature_K)):
         problems.append(
             f"temperature: {float(attrs['temperature_K']):g} K -> {float(cfg.thermodynamics.temperature_K):g} K"
@@ -6702,6 +6812,11 @@ def leg_result_from_samples(leg_dir: Path, analysis, run: dict, samples: dict | 
                            schedule=schedule, n_equilibration=n_equilibration, files=notes_of_leg_files)
     release, release_analytical = restraint_release_of(leg_dir, of["attrs"], of["temperature"])
     result = {}
+    counterion = (of["conditions"].get("settings") or {}).get("counterion")
+    if counterion:
+        from cufep.alchemy.counterion import charge_record
+
+        result["counterion"] = charge_record(counterion, of["conditions"]["states"])
     for key, value in path.items():
         # the free energy along the path of a leg of the ABFE: decoupling with the full LJ range
         result["delta_g_decouple" if key == "delta_g" else key] = value
@@ -6716,7 +6831,8 @@ def leg_result_from_samples(leg_dir: Path, analysis, run: dict, samples: dict | 
         elif key == "start_configurations":
             # the water relocation moves and the grand canonical moves of water of the production that is
             # analysed, by lambda window (None: none)
-            result["relocation_mc"] = relocation_numbers(of["samples"], of["first"])
+            swap = "water_swap" in (of["conditions"] or {}).get("settings", {})
+            result["water_swap" if swap else "relocation_mc"] = relocation_numbers(of["samples"], of["first"])
             result["gcmc"] = gcmc_numbers(of["samples"], of["first"])
             # and what the samples were made with: whether the leg made the grand canonical moves, and with which
             # excess chemical potential and standard volume of water. The complex legs of the repeats of a ligand
@@ -7103,6 +7219,8 @@ def combined_record(leg_dir: Path, data: dict, cfg: Config) -> tuple[dict, list[
         return with_cycle_conditions(leg_dir, data), []
     conditions = attrs.get("conditions") if isinstance(attrs.get("conditions"), dict) else {}
     record = {key: data.get(key) for key, _name in CYCLE_CONDITIONS}
+    if (conditions.get("settings") or {}).get("counterion"):
+        record["counterion"] = conditions["settings"]["counterion"]
     record.update(temperature_K=attrs.get("temperature_K"), pressure_bar=pressure_of_samples(conditions),
                   lrc_method=cfg.analysis.lrc, lrc_long_cutoff_nm=recorded_tail_radius(attrs),
                   annihilate_electrostatics=electrostatics_annihilated(conditions),
@@ -7135,13 +7253,14 @@ def check_partner_legs(lig_dir: Path, ligand_name: str, selected: set, repeats: 
         "lrc_long_cutoff_nm": float(cfg.analysis.lrc_cutoff_nm),
         "annihilate_electrostatics": bool(cfg.alchemy.annihilate_electrostatics),
         "torsion_softening": str(cfg.alchemy.torsion_softening),
+        "counterion": (prep_info or {}).get("counterion", {}).get("complex"),
     }
     legs, differing = [("the legs this run samples", own)], []
     complex_legs = []                          # (name, grand canonical moves of water) of the complex legs alone
     if any(leg == "complex" for _r, leg in selected):
         # what the samples of a complex leg of this run will record of the moves (samples_settings)
-        complex_legs.append(("the complex legs this run samples", water_moves_of(
-            {"settings": {"gcmc": gcmc_record(cfg)} if gcmc_in(cfg, "complex") else {}})))
+        complex_legs.append(("the complex legs this run samples",
+                             water_moves_of({"settings": samples_settings(cfg, "complex")})))
     for r in range(repeats):
         for leg in ("complex", "solvent"):
             if (r, leg) in selected:
@@ -7183,6 +7302,12 @@ def cycle_differences(legs: list[tuple[str, dict]]) -> tuple[list[str], list[str
     from cufep.sampling.storage import _same
 
     differing, not_compared = [], []
+    if any(result.get("counterion") for _, result in legs):
+        from cufep.alchemy.counterion import cycle_identity
+
+        ions = [(where, cycle_identity(result.get("counterion"))) for where, result in legs]
+        if any(value != ions[0][1] for _, value in ions[1:]):
+            differing.append("co-alchemical counterion: " + ", ".join(f"{where} {value}" for where, value in ions))
     for key, name in CYCLE_CONDITIONS:
         applies = CYCLE_CONDITION_APPLIES.get(key, lambda _result: True)
         concerned = [(where, result) for where, result in legs if applies(result)]
@@ -8311,7 +8436,8 @@ WATER_RULE = "velocities_of_an_inserted_water"
 
 def water_moves_of(conditions: dict | None) -> dict | None:
     """The grand canonical moves of water that samples with these recorded conditions were made with:
-    ``{"enabled": False}`` for samples without the moves, else the excess chemical potential of water and
+    ``{"enabled": False}`` without GCMC, adding a water_swap record for the fixed-number protocol,
+    else the excess chemical potential of water and
     its standard volume as they were used, which with the temperature are the activity of the water the leg
     was in equilibrium with, and the rule of the mover for the velocities of an inserted water
     (:data:`cufep.sampling.gcmc.INSERTED_WATER_VELOCITIES`; None for samples that record none: a version
@@ -8324,12 +8450,15 @@ def water_moves_of(conditions: dict | None) -> dict | None:
     if not isinstance(conditions, dict):
         return None
     settings = conditions.get("settings") if isinstance(conditions.get("settings"), dict) else {}
+    if isinstance(settings.get("water_swap"), dict):
+        return {"enabled": False, "water_swap": settings["water_swap"]}
     moves = settings.get("gcmc")
     if not isinstance(moves, dict):
         return {"enabled": False}
     return {"enabled": True,
             "excess_chemical_potential_kcal_per_mol": float(moves["excess_chemical_potential_kcal_per_mol"]),
             "standard_volume_nm3": float(moves["standard_volume_nm3"]),
+            **({"ncmc": moves["ncmc"]} if moves.get("ncmc") else {}),
             WATER_RULE: moves.get(WATER_RULE)}
 
 
@@ -8393,6 +8522,8 @@ def water_moves_differ(a: dict, b: dict) -> bool:
 
     if bool(a.get("enabled")) != bool(b.get("enabled")):
         return True
+    if any(not _same(a.get(k), b.get(k)) for k in ("water_swap", "ncmc")):
+        return True
     return any(a.get(key) is not None and b.get(key) is not None and not _same(a[key], b[key])
                for key in WATER_VALUES)
 
@@ -8402,12 +8533,15 @@ def any_water_moves_differ(moves: list[dict]) -> bool:
 
 
 def water_moves_text(moves: dict) -> str:
+    if "water_swap" in moves:
+        return f"Water-Swap {moves['water_swap']}"
     if not moves.get("enabled"):
         return "none"
     if not water_values_recorded(moves):
         return "made, the values of the water not recorded"
-    return (f"excess chemical potential {moves['excess_chemical_potential_kcal_per_mol']:g} kcal/mol, standard "
-            f"volume {moves['standard_volume_nm3']:g} nm3")
+    prefix = f"GCNCMC {moves['ncmc']}, " if "ncmc" in moves else ""
+    return (prefix + f"excess chemical potential {moves['excess_chemical_potential_kcal_per_mol']:g} kcal/mol, "
+            f"standard volume {moves['standard_volume_nm3']:g} nm3")
 
 
 def water_moves_differences(legs: list[tuple[str, dict]]) -> tuple[list[str], list[str]]:

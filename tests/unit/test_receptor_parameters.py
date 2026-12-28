@@ -1,0 +1,281 @@
+"""The chemical state and connectivity of extra receptor components survive preparation."""
+from __future__ import annotations
+
+import numpy as np
+import openmm as mm
+import openmm.unit as unit
+import pytest
+
+from cufep.prep.forcefield import ForceFieldSpec, make_forcefield
+from cufep.prep.protein import ProteinError, prepare_protein
+
+pytestmark = pytest.mark.needs("pdbfixer", "openmmforcefields")
+
+
+@pytest.mark.parametrize("item", ["cofactors", "cofactor_chains", "residue_templates", "phosphorylated",
+                                  "coordination_bonds"])
+def test_legacy_abfe_cannot_have_extra_receptor_parameters(tmp_path, item):
+    from types import SimpleNamespace
+
+    from cufep.config.schema import Config
+    from cufep.receptor_cycle import check_apo
+    from cufep.workflow import WorkflowError, check_prepared
+
+    cfg = Config.model_validate(dict(system=dict(protein=tmp_path/"protein.pdb", ligand=tmp_path/"ligand.sdf")))
+    ligand = SimpleNamespace(name="ejm_31", digest=lambda: "digest", formal_charge=0)
+    prep = tmp_path/"prep"
+    prep.mkdir()
+    record = '{"ligand":"ejm_31"}'
+    source = tmp_path/"component"
+    source.write_text("parameter data")
+    changed = cfg.model_copy(deep=True)
+    if item == "phosphorylated":
+        changed.forcefield.phosphorylated = True
+    elif item == "residue_templates":
+        changed.forcefield.residue_templates = [source]
+    elif item == "cofactor_chains":
+        changed.system.cofactor_chains = ["I"]
+    elif item == "coordination_bonds":
+        changed.forcefield.residue_templates = [source]
+        changed.forcefield.coordination_bonds = [("Z:4:ZN", "D:5:CL")]
+    else:
+        changed.system.cofactors = [source]
+    for key, check in (("prep", check_prepared), ("apo", check_apo)):
+        path = prep/f"{key}.json"
+        path.write_text(record)
+        assert check(cfg, ligand, tmp_path, False, "cube") == {"ligand": "ejm_31"}
+        with pytest.raises(WorkflowError, match=item):
+            check(changed, ligand, tmp_path, False, "cube")
+        assert path.read_text() == record
+
+
+def _atom(i, name, residue, chain, n, xyz, symbol=None):
+    x, y, z = xyz
+    return (f"HETATM{i:5d} {name:<4s} {residue:>3s} {chain}{n:4d}    {x:8.3f}{y:8.3f}{z:8.3f}"
+            f"  1.00  0.00          {symbol or name[0]:>2s}")
+
+
+def _peptide(path, name="ALA", extra=()):
+    left = {"N": (-1.25, 0.85, 0), "CA": (0, 0, 0), "C": (1.25, .85, 0), "O": (1.25, 2.08, 0)}
+    middle = {"N": (2.45, .2, 0), "CA": (3.7, .95, 0), "CB": (3.7, 1.75, 1.30),
+              "C": (4.95, .1, 0), "O": (4.95, -1.13, 0)}
+    right = {"N": (6.15, .75, 0), "CA": (7.4, 0, 0), "C": (8.65, .85, 0),
+             "O": (8.65, 2.08, 0), "OXT": (9.75, .25, 0)}
+    if name in ("SEP", "S1P", "TPO", "PTR"):
+        if name == "TPO":
+            middle["CG2"] = (4.94, 2.63, 1.49)
+        if name == "PTR":
+            middle.update(CG=(3.7, 1.75, 2.8), CD1=(2.49, 1.75, 3.5), CD2=(4.91, 1.75, 3.5),
+                          CE1=(2.49, 1.75, 4.9), CE2=(4.91, 1.75, 4.9), CZ=(3.7, 1.75, 5.6))
+        z = 7 if name == "PTR" else 2.7
+        middle[{"PTR": "OH", "TPO": "OG1"}.get(name, "OG")] = (3.7, 1.75, z)
+        middle.update(P=(2.3, 1.75, z+.8), O1P=(2.4, 1.75, z+2.3),
+                      O2P=(1.6, .55, z+.3), O3P=(1.6, 2.95, z+.3))
+    lines = []
+    for n, (residue, atoms) in enumerate([("GLY", left), (name, middle), ("GLY", right)], 1):
+        lines.extend(_atom(len(lines)+1, atom, residue, "A", n, xyz) for atom, xyz in atoms.items())
+    path.write_text("\n".join([*lines, "TER", *extra, "END", ""]))
+    return path
+
+
+def _charges(ff, protein):
+    system = ff.createSystem(protein.topology)
+    nb = next(f for f in system.getForces() if isinstance(f, mm.NonbondedForce))
+    return np.array([nb.getParticleParameters(i)[0].value_in_unit(unit.elementary_charge)
+                     for i in range(system.getNumParticles())])
+
+
+@pytest.mark.parametrize(("name", "charge"), [("SEP", -2), ("TPO", -2), ("PTR", -2), ("S1P", -1)])
+def test_phosphate_state_and_both_peptide_bonds(tmp_path, name, charge):
+    pdb = _peptide(tmp_path/"input.pdb", name)
+    with pytest.raises(ProteinError, match="explicit parameters"):
+        prepare_protein(pdb)
+    ff = make_forcefield(ForceFieldSpec(phosphorylated=True))
+    protein = prepare_protein(pdb, forcefield=ff)
+    assert [r.name for r in protein.topology.residues()] == ["GLY", name, "GLY"]
+    assert sum(a.residue != b.residue for a, b in protein.topology.bonds()) == 2
+    assert sum(a.name == "H1P" for a in protein.topology.atoms()) == (charge == -1)
+    assert _charges(ff, protein).sum() == pytest.approx(charge, abs=1e-5)
+
+
+def test_phosphate_must_agree_with_input_hydrogens(tmp_path):
+    pdb = _peptide(tmp_path/"input.pdb", "SEP")
+    pdb.write_text(pdb.read_text().replace("HETATM    7", _atom(28, "H1P", "SEP", "A", 2, (2, 1.75, 6))
+                                          + "\nHETATM    7"))
+    with pytest.raises(ProteinError, match="H1P"):
+        prepare_protein(pdb, forcefield=make_forcefield(ForceFieldSpec(phosphorylated=True)))
+
+
+def test_phosphate_next_to_standard_residue_when_pdbfixer_builds_caps(tmp_path):
+    # The phosphate inputs have the older 1HG2 spelling and a backbone N-H11. When a cap
+    # is inserted, PDBFixer can also leave the TPO-Gly junction in its topology twice.
+    pdb = _peptide(tmp_path/"caps.pdb", "TPO")
+    text = pdb.read_text().replace("HETATM    2", _atom(70, "H11", "GLY", "A", 1, (-2., .2, 0))
+                                   + "\nHETATM    2")
+    text = text.replace("HETATM   11", _atom(71, "1HG2", "TPO", "A", 2, (5., 3.6, 1.5), "H")
+                        + "\nHETATM   11")
+    lines = [ln.replace("OXT", "O1 ")+"1-" if "OXT" in ln else ln for ln in text.splitlines()]
+    pdb.write_text("\n".join([*lines[:-1], "CONECT    1   70", "END", ""]))
+    ff = make_forcefield(ForceFieldSpec(phosphorylated=True))
+    protein = prepare_protein(pdb, forcefield=ff)
+    assert [r.name for r in protein.topology.residues()] == ["ACE", "GLY", "TPO", "GLY"]
+    assert sum(a.residue != b.residue for a, b in protein.topology.bonds()) == 3
+    assert _charges(ff, protein).sum() == pytest.approx(-3, abs=1e-5)
+    pos = protein.positions_nm()
+    hg = next(a for a in protein.topology.atoms() if a.name == "HG21")
+    assert pos[hg.index] == pytest.approx([.5, .36, .15], abs=1e-5)
+
+
+def test_explicit_terminal_methylamide_and_crystal_water_keep_their_atoms(tmp_path):
+    # IRAK4 labels its terminal -NH-CH3 group ALA. The older FXa PDBs call the water
+    # atoms OW/1HW/2HW, which would get two extra hydrogens on the PDB round trip.
+    pdb = _peptide(tmp_path/"terminal.pdb", "SEP")
+    atoms = [ln for ln in pdb.read_text().splitlines() if ln.startswith("HETATM") and "GLY A   3" not in ln]
+    cap = [("N", (6.15, .75, 0)), ("CA", (7.4, 0, 0)), ("H", (6.1, 1.75, 0)),
+           ("HA1", (7.65, -.4, 1)), ("HA2", (7.65, -.4, -1)), ("HA3", (8.1, .8, 0))]
+    atoms.extend(_atom(i, name, "ALA", "A", 3, xyz) for i, (name, xyz) in enumerate(cap, 61))
+    atoms.extend(["TER", _atom(71, "OW", "HOH", "B", 1, (9., 9., 9.), "O"),
+                  _atom(72, "1HW", "HOH", "B", 1, (9.8, 9., 9.), "H"),
+                  _atom(73, "2HW", "HOH", "B", 1, (8.8, 9.8, 9.), "H"), "CONECT   62   64   65   66"])
+    pdb.write_text("\n".join([*atoms, "END", ""]))
+    ff = make_forcefield(ForceFieldSpec(phosphorylated=True))
+    protein = prepare_protein(pdb, forcefield=ff)
+    _, _, nme, water = protein.topology.residues()
+    assert nme.name == "NME" and len(list(nme.atoms())) == 6
+    assert [a.name for a in water.atoms()] == ["O", "H1", "H2"]
+    assert protein.positions_nm()[-3:] == pytest.approx(np.array([[.9, .9, .9], [.98, .9, .9], [.88, .98, .9]]))
+
+
+def test_metal_oxidation_state_preserved_and_bonded_ion_refused(tmp_path):
+    lines = [_atom(42, "FE", "FE", "B", 4, (10., 10., 10.), "Fe")+"2+",
+             _atom(43, "FE", "FE", "B", 5, (10., 15., 10.), "Fe")+"3+"]
+    ff = make_forcefield(ForceFieldSpec())
+    protein = prepare_protein(_peptide(tmp_path/"iron.pdb", extra=lines), forcefield=ff)
+    assert _charges(ff, protein)[-2:] == pytest.approx([2, 3])
+    linked = _peptide(tmp_path/"linked.pdb", extra=[*lines, "CONECT   42    7"])
+    with pytest.raises(ProteinError, match="nonbonded ions"):
+        prepare_protein(linked, forcefield=ff)
+    ambiguous = _peptide(tmp_path/"unspecified.pdb", extra=[lines[0][:-2]])
+    with pytest.raises(ProteinError, match="formal charge"):
+        prepare_protein(ambiguous, forcefield=ff)
+
+
+def test_external_ffxml_bound_metal_complex_and_template_safety(tmp_path):
+    # Synthetic coefficients distinguish the extra parameters from those of monatomic Zn/Cl.
+    xml = tmp_path/"complex.xml"
+    xml.write_text("""<ForceField>
+      <AtomTypes>
+        <Type name="coZn" class="coZn" element="Zn" mass="65.38"/>
+        <Type name="coCl" class="coCl" element="Cl" mass="35.45"/>
+      </AtomTypes>
+      <Residues>
+        <Residue name="ZNC">
+          <Atom name="ZN" type="coZn" charge="1.4"/>
+          <Atom name="CL1" type="coCl" charge="-0.7"/>
+          <Atom name="CL2" type="coCl" charge="-0.7"/>
+          <Bond atomName1="ZN" atomName2="CL1"/><Bond atomName1="ZN" atomName2="CL2"/>
+        </Residue>
+      </Residues>
+      <HarmonicBondForce><Bond type1="coZn" type2="coCl" length="0.235" k="200000"/></HarmonicBondForce>
+      <HarmonicAngleForce><Angle type1="coCl" type2="coZn" type3="coCl" angle="2.9" k="240"/></HarmonicAngleForce>
+      <NonbondedForce coulomb14scale="0.8333333333333334" lj14scale="0.5">
+        <UseAttributeFromResidue name="charge"/>
+        <Atom type="coZn" sigma="0.29" epsilon="0.4"/><Atom type="coCl" sigma="0.4" epsilon="0.1"/>
+      </NonbondedForce></ForceField>""")
+    lines = [_atom(77, "ZN", "ZNC", "B", 4, (10, 10, 10), "Zn"),
+             _atom(78, "CL1", "ZNC", "B", 4, (12.35, 10, 10), "Cl"),
+             _atom(79, "CL2", "ZNC", "B", 4, (7.65, 10, 10), "Cl")]
+    pdb = _peptide(tmp_path/"metal.pdb", extra=lines)
+    spec = ForceFieldSpec(residue_templates=(xml,))
+    ff = make_forcefield(spec)
+    protein = prepare_protein(pdb, forcefield=ff)
+    assert _charges(ff, protein)[-3:] == pytest.approx([1.4, -.7, -.7])
+    assert sum(a.residue.name == "ZNC" for a, _ in protein.topology.bonds()) == 2
+    link = "LINK        ZN   ZNC B   4                O    GLY A   1"
+    with pytest.raises(ProteinError, match="connection absent"):
+        prepare_protein(_peptide(tmp_path/"unsupported.pdb", extra=[*lines, link]), forcefield=ff)
+    xml.write_text(xml.read_text().replace('type2="coZn" type3="coCl"', 'type2="coCl" type3="coZn"'))
+    with pytest.raises(ValueError, match="missing harmonic bond or angle parameters"):
+        prepare_protein(pdb, forcefield=make_forcefield(spec))
+    xml.write_text("<ForceField><Script>raise RuntimeError()</Script></ForceField>")
+    with pytest.raises(ValueError, match="without scripts"):
+        make_forcefield(spec)
+
+
+def _formaldehyde():
+    return [_atom(30, "C", "FMT", "I", 1, (12, 5, 5)),
+            _atom(31, "O", "FMT", "I", 1, (13.2, 5, 5)),
+            _atom(32, "H1", "FMT", "I", 1, (11.45, 6, 5)),
+            _atom(33, "H2", "FMT", "I", 1, (11.45, 4, 5)), "CONECT   30   31   31   32   33"]
+
+
+@pytest.mark.needs("rdkit", "openff.toolkit")
+def test_cofactor_chain_requires_explicit_order_and_no_protein_bonds(tmp_path):
+    from cufep.prep.cofactors import chain_molecule
+
+    lines = _formaldehyde()
+    pdb = _peptide(tmp_path/"connected.pdb", extra=[*lines, "CONECT    3   32"])
+    with pytest.raises(ProteinError, match="bonded to another chain"):
+        chain_molecule(pdb, "I")
+    incomplete = _peptide(tmp_path/"incomplete.pdb", extra=[*lines[:-1], "CONECT   30   31   32   33"])
+    with pytest.raises(ProteinError, match="CONECT"):
+        chain_molecule(incomplete, "I")
+
+
+@pytest.mark.needs("rdkit", "openff.toolkit")
+def test_cofactors_in_both_complex_endpoints_only_and_content_recorded(tmp_path, monkeypatch):
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+    from test_rbfe_run import _config, _ligands
+
+    from cufep.config.schema import Config
+    from cufep.prep.cofactors import check_unique_templates
+    from cufep.rbfe.prep import edge_made_from, load_end_states, prepare_edge
+    from cufep.run import prepare_protein_and_settings
+    from cufep.workflow import prep_made_from
+
+    out = tmp_path/"out"
+    a, b = _ligands(tmp_path, out)
+    cfg = _config(tmp_path, out, "fixed")
+    _peptide(cfg.system.protein, extra=_formaldehyde())
+    sdf = tmp_path/"acetate.sdf"
+    acetate = Chem.AddHs(Chem.MolFromSmiles("CC(=O)[O-]"))
+    AllChem.EmbedMolecule(acetate, randomSeed=142)
+    with Chem.SDWriter(str(sdf)) as writer:
+        writer.write(acetate)
+    cfg.system.cofactors = [sdf]
+    cfg.system.cofactor_chains = ["I"]
+    cfg.forcefield.cofactor_charges = "am1bcc-nagl"
+    ab = Config.model_validate(dict(system={"ligand": cfg.system.ligands, "protein": cfg.system.protein,
+                                            "cofactors": [sdf], "cofactor_chains": ["I"]},
+                                    forcefield=cfg.forcefield))
+
+    def charges(molecule, method):
+        # Use the same CPU-only charge fixture as _ligands.
+        assert method == "am1bcc-nagl"
+        molecule.offmol.assign_partial_charges("gasteiger")
+
+    monkeypatch.setattr("cufep.prep.cofactors.assign_partial_charges", charges)
+    cfg, _, protein = prepare_protein_and_settings(cfg, cfg.system.protein)
+    with pytest.raises(ProteinError, match="same OpenMM template graph"):
+        check_unique_templates([a, a], make_forcefield(ForceFieldSpec()))
+    edge = out/"edge"
+    info = prepare_edge(cfg, a, b, protein, edge, "cube")
+    assert info["made_from"]["forcefield"] == prep_made_from(ab, a, False, "cube")["forcefield"]
+    for leg in ("complex", "solvent"):
+        saved = load_end_states(edge, leg)
+        for endpoint in ("a", "b"):
+            prepared = saved[endpoint]
+            system = mm.XmlSerializer.deserialize(prepared["system_xml"])
+            nb = next(f for f in system.getForces() if isinstance(f, mm.NonbondedForce))
+            residues = {r.name: r for r in prepared["topology"].residues()}
+            if leg == "solvent":
+                assert "X01" not in residues and "X02" not in residues
+                continue
+            assert len(list(residues["X01"].atoms())) == 4
+            ids = [atom.index for atom in residues["X02"].atoms()]
+            assert set(ids).isdisjoint(prepared["ligand"])
+            assert sum(nb.getParticleParameters(i)[0].value_in_unit(unit.elementary_charge)
+                       for i in ids) == pytest.approx(-1)
+    sdf.write_text(sdf.read_text()+"\n")
+    assert edge_made_from(cfg, a, b, "cube")["forcefield"] != info["made_from"]["forcefield"]

@@ -329,13 +329,24 @@ def water_movers(spec, context, start: int = 0, worker_id: int = 0) -> tuple:
     mover, relocation_steps, gcmc, gcmc_steps = None, 0, None, 0
     if spec.relocation is not None:
         from cufep.sampling.relocation_mc import RelocationMover
+        from cufep.sampling.swap_spec import SwapAdapter, WaterSwapSpec
 
-        mover = RelocationMover(spec.relocation, context, stream_seed(spec.seed, start, worker_id, RELOCATION_STREAM))
+        seed = stream_seed(spec.seed, start, worker_id, RELOCATION_STREAM)
+        if isinstance(spec.relocation, WaterSwapSpec):
+            mover = SwapAdapter(spec, context, seed)
+        else:
+            mover = RelocationMover(spec.relocation, context, seed)
         relocation_steps = md_steps(spec.relocation.interval_ps, spec.timestep_fs)
     if spec.gcmc is not None:
         from cufep.sampling.gcmc import GcmcMover
 
-        gcmc = GcmcMover(spec.gcmc, context, stream_seed(spec.seed, start, worker_id, GCMC_STREAM))
+        seed = stream_seed(spec.seed, start, worker_id, GCMC_STREAM)
+        if spec.gcmc.ncmc:
+            from cufep.sampling.gcncmc import GrandCanonicalMover
+
+            gcmc = GrandCanonicalMover(spec.gcmc, context, seed, spec.system_xml, spec.timestep_fs)
+        else:
+            gcmc = GcmcMover(spec.gcmc, context, seed)
         gcmc_steps = md_steps(spec.gcmc.interval_ps, spec.timestep_fs)
     return mover, relocation_steps, gcmc, gcmc_steps
 

@@ -70,8 +70,9 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
     from cufep.prep.forcefield import ForceFieldSpec, SystemSpec, create_system, make_forcefield
     from cufep.prep.ligand import assign_partial_charges
     from cufep.prep.solvate import SolvationSpec, combine, ligand_atom_indices, min_box_height_nm, solvate
-    from cufep.rbfe.mapping import constrained_bond_rule, kartograf_mapping, lomap_score
-    from cufep.workflow import WorkflowError, _check_box, _remove_clashing_waters, check_ligand
+    from cufep.rbfe.charge import prepare_charge
+    from cufep.rbfe.mapping import constrained_bond_rule, edge_mapping
+    from cufep.workflow import _check_box, _remove_clashing_waters
 
     prep_dir = Path(edge_dir) / "prep"
     done = prep_dir / "prep.json"
@@ -81,21 +82,16 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
         return info
     prep_dir.mkdir(parents=True, exist_ok=True)
     for lig in (ligand_a, ligand_b):
-        check_ligand(lig)
         assign_partial_charges(lig, cfg.forcefield.ligand_charges, cache_dir=Path(cfg.output.dir) / "cache")
-    if ligand_a.formal_charge != ligand_b.formal_charge:
-        raise WorkflowError(f"{ligand_a.name} -> {ligand_b.name} changes the net charge; this version has no "
-                            "treatment of a charge change")
-    mapping = kartograf_mapping(ligand_a, ligand_b, cfg.mapping.settings())
-    score = lomap_score(ligand_a, ligand_b, mapping)
-    ffspec = ForceFieldSpec(protein=cfg.forcefield.protein, water=cfg.forcefield.water, lipid=cfg.forcefield.lipid,
-                            ligand=cfg.forcefield.ligand)
+    mapping, score = edge_mapping(cfg, ligand_a, ligand_b)
+    ffspec = ForceFieldSpec.from_config(cfg.forcefield)
+    cofactors = getattr(protein, "cofactors", ())
     membrane = bool(cfg.membrane.enabled)
     # each end state with its own ligand alone: with both in one force field OpenMM matches a ligand of the same
     # bonded graph (E/Z isomers, another pose of one molecule) to the template of the other, and its System gets
     # the charges of the other (review of PR #17). The system is built (solvent, bilayer) with ligand A
-    forcefield = make_forcefield(ffspec, [ligand_a], include_lipid=membrane)
-    forcefield_b = make_forcefield(ffspec, [ligand_b], include_lipid=membrane)
+    forcefield = make_forcefield(ffspec, [*cofactors, ligand_a], include_lipid=membrane)
+    forcefield_b = make_forcefield(ffspec, [*cofactors, ligand_b], include_lipid=membrane)
     sysspec = SystemSpec(cutoff_nm=cfg.dynamics.cutoff_nm, hydrogen_mass_amu=cfg.dynamics.hmr_mass_amu,
                          constraints="hbonds" if cfg.dynamics.constraints in ("auto", "hbonds") else "none")
     plugin = cfg.backend.name == "cupotential"
@@ -105,6 +101,19 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
     heavy = np.vstack([ligand_a.positions_nm()[ligand_a.heavy_atom_indices()],
                        ligand_b.positions_nm()[ligand_b.heavy_atom_indices()]])
     notes: list[str] = []
+
+    def edge_height(modeller, padding, shape):
+        if cfg.alchemy.topology != "septop":
+            return min_edge
+        import openmm.unit as unit
+
+        # addSolvent centres the sphere on the bounding-box centre of the A system.
+        # An open chain replacing a ring can extend beyond that sphere.
+        xyz = np.asarray(modeller.positions.value_in_unit(unit.nanometer))
+        centre = 0.5 * (xyz.min(axis=0) + xyz.max(axis=0))
+        radius = float(np.linalg.norm(ligand_b.positions_nm() - centre, axis=1).max())
+        width = 2 * radius + padding
+        return max(min_edge, width / np.sqrt(2) if shape == "dodecahedron" else width)
 
     def build(with_protein: bool) -> tuple:
         modeller = combine((protein.topology, protein.positions) if with_protein else None, ligand_a)
@@ -121,20 +130,36 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
                 # in a force field that add_membrane asks for (review of PR #17: none was given, TypeError)
                 membrane_info = add_membrane(
                     modeller, forcefield, cfg, log, water=cfg.forcefield.water,
-                    forcefield_with_water=lambda file: make_forcefield(replace(ffspec, water=file), [ligand_a],
+                    forcefield_with_water=lambda file: make_forcefield(replace(ffspec, water=file),
+                                                                       [*cofactors, ligand_a],
                                                                        include_lipid=True))
                 notes.extend(f"membrane: {w}" for w in membrane_info.pop("warnings", []))
             else:
-                solvate(modeller, forcefield, SolvationSpec(padding_nm=cfg.solvation.padding_complex_nm,
+                padding = cfg.solvation.padding_complex_nm
+                solvate(modeller, forcefield, SolvationSpec(padding_nm=padding,
                                                             box_shape=box_shape, water=cfg.forcefield.water,
-                                                            ionic_strength_M=ionic, min_edge_nm=min_edge))
+                                                            ionic_strength_M=ionic,
+                                                            min_edge_nm=edge_height(modeller, padding, box_shape)))
         else:
-            solvate(modeller, forcefield, SolvationSpec(padding_nm=cfg.solvation.padding_solvent_nm,
+            padding = cfg.solvation.padding_solvent_nm
+            solvate(modeller, forcefield, SolvationSpec(padding_nm=padding,
                                                         box_shape=solvent_shape, water=cfg.forcefield.water,
-                                                        ionic_strength_M=ionic, min_edge_nm=min_edge))
+                                                        ionic_strength_M=ionic,
+                                                        min_edge_nm=edge_height(modeller, padding, solvent_shape)))
         what = f"{ligand_a.name} -> {ligand_b.name}: the {'complex' if with_protein else 'solvent'} leg"
         _check_box(modeller, cfg.dynamics.cutoff_nm, what)
         modeller_b = _modeller_with_ligand_replaced(modeller, ligand_a, ligand_b)
+        if cfg.alchemy.topology == "septop":
+            import openmm.unit as unit
+
+            # New solvent molecules were placed with A alone. A larger B can
+            # overlap their oxygens, even if all input waters were suitable.
+            pos_b = np.asarray(modeller_b.positions.value_in_unit(unit.nanometer))
+            heavy_b = pos_b[ligand_atom_indices(modeller_b.topology)][ligand_b.heavy_atom_indices()]
+            removed = _remove_clashing_waters(modeller, heavy_b)
+            if removed:
+                notes.append(f"{what}: removed {removed} added water(s) overlapping ligand B")
+                modeller_b = _modeller_with_ligand_replaced(modeller, ligand_a, ligand_b)
         system_a = create_system(forcefield, modeller.topology, sysspec)
         system_b = create_system(forcefield_b, modeller_b.topology, sysspec)
         return modeller, system_a, modeller_b, system_b, membrane_info
@@ -146,6 +171,8 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
     for leg, with_protein in (("complex", True), ("solvent", False)):
         modeller_a, system_a, modeller_b, system_b, membrane_info = build(with_protein)
         atoms_a, atoms_b = ligand_atom_indices(modeller_a.topology), ligand_atom_indices(modeller_b.topology)
+        charge = prepare_charge(modeller_a, system_a, atoms_a, ligand_a.formal_charge,
+                                modeller_b, system_b, atoms_b, ligand_b.formal_charge, forcefield_b)
         hydrogens_a = {i for i, a in enumerate(ligand_a.offmol.atoms) if a.atomic_number == 1}
         hydrogens_b = {i for i, a in enumerate(ligand_b.offmol.atoms) if a.atomic_number == 1}
         kept = constrained_bond_rule(mapping, system_a, system_b, dict(enumerate(atoms_a)), dict(enumerate(atoms_b)),
@@ -155,7 +182,7 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
         legs[leg] = {"n_atoms_a": system_a.getNumParticles(), "n_atoms_b": system_b.getNumParticles(),
                      "core_atoms": len(kept), "mapping": {str(i): j for i, j in sorted(kept.items())},
                      "barostat": "membrane" if (with_protein and membrane) else "isotropic",
-                     "membrane_info": membrane_info}
+                     "membrane_info": membrane_info, **charge}
         removed = sorted(set(mapping) - set(kept))
         if removed:
             notes.append(f"{leg} leg: {len(removed)} hydrogen(s) left the mapping because a constrained bond changes "
@@ -166,7 +193,8 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
     publish_text(prep_dir / "ligand_a.json", ligand_a.offmol.to_json())
     publish_text(prep_dir / "ligand_b.json", ligand_b.offmol.to_json())
     publish_text(done, json.dumps(info, indent=1))       # last: the mark that the preparation is complete
-    log(f"{ligand_a.name} -> {ligand_b.name}: {len(mapping)} atoms mapped (LOMAP score {score:.2f}); complex "
+    method = "SepTop" if score is None else f"{len(mapping)} atoms mapped (LOMAP score {score:.2f})"
+    log(f"{ligand_a.name} -> {ligand_b.name}: {method}; complex "
         f"{legs['complex']['n_atoms_a']} atoms, solvent {legs['solvent']['n_atoms_a']}"
         + (f"; {'; '.join(notes)}" if notes else ""))
     return info
@@ -176,8 +204,10 @@ def prepared_edge(cfg, ligand_a, ligand_b, edge_dir: Path, box_shape: str) -> di
     """The record of the prepared systems of an edge if they exist and this run can take them, None if there are
     none yet; WorkflowError if they were made from other inputs or settings. Writes nothing: a run checks every edge
     it runs with it before it writes anything (review of PR #17)."""
+    from cufep.rbfe.charge import check_edge_charge
     from cufep.workflow import WorkflowError
 
+    check_edge_charge(cfg, ligand_a, ligand_b)
     prep_dir = Path(edge_dir) / "prep"
     info = prep_record(edge_dir)
     if info is None:
@@ -212,9 +242,16 @@ def edge_made_from(cfg, ligand_a, ligand_b, box_shape: str) -> dict:
     """What the prepared systems of an edge are made from: the inputs (digests) and the settings that enter."""
     import hashlib
 
+    from cufep.prep.forcefield import forcefield_record
+
     digest = hashlib.sha256(Path(cfg.system.protein).read_bytes()).hexdigest()
-    return {"protein_sha256": digest, "ligand_a": ligand_a.digest(), "ligand_b": ligand_b.digest(),
-            "forcefield": cfg.forcefield.model_dump(mode="json"), "membrane": cfg.membrane.model_dump(mode="json"),
+    protocol = {"charge_change": cfg.alchemy.charge_change} if ligand_a.formal_charge != ligand_b.formal_charge else {}
+    if cfg.alchemy.topology == "septop":
+        protocol["septop"] = {"temperature_K": cfg.thermodynamics.temperature_K,
+                              "multiplicity": [cfg.alchemy.septop_multiplicity.get(lig.name, 1)
+                                               for lig in (ligand_a, ligand_b)]}
+    return {"protein_sha256": digest, "ligand_a": ligand_a.digest(), "ligand_b": ligand_b.digest(), **protocol,
+            "forcefield": forcefield_record(cfg), "membrane": cfg.membrane.model_dump(mode="json"),
             "solvation": cfg.solvation.model_dump(mode="json"), "box_shape": box_shape,
             "mapping": cfg.mapping.model_dump(mode="json"), "backend": cfg.backend.name,
             # the pH sets the protonation states of a protein given without hydrogens (review of PR #17)

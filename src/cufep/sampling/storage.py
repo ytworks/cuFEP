@@ -174,6 +174,12 @@ def conditions_differences(stored: dict, current: dict) -> list[str]:
     """
     differing = []
     stored = dict(stored)
+    # Water-Swap changes only proposals. Neither the NPT box nor the System checksum
+    # distinguishes old MD-only samples from an active swap run.
+    if "settings" not in stored and "water_swap" in (current.get("settings") or {}):
+        differing.append("sampling.water_swap was not active in the stored samples")
+    if "settings" not in stored and ((current.get("settings") or {}).get("gcmc") or {}).get("ncmc"):
+        differing.append("sampling.gcmc.ncmc was not active in the stored samples")
     for key, earlier in CONDITIONS_OF_EARLIER_VERSIONS.items():
         # what every version before the key was recorded did: samples of hrex were stored without it,
         # and a run with exchange: none must not take them as its own (review of PR 1)

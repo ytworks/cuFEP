@@ -135,6 +135,7 @@ class HybridLeg:
     flip: object | None = None
     #: the regions and checksum of the dihedral boost force, when enabled
     gamd: dict | None = None
+    septop: dict | None = None
 
 
 def build_leg(rcfg, edge_dir: Path, leg: str, log=None) -> HybridLeg:
@@ -149,6 +150,9 @@ def build_leg(rcfg, edge_dir: Path, leg: str, log=None) -> HybridLeg:
 
     end = load_end_states(edge_dir, leg)
     a, b, info = end["a"], end["b"], end["info"]
+    separated = rcfg.alchemy.topology == "septop"
+    if separated != ("septop" in info.get("made_from", {})):
+        raise WorkflowError("alchemy.topology differs from the prepared edge")
     rest2 = rcfg.sampling.rest2
     rest2_on = rest2.scale > 1.0
     hot_atoms, hot_residues = [], []
@@ -159,9 +163,16 @@ def build_leg(rcfg, edge_dir: Path, leg: str, log=None) -> HybridLeg:
                                 mm.XmlSerializer.deserialize(b["system_xml"]), b["positions"], b["ligand"],
                                 end["core_map"], softcore_alpha=rcfg.alchemy.softcore_alpha, rest2=rest2_on,
                                 rest2_atoms=hot_atoms, dummy_bonded_terms=rcfg.alchemy.dummy_bonded_terms,
+                                alchemical_waters=info["legs"][leg].get("alchemical_waters", ()),
+                                septop=separated,
                                 rest2_region="perturbed" if rest2.region == "perturbed" else "ligand")
     unique_b = sorted(j for j in b["ligand"] if j not in set(end["core_map"].values()))
     topology = hybrid_topology(a["topology"], b["topology"], unique_b)
+    record = None
+    if separated:
+        from cufep.rbfe.septop import install
+
+        record = install(hybrid, topology, a["box"], leg, info["made_from"]["septop"])
     gamd = None
     if rcfg.sampling.gamd.enabled:
         from cufep.alchemy.gamd import install_gamd
@@ -176,7 +187,7 @@ def build_leg(rcfg, edge_dir: Path, leg: str, log=None) -> HybridLeg:
     built = HybridLeg(hybrid=hybrid, xml=xml, prep=prep, hot_atoms=hot_atoms, hot_residues=hot_residues,
                      barostat=leg_info["barostat"], membrane_info=leg_info.get("membrane_info") or {}, info=info,
                      ligand_a=[int(i) for i in a["ligand"]], ligand_b=[int(j) for j in b["ligand"]],
-                     edge_dir=Path(edge_dir), gamd=gamd)
+                     edge_dir=Path(edge_dir), gamd=gamd, septop=record)
     built.flip = hybrid_flip_spec(rcfg, Path(edge_dir), built, leg, log or (lambda _line: None))
     return built
 
@@ -195,7 +206,8 @@ def edge_ligands(edge_dir: Path, leg: str) -> tuple:
     return mol_a, mol_b, mapping
 
 
-def ligand_flip_groups(edge_dir: Path, leg: str, opposite_substituent_stays: bool = False) -> tuple[list, list]:
+def ligand_flip_groups(edge_dir: Path, leg: str, opposite_substituent_stays: bool = False,
+                       axes=()) -> tuple[list, list]:
     """The terminal groups that terminal flip moves turn in a leg of a prepared edge, from its two ligands and its
     atom mapping alone (no System is built): ``(groups, record)`` of
     :func:`cufep.sampling.terminal_flip.hybrid_flip_groups` on the graph of the two ligands
@@ -206,11 +218,11 @@ def ligand_flip_groups(edge_dir: Path, leg: str, opposite_substituent_stays: boo
 
     mol_a, mol_b, mapping = edge_ligands(edge_dir, leg)
     to_a, to_b, bonds, with_hydrogen = ligand_graph(mol_a, mol_b, mapping)
-    return hybrid_flip_groups(mol_a, mol_b, mapping, to_a, to_b, bonds, with_hydrogen, opposite_substituent_stays)
+    return hybrid_flip_groups(mol_a, mol_b, mapping, to_a, to_b, bonds, with_hydrogen, opposite_substituent_stays, axes)
 
 
 def hybrid_flips(edge_dir: Path, built: HybridLeg, leg: str,
-                 opposite_substituent_stays: bool = False) -> tuple[list, list]:
+                 opposite_substituent_stays: bool = False, axes=()) -> tuple[list, list]:
     """The terminal groups of the hybrid ligand of a leg that terminal flip moves turn
     (:class:`cufep.sampling.terminal_flip.FlipGroup`, atoms of the hybrid System), and the record of every terminal
     group of either ligand with what was decided of it (:func:`cufep.sampling.terminal_flip.hybrid_flip_groups`):
@@ -227,7 +239,7 @@ def hybrid_flips(edge_dir: Path, built: HybridLeg, leg: str,
     constraints = [(i, j) for i, j, _d in (system.getConstraintParameters(k) for k in range(system.getNumConstraints()))
                    if i in ligand or j in ligand]
     bonds = [(i, j) for i, j in hybrid.bonds if i in ligand and j in ligand]
-    return hybrid_flip_groups(mol_a, mol_b, mapping, to_a, to_b, bonds, constraints, opposite_substituent_stays)
+    return hybrid_flip_groups(mol_a, mol_b, mapping, to_a, to_b, bonds, constraints, opposite_substituent_stays, axes)
 
 
 def flip_settings(rcfg, edge_dir: Path | None, leg: str | None) -> dict | None:
@@ -240,7 +252,7 @@ def flip_settings(rcfg, edge_dir: Path | None, leg: str | None) -> dict | None:
     flip = rcfg.sampling.terminal_flip
     if not flip.enabled or edge_dir is None or leg is None:
         return None
-    groups = ligand_flip_groups(edge_dir, leg, flip.opposite_substituent_stays)[0]
+    groups = ligand_flip_groups(edge_dir, leg, flip.opposite_substituent_stays, flip.axes)[0]
     if not groups:
         return None
     # the groups in the numbers of the ligands: the atoms of A as its record has them, the unique atoms of B after them
@@ -258,8 +270,9 @@ def hybrid_flip_spec(rcfg, edge_dir: Path, built: HybridLeg, leg: str, log=print
     if not rcfg.sampling.terminal_flip.enabled:
         return None
     stays = rcfg.sampling.terminal_flip.opposite_substituent_stays
-    groups, record = hybrid_flips(edge_dir, built, leg, stays)
-    if len(groups) != len(ligand_flip_groups(edge_dir, leg, stays)[0]):
+    axes = rcfg.sampling.terminal_flip.axes
+    groups, record = hybrid_flips(edge_dir, built, leg, stays, axes)
+    if len(groups) != len(ligand_flip_groups(edge_dir, leg, stays, axes)[0]):
         raise WorkflowError("the terminal groups of the hybrid System are not those of the two ligands (a constraint "
                             "of the System holds an atom of a group to one that does not turn with it); "
                             "sampling.terminal_flip cannot be used with this edge")
@@ -269,7 +282,8 @@ def hybrid_flip_spec(rcfg, edge_dir: Path, built: HybridLeg, leg: str, log=print
             + (f" ({'; '.join(left)})" if left else " (it has none)") + "; the leg is sampled without the moves")
         return None
     plain = [g for g in groups if not g.second]
-    log(f"terminal flip moves: {len(plain)} group(s) of {[len(g.mobile) for g in plain]} atoms, half a turn about "
+    turn = f"angles {[g.explicit_degrees for g in plain]} degrees" if axes else "half a turn"
+    log(f"terminal flip moves: {len(plain)} group(s) of {[len(g.mobile) for g in plain]} atoms, {turn} about "
         f"the bond of atoms {[(g.anchor, g.pivot) for g in plain]}, one attempt per replica every "
         f"{rcfg.sampling.terminal_flip.interval_ps:g} ps"
         + (f"; {len(groups) - len(plain)} of them also with the substituent opposite the pivot left where it is "
@@ -287,9 +301,14 @@ def hybrid_settings(rcfg, leg: str | None = None, edge_dir: Path | None = None) 
     for a leg of ``edge_dir`` with terminal flip moves those (:func:`flip_settings`). Settings that came after the
     first records are in the record only where they change the samples, so that the samples made before them are
     those of their defaults."""
-    from cufep.workflow import gcmc_in, gcmc_record
+    from cufep.workflow import water_move_settings
 
     alchemy = rcfg.alchemy.model_dump(mode="json")
+    if alchemy.get("topology") == "hybrid":
+        del alchemy["topology"]
+        del alchemy["septop_multiplicity"]
+    if alchemy.get("charge_change") == "reject":
+        del alchemy["charge_change"]
     if alchemy.get("dummy_bonded_terms") == DUMMY_TERMS_NOT_NAMED:
         del alchemy["dummy_bonded_terms"]               # what the records before the setting are of (not named)
     settings = {"rbfe": {"alchemy": alchemy,
@@ -297,8 +316,7 @@ def hybrid_settings(rcfg, leg: str | None = None, edge_dir: Path | None = None) 
                 "sampling.rest2": rcfg.sampling.rest2.model_dump(mode="json")}
     if rcfg.sampling.gamd.enabled:
         settings["sampling.gamd"] = rcfg.sampling.gamd.model_dump(mode="json")
-    if gcmc_in(rcfg, leg):
-        settings["gcmc"] = gcmc_record(rcfg)
+    settings.update(water_move_settings(rcfg, leg))
     flips = flip_settings(rcfg, edge_dir, leg)
     if flips is not None:
         settings["terminal_flip"] = flips
@@ -329,6 +347,7 @@ def hybrid_gcmc(rcfg, built: HybridLeg, leg: str, log=print):
     except GcmcError as exc:
         raise WorkflowError(f"sampling.gcmc cannot be used with this system: {exc}") from exc
     spec.hybrid = hybrid_parameters(built.hybrid, spec.ligand)
+    spec.ncmc = g.ncmc.model_dump() if g.ncmc else None
     ghosts_off(built.hybrid.system, spec.waters[spec.ghosts].reshape(-1))
     built.xml = mm.XmlSerializer.serialize(built.hybrid.system)
     built.prep = {**prep, "system_xml": built.xml}
@@ -352,6 +371,11 @@ def hybrid_leg_spec(rcfg, built: HybridLeg, gcmc, leg: str, name: str, states: l
     from cufep.workflow import _precision
 
     barostat = built.barostat
+    swap = None
+    if leg == "complex" and rcfg.sampling.water_swap.enabled:
+        from cufep.sampling.swap_spec import water_swap_spec
+
+        swap = water_swap_spec(rcfg.sampling.water_swap, built.prep, ligand=built.ligand_a)
     return LegSpec(name=name, system_xml=built.xml, states=states, n_atoms=built.hybrid.system.getNumParticles(),
                    protocol=HYBRID, backend=backend, precision=_precision(rcfg, backend),
                    platform=rcfg.backend.platform, temperature_K=rcfg.thermodynamics.temperature_K,
@@ -361,7 +385,8 @@ def hybrid_leg_spec(rcfg, built: HybridLeg, gcmc, leg: str, name: str, states: l
                    friction_per_ps=rcfg.dynamics.friction_per_ps, timestep_fs=timestep_fs,
                    steps_per_iteration=steps_per_iteration, cpu_threads=rcfg.resources.cpu_threads_per_worker,
                    box_safety=1.3 if barostat == "membrane" and gcmc is None else None,
-                   settings=hybrid_settings(rcfg, leg, built.edge_dir), gcmc=gcmc, flip=built.flip, **more)
+                   settings=hybrid_settings(rcfg, leg, built.edge_dir), gcmc=gcmc, relocation=swap,
+                   flip=built.flip, **more)
 
 
 def check_rest2_windows(schedule, source) -> None:
@@ -704,6 +729,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         """The settings of a precalculation of this leg (``lambda_schedule.adaptive``)."""
         a = rcfg.lambda_schedule.adaptive
         return AlsSettings(overlap_threshold=a.overlap_threshold, overlap_matrix=a.overlap_matrix,
+                           bar_iterations=a.bar_iterations,
                            candidates=a.candidates, initial_windows={"morph": a.initial_windows},
                            window_ps=a.window(job.leg), equilibration_ps=a.equilibration(job.leg),
                            sample_interval_ps=a.sample_interval_ps, start_configurations=a.start_configurations,
@@ -827,6 +853,15 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                             "hot_residues": built.hot_residues, "torsion_terms_scaled": hybrid.rest2_torsions,
                             "scale_of_window": [float(st.rest2_scale) for st in schedule.states],
                             **rest2_ligand_record(hybrid)}}
+    info = built.info["legs"][job.leg]
+    if built.septop is not None:
+        run_record["septop"] = built.septop
+    if "formal_charges_e" in info or rcfg.alchemy.charge_change == "water_to_ion":
+        from cufep.rbfe.charge import charge_record
+
+        run_record["charge"] = {"formal_charges_e": info.get("formal_charges_e", [0, 0]),
+                                "alchemical_waters": info.get("alchemical_waters", []), "ion": info.get("ion"),
+                                "windows": charge_record(hybrid.system, schedule.states)}
     result = hybrid_leg_result(leg_dir, rcfg, run_record, built, samples=samples, schedule=schedule)
     run.timed("analysis", t_analysis)
     finish_leg(run, result, backend_name, n_atoms, {"edge": job.edge})
@@ -1066,6 +1101,10 @@ def hybrid_leg_result(leg_dir: Path, analysis, run_record: dict, built: HybridLe
                              schedule=schedule, command=RBFE_COMMAND)
     # the grand canonical moves of water of the production that is analysed, by lambda window (None: none)
     result["gcmc"] = gcmc_numbers(of["samples"], of["first"])
+    if "water_swap" in (of["conditions"] or {}).get("settings", {}):
+        from cufep.workflow import relocation_numbers
+
+        result["water_swap"] = relocation_numbers(of["samples"], of["first"])
     # and what the samples were made with: whether the leg made the moves, and with which chemical potential and
     # standard volume of water. The complex legs of one network must agree in it (cufep.rbfe.run)
     result["water_moves"] = water_moves_of(of["attrs"].get("conditions"))
@@ -1081,6 +1120,8 @@ def hybrid_leg_result(leg_dir: Path, analysis, run_record: dict, built: HybridLe
     # how the samples treated the bonded terms of the dummies: the two legs of an edge must agree in it before they
     # are subtracted (cufep.rbfe.run.edge_result; review of f3559f6)
     result["dummy_bonded_terms"] = dummy_terms_of(of["conditions"])
+    if run_record.get("septop") is not None:
+        result["septop"] = run_record["septop"]
     if built is not None:
         h = built.hybrid
         result["hybrid"] = {"ligand_a": built.info["ligand_a"], "ligand_b": built.info["ligand_b"],

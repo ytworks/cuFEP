@@ -45,11 +45,35 @@ What happens to the protein (all of it is reported in `auto_report.md`):
   caps and hydrogens run on OpenMM's Reference platform with a fixed seed (before revision
   15 the caps of one input landed up to 1.9 A apart from one preparation to the next).
 
-cuFEP stops, with the reason, on what it cannot treat: unknown or modified residues, a
-ligand without explicit hydrogens, and a ligand with a net charge. Where the ligand sits is
+The absolute protocol requires explicit hydrogens and rejects a charged ligand unless
+[counterion discharge](charged-abfe.md) is selected. Both methods require
+[parameters for modified residues and cofactors](receptor-parameters.md).
+The [relative protocol](rbfe.md#charge)
+supports equal nonzero charges and an explicit charge compensation option. Where the ligand sits is
 not judged: earlier versions also stopped on a ligand outside the protein, a clash, a
 covalent contact or a metal ion within 3 A of the ligand, and warned of a metal ion within
 6 A, levels of cuFEP's own that are gone (owner, 2026-11-20).
+
+## Water-Swap
+
+This experimental move follows the fixed-number exchange of
+[Hui and de Groot, sections 2.2 and 2.5](https://doi.org/10.1021/acs.jctc.6c00593).
+After an ordinary NPT interval, select a direction with probability one half,
+a uniform water from the source region and a uniform new position and orientation in
+the other region. In a private Context the selected water is decoupled while an auxiliary
+one is coupled in 80 perturbations over 12.8 ps at the current lambda and REST2 scale.
+The proposal is rejected if either water crosses the boundary. Other waters can diffuse.
+The logarithm of the acceptance ratio is
+`log(N_source(start) V_target / (N_target(end) V_source)) − work / kT`.
+
+cuFEP uses a sphere attached to a protein atom, fresh momenta and time-symmetric
+constrained Verlet propagation with half blocks at both ends. Work includes integrator
+error through the change of the full Hamiltonian. The live box is unchanged during the
+trial. On acceptance the new water takes the old label and velocities are refreshed.
+The proposal frames never enter the estimator. A rejected move leaves the live state
+unchanged. See [settings](configuration.md#one-ligand-and-optional-water-swap).
+Small-system energy, force, reversibility and occupancy tests cover stock OpenMM.
+The accuracy and cost of this variant on the full map remain to be measured.
 
 ## Systems
 
@@ -1034,7 +1058,7 @@ Where cuFEP follows the paper and where it differs:
 | the probabilities of the two directions | g_f and g_r, not given | 1/2 each |
 | the cell | orthorhombic (a limit of the kernel) | any cell |
 | when a move is attempted | every 1000 MD steps (4 ps), in the protein-ligand leg | in the complex leg, one for every `interval_ps` (4 ps) of the MD of a replica: after the MD of the iteration in which a multiple of the interval was passed (an iteration is 2.5 ps), in the equilibration and the production of the replica exchange, and in the windows of the precalculation of adaptive lambda scheduling |
-| which waters | all relocatable waters have "identical, lambda-invariant nonbonded parameters" and no interaction within themselves; for a charged ligand the alchemical waters are left out | every water (residue HOH); the same two conditions are checked, and a system that does not meet them is refused. cuFEP has no charged ligands |
+| which waters | all relocatable waters have "identical, lambda-invariant nonbonded parameters" and no interaction within themselves. For a charged ligand the alchemical waters are left out | every water (residue HOH). Both conditions are checked. This move is restricted to the neutral absolute protocol |
 | a water with a virtual site (a 4-site model such as OPC) | the protocol of the paper uses TIP3P, three sites | all sites of the water are turned and shifted as one body, so the virtual site is where the System puts it for the new places of the three atoms; it has no mass, so it does not count in the centre of mass and gets no velocity |
 
 What is recorded: the samples of the leg hold, per iteration and lambda window, the moves
@@ -1128,8 +1152,28 @@ the rule of the mover for the velocities of an inserted water
 whether they made the moves and in the two numbers of the water before they are combined
 ("Running again in the same output directory", the legs of a ligand).
 
-Not in this version: nonequilibrium insertions (GCNCMC), moves in the whole cell, moves in the
-solvent leg, the moves together with the water relocation moves.
+### Nonequilibrium insertion and deletion
+
+The optional `sampling.gcmc.ncmc` protocol follows
+[Melling et al., equations 6–9](https://doi.org/10.1021/acs.jctc.2c00823).
+Choose insertion or deletion with equal probability. For insertion pick a ghost
+and place its oxygen uniformly in the sphere in a random orientation. For deletion
+pick an active water uniformly from the sphere. Require the switching oxygen to be
+inside at both ends of the path. The log acceptance ratios are
+`B − log(N_final) − work/kT` for insertion and `log(N_initial) − B − work/kT`
+for deletion. Other molecules can enter or leave the sphere during the proposal.
+
+cuFEP uses reversible constrained Verlet propagation in a private stock Context.
+Lennard-Jones interactions turn on with a soft core in the first half, followed
+by charge in the second. The reverse sequence deletes a molecule. The first and
+last propagation blocks have half length. Fresh Maxwell momenta are projected onto
+the constraints. Work includes the kinetic energy change and both potential
+energies from the live backend, including the change in dispersion correction.
+An accepted proposal refreshes velocities. Rejection preserves the previous
+configuration and ghost mask. No switching frame or trial step is counted in the
+production estimator. Selection of the initial ghosts, fixed cell, Adams value,
+sample counts and checkpoint masks follow the instantaneous method above.
+This option only affects the complex leg. Whole-cell moves are unsupported.
 
 ## Checks of the analysis
 
@@ -2056,11 +2100,11 @@ reliability and efficiency of binding free energy calculations", J. Comput. Aide
 
 ## Limits of version 0.1
 
-Neutral ligands only. No cofactors yet. No symmetry correction (the ligand's graph
+The default absolute path requires a neutral ligand. The experimental charged path
+uses explicit counterions in both legs. No automatic symmetry correction (the ligand's graph
 symmetry number is reported); a small symmetric ligand that turns over in its pocket leaves
 the unrestrained window without overlap, which the result line reports. Symmetric POPC-type
 bilayers only. Grand canonical water sampling only as an option of the complex leg, in a sphere
 around the ligand (`sampling.gcmc`, off by default). REST2 covers the ligand and the residues
-within 0.4 nm of it by default; a slow rearrangement further away, such as a side chain
-behind the first shell, is sampled faster only if its residues are named
-(`sampling.rest2.residues`).
+within 0.4 nm of it by default. Use the [additional region settings](configuration.md#optional-sampling-and-placement)
+to include more distant atoms.
