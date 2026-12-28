@@ -38,12 +38,12 @@ Full ABFE is paused. A saved GaMD calibration requires its original start config
 PR #43: each new RBFE leg defaults to 12 initial adaptive windows or 12 fixed windows.
 The comparison stopped on request after 67 new calculations. TYK2 is complete. A2A is complete
 at 9 and 12 windows, with only two pilot edges at 16. No GPU jobs remain from this comparison.
-PR #46, docs/plans/2026-12-28-rbfe-accuracy.md, phase 1 in progress. Saved w12 results reproduced.
-P1–P3 pilot running on eight GPUs (rbfe45-8ae10a274fb8). Review the pilot before any full rollout.
+PR #46, docs/plans/2026-12-28-rbfe-accuracy.md, paused for review. No active pilot jobs.
+Keep the 11 completed w12 r0 controls. Do not resume the three-repeat queue or start new work.
 
 | item | status |
 |---|---|
-| Unit tests (CPU) | PR #46 focused tests passed. Full suite pending. |
+| Unit tests (CPU) | PR #46 full unit suite and harness passed on 24493b0 in CI. |
 | GPU tests | PR #46: all 138 passed in three overlapping groups in the official image. |
 | CI | `unit` (CPU tests on the packages of `docker/conda-linux-64.lock`, those of the image); `harness` (PROGRESS.md budget, README pair, names of commercial products, the lock against the environment files, ruff) |
 | TYK2 example (ejm_31, experiment -9.54 kcal/mol) | `config.yaml` sets 5 ns of production per window (PR #4; the default stays 10 ns). With `selection: auto` in the full TYK2 run: -9.84 ± 0.33 kcal/mol; one earlier calculation: -8.94 ± 0.77. With the default `interactions` and the MD for the restraint from the pose that was given, four calculations of the same YAML and seed (4 GPUs each, PR #6): -12.16 ± 0.32 (image of 720cdb1), -12.23 ± 0.64, -8.84 ± 0.91 and -8.33 ± 0.74 (image of 1b770da, the same code of the sampling); mean -10.39, standard deviation 2.09 kcal/mol. Complex leg 42.95, 42.91, 40.19, 39.34 (standard deviation 1.86); solvent leg 20.23, 20.13, 20.77, 20.44 (0.29); release of the restraint -10.55 to -10.57. The four chose the same six anchors (backbone of VAL 981, its hydrogen bond in 764 to 771 of 800 frames) with the same reference angles. Overlap criterion met in every leg (lowest 0.131); a window with fewer than 50 independent samples in five of the eight legs (fewest 6, a solvent leg). The 1 ns blocks of one complex leg range from 38.1 to 43.2 kcal/mol. The first version of the selection (MD for the restraint after 5 ns of free MD), four runs: -10.85, -11.99, -5.83, -9.77, standard deviation 2.7. In the full TYK2 run with the defaults of 2026-11-22 (e77a6c5, PR #8): -10.08 ± 0.37 (complex leg 40.43, solvent leg 19.79; 33 and 18 windows; lowest overlap 0.154 and 0.189; a window with fewer than 50 independent samples in the complex leg). In the full TYK2 run with three calculations and the defaults of 2026-12-17 (502b183 and the two images before it, the record of `benchmarks/results/`): -10.61 ± 0.69 (calculations -9.82, -11.01, -11.01); with the defaults until then (8465a80): -9.96 ± 0.33 (-10.31, -9.65, -9.92) |
@@ -110,6 +110,14 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-28 — [amendment] Pause the RBFE pilot and narrow the proposed comparisons
+- What: Stopped the pilot launched on 2026-12-28. Both w12 r0 records cover 11 edges.
+  Exclude r1. The revised plan proposes at most eight new legs for review. Phases 2 and 3
+  depend on specific remaining questions. The three-repeat runner has not been changed.
+- Why: The owner requested one run per condition, reuse of existing results and review
+  before further work. Check mechanisms on the affected leg before adding the other leg.
+- Refs: #45, PR #46, docs/plans/2026-12-28-rbfe-accuracy.md, GPU pilot 8ae10a274fb8.
 
 ### 2026-12-28 — [progress] Launch the Phase 1 RBFE pilot
 - What: Verified all 33 charge triples from 245 selected conformers plus the input poses.
