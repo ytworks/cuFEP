@@ -979,8 +979,10 @@ through `lambda_electrostatics`. The energies of all states are still obtained f
 evaluations: the main force group is a quadratic polynomial in the ligand charge factor and
 sqrt(s). One difference between the backends: stock OpenMM does not update the long-range
 dispersion correction when an epsilon offset changes, the cuPotential plugin does. The two
-therefore differ by a constant per window in the scaled windows; the end states and the
-free energy are not affected, and a leg is sampled by one backend.
+therefore differ by a window-dependent term at fixed volume. For the same box that term
+cancels in the two physical end states. It varies with inverse volume in the scaled windows
+([TYK2 check](binding-smoke.md)). A constant shift at fixed volume alone cannot establish
+the effect on sampling in a changing box. Each leg uses one backend.
 
 ## Selective dihedral GaMD
 
