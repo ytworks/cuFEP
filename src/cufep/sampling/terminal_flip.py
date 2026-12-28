@@ -255,6 +255,36 @@ def mapped_flip_groups(mol_a, mol_b, mapping, opposite_substituent_stays=False, 
                               opposite_substituent_stays=opposite_substituent_stays, axes=axes)
 
 
+def suggested_axes(mol_a, mol_b, mapping):
+    """Suggest one direction per eligible nonaromatic bond, without changing sampling.
+
+    Prefer the smaller side, with at least one heavy atom beyond the pivot.
+    Keep SDF indices for YAML and use hybrid indices only to remove duplicates.
+    """
+    graph = ligand_graph(mol_a, mol_b, mapping)
+    candidates = {}
+    for endpoint, mol, to in zip(("A", "B"), (mol_a, mol_b), graph[:2], strict=True):
+        heavy = {a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() > 1}
+        neighbours = {i: {a.GetIdx() for a in mol.GetAtomWithIdx(i).GetNeighbors()} & heavy for i in heavy}
+        for anchor in sorted(heavy):
+            for pivot in sorted(neighbours[anchor]):
+                branch = _beyond(neighbours, pivot, anchor)
+                if not branch or len(neighbours[anchor]) < 2:
+                    continue
+                axis = (endpoint, anchor, pivot)
+                try:
+                    groups, _ = hybrid_flip_groups(mol_a, mol_b, mapping, *graph, axes=[axis])
+                except ValueError:
+                    continue  # Ring bonds, changed angle classes and constraint crossings cannot be proposed.
+                degrees = groups[0].explicit_degrees
+                if degrees not in (60, 120):
+                    continue
+                key = frozenset((to[anchor], to[pivot]))
+                option = (len(groups[0].mobile), axis, degrees)
+                candidates[key] = min(option, candidates.get(key, option))
+    return sorted((axis, angle) for _, axis, angle in candidates.values())
+
+
 def _axis_degrees(mol, anchor: int, pivot: int) -> int:
     """The turn on one endpoint, for an oriented single bond outside rings."""
     from rdkit import Chem

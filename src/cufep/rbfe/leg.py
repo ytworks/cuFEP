@@ -31,7 +31,7 @@ from typing import ClassVar
 import numpy as np
 
 from cufep.engine.jobs import Job
-from cufep.workflow import DUMMY_TERMS_BEFORE_THE_SETTING, KCAL, WorkflowError
+from cufep.workflow import DUMMY_TERMS_BEFORE_THE_SETTING, KCAL, WorkflowError, record_digest
 
 #: the stage of the one coordinate of a relative transformation
 STAGES = ["morph"]
@@ -138,7 +138,15 @@ class HybridLeg:
     septop: dict | None = None
 
 
-def build_leg(rcfg, edge_dir: Path, leg: str, log=None) -> HybridLeg:
+def _edge_config(rcfg, edge_dir):
+    if not rcfg.alchemy.septop_edges:
+        return rcfg
+    from cufep.rbfe.mapping import edge_config
+
+    return edge_config(rcfg, *Path(edge_dir).name.split("~"))
+
+
+def build_leg(rcfg, edge_dir: Path, leg: str, log=None, *, selections=None) -> HybridLeg:
     """The hybrid System of a leg from its prepared end states, and a prepared system of it; with
     ``sampling.terminal_flip`` also the terminal flip moves of the leg (``log``: where to say which groups they
     turn)."""
@@ -146,8 +154,12 @@ def build_leg(rcfg, edge_dir: Path, leg: str, log=None) -> HybridLeg:
 
     from cufep.rbfe.hybrid import make_hybrid_system
     from cufep.rbfe.prep import load_end_states
+    from cufep.rbfe.septop_md import enabled
     from cufep.workflow import rest2_region
 
+    rcfg = _edge_config(rcfg, edge_dir)
+    if enabled(rcfg, leg) != (selections is not None):
+        raise WorkflowError("SepTop restraints from MD require both physical complex endpoints, on that leg only")
     end = load_end_states(edge_dir, leg)
     a, b, info = end["a"], end["b"], end["info"]
     separated = rcfg.alchemy.topology == "septop"
@@ -172,7 +184,8 @@ def build_leg(rcfg, edge_dir: Path, leg: str, log=None) -> HybridLeg:
     if separated:
         from cufep.rbfe.septop import install
 
-        record = install(hybrid, topology, a["box"], leg, info["made_from"]["septop"])
+        record = install(hybrid, topology, a["box"], leg, info["made_from"]["septop"],
+                         selections=selections, protein=a["protein"])
     gamd = None
     if rcfg.sampling.gamd.enabled:
         from cufep.alchemy.gamd import install_gamd
@@ -183,6 +196,8 @@ def build_leg(rcfg, edge_dir: Path, leg: str, log=None) -> HybridLeg:
     prep = {"input_chains": info.get("input_chains"), "system_xml": xml, "topology": topology,
             "positions": hybrid.positions, "box": a["box"], "ligand": list(hybrid.ligand_atoms),
             "solute": sorted(set(a["solute"]) | set(hybrid.unique_new)), "protein": list(a["protein"])}
+    if selections is not None:
+        prep["septop_digest"] = record["endpoints_digest"]
     leg_info = info["legs"][leg]
     built = HybridLeg(hybrid=hybrid, xml=xml, prep=prep, hot_atoms=hot_atoms, hot_residues=hot_residues,
                      barostat=leg_info["barostat"], membrane_info=leg_info.get("membrane_info") or {}, info=info,
@@ -298,16 +313,25 @@ def hybrid_flip_spec(rcfg, edge_dir: Path, built: HybridLeg, leg: str, log=print
                     interval_ps=rcfg.sampling.terminal_flip.interval_ps)
 
 
-def hybrid_settings(rcfg, leg: str | None = None, edge_dir: Path | None = None) -> dict:
+def hybrid_settings(rcfg, leg: str | None = None, edge_dir: Path | None = None, *, septop_digest=None) -> dict:
     """The settings of a relative run that the samples of a leg depend on beyond its System; for the leg that makes
     grand canonical moves of water (the complex leg) also those of the moves, as the ABFE records them
     (:func:`cufep.workflow.gcmc_record`; the pressure of the samples is that of the cell they are fixed in), and
     for a leg of ``edge_dir`` with terminal flip moves those (:func:`flip_settings`). Settings that came after the
     first records are in the record only where they change the samples, so that the samples made before them are
     those of their defaults."""
+    from cufep.rbfe.septop_md import enabled
     from cufep.workflow import water_move_settings
 
+    if edge_dir is not None:
+        rcfg = _edge_config(rcfg, edge_dir)
     alchemy = rcfg.alchemy.model_dump(mode="json")
+    alchemy.pop("septop_edges", None)
+    # A bulk-water distance changes preparation only on charge-changing edges.
+    # Those preparations already pin the distance and the identities of the sites.
+    alchemy.pop("ion_min_distance_nm", None)
+    if not enabled(rcfg, leg):
+        alchemy.pop("septop_restraints", None)
     if alchemy.get("topology") == "hybrid":
         del alchemy["topology"]
         del alchemy["septop_multiplicity"]
@@ -318,6 +342,8 @@ def hybrid_settings(rcfg, leg: str | None = None, edge_dir: Path | None = None) 
     settings = {"rbfe": {"alchemy": alchemy,
                          "mapping": rcfg.mapping.model_dump(mode="json")},
                 "sampling.rest2": rcfg.sampling.rest2.model_dump(mode="json")}
+    if septop_digest is not None:
+        settings["septop_digest"] = septop_digest
     if rcfg.sampling.gamd.enabled:
         settings["sampling.gamd"] = rcfg.sampling.gamd.model_dump(mode="json")
     settings.update(water_move_settings(rcfg, leg))
@@ -389,7 +415,8 @@ def hybrid_leg_spec(rcfg, built: HybridLeg, gcmc, leg: str, name: str, states: l
                    friction_per_ps=rcfg.dynamics.friction_per_ps, timestep_fs=timestep_fs,
                    steps_per_iteration=steps_per_iteration, cpu_threads=rcfg.resources.cpu_threads_per_worker,
                    box_safety=1.3 if barostat == "membrane" and gcmc is None else None,
-                   settings=hybrid_settings(rcfg, leg, built.edge_dir), gcmc=gcmc, relocation=swap,
+                   settings=hybrid_settings(rcfg, leg, built.edge_dir, septop_digest=built.prep.get("septop_digest")),
+                   gcmc=gcmc, relocation=swap,
                    flip=built.flip, **more)
 
 
@@ -420,11 +447,13 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     after the run had replaced ``resolved_config.yaml`` and the legs had set their results aside. Raises
     WorkflowError or ConditionsError."""
     from cufep.engine.leg import check_kept_windows, start_conditions
+    from cufep.rbfe.septop_md import check_endpoints
     from cufep.sampling.storage import other_conditions, stored_conditions
     from cufep.workflow import (
         _choose_backend,
         _schedule_of_this_leg,
         check_no_unfinished_archive,
+        check_placement,
         check_windows_settings,
         has_starts_of,
         kept_time_step,
@@ -437,14 +466,18 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     leg_dir = Path(edge_dir) / f"repeat_{repeat}" / leg
     # (before the windows are looked for: an archive begun and not completed holds them; review of 97b74b9)
     check_no_unfinished_archive(leg_dir, leg, repeat, False, "--edge and --leg restrict a run to it")
+    rcfg = _edge_config(rcfg, edge_dir)
+    selections = check_endpoints(rcfg, edge_dir, repeat) if leg == "complex" else None
+    digest = record_digest(selections)
     sched_file, start_file, hrex = leg_dir / "schedule.yaml", leg_dir / "start_configs.npz", leg_dir / "hrex"
     if not sched_file.exists():
         return                 # no windows yet (samples without their windows: check_samples_have_their_windows)
     quiet = lambda _message: None                                    # noqa: E731  the leg logs it when it runs
-    settings = hybrid_settings(rcfg, leg, edge_dir)
+    settings = hybrid_settings(rcfg, leg, edge_dir, septop_digest=digest)
     from cufep.alchemy.gamd_schedule import check_config
 
     schedule = _schedule_of_this_leg(sched_file, leg, STAGES)
+    check_placement(rcfg, schedule, leg, sched_file)
     try:
         check_config(schedule, rcfg.sampling.gamd)
     except ValueError as exc:
@@ -465,7 +498,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
         if starts_are_of(made, schedule):                  # start configurations of other windows are made again
             # (the windows and their start configurations are made without terminal flip moves: their record
             # holds the settings without them)
-            check_windows_settings(made, hybrid_settings(rcfg, leg), start_file, quiet)
+            check_windows_settings(made, hybrid_settings(rcfg, leg, septop_digest=digest), start_file, quiet)
     n_stored, conditions = stored_conditions(hrex)
     if n_stored == 0:
         # no samples. A leg stopped at the checkpoint of the start of its replica exchange, whose start
@@ -496,7 +529,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
         # a leg without samples makes its pre-equilibration again, at the time step of the configuration or at
         # the lowered one its start checkpoint was made with (cufep.workflow.kept_time_step)
         timestep_fs = kept_time_step(rcfg, leg_dir)
-    built = build_leg(rcfg, Path(edge_dir), leg)
+    built = build_leg(rcfg, Path(edge_dir), leg, selections=selections)
     gcmc = hybrid_gcmc(rcfg, built, leg, quiet)
     plan = planned_iterations(rcfg.sampling.time_per_iteration_ps, timestep_fs, rcfg.sampling.equilibration(leg),
                               rcfg.sampling.production(leg))
@@ -556,7 +589,7 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
     legs run one after the other, the solvent leg of the repeat before this one: windows that are not there after
     UNREADABLE_LOOKS looks will not come, and this leg ends (review of 97b74b9: it waited for ever)."""
     from cufep.alchemy.schedule import Schedule
-    from cufep.workflow import leg_state, link_on_the_way
+    from cufep.workflow import check_placement, leg_state, link_on_the_way
 
     solvent = Path(edge_dir) / f"repeat_{repeat}" / "solvent"
     root = Path(edge_dir).parents[1] if Path(edge_dir).parent.name == "edges" else Path(edge_dir)
@@ -607,6 +640,7 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
             if _windows_there(solvent):
                 schedule = Schedule.load(solvent / "schedule.yaml")
                 check_rest2_windows(schedule, solvent / "schedule.yaml")
+                check_placement(rcfg, schedule, "solvent", solvent / "schedule.yaml")
                 schedule.notes.append("the windows of the solvent leg (lambda_schedule.adaptive.legs: solvent)")
                 return schedule
             if alone:
@@ -651,6 +685,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
     from cufep.engine.protocol import stage_state
     from cufep.mps import thread_percentage
     from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.septop_md import check_endpoints, enabled, run_endpoints
     from cufep.workflow import (
         _schedule_of_this_leg,
         planned_iterations,
@@ -659,14 +694,21 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         stored_windows,
     )
 
-    rcfg = RbfeConfig.model_validate(job.config)
+    edge_dir = Path(job.edge_dir)
+    rcfg = _edge_config(RbfeConfig.model_validate(job.config), edge_dir)
     # the pre-equilibration the leg has, before the leg sets anything aside (--reschedule): the check of the run
     # before it wrote anything, made again here with the same records (check_equil_terms)
     check_equil_terms(Path(job.leg_dir) / "equil.npz", rcfg)
+    selections = None
+    if job.leg == "complex" and rcfg.alchemy.topology == "septop":
+        selections = check_endpoints(rcfg, edge_dir, job.repeat)
     run = open_leg(job, rcfg)
     leg_dir, log, seed = run.leg_dir, run.log, run.seed
-    edge_dir = Path(job.edge_dir)
-    built = build_leg(rcfg, edge_dir, job.leg, log)
+    if selections is not None:
+        log("SepTop: using the two verified physical endpoint restraints")
+    elif enabled(rcfg, job.leg):
+        selections = run_endpoints(rcfg, edge_dir, job.repeat, run)
+    built = build_leg(rcfg, edge_dir, job.leg, log, selections=selections)
     run.gamd = built.gamd
     gcmc = hybrid_gcmc(rcfg, built, job.leg, log)          # with the moves: the ghosts of the start switched off
     hybrid, prep, barostat = built.hybrid, built.prep, built.barostat
@@ -684,6 +726,10 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
 
     # ---- 1. pre-equilibration of the hybrid System at lambda 0 ---------------------------------
     eq, _recorded = pre_equilibrated(run, prep, hybrid.system, barostat, built.membrane_info)
+    if selections is not None:
+        from cufep.rbfe.septop import check_geometry
+
+        check_geometry(built.septop, hybrid, prep["protein"], eq["positions"], eq["box"])
     timestep_fs = float(eq["timestep_fs"])
     start = (np.asarray(eq["positions"]), np.asarray(eq["box"]), np.asarray(eq["velocities"]))
     # (with grand canonical moves of water the windows and the replica exchange have no barostat: they keep the cell
@@ -703,7 +749,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
     # the settings the samples and the windows of the leg depend on beyond its System
     # (the terminal flip moves are not among them: the windows and their start configurations are made without
     # the moves, and a leg keeps them when the setting changes; the samples record the moves, hybrid_leg_spec)
-    settings = hybrid_settings(rcfg, job.leg)
+    settings = hybrid_settings(rcfg, job.leg, septop_digest=prep.get("septop_digest"))
     ends = [stage_state(STAGES[0], 0.0).to_dict(), stage_state(STAGES[-1], 1.0).to_dict()]
 
     def spec_of(states: list[dict], backend: str, **more):
@@ -733,7 +779,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         """The settings of a precalculation of this leg (``lambda_schedule.adaptive``)."""
         a = rcfg.lambda_schedule.adaptive
         return AlsSettings(overlap_threshold=a.overlap_threshold, overlap_matrix=a.overlap_matrix,
-                           bar_iterations=a.bar_iterations,
+                           **a.placement_settings(),
                            candidates=a.candidates, initial_windows={"morph": a.initial_windows},
                            window_ps=a.window(job.leg), equilibration_ps=a.equilibration(job.leg),
                            sample_interval_ps=a.sample_interval_ps, start_configurations=a.start_configurations,
@@ -847,7 +893,6 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
 
     # ---- 5. analysis ---------------------------------------------------------------------------------
     t_analysis = time.perf_counter()
-    from cufep.workflow import record_digest
 
     run_record = {"edge": job.edge, "leg": job.leg, "repeat": job.repeat, "backend": backend_name,
                   "timestep_fs": timestep_fs, "notes": list(run.notes), "origin_not_recorded": [],
@@ -866,6 +911,8 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         run_record["charge"] = {"formal_charges_e": info.get("formal_charges_e", [0, 0]),
                                 "alchemical_waters": info.get("alchemical_waters", []), "ion": info.get("ion"),
                                 "windows": charge_record(hybrid.system, schedule.states)}
+        if "ion_min_distance_nm" in info:
+            run_record["charge"]["ion_min_distance_nm"] = info["ion_min_distance_nm"]
     result = hybrid_leg_result(leg_dir, rcfg, run_record, built, samples=samples, schedule=schedule)
     run.timed("analysis", t_analysis)
     finish_leg(run, result, backend_name, n_atoms, {"edge": job.edge})
@@ -1124,6 +1171,9 @@ def hybrid_leg_result(leg_dir: Path, analysis, run_record: dict, built: HybridLe
     # how the samples treated the bonded terms of the dummies: the two legs of an edge must agree in it before they
     # are subtracted (cufep.rbfe.run.edge_result; review of f3559f6)
     result["dummy_bonded_terms"] = dummy_terms_of(of["conditions"])
+    digest = (of["conditions"] or {}).get("settings", {}).get("septop_digest")
+    if digest != record_digest((run_record.get("septop") or {}).get("endpoints")):
+        raise WorkflowError(f"SepTop endpoint restraints in {leg_dir} differ from the samples")
     if run_record.get("septop") is not None:
         result["septop"] = run_record["septop"]
     if built is not None:

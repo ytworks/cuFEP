@@ -372,16 +372,19 @@ accuracy pages of the wiki
 
 Version 0.1:
 
-- For charged ABFE or a charge-changing RBFE pair, cuFEP selects charge compensation
-  from the input poses unless you specify a method. Multi-edge maps still need an
-  explicit charge protocol. See the
+- For charged ABFE and charge-changing RBFE edges, including networks, cuFEP
+  selects charge compensation from the inputs unless you specify a method.
+  `cufep rbfe plan` shows the topology before simulation. Automatic
+  [SepTop](docs/septop.md) uses independent MD to select restraints at both endpoints.
+  See the
   [single-ligand and single-edge examples](examples/README.md#one-ligand-or-one-edge)
   and [receptor parameters](docs/receptor-parameters.md).
 - no automatic symmetry correction. The graph symmetry number of the ligand is reported, and a small
   symmetric ligand that turns over in its pocket leaves the unrestrained window without overlap,
   which the result reports;
 - symmetric POPC-type bilayers only; grand canonical water sampling only in the complex leg
-  (`sampling.gcmc`: off by default in `cufep run`, on in `cufep rbfe`);
+  (`sampling.gcmc` defaults to off in `cufep run` and on in `cufep rbfe`.
+  RBFE disables the implicit default for charge changes, SepTop and Water-Swap).
 - REST2 covers the ligand and the residues within 0.4 nm by default (in `cufep rbfe` the atoms the
   transformation changes). The [optional settings](docs/configuration.md#optional-sampling-and-placement)
   expand or restrict this region.

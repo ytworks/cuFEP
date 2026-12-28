@@ -211,7 +211,7 @@ def test_force_constants_from_fluctuations_are_held_to_the_rule_of_the_flat_angl
 
 
 # --------------------------------------------------------------------------- the protein
-@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
+@pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer", "mdtraj")
 def test_the_hosts_are_the_residues_with_a_backbone_and_dssp_is_counted_frame_by_frame(repo):
     """TYK2 as prepared: every amino-acid residue is a host with its N, CA and C, the two caps are
     none. The fraction of frames in a stable structure is that of DSSP frame by frame: with the
@@ -243,6 +243,16 @@ def test_the_hosts_are_the_residues_with_a_backbone_and_dssp_is_counted_frame_by
     stretched[2:] *= 3.0                                                  # no hydrogen bond is left
     half = restraints.stable_structure_fractions(topology, stretched, frame_atoms)
     assert half[helix] == 0.5 and whole[helix] == 1.0
+
+    # DSSP uses backbone geometry. Relabelling side chains must not drop or shift
+    # their columns, even when a custom peptide is recognized only by its junctions.
+    names = {"896": "TYS", "912": "SEP", "914": "PTR", "915": "CZS", "919": "TPO",
+             "942": "S1P", "953": "T1P", "955": "Y1P"}
+    selected = [r for r in amino if r.id in names]
+    assert len(selected) == len(names) and {half[r.index] for r in selected} == {0.0, 0.5}
+    for r in selected:
+        r.name = names[r.id]
+    assert restraints.stable_structure_fractions(topology, stretched, frame_atoms) == half
 
 
 # --------------------------------------------------------------------------- the rule

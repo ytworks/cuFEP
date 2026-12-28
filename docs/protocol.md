@@ -50,13 +50,19 @@ ordinary runs select [counterion discharge](charged-abfe.md) when the method
 is omitted. Both methods require
 [parameters for modified residues and cofactors](receptor-parameters.md).
 The [relative protocol](rbfe.md#charge)
-supports equal nonzero charges and selects water-to-ion compensation for a single
-charge-changing pair. If the mapper returns no common atoms for a pair, cuFEP can
-use [separated topologies](septop.md). An explicit choice always takes precedence.
-Where the ligand sits is
-not judged: earlier versions also stopped on a ligand outside the protein, a clash, a
-covalent contact or a metal ion within 3 A of the ligand, and warned of a metal ion within
-6 A, levels of cuFEP's own that are gone (owner, 2026-11-20).
+supports equal nonzero charges and selects water-to-ion compensation for charge
+changes across a pair or a network. Every edge keeps its chosen topology throughout
+the calculation. A nonempty atom mapping keeps the hybrid route, including partial
+ring mappings. Only an empty mapping can trigger automatic [separated topologies](septop.md)
+at preflight. This requires overlapping heavy atoms within the mapping distance and
+at least one common protein residue within the pocket cutoff of both poses. These
+checks guard against a coordinate mismatch when the mapper gives no correspondence.
+They do not assess pose quality. An explicit protocol takes precedence.
+
+For automatic SepTop, each physical complex undergoes independent MD for restraint
+selection using the ABFE interaction method. Explicit SepTop retains the original
+pose selection unless MD is requested. A failure during preparation, sampling or
+analysis never changes the topology.
 
 ## Water-Swap
 
@@ -484,6 +490,13 @@ the overlap of its lambda windows first, and the result says what it found ("Che
 analysis").
 
 ## Lambda windows
+
+The default adaptive calculation uses neighboring overlap. In both protocols
+`lambda_schedule.adaptive.method: bar` instead redistributes a fixed number of
+windows in each stage using adjacent BAR uncertainties. The optional
+`bar_then_overlap` method follows those moves with the usual window additions.
+See [the placement rule, stopping conditions and restart behavior](configuration.md#adaptive-window-placement).
+All three use the same production analysis and quality checks.
 
 ### State IDs and the progress of a window
 

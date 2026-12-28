@@ -21,6 +21,7 @@ from cufep import jsonio
 from cufep.config.schema import config_yaml
 from cufep.files import publish_text, publish_with
 from cufep.rbfe.config import RbfeConfig, RbfeSampling
+from cufep.rbfe.mapping import edge_config
 from cufep.rbfe.network import Edge, cycle_closures, edge_ddg, ligand_dg
 from cufep.rbfe.prep import edge_name, prep_record
 from cufep.workflow import (
@@ -77,14 +78,13 @@ def ligands_of(rcfg: RbfeConfig) -> list:
 
 
 def resolve_single_edge(rcfg: RbfeConfig, log=print, *, report=None) -> RbfeConfig:
-    """Resolve only missing input-dependent choices for an ordinary two-pose calculation.
+    """Resolve only missing input-dependent choices across the full ordinary RBFE network.
 
     Capture explicit choices before rebuilding the nested models. Benchmarks retain
     their pinned protocols, including when they run one member of a larger map.
     """
     from cufep.config.auto import resolve_phosphorylation
-    from cufep.rbfe.charge import check_edge_charge
-    from cufep.rbfe.mapping import NoAtomMapping, kartograf_mapping
+    from cufep.rbfe.automatic import resolve_network
 
     def decision(key, value, reason):
         if log is not None:
@@ -98,36 +98,24 @@ def resolve_single_edge(rcfg: RbfeConfig, log=print, *, report=None) -> RbfeConf
     if chosen is not rcfg:
         decision("forcefield.phosphorylated", "true", "phosphorylated residues in the input PDB")
     # Rebuild nested models too, including lists mutated in place since YAML validation.
-    cfg = RbfeConfig.model_validate(chosen.model_dump(mode="python"))
-    edges = cfg.network.edges
-    if edges is not None and len(edges) != 1:
-        return cfg
-    ligands = ligands_of(cfg)
-    if len(ligands) != 2:
-        return cfg
-    a, b = ligands
-    if edges:
-        names = {lig.name: lig for lig in ligands}
-        if set(edges[0]) != set(names):
-            raise WorkflowError(f"network.edges {edges} must join the two selected ligands")
-        a, b = (names[name] for name in edges[0])
-    delta = b.formal_charge - a.formal_charge
-    if delta and "charge_change" not in explicit:
-        cfg.alchemy.charge_change = "water_to_ion"
-        decision("alchemy.charge_change", "water_to_ion", f"{a.name} -> {b.name} changes charge by {delta:+d} e")
-    if cfg.alchemy.topology == "hybrid":
-        try:
-            kartograf_mapping(a, b, cfg.mapping.settings())
-        except NoAtomMapping:
-            if "topology" in explicit:
-                raise
-            cfg.alchemy.topology = "septop"
-            decision("alchemy.topology", "septop", f"Kartograf found no shared atoms for {a.name} -> {b.name}")
-    if (delta or cfg.alchemy.topology == "septop") and cfg.sampling.gcmc.enabled and not gcmc_given:
-        cfg.sampling.gcmc.enabled = False
-        reason = "charge-changing edge" if delta else "separated topologies"
+    raw = chosen.model_dump(mode="python")
+    if not gcmc_given:
+        # Reevaluate an implied value if a caller changed topology or water moves after loading.
+        raw["sampling"].pop("gcmc", None)
+    cfg = RbfeConfig.model_validate(raw)
+    if cfg.implicit_gcmc_off:
+        reason = "water swap" if cfg.sampling.water_swap.enabled else "separated topologies"
         decision("sampling.gcmc.enabled", "false", reason)
-    check_edge_charge(cfg, a, b)
+    ligands = ligands_of(cfg)
+    if len(ligands) < 2:
+        raise WorkflowError("a relative calculation requires at least two ligands")
+    if cfg.network.edges is None and len(ligands) == 2:
+        edges = [(ligands[0].name, ligands[1].name)]
+    elif cfg.network.edges is None and "topology" not in explicit and not cfg.alchemy.septop_edges:
+        edges = None  # allow a disconnected LOMAP network only when automatic repair is possible
+    else:
+        edges, _ = edges_of(cfg, ligands, log=lambda _line: None)
+    resolve_network(cfg, ligands, edges, explicit, gcmc_given, decision)
     return RbfeConfig.model_validate(cfg.model_dump(mode="python"))
 
 
@@ -201,14 +189,19 @@ def _check_flip_axes(cfg, a, b, mapping=None) -> None:
         raise WorkflowError(f"{a.name} -> {b.name}: sampling.terminal_flip.axes: {exc}") from exc
 
 
-def check_flip_selections(rcfg, ligands, edges, only_edges=None):
-    flip = rcfg.sampling.terminal_flip
-    if not (flip.axes or flip.axes_by_edge):
-        return
+def check_edge_selections(rcfg, ligands, edges, only_edges=None, only_legs=None):
+    """Validate directed axes and physical endpoint inputs before a run or benchmark writes."""
+    from cufep.rbfe.charge import check_edge_charge
+    from cufep.rbfe.septop_md import check_interaction_ligands
+
     by_name = {lig.name: lig for lig in ligands}
     for a, b in edges:
         if not only_edges or edge_name(a, b) in only_edges:
-            _check_flip_axes(rcfg, by_name[a], by_name[b])
+            cfg = edge_config(rcfg, a, b)
+            check_edge_charge(cfg, by_name[a], by_name[b])
+            _check_flip_axes(cfg, by_name[a], by_name[b])
+            if not only_legs or "complex" in only_legs:
+                check_interaction_ligands(cfg, [by_name[a], by_name[b]])
 
 
 def mapped_edges(rcfg: RbfeConfig, ligands, edges) -> list[dict]:
@@ -216,15 +209,18 @@ def mapped_edges(rcfg: RbfeConfig, ligands, edges) -> list[dict]:
     counts and its LOMAP score: what `cufep rbfe plan` and `cufep benchmark plan` show before anything runs."""
     from cufep.rbfe.charge import check_edge_charge
     from cufep.rbfe.mapping import edge_mapping
+    from cufep.rbfe.septop_md import check_interaction_ligands
     from cufep.run import check_protein_selectors
 
     check_protein_selectors(rcfg)
     by_name = {lig.name: lig for lig in ligands}
     out = []
     for a, b in edges:
-        check_edge_charge(rcfg, by_name[a], by_name[b])
-        mapping, score = edge_mapping(rcfg, by_name[a], by_name[b])
-        _check_flip_axes(rcfg, by_name[a], by_name[b], mapping)
+        cfg = edge_config(rcfg, a, b)
+        check_edge_charge(cfg, by_name[a], by_name[b])
+        check_interaction_ligands(cfg, [by_name[a], by_name[b]])
+        mapping, score = edge_mapping(cfg, by_name[a], by_name[b])
+        _check_flip_axes(cfg, by_name[a], by_name[b], mapping)
         out.append({"ligand_a": a, "ligand_b": b, "mapped": len(mapping),
                     "unique_a": by_name[a].n_atoms - len(mapping), "unique_b": by_name[b].n_atoms - len(mapping),
                     "lomap_score": score})
@@ -244,7 +240,7 @@ def check_windows_of_the_solvent_leg(rcfg: RbfeConfig, out_dir: Path, edges, onl
     was set aside first, and then ended, or waited 89 looks for a start that never came)."""
     from cufep.alchemy.schedule import rest2_scale_differs, scale_named
     from cufep.rbfe.leg import STAGES, check_rest2_windows
-    from cufep.workflow import _kind_of, _schedule_of_this_leg, leg_state, link_on_the_way
+    from cufep.workflow import _kind_of, _schedule_of_this_leg, check_placement, leg_state, link_on_the_way
 
     s = rcfg.lambda_schedule
     if not only_legs or "solvent" in only_legs or s.mode != "adaptive" or s.adaptive.legs != "solvent":
@@ -275,6 +271,7 @@ def check_windows_of_the_solvent_leg(rcfg: RbfeConfig, out_dir: Path, edges, onl
 
                 schedule = _schedule_of_this_leg(solvent / "schedule.yaml", "solvent", STAGES)
                 check_rest2_windows(schedule, solvent / "schedule.yaml")
+                check_placement(rcfg, schedule, "solvent", solvent / "schedule.yaml")
                 if hasattr(getattr(rcfg, "sampling", None), "gamd"):
                     check_config(schedule, rcfg.sampling.gamd)
             except Exception as exc:  # noqa: BLE001  (what it cannot be read as is said)
@@ -320,31 +317,36 @@ def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict
     aside, and the edges that had a ddG had none. The refusal of such a directory says how it is continued as it
     was made."""
     from cufep.rbfe.leg import check_equil_terms
+    from cufep.rbfe.septop_md import check_endpoints
     from cufep.workflow import check_equil_file, gcmc_in, leg_seed
 
     for a, b in edges:
         info = infos.get(edge_name(a, b))
         if info is None:
             continue                                        # not prepared yet: it has no legs
+        cfg = edge_config(rcfg, a, b)
+        edge_dir = out_dir / "edges" / edge_name(a, b)
         for r in range(rcfg.sampling.repeats):
+            if cfg.alchemy.topology == "septop" and (not only_legs or "complex" in only_legs):
+                check_endpoints(cfg, edge_dir, r)
             for leg in ("solvent", "complex"):
-                equil_file = out_dir / "edges" / edge_name(a, b) / f"repeat_{r}" / leg / "equil.npz"
+                equil_file = edge_dir / f"repeat_{r}" / leg / "equil.npz"
                 if (only_legs and leg not in only_legs) or not equil_file.exists():
                     continue
                 with np.load(equil_file) as eq:
                     stored = json.loads(str(eq["made_with"])) if "made_with" in eq.files else None
                     in_membrane = leg == "complex" and info["legs"][leg].get("barostat") == "membrane"
                     try:
-                        check_equil_file(eq, equil_file, rcfg, leg, in_membrane, leg_seed(rcfg, r, leg),
+                        check_equil_file(eq, equil_file, cfg, leg, in_membrane, leg_seed(cfg, r, leg),
                                          lambda _message: None)
                     except WorkflowError as exc:
-                        if stored is not None and "gcmc" not in stored and gcmc_in(rcfg, leg):
+                        if stored is not None and "gcmc" not in stored and gcmc_in(cfg, leg):
                             raise WorkflowError(
                                 f"{exc} This leg was made without grand canonical moves of water, which a relative "
                                 "calculation makes in its complex leg by default: with sampling.gcmc.enabled: false "
                                 "the calculation is continued as it was made.") from exc
                         raise
-                check_equil_terms(equil_file, rcfg)
+                check_equil_terms(equil_file, cfg)
 
 
 #: how many legs are checked at the same time before a run (:func:`check_legs_reuse`): the hybrid System of a leg
@@ -730,10 +732,11 @@ def run_rbfe(rcfg: RbfeConfig, reschedule: bool = False, log=None, only_edges=No
     automatic = AutoReport()
     rcfg = resolve_single_edge(rcfg, log=None, report=automatic)
     flip = rcfg.sampling.terminal_flip
-    if flip.axes or flip.axes_by_edge:
+    separated = rcfg.alchemy.topology == "septop" or rcfg.alchemy.septop_edges
+    if flip.axes or flip.axes_by_edge or (separated and (not only_legs or "complex" in only_legs)):
         ligands = ligands_of(rcfg)
         edges, _ = edges_of(rcfg, ligands, lambda _line: None)
-        check_flip_selections(rcfg, ligands, edges, only_edges)
+        check_edge_selections(rcfg, ligands, edges, only_edges, only_legs)
     receptor = check_protein_selectors(rcfg) if not only_legs or "complex" in only_legs else None
     if rcfg.analysis.state_populations:
         if experiment:
@@ -878,14 +881,15 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
         write_run_files(out_dir, rcfg, [lig.name for lig in ligands], edges, how, experiment)
         publish_text(out_dir / "auto_report.md", report.to_markdown())
         protein.write_pdb(out_dir / "protein_prepared.pdb")
-    infos = {}
+    infos, configs = {}, {}
     for a, b in selected:
-        infos[edge_name(a, b)] = prepare_edge(rcfg, by_name[a], by_name[b], protein,
+        cfg = edge_config(rcfg, a, b)
+        infos[edge_name(a, b)] = prepare_edge(cfg, by_name[a], by_name[b], protein,
                                               out_dir / "edges" / edge_name(a, b), box_shape, log)
-    cfg_dict = rcfg.model_dump(mode="json")
+        configs[a, b] = cfg.model_dump(mode="json")
     repeats = rcfg.sampling.repeats
     jobs = [EdgeLegJob(edge=edge_name(a, b), leg=leg, repeat=r, edge_dir=str(out_dir / "edges" / edge_name(a, b)),
-                         devices=[], config=cfg_dict, production_ns=rcfg.sampling.production(leg),
+                         devices=[], config=configs[a, b], production_ns=rcfg.sampling.production(leg),
                          reschedule=reschedule, n_atoms=int(infos[edge_name(a, b)]["legs"][leg]["n_atoms_a"]))
             for a, b in selected for r in range(repeats) for leg in ("solvent", "complex")
             if not only_legs or leg in only_legs]

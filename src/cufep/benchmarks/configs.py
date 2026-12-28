@@ -118,33 +118,57 @@ def input_paths(protocol: str):
     return INPUT_PATHS
 
 
+def _check_benchmark_settings(data: dict) -> None:
+    if not isinstance(data, dict):
+        return  # The ordinary loader reports malformed sections.
+    if isinstance(data.get("analysis"), dict) and data["analysis"].get("state_populations"):
+        raise BenchmarkFilesError("state_populations is for ordinary runs. The benchmark defines its own populations")
+    alchemy = data.get("alchemy")
+    if isinstance(alchemy, dict):
+        if alchemy.get("septop_edges"):
+            raise BenchmarkFilesError("alchemy.septop_edges is for ordinary runs. Use one topology per benchmark")
+        # Public maps skip the ordinary topology resolver, so a request for
+        # endpoint MD cannot implicitly convert a benchmark to SepTop.
+        options = alchemy.get("septop_restraints")
+        if (alchemy.get("topology") != "septop" and isinstance(options, dict)
+                and (options.get("selection", "auto") != "auto" or options.get("interactions"))):
+            raise BenchmarkFilesError("alchemy.septop_restraints requires topology: septop in a benchmark")
+
+
 def set_configuration(name: str, protocol: str, tier: str, out_dir, settings: dict) -> dict:
     """The configuration of the whole set: the benchmark's (the set's example, its inputs, its tier, ``out_dir``)
     with ``settings`` on top, checked as ``cufep run`` or ``cufep rbfe run`` checks it. Every input path is absolute
     (one still relative is read against the working directory, as on the command line), so that the files written
     from it name the same inputs wherever they are read from (review of cd337cf)."""
-    from cufep.config.schema import absolute_input_paths
+    from cufep.config.auto import resolve_phosphorylation
+    from cufep.config.schema import absolute_input_paths, input_auto_settings
 
-    if (settings.get("analysis") or {}).get("state_populations"):
-        raise BenchmarkFilesError("state_populations is for ordinary runs. The benchmark defines its own populations")
     if protocol == "abfe":
-        from cufep.benchmarks.runner import benchmark_config
+        from cufep.benchmarks.runner import benchmark_abfe_data
         from cufep.config.schema import Config
 
-        data = merged(benchmark_config(name, tier, out_dir).model_dump(mode="json"), settings)
-        data = absolute_input_paths(data, input_paths(protocol), Path.cwd())
-        Config.model_validate(data)
-        return data
-    from cufep.benchmarks.relative import benchmark_rbfe_data
-    from cufep.benchmarks.runner import load_registry
-    from cufep.rbfe.config import RbfeConfig
+        base = benchmark_abfe_data(name, tier, out_dir)
+        model = Config
+    else:
+        from cufep.benchmarks.relative import benchmark_rbfe_data
+        from cufep.benchmarks.runner import load_registry
+        from cufep.rbfe.config import RbfeConfig
 
-    if "published_edges" in load_registry().get(name, {}) and "edges" in (settings.get("network") or {}):
-        raise BenchmarkFilesError(f"{name}: network.edges is fixed by the published map")
-    data = merged(benchmark_rbfe_data(name, tier, out_dir), settings)
+        if "published_edges" in load_registry().get(name, {}) and "edges" in (settings.get("network") or {}):
+            raise BenchmarkFilesError(f"{name}: network.edges is fixed by the published map")
+        base = benchmark_rbfe_data(name, tier, out_dir)
+        model = RbfeConfig
+    data = input_auto_settings(merged(base, settings), relative=protocol == "rbfe")
+    _check_benchmark_settings(data)
     data = absolute_input_paths(data, input_paths(protocol), Path.cwd())
-    config = RbfeConfig.model_validate(data)
-    data["lambda_schedule"]["adaptive"].setdefault("initial_windows", config.lambda_schedule.adaptive.initial_windows)
+    config = resolve_phosphorylation(model.model_validate(data), log=None)
+    # A set and all of its compound files record the same resolved choices. No
+    # later selection or one-edge file makes a new decision about the receptor.
+    data["forcefield"]["phosphorylated"] = config.forcefield.phosphorylated
+    data["sampling"]["gcmc"] = config.sampling.gcmc.model_dump(mode="json")
+    if protocol == "rbfe":
+        start = config.lambda_schedule.adaptive.initial_windows
+        data["lambda_schedule"]["adaptive"].setdefault("initial_windows", start)
     return data
 
 
@@ -166,6 +190,7 @@ def compound_configurations(protocol: str, data: dict, log=None) -> tuple[dict, 
     into the configuration of the set, so that every file names an edge of one network."""
     from cufep.run import check_protein_selectors
 
+    _check_benchmark_settings(data)
     data = copy.deepcopy(data)
     if protocol == "abfe":
         from cufep.config.schema import Config
@@ -179,14 +204,16 @@ def compound_configurations(protocol: str, data: dict, log=None) -> tuple[dict, 
             one["system"]["ligand_names"] = [ligand]
             out.append((ligand, one))
         return data, out, "the ligands of the set"
+    from cufep.rbfe.charge import check_ion_distance
     from cufep.rbfe.config import RbfeConfig
     from cufep.rbfe.prep import edge_name
-    from cufep.rbfe.run import check_flip_selections, edges_of, ligands_of
+    from cufep.rbfe.run import check_edge_selections, edges_of, ligands_of
 
     rcfg = RbfeConfig.model_validate(data)
     ligands = ligands_of(rcfg)
     edges, how = edges_of(rcfg, ligands, log or (lambda _line: None))
-    check_flip_selections(rcfg, ligands, edges)
+    check_ion_distance(rcfg, ligands, edges)
+    check_edge_selections(rcfg, ligands, edges)
     check_protein_selectors(rcfg)
     data["network"]["edges"] = [list(e) for e in edges]
     out = []
@@ -340,7 +367,9 @@ def load_files(out_dir, index: dict) -> tuple[object, list[tuple[str, object]], 
             "run:" + (f" missing {', '.join(missing)};" if missing else "") + (f" not of the set {', '.join(extra)};"
                                                                                if extra else "")
             + (f" listed twice {', '.join(twice)}" if twice else ""))
-    reference = _flat(whole.model_dump(mode="json"))
+    common = whole.model_dump(mode="json")
+    _check_benchmark_settings(common)
+    reference = _flat(common)
     edge_pairs = {}
     if protocol == "rbfe" and whole.sampling.terminal_flip.axes_by_edge:
         edge_pairs = {edge_name(a, b): (a, b) for a, b in whole.network.edges}
@@ -349,13 +378,17 @@ def load_files(out_dir, index: dict) -> tuple[object, list[tuple[str, object]], 
     for entry in index["compounds"]:
         try:
             cfg = load(folder / entry["file"])
+        except BenchmarkFilesError:
+            raise
         except Exception as exc:  # noqa: BLE001  that compound fails, the others run
             unreadable[entry["name"]] = f"{entry['file']} cannot be read: {type(exc).__name__}: {exc}"
             continue
         compounds.append((entry["name"], cfg))
-        mine = _flat(cfg.model_dump(mode="json"))
+        individual = cfg.model_dump(mode="json")
+        _check_benchmark_settings(individual)
+        mine = _flat(individual)
         if edge_pairs:
-            reference = _flat(_edge_axes(whole.model_dump(mode="json"), whole, *edge_pairs[entry["name"]]))
+            reference = _flat(_edge_axes(copy.deepcopy(common), whole, *edge_pairs[entry["name"]]))
         differ = sorted(k for k in set(reference) | set(mine) if k not in selection and reference.get(k) != mine.get(k))
         if differ:
             problems.append(f"{entry['file']} differs from the set in " + ", ".join(
@@ -375,13 +408,27 @@ def load_files(out_dir, index: dict) -> tuple[object, list[tuple[str, object]], 
 
 
 def _loader(protocol: str):
+    from pydantic import ValidationError
+
+    from cufep.config.auto import resolve_phosphorylation
+    from cufep.config.schema import config_yaml
+
     if protocol == "abfe":
         from cufep.config.schema import load_config
+    else:
+        from cufep.rbfe.config import load_rbfe_config as load_config
 
-        return load_config
-    from cufep.rbfe.config import load_rbfe_config
+    def load(path):
+        try:
+            cfg = load_config(path)
+        except ValidationError:
+            # A forbidden override can also violate an ordinary rule, e.g. SepTop
+            # with GCMC. Refuse the set instead of dropping one unreadable edge.
+            _check_benchmark_settings(config_yaml(path))
+            raise
+        return resolve_phosphorylation(cfg, log=None)
 
-    return load_rbfe_config
+    return load
 
 
 # ------------------------------------------------------------------------------------------- preparing ahead
@@ -543,12 +590,14 @@ def _check_and_record(index: dict, resolved, report, protein, ligands, out_dir: 
         write_run_record(out_dir, resolved, report, protein, log)
         return
     from cufep.benchmarks.relative import experiment
+    from cufep.rbfe.charge import check_ion_distance
     from cufep.rbfe.prep import edge_name
-    from cufep.rbfe.run import check_before_writing, check_flip_selections, write_run_files
+    from cufep.rbfe.run import check_before_writing, check_edge_selections, write_run_files
 
     edges = [tuple(e) for e in resolved.network.edges]
+    check_ion_distance(resolved, ligands, edges)
     selected = [e for e in edges if edge_name(*e) in chosen]
-    check_flip_selections(resolved, ligands, selected)
+    check_edge_selections(resolved, ligands, selected)
     left_out = {**units_not_run(out_dir), **{name: "its file could not be read" for name in unreadable}}
     check_before_writing(resolved, out_dir, ligands, edges, selected, None, False, log, left_out=left_out)
     write_run_files(out_dir, resolved, [lig.name for lig in ligands], edges, index["compounds_from"],

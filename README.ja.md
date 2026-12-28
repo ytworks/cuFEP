@@ -361,14 +361,16 @@ TYK2 は 16 リガンドすべて、A2A は 17 化合物すべてに結果があ
 
 バージョン 0.1:
 
-- 荷電 ABFE と電荷が変わる RBFE 1辺では、手法の指定を省くと入力ポーズから
-  電荷補償法を自動選択します。複数辺のマップで電荷が変わる場合は指定が必要です。
+- 荷電 ABFE と電荷が変わる RBFE では、複数辺のネットワークでも手法の指定を省くと
+  電荷補償法を自動選択します。`cufep rbfe plan` で計算前に各辺の方式を確認できます。
+  [SepTop](docs/septop.md) を自動選択した辺では、両端で独立に MD を行い拘束を選びます。
   [1分子・1辺の実行例](examples/README.md#one-ligand-or-one-edge)と
   [受容体のパラメータ設定](docs/receptor-parameters.md)を参照してください。
 - 対称性は自動補正しない。リガンドのグラフの対称数は報告する。ポケットの中で裏返る小さな対称な
   リガンドでは、restraint のない window の overlap がなくなり、そのことが結果に出る。
 - 対称な POPC 型の二重膜のみ。grand canonical による水のサンプリングは複合体レグのみ
-  (`sampling.gcmc`: `cufep run` では既定で off、`cufep rbfe` では on)。
+  (`sampling.gcmc` は `cufep run` では既定で off、`cufep rbfe` では on。
+  電荷変化・SepTop・Water-Swap を含む RBFE では未指定の場合に off)。
 - REST2 は既定でリガンドとそこから 0.4 nm 以内の残基にかかります (`cufep rbfe` では変換で変わる原子)。
   [追加設定](docs/configuration.md#optional-sampling-and-placement)で対象領域を変更できます。
 

@@ -26,9 +26,12 @@ def implementation_digest() -> str:
     return digest.hexdigest()
 
 
-def _settings(cfg) -> dict:
-    settings = cfg.model_dump(mode="json")
-    settings.pop("output")
+def _settings(cfg, *, resume=False) -> dict:
+    # Device availability and scheduling can vary between invocations. The backend,
+    # precision, seeds and every sample condition still need to match.
+    settings = cfg.model_dump(mode="json", exclude={"resources", "output"})
+    if resume:
+        return settings
     # Only complex water proposals may differ.
     for name in ("gcmc", "water_swap"):
         settings["sampling"].pop(name, None)
@@ -94,6 +97,9 @@ def _validated_samples(edge: Path, cfg, row: dict, *, absolute_prep=None) -> dic
     repeat = row["repeat"]
     solvent = edge / f"repeat_{repeat}" / "solvent"
     if absolute_prep is None:
+        from cufep.rbfe.mapping import edge_config
+
+        cfg = edge_config(cfg, *edge.name.split("~"))
         result = finished_leg_result(solvent)
     else:
         from cufep.workflow import leg_state

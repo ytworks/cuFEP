@@ -72,9 +72,22 @@ def lomap_score(ligand_a, ligand_b, mapping: dict[int, int]) -> float:
                                                        componentA_to_componentB=dict(mapping))))
 
 
+def edge_config(cfg, a: str, b: str):
+    """Project mixed-network settings onto one directed edge for preparation and workers."""
+    alchemy = cfg.alchemy
+    if not alchemy.septop_edges:
+        return cfg
+    if (a, b) in alchemy.septop_edges:
+        updates = {"topology": "septop", "septop_edges": []}
+    else:
+        updates = {"topology": "hybrid", "septop_edges": [], "septop_multiplicity": {},
+                   "septop_restraints": type(alchemy.septop_restraints)()}
+    return cfg.model_copy(update={"alchemy": alchemy.model_copy(update=updates)})
+
+
 def edge_mapping(cfg, a, b) -> tuple[dict[int, int], float | None]:
     """The calculation's mapping and score. Separated topologies share no ligand atoms."""
-    if cfg.alchemy.topology == "septop":
+    if edge_config(cfg, a.name, b.name).alchemy.topology == "septop":
         return {}, None
     mapping = kartograf_mapping(a, b, cfg.mapping.settings())
     return mapping, lomap_score(a, b, mapping)
@@ -129,7 +142,8 @@ def constrained_bond_rule(mapping: dict[int, int], system_a, system_b, to_system
 
 
 def plan_network(ligands, settings: MappingSettings | None = None, distance_cutoff: float = 0.4,
-                 max_path_length: int = 6, require_cycle_covering: bool = True) -> list[tuple[str, str]]:
+                 max_path_length: int = 6, require_cycle_covering: bool = True, *,
+                 allow_disconnected: bool = False) -> list[tuple[str, str]]:
     """Edges (name A, name B) of the LOMAP network of the ligands."""
     from lomap.gufe_bindings.network_generation import generate_lomap_network
     from lomap.gufe_bindings.scorers import default_lomap_score
@@ -138,5 +152,6 @@ def plan_network(ligands, settings: MappingSettings | None = None, distance_cuto
     components = [_component(lig) for lig in ligands]
     network = generate_lomap_network(components, mappers=[_mapper(settings)], scorer=default_lomap_score,
                                      distance_cutoff=distance_cutoff, max_path_length=max_path_length,
-                                     require_cycle_covering=require_cycle_covering)
+                                     require_cycle_covering=require_cycle_covering,
+                                     allow_disconnected=allow_disconnected)
     return sorted((e.componentA.name, e.componentB.name) for e in network.edges)

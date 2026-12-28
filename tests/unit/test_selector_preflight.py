@@ -148,12 +148,18 @@ def _pair_yaml(tmp_path, repo, *, no_core=False):
 
 
 @pytest.mark.needs("openff.toolkit", "rdkit", "kartograf", "lomap")
-@pytest.mark.parametrize("no_core", [False, True])
+@pytest.mark.parametrize("no_core", [False, pytest.param(True, marks=pytest.mark.needs("prolif", "MDAnalysis"))])
 def test_two_poses_plan_run_and_resume_with_the_same_protocol(tmp_path, repo, monkeypatch, no_core):
-    from cufep.rbfe import prep
+    from cufep.rbfe import mapping, prep
     from cufep.rbfe.leg import hybrid_settings
 
-    path = _pair_yaml(tmp_path, repo, no_core=no_core)
+    path = _pair_yaml(tmp_path, repo)
+    if no_core:
+        # Simulate an empty mapping while keeping both physical poses in the JNK1 site.
+        def unmapped(*_):
+            raise mapping.NoAtomMapping("empty mapping")
+
+        monkeypatch.setattr(mapping, "kartograf_mapping", unmapped)
     preview = CliRunner().invoke(main, ["rbfe", "plan", str(path)])
     assert preview.exit_code == 0, preview.output
     assert "water_to_ion" in preview.output and "sampling.gcmc.enabled = false" in preview.output
@@ -208,3 +214,13 @@ def test_only_an_empty_mapping_allows_automatic_septop(monkeypatch, repo):
     monkeypatch.setattr(mapping, "kartograf_mapping", reject)
     with pytest.raises(mapping.MappingError, match="unrelated"):
         relative.resolve_single_edge(cfg)
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "kartograf", "lomap")
+def test_displaced_ligand_is_not_a_septop_edge(tmp_path, repo):
+    path = _pair_yaml(tmp_path, repo, no_core=True)
+    out = tmp_path / "new"
+    for command in (["plan"], ["run", "-o", str(out)]):
+        result = CliRunner().invoke(main, ["rbfe", *command, str(path)])
+        assert result.exit_code and "coordinate frame" in result.output, result.output
+        assert not out.exists()

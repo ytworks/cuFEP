@@ -1,7 +1,9 @@
 """Separated-topology ring opening, macrocyclization and standard-state terms on stock OpenMM."""
 from __future__ import annotations
 
+import json
 import math
+import shutil
 
 import numpy as np
 import openmm as mm
@@ -45,6 +47,106 @@ def _ring(tmp_path, monkeypatch, size=5, closing=False):
     edge = cfg.output.dir / "edges" / edge_name(*edges[0])
     prepare_edge(cfg, *ligands, _protein(), edge, "cube")
     return cfg, edge, ligands
+
+
+@pytest.mark.needs("prolif", "MDAnalysis")
+def test_septop_interactions_resume_each_physical_endpoint_before_the_hybrid(tmp_path, monkeypatch):
+    from cufep import workflow
+    from cufep.alchemy.restraints import BoreschRestraint
+    from cufep.config.schema import InteractionsConfig
+    from cufep.engine.leg import LegRun
+    from cufep.rbfe.leg import EdgeLegJob, build_leg, check_leg_reuse, hybrid_settings
+    from cufep.rbfe.prep import load_end_states
+    from cufep.rbfe.septop_md import check_endpoints, check_interaction_ligands, run_endpoints
+    from cufep.sampling.restraint_md import trajectory_file
+    from cufep.workflow import WorkflowError
+
+    cfg, edge, ligands = _ring(tmp_path, monkeypatch)
+    legacy = {leg: hybrid_settings(cfg, leg, edge) for leg in ("complex", "solvent")}
+    selected = cfg.alchemy.septop_restraints
+    selected.selection = "pose"
+    for leg in legacy:
+        assert hybrid_settings(cfg, leg, edge) == legacy[leg]
+        assert "septop_restraints" not in legacy[leg]["rbfe"]["alchemy"]
+    selected.selection = "interactions"
+    selected.interactions = InteractionsConfig(trajectories=1, length_ns=0.0004, discard_ns=0, frame_interval_ps=0.02)
+    cfg.sampling.pre_equilibration.complex.nvt_ns = 0.0004
+    cfg.sampling.pre_equilibration.complex.npt_ns = 0.0004
+    assert hybrid_settings(cfg, "solvent", edge) == legacy["solvent"]
+    assert hybrid_settings(cfg, "complex", edge) != legacy["complex"]
+    job = EdgeLegJob(edge=edge.name, edge_dir=str(edge), leg="complex", repeat=0, devices=[None], inline=True,
+                     production_ns=0.005, config=cfg.model_dump(mode="json"))
+    run = LegRun(job, cfg, job.leg_dir, print, workflow.leg_seed(cfg, 0, "complex"))
+    check_interaction_ligands(cfg, ligands)
+    check_leg_reuse(cfg, edge, "complex", 0)
+    assert not job.leg_dir.exists()
+    with pytest.raises(WorkflowError, match="both physical complex endpoints"):
+        build_leg(cfg, edge, "complex")
+    ends = load_end_states(edge, "complex")
+    a, b = [job.leg_dir / f"septop_{side}" for side in ("a", "b")]
+    md = workflow.run_restraint_md
+    sources = []
+
+    def stop_after_b(cfg, job, prep, *args, **kwargs):
+        sources.append(prep["system_xml"])
+        md(cfg, job, prep, *args, **kwargs)
+        if len(sources) == 2:
+            raise InterruptedError
+
+    monkeypatch.setattr(workflow, "run_restraint_md", stop_after_b)
+    with pytest.raises(InterruptedError):
+        run_endpoints(cfg, edge, 0, run)
+    assert (a / "restraint.json").exists() and not (b / "restraint.json").exists()
+    assert trajectory_file(b, 0).exists()
+    assert check_endpoints(cfg, edge, 0) is None
+    assert not (b / "restraint.json").exists()
+    changed = cfg.model_copy(deep=True)
+    changed.alchemy.septop_restraints.interactions.discard_ns = 0.0001
+    with pytest.raises(WorkflowError, match="different SepTop"):
+        check_leg_reuse(changed, edge, "complex", 0)
+    pair = run_endpoints(cfg, edge, 0, run)
+    assert pair == check_endpoints(cfg, edge, 0)
+    assert sources == [ends[s]["system_xml"] for s in ("a", "b")]
+    assert pair["a"]["origin"]["seed"] != pair["b"]["origin"]["seed"]
+    assert all((root / name).exists() for root in (a, b) for name in ("interactions.json", "interactions.csv"))
+    built = build_leg(cfg, edge, "complex", selections=pair)
+    h = built.hybrid
+    for side, atom_map, ligand in (("a", h.a_to_hybrid, h.atoms_a), ("b", h.b_to_hybrid, h.atoms_b)):
+        record = json.loads((job.leg_dir / f"septop_{side}" / "restraint.json").read_text())
+        assert record["info"]["md"]["frames_analysed"] == 20
+        physical = BoreschRestraint.from_dict(record["restraint"])
+        mapped = BoreschRestraint.from_dict(built.septop[f"restraint_{side}"])
+        assert mapped == workflow.restraint_in_system(physical, atom_map)
+        assert set(mapped.guest_atoms) <= set(ligand)
+        assert set(mapped.host_atoms) <= set(built.prep["protein"])
+    # The B numbering in the physical System must actually change in the hybrid.
+    assert pair["b"]["restraint"]["guest_atoms"] != built.septop["restraint_b"]["guest_atoms"]
+    assert built.septop["offset_kj_mol"] == pytest.approx(
+        built.septop["release_a_kj_mol"] - built.septop["release_b_kj_mol"] + built.septop["symmetry_kj_mol"])
+    digest = built.prep["septop_digest"]
+    assert digest == workflow.record_digest(pair)
+    assert hybrid_settings(cfg, "complex", edge, septop_digest=digest)["septop_digest"] == digest
+    shutil.copytree(job.leg_dir, edge / "repeat_1" / "complex")
+    with pytest.raises(WorkflowError, match="different SepTop"):
+        check_endpoints(cfg, edge, 1)
+    shutil.copyfile(a / "restraint.json", b / "restraint.json")
+    with pytest.raises(WorkflowError, match="differs from the SepTop settings"):
+        check_leg_reuse(cfg, edge, "complex", 0)
+    (b / "restraint.json").write_text(json.dumps(pair["b"]))
+    trajectory = trajectory_file(b, 0)
+    original = trajectory.read_bytes()
+    trajectory.write_bytes(original + b"changed")
+    with pytest.raises(WorkflowError, match="differs from the SepTop settings"):
+        check_leg_reuse(cfg, edge, "complex", 0)
+    trajectory.write_bytes(original)
+    np.savez(job.leg_dir / "equil.npz", septop_digest="other")
+    with pytest.raises(WorkflowError, match="different SepTop"):
+        check_leg_reuse(cfg, edge, "complex", 0)
+    np.savez(job.leg_dir / "equil.npz", septop_digest=digest)
+    assert check_endpoints(cfg, edge, 0) == pair
+    (a / "restraint.json").unlink()
+    with pytest.raises(WorkflowError, match="lacks SepTop"):
+        check_leg_reuse(cfg, edge, "complex", 0)
 
 
 def _isolated(system, ligand, pos, box):

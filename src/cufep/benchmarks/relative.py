@@ -11,7 +11,7 @@ from __future__ import annotations
 import csv
 from pathlib import Path
 
-from cufep.benchmarks.runner import _shorten, data_root, load_registry, read_reference
+from cufep.benchmarks.runner import _shorten, benchmark_example_data, data_root, load_registry, read_reference
 
 TIERS = ("smoke", "full")
 #: the shortened settings of the smoke tier (the numbers of the absolute smoke tier, for the sections a relative
@@ -38,9 +38,10 @@ def example_path(name: str) -> Path:
 
 def benchmark_rbfe_config(name: str, tier: str, out_dir: str | Path | None = None):
     """The configuration of a relative benchmark run (:class:`cufep.rbfe.config.RbfeConfig`)."""
+    from cufep.benchmarks.configs import set_configuration
     from cufep.rbfe.config import RbfeConfig
 
-    return RbfeConfig.model_validate(benchmark_rbfe_data(name, tier, out_dir))
+    return RbfeConfig.model_validate(set_configuration(name, "rbfe", tier, out_dir, {}))
 
 
 def benchmark_rbfe_data(name: str, tier: str, out_dir: str | Path | None) -> dict:
@@ -51,7 +52,14 @@ def benchmark_rbfe_data(name: str, tier: str, out_dir: str | Path | None) -> dic
         raise KeyError(f"unknown tier '{tier}' of a relative benchmark (available: {', '.join(TIERS)})")
     entry, root = _entry(name), data_root()
     example = load_rbfe_config(example_path(name))
-    data = example.model_dump(mode="json")
+    data = benchmark_example_data(example)
+    # Preserve the example's explicit choices through the merge. Otherwise
+    # even an enabled: auto override would inherit apparently explicit trials.
+    moves = example.sampling.gcmc.model_dump(mode="json", exclude_unset=True)
+    if moves:
+        data["sampling"]["gcmc"] = moves
+    else:
+        del data["sampling"]["gcmc"]
     # A settings file may change the grid or cap. Only a start specified by the example
     # should survive that change, even when it equals the default.
     if "initial_windows" not in example.lambda_schedule.adaptive.model_fields_set:
@@ -125,10 +133,12 @@ def oriented(value: float | None, published: dict, a: str, b: str) -> float | No
 def plan_rows(name: str, rcfg) -> tuple[list, list[tuple[str, str]], str, list[dict]]:
     """The ligands, the edges, how they were obtained and, for every edge, its mapping and LOMAP score and whether
     the published map of the set has it: what `cufep benchmark plan` shows before anything runs."""
+    from cufep.rbfe.charge import check_ion_distance
     from cufep.rbfe.run import edges_of, ligands_of, mapped_edges
 
     ligands = ligands_of(rcfg)
     edges, how = edges_of(rcfg, ligands, lambda _line: None)
+    check_ion_distance(rcfg, ligands, edges)
     if "published_edges" in _entry(name):
         how = "published directed map"
     published = published_edges(name)

@@ -442,7 +442,39 @@ def _of_leg(value, leg: str):
 DEFAULT_OVERLAP_THRESHOLD = {"stage": 0.18, "pair": 0.30}
 
 
-class AdaptiveConfig(_Section):
+class BarOptions(_Section):
+    """Limits on a single redistribution, in units of a stage and its adjacent intervals."""
+
+    ratio_threshold: float = Field(default=1.4, ge=1.0, strict=True, allow_inf_nan=False)
+    damping: float = Field(default=0.8, gt=0, le=1, strict=True)
+    max_shift: float = Field(default=0.08, gt=0, lt=1, strict=True)
+    max_relative_shift: float = Field(default=0.8, gt=0, lt=1, strict=True)
+
+
+class AdaptivePlacement(_Section):
+    """One placement choice shared by absolute and relative precalculations."""
+
+    method: Literal["auto", "overlap", "bar", "bar_then_overlap"] = Field(
+        default="auto", exclude_if=lambda m: m == "auto")
+    bar_iterations: int = Field(default=0, ge=0, strict=True, exclude_if=lambda n: not n)
+    bar_options: BarOptions = Field(default_factory=BarOptions, exclude_if=lambda o: not o.model_fields_set)
+
+    @property
+    def placement_method(self) -> str:
+        if self.method == "auto":
+            return "bar_then_overlap" if self.bar_iterations else "overlap"
+        return self.method
+
+    @property
+    def bar_rounds(self) -> int:
+        return self.bar_iterations or int(self.placement_method != "overlap")
+
+    def placement_settings(self) -> dict:
+        return {"method": self.placement_method, "bar_iterations": self.bar_rounds,
+                "bar_options": self.bar_options.model_dump() if self.bar_options.model_fields_set else None}
+
+
+class AdaptiveConfig(AdaptivePlacement):
     """Adaptive lambda scheduling (Midgley et al., J. Chem. Inf. Model. 2025, 65, 512).
 
     ``overlap_threshold``, ``overlap_matrix`` and ``candidates`` are one value for both legs or
@@ -450,8 +482,6 @@ class AdaptiveConfig(_Section):
     ``initial_windows`` and ``max_windows`` are always given per leg.
     """
 
-    #: Optional BAR redistribution of initial windows before the ordinary overlap test.
-    bar_iterations: int = Field(default=0, ge=0, strict=True, exclude_if=lambda n: not n)
     #: a pair of neighbouring windows is deficient if its overlap is at or below this value. Not
     #: given, it is for each leg the threshold of the matrix that the leg reads
     #: (DEFAULT_OVERLAP_THRESHOLD): with the default matrices 0.30 in the complex leg and 0.18 in
@@ -987,6 +1017,32 @@ class OutputConfig(_Section):
     reuse_solvent_from: Path | None = Field(default=None, exclude_if=lambda p: p is None)
 
 
+def input_auto_settings(data, *, relative: bool):
+    """Accept explicit auto exactly where the input reader can infer an omitted choice.
+
+    Preserve fields_set for explicit reject/false and for nested, programmatically supplied models.
+    Never change a caller's dictionary or treat a recorded concrete choice as an omission.
+    """
+    if not isinstance(data, dict):
+        return data
+    data = dict(data)
+    fields = [("alchemy", "charge_change"), ("forcefield", "phosphorylated")]
+    if relative:
+        fields.append(("alchemy", "topology"))
+    for section, field in fields:
+        part = data.get(section)
+        if isinstance(part, dict) and part.get(field) == "auto":
+            data[section] = {k: v for k, v in part.items() if k != field}
+    sampling = data.get("sampling")
+    if isinstance(sampling, dict):
+        for section, field in (("rest2", "region"), ("gcmc", "enabled")):
+            part = sampling.get(section)
+            if isinstance(part, dict) and part.get(field) == "auto":
+                sampling = {**sampling, section: {k: v for k, v in part.items() if k != field}}
+        data["sampling"] = sampling
+    return data
+
+
 class CommonConfig(_Section):
     """The sections that mean the same in the configuration of an absolute (``cufep run``, :class:`Config`) and of
     a relative calculation (``cufep rbfe``, :class:`cufep.rbfe.config.RbfeConfig`): all that the preparation of a
@@ -1007,6 +1063,11 @@ class CommonConfig(_Section):
     analysis: AnalysisConfig = Field(default_factory=AnalysisConfig)
     resources: ResourcesConfig = Field(default_factory=ResourcesConfig)
     output: OutputConfig = Field(default_factory=OutputConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _input_choices(cls, data):
+        return input_auto_settings(data, relative="network" in cls.model_fields)
 
     def holds_solute(self, leg: str) -> bool:
         """Whether the pre-equilibration of ``leg`` holds the heavy atoms of the solute in the pose that was given
@@ -1140,8 +1201,11 @@ def common_problems(cfg: "CommonConfig") -> list[str]:
         problems.append("forcefield.cofactor_charges requires system.cofactors or system.cofactor_chains")
     if len(chains) != len(set(chains)) or any(len(chain) != 1 or not chain.strip() for chain in chains):
         problems.append("system.cofactor_chains requires distinct single nonblank PDB chain IDs")
-    if cfg.lambda_schedule.adaptive.bar_iterations and not cfg.lambda_schedule.precalculated_legs():
-        problems.append("lambda_schedule.adaptive.bar_iterations requires an adaptive precalculation")
+    adaptive = cfg.lambda_schedule.adaptive
+    if adaptive.placement_method == "overlap" and (adaptive.bar_iterations or adaptive.bar_options.model_fields_set):
+        problems.append("lambda_schedule.adaptive.bar_iterations and bar_options require BAR placement")
+    if (adaptive.bar_rounds or adaptive.method != "auto") and not cfg.lambda_schedule.precalculated_legs():
+        problems.append("lambda_schedule.adaptive.method and bar_iterations require an adaptive precalculation")
     hot = cfg.sampling.rest2
     if hot.atoms and (hot.scale == 1 or hot.region == "perturbed"):
         problems.append("sampling.rest2.atoms requires scale > 1 and a region that includes the full ligand")
@@ -1358,17 +1422,23 @@ def configuration_problems(cfg: "Config") -> list[str]:
                             "(end_md_ps: pooled), and lambda_schedule.adaptive.equilibration_ps of the complex leg "
                             "is 0: give end_md_ps as a number of ps")
     if cfg.restraints.selection == "interactions":
-        # the thresholds of the rule are numbers of frames, rounded down: none of them may be no frame
-        n = analysed_frames(cfg)
-        ri = cfg.restraints.interactions
-        for name, fraction in (("min_frame_fraction", ri.min_frame_fraction),
-                               ("fallback_frame_fraction", ri.fallback_frame_fraction)):
-            if frames_needed(n, fraction) < 1:
-                problems.append(
-                    f"restraints.interactions: {n} frame(s) are analysed ({ri.trajectories} trajectories of "
-                    f"{ri.length_ns:g} ns, the first {ri.discard_ns:g} ns left out, a frame every "
-                    f"{ri.frame_interval_ps:g} ps) and {name} = {fraction:g} of them is less than one frame: an "
-                    "interaction in no frame would be kept. Run longer trajectories or keep frames more often")
+        problems += interaction_frame_problems(cfg.restraints.interactions, cfg.dynamics.timestep_fs,
+                                               "restraints.interactions")
+    return problems
+
+
+def interaction_frame_problems(ri: InteractionsConfig, timestep_fs: float, field: str) -> list[str]:
+    """The interaction thresholds must represent at least one frame after rounding down."""
+    problems = []
+    n = _interaction_frames(ri, timestep_fs)
+    for name in ("min_frame_fraction", "fallback_frame_fraction"):
+        fraction = getattr(ri, name)
+        if frames_needed(n, fraction) < 1:
+            problems.append(
+                f"{field}: {n} frame(s) are analysed ({ri.trajectories} trajectories of "
+                f"{ri.length_ns:g} ns, the first {ri.discard_ns:g} ns left out, a frame every "
+                f"{ri.frame_interval_ps:g} ps) and {name} = {fraction:g} of them is less than one frame: an "
+                "interaction in no frame would be kept. Run longer trajectories or keep frames more often")
     return problems
 
 
@@ -1555,10 +1625,13 @@ def analysed_frames(cfg: "Config") -> int:
     """The frames that ``restraints.selection: interactions`` analyses at the time step of the
     configuration: those of every trajectory that are later than ``discard_ns`` (a frame after
     every interval and one at the end, in whole MD steps)."""
+    return _interaction_frames(cfg.restraints.interactions, cfg.dynamics.timestep_fs)
+
+
+def _interaction_frames(ri: InteractionsConfig, timestep_fs: float) -> int:
     from cufep.steps import md_steps
 
-    ri = cfg.restraints.interactions
-    dt = float(cfg.dynamics.timestep_fs)
+    dt = float(timestep_fs)
     steps, per_frame = md_steps(ri.length_ns * 1000.0, dt), md_steps(ri.frame_interval_ps, dt)
     times = [min((i + 1) * per_frame, steps) * dt / 1000.0 for i in range(-(-steps // per_frame))]
     return int(ri.trajectories) * sum(1 for t in times if t > ri.discard_ns * 1000.0 + 1e-9)

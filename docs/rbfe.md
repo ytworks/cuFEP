@@ -69,9 +69,15 @@ directory, its record of the configuration and the results of its legs then stay
   when the tagged value belongs to a compound with several states. Without
   measurements, the state network has mean zero.
 - Both ligands can have the same nonzero charge. For an edge that changes
-  formal charge, see [Charge](#charge) and the two-pose rules below.
+  formal charge, see [Charge](#charge) and the automatic choices below.
 
 ## One directed edge
+
+`cufep rbfe init protein.pdb ligands.sdf --full -o rbfe.yaml` writes the editable
+settings, including the optional controls and alternatives. For [adaptive window
+placement](configuration.md#adaptive-window-placement), choose `overlap`, `bar`
+or `bar_then_overlap` under `lambda_schedule.adaptive.method`. Leaving the method
+on `auto` preserves the default and the behavior of older inputs.
 
 For an SDF containing exactly two poses the minimal file is
 
@@ -103,28 +109,64 @@ For a new method use a different output directory.
 
 ### What cuFEP chooses for two poses
 
-These choices apply to ordinary `rbfe plan` and `rbfe run` with exactly
-two selected ligands and one given or implicit edge. They also apply when
-`ligand_names` selects the pair from a larger file. Selecting one edge with
-`--edge` from a larger network leaves the network protocol in force.
+Ordinary `rbfe plan` and `rbfe run` make the same choices for one pair and
+for every edge of a larger network. Use `system.ligand_names` to select a
+pair from a larger SDF. With `--edge`, cuFEP first resolves the full network
+and then runs only the requested edge. Published benchmark maps keep their
+specified protocols.
 
 | Input | Choice when the setting is omitted |
 |---|---|
-| Same formal charge and at least one mapped atom | Keep the mapped hybrid and the default complex GCMC moves. |
+| At least one mapped atom | Keep the mapped hybrid. The plan flags mappings limited to hydrogens. |
 | Change of ±1 or ±2 e | Use `alchemy.charge_change: water_to_ion` subject to the [charge restrictions](#charge). |
-| Kartograf returns no shared atoms | Use [SepTop](septop.md). Other mapping errors stop planning. |
-| Charge change or automatic SepTop | Turn off GCMC if no `sampling.gcmc` settings were given. |
+| Kartograf returns no shared atoms and the poses pass both checks below | Use [SepTop](septop.md) with MD of both physical endpoints to choose the complex restraints. |
+| Any charge change, any SepTop edge or Water-Swap | Turn off default complex GCMC across the network if no `sampling.gcmc` options were given. |
 
-The two automatic choices can apply together. An explicit `charge_change: reject`
-blocks a charge change. An explicit `topology: hybrid` requires a mapping.
+For automatic SepTop, a heavy atom of A and a heavy atom of B must be
+within `mapping.atom_max_distance_A` (0.95 Å by default). Both poses must
+also have a heavy atom near a heavy atom of the same protein residue in
+the input PDB, using `sampling.rest2.pocket_cutoff_nm` (0.4 nm by default).
+cuFEP uses the original coordinates. A failed check or another mapping error
+stops the calculation. Check the pose alignment if the plan reports a problem.
+
+cuFEP keeps the direction of every supplied or LOMAP edge. If automatic
+LOMAP planning leaves disconnected components, cuFEP tries to connect them
+using the fewest eligible unmapped SepTop pairs. For endpoint MD, a candidate
+must also have suitable guest anchors in both ligands. cuFEP considers the closest
+heavy atoms first and breaks ties by ligand order. A bridge may lack cycle
+coverage. Planning fails if the network remains disconnected. A supplied
+`network.edges` must already be connected.
+
+An explicit `alchemy.charge_change: reject` blocks changes of formal charge.
+An explicit `alchemy.topology: hybrid` requires a mapping on every edge
+except any directed pairs specified in `alchemy.septop_edges`. With
+`alchemy.topology: septop` all edges use SepTop. Explicit SepTop uses
+the prepared poses for restraints by default. To request endpoint MD
+set `alchemy.septop_restraints.selection: interactions`. For example,
+this network uses endpoint MD on A → B and a mapped hybrid on B → C.
+Ligands on any hybrid edge must have multiplicity 1. Here only A can have a
+larger `alchemy.septop_multiplicity` without giving one node two corrections.
+
+```yml
+network:
+  edges: [[A, B], [B, C]]
+alchemy:
+  septop_edges: [[A, B]]
+  septop_restraints:
+    selection: interactions
+```
+
 Supplying any GCMC option retains your GCMC settings, including the default
-`enabled: true` if omitted. Set `enabled: false` when required. For larger
-networks choose the charge treatment and topology explicitly if needed.
-Published benchmark maps keep their specified protocols.
+`enabled: true` if omitted. Set `enabled: false` when required.
+For conditions outside the calibrated temperature, pressure and cutoff of the
+default GCMC moves, explicitly disable them or supply calibrated values. The
+configuration checks those conditions before it reads the poses.
 
 The plan prints automatic decisions. A run stores their reasons in
 `auto_report.md` and the effective values in `resolved_config.yaml`.
-Use the resolved settings when continuing the same calculation. See
+Use the resolved settings when continuing the same calculation. The topology
+is fixed before preparation. Use a fresh output directory to change it, even
+with `--reschedule` or when running only one leg. See
 [solvent reuse](solvent-reuse.md) to reuse a verified control's solvent leg
 when comparing complex water moves with `output.reuse_solvent_from`.
 
@@ -153,8 +195,8 @@ when comparing complex water moves with `output.reuse_solvent_from`.
 ## The calculation of an edge
 
 For ring opening, ring closure, macrocycles or a change of scaffold, see
-[separated topologies](septop.md). Set `alchemy.topology: septop` and
-`sampling.gcmc.enabled: false` to calculate with two intact ligands and
+[separated topologies](septop.md). Set `alchemy.topology: septop`
+to calculate with two intact ligands and
 independent orientational restraints. The mapped hybrid below remains the default.
 
 An edge A -> B has two legs, the complex and the ligand in solvent, each a transformation of A into B along
@@ -176,16 +218,19 @@ and REST2 scale in `result.json` under `run.charge.windows`.
 For a change of ±1 or ±2 e, `water_to_ion` changes one or two added bulk waters in **each** leg.
 It requires `amber14/tip3p.xml`, a soluble system and water moves off. REST2 can heat
 the ligand or its perturbed atoms. The protein and solvent stay cold.
-For a larger network set `alchemy.charge_change: water_to_ion` and
-`sampling.gcmc.enabled: false` for the network. Equal-charge edges keep their waters.
+The network shares the charge-change protocol and the GCMC setting.
+Equal-charge edges keep their waters.
 [OpenFE's water selection and conversion](https://github.com/OpenFreeEnergy/openfe/blob/d0741e03a97fa49d55bf2d52a3b86a09d507850a/src/openfe/protocols/openmm_rfe/_rfe_utils/topologyhelpers.py#L171-L345)
 use a default distance of 0.8 nm and one water per unit charge. At B the oxygen takes the force field's
 Na+ parameters when the ligand loses positive charge, Cl- when it gains it. Both H atoms lose their
 charge and have no Lennard-Jones interactions. Masses, constraints and internal exclusions stay in place.
 The residue still reads HOH in the topology. The System holds the ion parameters.
 
-cuFEP uses the first added waters in topology order with **all three** sites initially at least 0.8 nm
-from both solutes and from the other selected water under periodic boundaries. It keeps input waters.
+cuFEP uses the first added waters in topology order with **all three** sites initially at least
+`alchemy.ion_min_distance_nm` from both solutes and from any other selected water under periodic
+boundaries. The default is 0.8 nm. A larger distance requires at least one charge-changing edge and
+must be less than half the smallest cell height in both legs. Preparation stops if too few waters
+qualify. Changing this distance requires fresh preparation of the charge-changing edges. cuFEP keeps input waters.
 The chosen indices in A and the ion are recorded in `prep.json` for each leg. There is no positional
 restraint on the ion. The two-water application and the interpolation with REST2 are cuFEP's own.
 The H charges decrease linearly with lambda. Each O cancels the remaining H charges of its water,
@@ -670,7 +715,7 @@ The sections `membrane`, `forcefield`, `backend`, `thermodynamics`, `dynamics`,
 `solvation` and `resources` use the [absolute calculation settings](configuration.md).
 The block below lists the relative defaults and the main shared options.
 Choose only the options you need. Copying the whole block makes the choices
-explicit and disables the [two-pose defaults](#what-cufep-chooses-for-two-poses).
+explicit and disables the [automatic choices](#what-cufep-chooses-for-two-poses).
 
 Use `system.cofactors` for a list of SDFs, one complete noncovalent molecule
 per file in the protein frame. Use `system.cofactor_chains` for whole chains
@@ -685,6 +730,9 @@ The saved configuration omits the following options at their defaults.
 | Option | Default |
 |---|---|
 | `system.use_sdf_experiment` | `true` |
+| `alchemy.septop_edges` | `[]` |
+| `alchemy.ion_min_distance_nm` | `0.8` |
+| `alchemy.septop_restraints.selection` | `auto` |
 | `sampling.rest2.atoms` | `[]` |
 | `sampling.water_swap.stages` | `80` |
 | `sampling.water_swap.steps_per_stage` | `null` |
@@ -706,9 +754,9 @@ mapping:
   allow_partial_fused_rings: true
   allow_bond_breaks: false
 alchemy:
-  topology: hybrid              # hybrid | septop
+  topology: hybrid              # hybrid | septop | auto (same as omitting it)
   septop_multiplicity: {}       # unsampled equivalent orientations, by ligand title
-  charge_change: reject          # reject | water_to_ion
+  charge_change: reject          # reject | water_to_ion | auto (same as omitting it)
   softcore_alpha: 0.85
   dummy_bonded_terms: separated   # separated (the terms of Fleck, Wieder and Boresch 2021) | all (every term kept)
 lambda_schedule:
@@ -775,9 +823,11 @@ output:
 |---|---|---|
 | `mapping.*` | Kartograf's defaults | Kartograf (Ries et al. 2024); the defaults of OpenFE's relative protocol (since openfe 1.7) |
 | `alchemy.softcore_alpha` | 0.85 | Gapsys et al. 2012; OpenFE's `softcore_alpha` |
-| `alchemy.topology` | hybrid | An ordinary two-pose calculation with no mapped atoms defaults to [SepTop](septop.md), following Rocklin, Mobley and Dill (2013). |
+| `alchemy.topology` | hybrid | An unmapped edge that passes the [pose checks](#what-cufep-chooses-for-two-poses) defaults to [SepTop](septop.md). |
+| `alchemy.septop_edges` | [] | Directed SepTop pairs within a network of mapped hybrids. |
+| `alchemy.septop_restraints.selection` | auto | Automatic SepTop uses `interactions`. Explicit SepTop uses `pose`. |
 | `alchemy.septop_multiplicity` | {} | One sampled pose per ligand. The symmetry term in [SepTop](septop.md) requires an explicit count of equivalent orientations. |
-| `alchemy.charge_change` | reject | A single pair changing charge defaults to [water-to-ion conversion](#charge). For larger networks select `water_to_ion` explicitly. |
+| `alchemy.charge_change` | reject | Omitting this setting in ordinary calculations selects [water-to-ion conversion](#charge) when formal charges change. |
 | `alchemy.dummy_bonded_terms` | separated | the owner's decision of 2026-11-30 (plan of 2026-11-28, issue #27): the terms of Fleck, Wieder and Boresch 2021 (three nonredundant terms per dummy), with the dihedral that anchors a dummy of a dual or triple junction counted from an atom on its bridge, which is cuFEP's own ("Hybrid topology" above, with what was measured); `all` keeps every bonded term of a dummy, as OpenFE's hybrid topology does, and was the default until then |
 | `network.*` | LOMAP, score 0.4, every ligand in a cycle, paths of at most 6 edges | lomap2's defaults of `generate_lomap_network`, with which the OpenFE benchmark (Baumann et al. 2026) planned its networks |
 | `lambda_schedule.adaptive.initial_windows` | 12 windows | The owner's choice on 2026-12-26 after [comparing initial window counts](plans/2026-12-25-rbfe-initial-windows.md) at 5 ns per window. Both targets had lower ΔG and ΔΔG RMSE at 12 than at 9. The paired 95% intervals for the changes included zero. |

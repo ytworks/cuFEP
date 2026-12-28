@@ -31,9 +31,13 @@ def main() -> None:
 @click.option("--full", is_flag=True, help="Write every setting with its default instead of the minimal file.")
 def init(protein: str, ligand: str, output: str, full: bool) -> None:
     """Write a configuration for PROTEIN (PDB) and LIGAND (SDF)."""
+    _init_input(protein, ligand, output, full, relative=False)
+
+
+def _init_input(protein: str, ligand: str, output: str, full: bool, *, relative: bool) -> None:
     import yaml
 
-    from cufep.config.schema import Config, dump_config
+    from cufep.files import publish_text
 
     out = Path(output)
 
@@ -42,15 +46,20 @@ def init(protein: str, ligand: str, output: str, full: bool) -> None:
             return str(Path(p).resolve().relative_to(out.resolve().parent))
         return str(Path(p).resolve())
 
-    data = {"system": {"protein": rel(protein), "ligand": rel(ligand)},
-            "output": {"dir": f"runs/{Path(ligand).stem}"}}
+    command = "cufep rbfe init" if relative else "cufep init"
+    key = "ligands" if relative else "ligand"
+    prefix = "rbfe_" if relative else ""
+    data = {"system": {"protein": rel(protein), key: rel(ligand)},
+            "output": {"dir": f"runs/{prefix}{Path(ligand).stem}"}}
     if full:
-        cfg = Config.model_validate(data)
-        text = dump_config(cfg)
+        from cufep.config.schema import Config
+        from cufep.config.template import full_template
+        from cufep.rbfe.config import RbfeConfig
+
+        text = full_template((RbfeConfig if relative else Config).model_validate(data))
     else:
         text = ("# cuFEP configuration. Everything not listed here uses its default or is chosen\n"
-                "# automatically; `cufep init --full` writes all settings.\n" + yaml.safe_dump(data, sort_keys=False))
-    from cufep.files import publish_text
+                f"# automatically. `{command} --full` writes all settings.\n" + yaml.safe_dump(data, sort_keys=False))
 
     publish_text(out, text)
     click.echo(f"wrote {out}")
@@ -118,7 +127,9 @@ def lambda_window_table(cfg) -> str:
         lines += [
             "mode adaptive" + (f" in the {adaptive[0]} leg" if fixed else "")
             + ": adaptive lambda scheduling decides the windows in a precalculation.",
-            f"  a window is added where the overlap of neighbouring windows is {per_leg(threshold)};",
+            ("  BAR only, with a fixed number of windows in each stage."
+             if a.placement_method == "bar" else
+             f"  a window is added where the overlap of neighbouring windows is {per_leg(threshold)};"),
             f"  {per_leg(lambda leg: str(a.candidates_of(leg)))} candidate lambda values per stage; "
             "MD per new window: "
             + "; ".join(
@@ -252,8 +263,9 @@ def _optional_sampling(cfg):
         click.echo(f"Solution populations at pH {cfg.thermodynamics.ph:g} for "
                    + ", ".join(f"{g.compound} ({', '.join(g.states())})" for g in groups))
     a, g = cfg.lambda_schedule.adaptive, cfg.sampling.gcmc
-    if a.bar_iterations:
-        click.echo(f"up to {a.bar_iterations} BAR placement iterations before adaptive overlap refinement")
+    if a.bar_rounds:
+        how = "BAR only" if a.placement_method == "bar" else "BAR then overlap"
+        click.echo(f"{how}, up to {a.bar_rounds} BAR placement iterations per stage")
     if g.ncmc:
         ps = g.ncmc.stages * g.ncmc.steps_per_stage * cfg.dynamics.timestep_fs / 1000
         click.echo(f"complex GCNCMC every {g.interval_ps:g} ps, {g.attempts} trial(s) of {ps:g} ps each")
@@ -391,10 +403,21 @@ def rbfe() -> None:
     """Relative binding free energies of a network of ligands (its own YAML; docs/rbfe.md).
 
     \b
+        cufep rbfe init protein.pdb ligands.sdf --full
         cufep rbfe plan config.yaml     # ligands, edges and mappings, without simulating
         cufep rbfe run config.yaml      # run (or resume) every edge
         cufep rbfe analyze OUTPUT_DIR   # the ddG and dG from the results the legs have
     """
+
+
+@rbfe.command("init")
+@click.argument("protein", type=click.Path(exists=True, dir_okay=False))
+@click.argument("ligands", type=click.Path(exists=True, dir_okay=False))
+@click.option("-o", "--output", default="config.yaml", show_default=True, help="YAML file to write.")
+@click.option("--full", is_flag=True, help="Include defaults and the optional controls for relative runs.")
+def rbfe_init(protein: str, ligands: str, output: str, full: bool) -> None:
+    """Write an input for PROTEIN (PDB) and LIGANDS (SDF with two or more poses)."""
+    _init_input(protein, ligands, output, full, relative=True)
 
 
 def _load_rbfe(config: str):
@@ -406,9 +429,37 @@ def _load_rbfe(config: str):
         raise click.ClickException(f"{config}: {exc}") from exc
 
 
+def _suggest_flip_axes(cfg, ligands, edges):
+    """Append a pasteable YAML document. A recommendation never changes this plan."""
+    import yaml
+
+    from cufep.rbfe.mapping import edge_mapping
+    from cufep.sampling.terminal_flip import suggested_axes
+
+    by_name = {lig.name: lig for lig in ligands}
+    entries = []
+    for a, b in edges:
+        first, second = by_name[a], by_name[b]
+        mapping, _ = edge_mapping(cfg, first, second)
+        choices = suggested_axes(first.to_rdkit(), second.to_rdkit(), mapping)
+        if not choices:
+            continue
+        for (end, anchor, pivot), degrees in choices:
+            click.echo(f"{a} -> {b}  {end}[{anchor} -> {pivot}]  ±{degrees}°")
+        entries.append({"edge": [a, b], "axes": [list(axis) for axis, _ in choices]})
+    if not entries:
+        click.echo("No eligible nonaromatic flip axes.")
+        return
+    axes = {"axes": entries[0]["axes"]} if len(edges) == 1 else {"axes_by_edge": entries}
+    click.echo("Suggested axes (zero-based SDF indices). Explicit axes replace automatic aromatic flips on that edge.")
+    click.echo(yaml.safe_dump({"sampling": {"terminal_flip": {"enabled": True, **axes}}},
+                              sort_keys=False, explicit_start=True, default_flow_style=None), nl=False)
+
+
 @rbfe.command("plan")
 @click.argument("config", type=click.Path(exists=True, dir_okay=False))
-def rbfe_plan(config: str) -> None:
+@click.option("--suggest-flip-axes", is_flag=True, help="Print candidate nonaromatic terminal flip axes as YAML.")
+def rbfe_plan(config: str, suggest_flip_axes: bool) -> None:
     """Show the ligands, the edges and their atom mappings of CONFIG, without simulating."""
     from cufep.rbfe.run import edges_of, experiment_of, ligands_of, mapped_edges, resolve_single_edge
 
@@ -424,11 +475,21 @@ def rbfe_plan(config: str) -> None:
     for lig in ligands:
         exp = experiment.get(lig.name)
         click.echo(f"ligand {lig.name}: {lig.n_atoms} atoms" + (f", experiment {exp:.2f} kcal/mol" if exp else ""))
+    click.echo("Each edge keeps its topology throughout both legs. No switching during simulation.")
     for r in rows:
         if r["lomap_score"] is None:
             click.echo(f"edge {r['ligand_a']} -> {r['ligand_b']}: SepTop, no shared ligand atoms")
+            anchors = rcfg.alchemy.septop_restraints
+            if anchors.selection == "interactions":
+                md = anchors.interactions
+                click.echo(f"SepTop Boresch selection from MD of each physical endpoint: "
+                           f"2 × {md.trajectories} × {md.length_ns:g} ns per repeat "
+                           f"(discard {md.discard_ns:g} ns per trajectory), plus pre-equilibration")
+            else:
+                click.echo("SepTop Boresch selection from the two prepared poses")
             continue
-        click.echo(f"edge {r['ligand_a']} -> {r['ligand_b']}: {r['mapped']} atoms mapped, {r['unique_a']} unique to "
+        click.echo(f"edge {r['ligand_a']} -> {r['ligand_b']}: hybrid, {r['mapped']} atoms mapped, "
+                   f"{r['unique_a']} unique to "
                    f"{r['ligand_a']}, {r['unique_b']} unique to {r['ligand_b']}; LOMAP score {r['lomap_score']:.2f}")
     if len(edges) == 1:
         a, b = edges[0]
@@ -447,13 +508,18 @@ def rbfe_plan(config: str) -> None:
     for item in rcfg.sampling.terminal_flip.axes_by_edge:
         click.echo(f"terminal flip axes in both legs of {item.edge[0]} -> {item.edge[1]}: {item.axes}")
     ls = rcfg.lambda_schedule
-    click.echo(f"lambda windows: {ls.mode}" + (f" from {ls.adaptive.initial_windows}, overlap threshold "
-                                                 f"{ls.adaptive.overlap_threshold:g} ({ls.adaptive.legs} leg decides)"
-                                                 if ls.mode == "adaptive" else f", {ls.windows_text()}"))
+    if ls.mode == "adaptive":
+        a = ls.adaptive
+        threshold = "" if a.placement_method == "bar" else f", overlap threshold {a.overlap_threshold:g}"
+        click.echo(f"lambda windows: adaptive from {a.initial_windows}{threshold} ({a.legs} leg decides)")
+    else:
+        click.echo(f"lambda windows: {ls.mode}, {ls.windows_text()}")
     exp = experiment_of(rcfg, ligands)
     click.echo(f"per window {rcfg.sampling.equilibration('complex'):g} ns equilibration and "
                f"{rcfg.sampling.production_text()} ns production; dG of every ligand from the edges, relative to the "
                + ("mean of the experimental values of " + ", ".join(exp) if exp else "mean of the network"))
+    if suggest_flip_axes:
+        _suggest_flip_axes(rcfg, ligands, edges)
 
 
 @rbfe.command("run")

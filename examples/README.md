@@ -6,6 +6,17 @@ Use the files below with the usual commands. You can check the selection with
 `cufep plan` or `cufep rbfe plan` before running any MD. The JNK1 example reads
 the original files from `benchmarks/jnk1_charge/inputs`.
 
+To see the [complete YAML options](../docs/configuration.md#generate-complete-editable-inputs)
+including [overlap or BAR placement](../docs/configuration.md#adaptive-window-placement), run
+
+```bash
+cufep init examples/kinase_tyk2/protein.pdb examples/kinase_tyk2/ligand.sdf --full -o abfe.yaml
+cufep rbfe init examples/rbfe_tyk2/protein.pdb examples/rbfe_tyk2/ligands.sdf --full -o rbfe.yaml
+```
+
+The relative example file has three poses. To select one pair set
+`system.ligand_names: [ejm_31, ejm_46]` and `network.edges: [[ejm_31, ejm_46]]`.
+
 With one pose, the whole ABFE file can be `system: {protein: receptor.pdb, ligand: pose.sdf}`.
 For one RBFE edge use `system: {protein: receptor.pdb, ligands: pair.sdf}` with two named poses.
 Use `network.edges: [[A, B]]` to fix the direction. The ABFE restraint atoms come from MD.
@@ -27,6 +38,16 @@ The following two examples also select records and suppress compound assay tags 
 These inputs select individual calculations. Use the [benchmark commands](../benchmarks/README.md#published-maps)
 for evaluation across the entire map.
 
+With more than two poses the same minimal RBFE file requests a network. Inspect
+the full selection with `cufep rbfe plan input.yaml`. Each edge keeps its planned
+topology throughout the run. A pair with no mapped atoms must overlap in the
+same pocket for automatic [SepTop](../docs/septop.md). Its two physical complexes
+use independent MD to choose restraints. In the explicit SepTop example above
+add `septop_restraints: {selection: interactions}` under `alchemy` to request this MD.
+
+For a list of optional [nonaromatic rotation axes](../docs/configuration.md#suggested-terminal-flip-axes),
+run `cufep rbfe plan examples/rbfe_jnk1/state_populations.yaml --suggest-flip-axes`.
+
 For multiple states, see [population weighting](../docs/state-populations.md).
 For two runs that differ in complex water moves, see [solvent reuse](../docs/solvent-reuse.md).
 
@@ -34,7 +55,8 @@ To return to the defaults, start from the original input in a fresh output direc
 In particular, remove the entire `sampling.gcmc` override when switching back from
 GCNCMC. A resolved YAML contains the chosen `attempts` and `batch_size` as well as
 `ncmc`. The ordinary absolute protocol leaves GCMC off and the relative protocol
-enables instantaneous GCMC. See [receptor parameters](../docs/receptor-parameters.md)
+enables instantaneous GCMC unless the network involves charge changes, SepTop or Water-Swap.
+See [receptor parameters](../docs/receptor-parameters.md)
 for both protocols' cofactor, residue template and metal coordination settings.
 
 ## Original examples

@@ -161,7 +161,7 @@ def _restart_digest(part):
 def _target_digest(cfg):
     # Only the transfer from a control permits a different complex water protocol.
     # A resumed target must keep its own complete sampling settings.
-    return record_digest(cfg.model_dump(mode="json", exclude={"output"}))
+    return record_digest(reuse._settings(cfg, resume=True))
 
 
 def _copy_control(work, source, cfg, identity):
@@ -238,6 +238,8 @@ def ordinary_run(cfg, reschedule, only_units, only_legs):
 
     target = Path(cfg.output.dir)
     original = cfg.output.reuse_solvent_from
+    if os.path.lexists(target) and not target.is_dir():
+        raise WorkflowError(f"{target}: expected an output directory")
     if original is None:
         target.mkdir(parents=True, exist_ok=True)
         with lock_output_directory(target):
@@ -245,6 +247,8 @@ def ordinary_run(cfg, reschedule, only_units, only_legs):
                 raise WorkflowError(f"{target}: continue with the original output.reuse_solvent_from")
             yield only_legs
         return
+    if target.is_symlink():
+        raise WorkflowError(f"{target}: cannot reuse a linked output directory")
     source = Path(original).resolve()
     target = target.resolve()
     if source == target or source in target.parents or target in source.parents:

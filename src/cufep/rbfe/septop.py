@@ -20,9 +20,10 @@ from cufep.alchemy.restraints import (
     RestraintSearchSettings,
     anchor_margins,
     backbone_hosts,
+    flat_rule_problem,
     measure_anchors,
 )
-from cufep.workflow import WorkflowError
+from cufep.workflow import WorkflowError, record_digest, restraint_anchor_problems, restraint_in_system
 
 CHARGE = "septop_charge"
 INSERT = "septop_insert"
@@ -84,7 +85,22 @@ def _restraint(topology, positions, box, ligand, temperature):
     raise WorkflowError("no valid SepTop Boresch anchors in the prepared pose of this ligand")
 
 
-def install(hybrid, topology, box, leg: str, settings: dict) -> dict:
+def check_geometry(record, hybrid, protein, positions, box):
+    """Validate both remapped restraints where the hybrid starts, including the ghost."""
+    for side, atoms in (("a", hybrid.atoms_a), ("b", hybrid.atoms_b)):
+        r = BoreschRestraint.from_dict(record[f"restraint_{side}"])
+        errors = restraint_anchor_problems(r.host_atoms, r.guest_atoms, {"protein": protein, "ligand": atoms})
+        if errors:
+            raise WorkflowError(f"SepTop {side.upper()} hybrid: " + ", ".join(errors))
+        indices = list(r.host_atoms + r.guest_atoms)
+        m = measure_anchors(r.host_atoms, r.guest_atoms, atoms, positions[indices][None], indices, box[None], None)
+        theta = np.concatenate([m.held_theta, [[r.theta_a0, r.theta_b0]]])
+        problem = m.problem or flat_rule_problem(r.k_theta_a, r.k_theta_b, theta, record["temperature_K"])
+        if problem or not np.isfinite(m.values).all():
+            raise WorkflowError(f"SepTop {side.upper()} hybrid: {problem or 'non-finite anchor geometry'}")
+
+
+def install(hybrid, topology, box, leg: str, settings: dict, *, selections=None, protein=None) -> dict:
     """Install the restraint and any standard-state or symmetry offset before serialization."""
     from cufep.rbfe.hybrid import HYBRID_GROUP, LAMBDA_STERICS_CORE
 
@@ -105,7 +121,14 @@ def install(hybrid, topology, box, leg: str, settings: dict) -> dict:
         hybrid.system.addForce(spring)
         return {"spring_atoms": [i, j], "k_r": K_R_DEFAULT, "offset_kj_mol": 0.0}
     temperature = settings["temperature_K"]
-    ra, rb = [_restraint(topology, pos, box, atoms, temperature) for atoms in (a, b)]
+    if selections is None:
+        ra, rb = [_restraint(topology, pos, box, atoms, temperature) for atoms in (a, b)]
+    else:
+        ra, rb = [restraint_in_system(BoreschRestraint.from_dict(selections[side]["restraint"]), mapping)
+                  for side, mapping in (("a", hybrid.a_to_hybrid), ("b", hybrid.b_to_hybrid))]
+        settings = dict(settings, selection="interactions", endpoints=selections,
+                        endpoints_digest=record_digest(selections))
+        check_geometry(dict(settings, restraint_a=ra.to_dict(), restraint_b=rb.to_dict()), hybrid, protein, pos, box)
     release_a, release_b = [r.release_free_energy(temperature) for r in (ra, rb)]
     na, nb = settings["multiplicity"]
     symmetry = R_GAS * temperature * math.log(na / nb)

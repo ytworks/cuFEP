@@ -25,7 +25,7 @@ OpenMM, on all GPUs of a machine, from two files.
   workers per GPU through NVIDIA MPS.
 - Benchmarks against experiment and published predictions for TYK2, A2A, and the full public
   JNK1 charge, Thrombin relative and Thrombin holo absolute sets (benchmarks/README.md).
-- Ordinary runs can select counterions for charged ABFE and water-to-ion compensation for an RBFE pair.
+- Ordinary runs select charge compensation and resolve each RBFE topology before any MD.
 - Distribution: a Docker image built from `docker/Dockerfile`; an image with the plugin is not
   published before the licence question is settled (`docs/LICENSING.md`).
 
@@ -39,12 +39,12 @@ PR #43: each new RBFE leg defaults to 12 initial adaptive windows or 12 fixed wi
 The comparison stopped on request after 67 new calculations. TYK2 is complete. A2A is complete
 at 9 and 12 windows, with only two pilot edges at 16. No GPU jobs remain from this comparison.
 Plan: docs/plans/2026-12-25-rbfe-initial-windows.md.
-In progress: docs/plans/2026-12-28-binding-benchmark-coverage.md. Prepared both legs of all 29 new
-edges and all 11 holo ligands on CPU after review. GPU validation and production accuracy remain open.
+In progress: docs/plans/2026-12-28-binding-benchmark-coverage.md. CPU checks cover all 72 directed
+edges at plan time and 11 holo complexes after short MD. GPU validation and production accuracy remain open.
 
 | item | status |
 |---|---|
-| Unit tests (CPU) | All 1,868 current cases passed across batches and targeted reruns. The 249-case review selection passed together. |
+| Unit tests (CPU) | 1,958 cases across stock OpenMM Docker batches and targeted reruns, including full YAML and BAR-only placement. |
 | GPU tests | Stock CPU image has no CUDA platform or plugin. Four CuPy tests failed at device selection, 143 GPU tests skipped. PR #42 had 138 passing on the GPU machine. |
 | CI | `unit` (CPU tests on the packages of `docker/conda-linux-64.lock`, those of the image); `harness` (PROGRESS.md budget, README pair, names of commercial products, the lock against the environment files, ruff) |
 | TYK2 example (ejm_31, experiment -9.54 kcal/mol) | `config.yaml` sets 5 ns of production per window (PR #4; the default stays 10 ns). With `selection: auto` in the full TYK2 run: -9.84 ± 0.33 kcal/mol; one earlier calculation: -8.94 ± 0.77. With the default `interactions` and the MD for the restraint from the pose that was given, four calculations of the same YAML and seed (4 GPUs each, PR #6): -12.16 ± 0.32 (image of 720cdb1), -12.23 ± 0.64, -8.84 ± 0.91 and -8.33 ± 0.74 (image of 1b770da, the same code of the sampling); mean -10.39, standard deviation 2.09 kcal/mol. Complex leg 42.95, 42.91, 40.19, 39.34 (standard deviation 1.86); solvent leg 20.23, 20.13, 20.77, 20.44 (0.29); release of the restraint -10.55 to -10.57. The four chose the same six anchors (backbone of VAL 981, its hydrogen bond in 764 to 771 of 800 frames) with the same reference angles. Overlap criterion met in every leg (lowest 0.131); a window with fewer than 50 independent samples in five of the eight legs (fewest 6, a solvent leg). The 1 ns blocks of one complex leg range from 38.1 to 43.2 kcal/mol. The first version of the selection (MD for the restraint after 5 ns of free MD), four runs: -10.85, -11.99, -5.83, -9.77, standard deviation 2.7. In the full TYK2 run with the defaults of 2026-11-22 (e77a6c5, PR #8): -10.08 ± 0.37 (complex leg 40.43, solvent leg 19.79; 33 and 18 windows; lowest overlap 0.154 and 0.189; a window with fewer than 50 independent samples in the complex leg). In the full TYK2 run with three calculations and the defaults of 2026-12-17 (502b183 and the two images before it, the record of `benchmarks/results/`): -10.61 ± 0.69 (calculations -9.82, -11.01, -11.01); with the defaults until then (8465a80): -9.96 ± 0.33 (-10.31, -9.65, -9.92) |
@@ -111,6 +111,23 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-29 — [amendment] Full inputs and placement methods for both protocols
+- What: generate editable ABFE and RBFE inputs with automatic choices and optional blocks.
+  Expose overlap, BAR-only and combined placement, iteration limits and BAR parameters.
+  Reject mismatched saved placement requests before sampling. Keep production checks unchanged.
+- Why: the previous template hid optional controls and the only BAR option still added
+  windows by overlap. Old positive bar_iterations inputs retain that behavior.
+- Refs: PR #47, docs/configuration.md, docs/protocol.md.
+
+### 2026-12-29 — [amendment] Resolve the network before MD and verify endpoint restraints
+- What: extend automatic charge handling to networks. Require overlap and a shared site for
+  automatic SepTop and choose its restraints from separate physical MD at both ends.
+  Keep explicit SepTop on pose selection by default. Check receptor selections, modified
+  residues, ion placement and paired solvent data across device changes.
+- Why: empty mappings can be misplaced poses. Preflight and restart must preserve each
+  directed topology. A short CPU ring-opening diagnostic resumed but gave no connected ΔG.
+- Refs: PR #47, docs/rbfe.md, docs/septop.md, docs/plans/2026-12-28-binding-benchmark-coverage.md.
 
 ### 2026-12-29 — [amendment] Automatic input choices and ordinary YAML after review
 - What: resolve omitted charge treatments, empty two-pose mappings and named phosphates.

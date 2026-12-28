@@ -233,7 +233,10 @@ def check_absolute_results(root: Path, summary: list[dict], cfg) -> None:
 
 def check_edge(root: Path, row: dict, cfg: RbfeConfig, ligands: dict) -> dict:
     """A summary can contain a mean of only the surviving repeats, or predate a resumed run."""
+    from cufep.rbfe.mapping import edge_config
+
     a, b = row["ligand_a"], row["ligand_b"]
+    cfg = edge_config(cfg, a, b)
     edge = root / "edges" / edge_name(a, b)
     sampling = cfg.sampling
     current = edge_result(edge, a, b, sampling.repeats)

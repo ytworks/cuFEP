@@ -9,7 +9,17 @@ import openmm as mm
 import openmm.app as app
 import openmm.unit as unit
 
+from cufep.rbfe.config import ION_MIN_DISTANCE_NM
 from cufep.workflow import WorkflowError
+
+
+def check_ion_distance(cfg, ligands, edges) -> None:
+    """Check a whole map, before it is split into jobs that may have equal charges."""
+    if cfg.alchemy.ion_min_distance_nm == ION_MIN_DISTANCE_NM:
+        return
+    charge = {lig.name: lig.formal_charge for lig in ligands}
+    if not any(charge[a] != charge[b] for a, b in edges):
+        raise WorkflowError("alchemy.ion_min_distance_nm requires at least one charge-changing edge")
 
 
 def check_edge_charge(cfg, a, b) -> None:
@@ -36,14 +46,16 @@ def _nonbonded(system):
     return nb
 
 
-def _bulk_waters(modeller_a, atoms_a, modeller_b, atoms_b, count):
+def _bulk_waters(modeller_a, atoms_a, modeller_b, atoms_b, count, *, ion_min_distance_nm=ION_MIN_DISTANCE_NM):
     """OHH triples in A. The input precedes ligand A, added solvent follows it.
 
-    OpenFE's initial 0.8 nm separation, here for all sites of the water, both poses and
+    At least OpenFE's initial 0.8 nm separation, here for all sites of the water, both poses and
     also between two selected waters, in the periodic cell.
     """
     from cufep.sampling.relocation_mc import Environment
 
+    if not math.isfinite(ion_min_distance_nm) or ion_min_distance_nm < ION_MIN_DISTANCE_NM:
+        raise WorkflowError(f"ion_min_distance_nm must be finite and at least {ION_MIN_DISTANCE_NM:g} nm")
     xyz = np.asarray(modeller_a.positions.value_in_unit(unit.nanometer))
     pose_b = np.asarray(modeller_b.positions.value_in_unit(unit.nanometer))[atoms_b]
     box = np.asarray(modeller_a.topology.getPeriodicBoxVectors().value_in_unit(unit.nanometer))
@@ -58,13 +70,14 @@ def _bulk_waters(modeller_a, atoms_a, modeller_b, atoms_b, count):
     for _ in range(count):
         query = np.vstack([xyz[:last + 1], pose_b, *(xyz[w] for w in chosen)])
         try:
-            env = Environment(query, box, margin_nm=0.8)
+            env = Environment(query, box, margin_nm=ion_min_distance_nm)
         except ValueError as exc:
             raise WorkflowError(f"water_to_ion: {exc}") from exc
-        distances, _ = env.tree.query(env.wrapped(xyz[waters]), distance_upper_bound=0.8)
+        distances, _ = env.tree.query(env.wrapped(xyz[waters]), distance_upper_bound=ion_min_distance_nm)
         available = np.flatnonzero(np.all(np.isinf(distances), axis=1))
         if not len(available):
-            raise WorkflowError(f"water_to_ion needs {count} bulk water(s) at least 0.8 nm from both solutes")
+            raise WorkflowError(f"water_to_ion needs {count} bulk water(s) at least {ion_min_distance_nm:g} nm "
+                                "from both solutes and one another")
         chosen.append(waters[available[0]])
     return chosen
 
@@ -79,14 +92,18 @@ def _ion_parameters(forcefield, difference):
     return _nonbonded(system).getParticleParameters(0)
 
 
-def prepare_charge(modeller_a, system_a, atoms_a, qa, modeller_b, system_b, atoms_b, qb, forcefield):
+def prepare_charge(modeller_a, system_a, atoms_a, qa, modeller_b, system_b, atoms_b, qb, forcefield, *,
+                   ion_min_distance_nm=ION_MIN_DISTANCE_NM):
     """Change B's NonbondedForce in place. Retain water masses, constraints and internal exclusions."""
     if not (qa or qb):
         return {}
     difference = qa - qb
     record = {"formal_charges_e": [qa, qb]}
     if difference:
-        waters = _bulk_waters(modeller_a, atoms_a, modeller_b, atoms_b, abs(difference))
+        waters = _bulk_waters(modeller_a, atoms_a, modeller_b, atoms_b, abs(difference),
+                              ion_min_distance_nm=ion_min_distance_nm)
+        if ion_min_distance_nm != ION_MIN_DISTANCE_NM:
+            record["ion_min_distance_nm"] = ion_min_distance_nm
         ion = _ion_parameters(forcefield, difference)
         nb = _nonbonded(system_b)
         for water in waters:

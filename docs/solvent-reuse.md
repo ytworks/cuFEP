@@ -41,9 +41,12 @@ directory. A relative `output.dir` starts at the working directory.
 ## Conditions and restart
 
 - Use the same cuFEP code and OpenMM version, input paths and file contents,
-  selected states and edges, backend, resources, seeds, length, repeats,
-  and analysis settings. Only the output and `sampling.gcmc` and
-  `sampling.water_swap` sections may differ. The water moves must satisfy
+  selected states and edges, backend and precision, seeds, length, repeats,
+  and analysis settings. The `resources` section can change both on transfer
+  and on restart, including when `gpus: auto` finds different free devices.
+  The two runs can differ in their output paths and in `sampling.gcmc` and
+  `sampling.water_swap`. Each run keeps its own water settings on restart.
+  The water moves must satisfy
   their own [compatibility rules](configuration.md#one-ligand-and-optional-water-swap).
 - A source must be a complete ordinary calculation with its original
   `.cufep-inputs.json`, resolved configuration, preparation, leg results,
@@ -52,6 +55,8 @@ directory. A relative `output.dir` starts at the working directory.
   benchmark maps use [the benchmark command](../benchmarks/README.md#published-maps).
 - For ABFE, a solvent start tied to a new complex representative frame
   cannot be shared. Use the default pre-equilibration start for both runs.
+- Use a new or empty directory for the target. Files, symbolic links and
+  broken links cannot serve as transfer destinations.
 - Use the full selection. A reschedule or a solvent job would break the pairing.
   The initial transfer holds both directory locks and publishes the copy
   by renaming a staged directory. Keep `solvent_source.json` and the same

@@ -57,7 +57,7 @@ def resolve_phosphorylation(cfg, log=print):
             if line.startswith("ENDMDL"):
                 break
             if line.startswith(("ATOM  ", "HETATM")) and line[21:22] not in cfg.system.cofactor_chains:
-                name = line[17:20].strip()
+                name = line[17:20].strip().upper()
                 if name in PHOSPHORYLATED:
                     found.add(name)
     if not found:

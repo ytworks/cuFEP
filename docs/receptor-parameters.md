@@ -21,7 +21,13 @@ of input. Relative input paths are resolved from the YAML file.
 
 With the default protein file, a minimal ABFE or RBFE input selects the Amber
 phosphate parameters when the PDB contains a state listed below and
-`forcefield.phosphorylated` is omitted. Explicit `false` disables this choice.
+`forcefield.phosphorylated` is omitted or set to `auto`. Explicit `false` disables this choice.
+The six state names are recognized regardless of case and recorded in uppercase.
+Use the uppercase name in a custom template for one of these states.
+This normalization applies only to those six residue names.
+The receptor is resolved before checking named REST2 atoms or the Water-Swap center.
+For a benchmark, the choice uses the protein of the set after applying the settings
+file. Each member inherits that same recorded choice.
 The check skips whole cofactor chains and states already named by custom
 templates. It uses the deposited residue names and never infers a protonation
 state from pH. To select the paired files explicitly, use the following settings.
@@ -63,6 +69,21 @@ These are unrelaxed structures. In IRAK4 and `jacs_set` CDK2, some new terminal
 caps initially lie close to existing hydrogens. A separate minimization moving
 only those caps relieved these contacts. Check the minimized structures before
 interpreting any simulation. These checks establish no binding accuracy.
+
+## Modified residues in the restraint search
+
+ProLIF sees the peptide and its caps. It infers formal charges and bond orders from
+the bonded structure with explicit hydrogens. A covalently bound metal center and
+whole cofactor chains stay outside this selection. For example, the TYS of the
+Thrombin holo structures is part of cofactor chain I. It cannot serve as a peptide
+anchor. A sulfated tyrosine within a protein chain requires its own template.
+
+Tests in the stock OpenMM image check a methylammonium contact near each of the
+six phosphate states, a synthetic tyrosine sulfate anion and a coordinated
+cysteine donor after removing its zinc partner from the analysis. Moving the
+probe away removes the contact. DSSP retains the corresponding backbone columns.
+These examples test the inferred chemistry of those states only. Check the
+inferred charge and contacts of any new custom template independently.
 
 ## A residue or metal complex with its own parameters
 

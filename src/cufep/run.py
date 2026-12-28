@@ -146,6 +146,9 @@ def check_protein_selectors(cfg: CommonConfig, protein=None):
     if not selectors:
         return None
     if protein is None:
+        from cufep.config.auto import resolve_phosphorylation
+
+        cfg = resolve_phosphorylation(cfg, log=None)
         protein = _prepare_receptor(cfg, cfg.system.protein)
     atoms = list(protein.topology.atoms())
     members = _solute_of(protein.topology, [])["protein"]

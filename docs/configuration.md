@@ -5,21 +5,55 @@ A run is described by one YAML file. The principles:
 - every setting can be changed in the YAML;
 - every setting has a default, and the default is the recommended value (the basis of each
   one is given below);
-- `auto` is used only where the value has to be computed from the input: restraint atoms
-  (`restraints.selection: auto`; `interactions` computes them from an MD of the complex), GPUs,
-  box shape, membrane orientation and the oversubscription factor. Everything else is a plain
-  value.
+- `auto` lets cuFEP derive a value from the inputs or the available hardware.
+  For the separate restraint selection methods see [one ligand](#one-ligand-and-optional-water-swap)
+  and [separated topologies](septop.md).
 
 Only `system.protein` and `system.ligand` are required. `cufep init --full` writes a file
 with the expanded defaults, `cufep plan config.yaml` shows what a run would use, including the
 lambda windows, and every run writes the settings it used to `resolved_config.yaml`.
 
+### Generate complete editable inputs
+
+```bash
+cufep init protein.pdb pose.sdf --full -o abfe.yaml
+cufep rbfe init protein.pdb poses.sdf --full -o rbfe.yaml
+cufep plan abfe.yaml
+cufep rbfe plan rbfe.yaml
+```
+
+For one RBFE edge put two named poses in `poses.sdf`. For one edge of a larger
+file, set `system.ligand_names` and `network.edges` as in the
+[directed pair example](rbfe.md#one-directed-edge). Leave out `--full` for a minimal input.
+Both full templates include the optional controls, even those omitted from old
+run records. Commented blocks show alternatives that would otherwise override
+automatic selection. Replace the indicated block when choosing an alternative.
+
+| Choice | YAML setting | Scope |
+|---|---|---|
+| [Window placement](#adaptive-window-placement) | `lambda_schedule.adaptive.method`, `bar_iterations`, `bar_options` | Both |
+| [Charge compensation](charged-abfe.md) | `alchemy.charge_change` | ABFE uses `counterion`, RBFE uses [`water_to_ion`](rbfe.md#charge) with `alchemy.ion_min_distance_nm` |
+| [Receptor preparation](receptor-parameters.md) | `system.cofactors`, `system.cofactor_chains`, `forcefield.cofactor_charges`, `phosphorylated`, `residue_templates`, `coordination_bonds` | Both |
+| [Water proposals](#one-ligand-and-optional-water-swap) | `sampling.water_swap` or `sampling.gcmc` with optional `ncmc` | Both, complex only |
+| [Heated atoms](#optional-sampling-and-placement) | `sampling.rest2.region`, `residues`, `atoms` | Both |
+| [Binding states](state-populations.md) | `analysis.state_populations`, `system.use_sdf_experiment` | Both |
+| [Paired solvent data](solvent-reuse.md) | `output.reuse_solvent_from` | Both |
+| [Topology and restraints](septop.md) | `alchemy.topology`, `septop_edges`, `septop_restraints.selection`, `septop_restraints.interactions`, `septop_multiplicity` | RBFE |
+| [Rotation moves](#suggested-terminal-flip-axes) | `sampling.terminal_flip.axes` or `axes_by_edge` | RBFE |
+
 ## All settings and their defaults
 
-A unit test keeps this block identical to the defaults in the code. For automatic
-input-dependent choices, start from the minimal YAML. A field present in a full
-template counts as an explicit choice, including `reject` and `false`. Some optional
-fields are omitted from the expanded defaults to keep older sample records compatible.
+A unit test keeps the block below identical to the defaults in the code. As input,
+omission or `auto` lets cuFEP choose `alchemy.charge_change`, `forcefield.phosphorylated`,
+`sampling.rest2.region` and `sampling.gcmc.enabled`. For RBFE this also applies to
+`alchemy.topology`. Other GCMC settings such as `attempts` or `ncmc` count as an
+explicit protocol. Incompatible explicit choices are errors.
+
+`cufep init --full` writes `auto` for the charge method, phosphorylation and REST2 region
+so a generated ABFE template retains the same choices as a minimal input. Older templates
+with explicit values such as `reject` or `false` retain them. To restore inference, delete
+the corresponding field or set it to `auto`. A run saves its resolved choices in
+`resolved_config.yaml`. Some optional fields are omitted to keep older sample records compatible.
 
 ```yaml
 version: 1
@@ -229,7 +263,10 @@ An omitted charge method lets cuFEP choose [counterions for a charged
 ligand](charged-abfe.md). Standard [phosphorylated residues](receptor-parameters.md)
 with explicit PDB state names select the matching Amber parameters. Inspect the
 choices with `cufep plan`. A [single relative edge](rbfe.md#one-directed-edge)
-uses `system.ligands` and two poses. Manual overrides remain in effect.
+uses `system.ligands` and two poses. The same charge selection works over a network.
+Use `cufep rbfe plan` to inspect the directed edges and any proposed [SepTop](septop.md)
+endpoint MD before running. The topology of each edge is fixed before simulation.
+Manual overrides remain in effect.
 
 For both commands, use [solution populations](state-populations.md) with
 `analysis.state_populations` to combine supplied states. To ignore assay tags
@@ -268,7 +305,8 @@ The following choices apply to both protocols.
 Use soluble protein, rigid `amber14/tip3p.xml` and a 2 or 4 fs time step.
 The trial uses stock OpenMM. With cuPotential for the replicas, both endpoint
 energies are read from the live replica. GPU equivalence still needs physical validation.
-Switch off GCMC (on by default in RBFE), relocation MC and GaMD. ABFE requires a neutral
+Water-Swap requires GCMC, relocation MC and GaMD to be off. An omitted RBFE GCMC
+section is disabled when Water-Swap is selected. ABFE requires a neutral
 ligand, Boresch restraints and `receptor_reorganization.mode: "off"`. RBFE requires equal
 formal charges and `alchemy.charge_change: reject`. Incompatible combinations fail when
 the YAML is read. An explicit site must match exactly one protein atom. Both plan
@@ -313,21 +351,49 @@ sampling:
   positive and even. At 4 fs a trial comprises 12.8 ps, at 2 fs 6.4 ps. Use rigid
   TIP3P, no GaMD and, for ABFE, Boresch restraints without a receptor cycle.
   GCMC, fixed-number Water-Swap and relocation MC are mutually exclusive.
-- `lambda_schedule.adaptive.bar_iterations` is zero by default. A positive
-  integer enables up to that many reallocations of each adaptive stage before
-  overlap refinement. It requires an adaptive leg without a supplied schedule.
-  [GrandFEP's LambdaOpt](https://github.com/deGrootLab/GrandFEP/blob/master/grandfep/mdrun/lambda_opt.py)
-  uses the rule `update_flag = ratio > 1.4` for the maximum adjacent BAR standard
-  error divided by the mean. Target widths are proportional to current width
-  divided by error. Move 80% of the way to that cumulative grid, capped at 0.08
-  in lambda and 80% of the interval toward which each point moves, with one
-  common scale factor. cuFEP projects onto its candidate grid, keeps its own
-  alchemical path and REST2 schedule, and skips the move if an error is zero
-  or unavailable or the grid cannot retain distinct windows. Displaced windows
-  are simulated before the next decision. A previously simulated candidate keeps
-  its samples and ID. `bar_history` in the schedule records the errors in kT,
-  candidate indices and decisions. Final refinement and production MBAR retain
-  the existing criteria. A saved schedule is reused on restart.
+
+### Adaptive window placement
+
+Both ABFE and RBFE accept this block. It requires at least one adaptive leg
+without a supplied schedule.
+
+```yaml
+lambda_schedule:
+  mode: adaptive
+  adaptive:
+    method: bar
+    bar_iterations: 2
+    bar_options:
+      ratio_threshold: 1.4
+      damping: 0.8
+      max_shift: 0.08
+      max_relative_shift: 0.8
+```
+
+| `method` | How cuFEP chooses windows |
+|---|---|
+| `auto` (default) | Use overlap. A positive `bar_iterations` in an existing input selects `bar_then_overlap`. |
+| `overlap` | Add windows according to `overlap_threshold` and `overlap_matrix`. Reject unused BAR controls. |
+| `bar` | Keep the initial window count. Use only neighboring BAR uncertainties for placement. Reevaluate the final grid. Undefined or nonpositive errors stop the precalculation. |
+| `bar_then_overlap` | Reallocate first. Then use the usual overlap refinement, including when a BAR error cannot be used. |
+
+`bar_iterations` limits moves per stage. At its default of zero, explicitly choosing
+either BAR method requests one move. The four optional coefficients above show
+their defaults. Following [LambdaOpt](https://github.com/deGrootLab/GrandFEP/blob/master/grandfep/mdrun/lambda_opt.py),
+move when the maximum neighboring standard error divided by its mean exceeds
+`ratio_threshold` (at least 1). Target widths are proportional to current width
+divided by error. Advance the fraction `damping` (0 < damping ≤ 1) toward the
+cumulative target. Limit each displacement to `max_shift` in stage lambda and
+`max_relative_shift` times the interval in the direction of travel, using one scale
+factor. Both limits must be between 0 and 1, exclusive.
+
+cuFEP rounds onto the candidate grid and keeps distinct windows, the alchemical
+path and REST2 schedule. In pure BAR mode moved windows run again, including
+returns to earlier points. `schedule.yaml` records errors in kT, indices and
+decisions in `bar_history`. A grid limit or move limit is recorded separately
+from balance. Use a new output directory or `--reschedule` to replace saved
+windows. Production MBAR, overlap, effective sample and connectivity checks
+apply unchanged to all methods.
 
 The [charged ligand](../examples/kinase_jnk1/one_ligand_charge.yaml) and
 [charge-changing pair](../examples/rbfe_jnk1/one_edge_charge.yaml) examples
@@ -340,6 +406,18 @@ requires explicit metal and donor atom names and dedicated parameters for both.
 An empty list leaves inter-residue metal bonds disabled.
 See [RBFE](rbfe.md#one-directed-edge) for separated
 topologies and ring transformations.
+
+### Suggested terminal flip axes
+
+Run `cufep rbfe plan input.yaml --suggest-flip-axes` to list nonaromatic
+rotation candidates. The final YAML fragment uses `sampling.terminal_flip.axes`
+for a single pair or `axes_by_edge` for a network. The endpoint letter and
+zero-based atom indices refer to each SDF record including hydrogens.
+The command checks the mapped groups and prints the proposed angles. It does
+not enable any new move or write files. Review the choices and copy the desired
+entries into your input. On each named edge these replace automatic aromatic
+flips. Other edges keep the aromatic search. Both legs check the selected
+axes against the constraints of the prepared system.
 
 ## Lambda windows
 

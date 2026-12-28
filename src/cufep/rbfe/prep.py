@@ -84,9 +84,10 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
     from cufep.prep.ligand import assign_partial_charges
     from cufep.prep.solvate import SolvationSpec, combine, ligand_atom_indices, min_box_height_nm, solvate
     from cufep.rbfe.charge import prepare_charge
-    from cufep.rbfe.mapping import constrained_bond_rule, edge_mapping
+    from cufep.rbfe.mapping import constrained_bond_rule, edge_config, edge_mapping
     from cufep.workflow import _check_box, _remove_clashing_waters
 
+    cfg = edge_config(cfg, ligand_a.name, ligand_b.name)
     prep_dir = Path(edge_dir) / "prep"
     done = prep_dir / "prep.json"
     made_from = edge_made_from(cfg, ligand_a, ligand_b, box_shape)
@@ -194,7 +195,8 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
         modeller_a, system_a, modeller_b, system_b, membrane_info = build(with_protein)
         atoms_a, atoms_b = ligand_atom_indices(modeller_a.topology), ligand_atom_indices(modeller_b.topology)
         charge = prepare_charge(modeller_a, system_a, atoms_a, ligand_a.formal_charge,
-                                modeller_b, system_b, atoms_b, ligand_b.formal_charge, forcefield_b)
+                                modeller_b, system_b, atoms_b, ligand_b.formal_charge, forcefield_b,
+                                ion_min_distance_nm=cfg.alchemy.ion_min_distance_nm)
         hydrogens_a = {i for i, a in enumerate(ligand_a.offmol.atoms) if a.atomic_number == 1}
         hydrogens_b = {i for i, a in enumerate(ligand_b.offmol.atoms) if a.atomic_number == 1}
         kept = constrained_bond_rule(mapping, system_a, system_b, dict(enumerate(atoms_a)), dict(enumerate(atoms_b)),
@@ -266,9 +268,15 @@ def edge_made_from(cfg, ligand_a, ligand_b, box_shape: str) -> dict:
     import hashlib
 
     from cufep.prep.forcefield import forcefield_record
+    from cufep.rbfe.config import ION_MIN_DISTANCE_NM
+    from cufep.rbfe.mapping import edge_config
 
+    if cfg.alchemy.septop_edges:
+        cfg = edge_config(cfg, ligand_a.name, ligand_b.name)
     digest = hashlib.sha256(Path(cfg.system.protein).read_bytes()).hexdigest()
     protocol = {"charge_change": cfg.alchemy.charge_change} if ligand_a.formal_charge != ligand_b.formal_charge else {}
+    if protocol and cfg.alchemy.ion_min_distance_nm != ION_MIN_DISTANCE_NM:
+        protocol["ion_min_distance_nm"] = cfg.alchemy.ion_min_distance_nm
     if cfg.alchemy.topology == "septop":
         protocol["septop"] = {"temperature_K": cfg.thermodynamics.temperature_K,
                               "multiplicity": [cfg.alchemy.septop_multiplicity.get(lig.name, 1)

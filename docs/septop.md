@@ -8,7 +8,8 @@ SDF record with explicit hydrogens and a binding pose in the protein frame.
 
 For an ordinary [two-pose calculation](rbfe.md#what-cufep-chooses-for-two-poses),
 cuFEP selects SepTop automatically when the topology is omitted and Kartograf
-returns no mapped atoms. It disables the default complex GCMC moves if the
+returns no mapped atoms, provided both poses share a protein contact and
+overlap in the supplied coordinate frame. It disables the default complex GCMC moves if the
 input contains no GCMC settings. An explicit `alchemy.topology: hybrid` requires
 a mapping. A partial mapping still selects the hybrid, even for a ring change.
 To choose SepTop for such an edge, give the explicit settings below.
@@ -46,6 +47,46 @@ Kartograf and LOMAP. It reports zero shared ligand atoms. Leave GCMC, Water-Swap
 GaMD off for this path. REST2 and the choice of fixed or adaptive windows
 remain available. The stock OpenMM and split cuPotential backends use the same
 Hamiltonian. The GPU comparison still requires a machine with the plugin.
+
+## How the two complex restraints are selected
+
+An automatically selected SepTop edge uses `interactions`. An explicit
+`alchemy.topology: septop` keeps the existing single-pose search. To use
+MD on an explicit edge, add the following to the same `alchemy` section.
+To request the single-pose search explicitly, set `selection: pose`.
+
+```yaml
+alchemy:
+  topology: septop
+  septop_restraints:
+    selection: interactions
+    interactions:
+      trajectories: 4
+      length_ns: 3.0
+      discard_ns: 1.0
+      frame_interval_ps: 10.0
+```
+
+The nested `interactions` settings above show their defaults. They can
+be omitted. The [ABFE interaction search](configuration.md) runs separately
+in each physical complex, A and B, for every repeat. Each complex has its own
+pre-equilibration, followed by four independent unrestrained trajectories.
+The defaults therefore add 24 ns of MD per edge and repeat, plus the two
+pre-equilibrations. The first 1 ns of each trajectory is discarded. The
+distance-based search on those frames is the fallback when no interaction
+supplies usable anchors. Failure of both searches stops the leg. The
+solvent leg has no additional MD. Planning and dry runs start no MD.
+
+Each of `repeat_<n>/complex/septop_a/` and `septop_b/` contains
+`equil.npz`, `restraint_md/trajectory_<i>.npz`, `interactions.json`,
+`interactions.csv` and `restraint.json`. The latter gives atom indices in
+the physical complex. The complex result records both sources under
+`septop.endpoints` and the two restraints in hybrid atom indices under
+`septop.restraint_a` and `septop.restraint_b`. cuFEP checks the remapped
+anchors in the hybrid pose and after hybrid pre-equilibration. A restart
+reuses completed stages only with matching input files, settings, seeds
+and starting configurations. Changing the selection or its settings
+after starting the restraint MD requires a new output directory.
 
 ## Thermodynamic cycle
 
@@ -119,7 +160,7 @@ A heavy-atom contact closer than 0.24 nm stops preparation. Check both
 poses and the membrane placement before rerunning. Receptor cofactors are
 excluded from the lipid selection.
 
-The automatic choice of anchors here uses the prepared input poses. For each
+The `pose` search uses the prepared input poses. For each
 ligand cuFEP tries bonded heavy-atom triples in order of centrality of the
 first atom. It tests nearby backbone N–Cα–C triples in either direction
 against the existing Boresch geometry rules, using periodic displacements.
@@ -135,9 +176,9 @@ the exchange of charge alone preserves the total at every x. REST2 scaling
 of a charged hot region can change the intermediate system charge. The end
 states have unit REST2 scale. A change in formal charge requires the
 [co-alchemical water treatment](rbfe.md#charge) and its input restrictions.
-For an ordinary two-pose calculation with a charge change of ±1 or ±2 e,
-omitting `alchemy.charge_change` selects `water_to_ion`. In a larger network
-select it explicitly. Charge-changing edges require a soluble system.
+For an ordinary calculation with a charge change of ±1 or ±2 e,
+omitting `alchemy.charge_change` selects `water_to_ion`.
+Charge-changing edges require a soluble system.
 The PME contribution to each state's reduced potential is evaluated directly.
 The usual overlap, independent sample and connected-window checks apply.
 

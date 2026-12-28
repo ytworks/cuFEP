@@ -204,6 +204,8 @@ def test_ordinary_relative_transfer_and_paired_resume(control, tmp_path):
         with ordinary.ordinary_run(changed, False, None, None):
             pytest.fail("requested a different protocol")
     assert not dest.exists()
+    cfg.resources.oversubscription_factor = 3
+    cfg.resources.cpu_threads_per_worker = 4
     with ordinary.ordinary_run(cfg, False, None, None) as legs:
         assert legs == ["complex"]
         edge = dest / "edges" / EDGE
@@ -228,6 +230,8 @@ def test_ordinary_relative_transfer_and_paired_resume(control, tmp_path):
         with ordinary.ordinary_run(changed, False, None, None):
             pytest.fail("a resume must use the original complex protocol")
     assert comparison.is_file()
+    cfg.resources.cpu_threads_per_worker = 2
+    cfg.resources.oversubscription_factor = "auto"
     with pytest.raises(InterruptedError):
         with ordinary.ordinary_run(cfg, False, None, None):
             raise InterruptedError
@@ -250,3 +254,32 @@ def test_ordinary_relative_transfer_and_paired_resume(control, tmp_path):
     with pytest.raises(WorkflowError, match="changed"):
         with ordinary.ordinary_run(cfg, False, None, None):
             pytest.fail("changed schedule")
+
+
+@pytest.mark.parametrize("protocol", ["abfe", "rbfe"])
+def test_transfer_and_resume_compare_physics_independently_of_gpu_availability(protocol, tmp_path):
+    from cufep import solvent_reuse as ordinary
+    from cufep.config.schema import Config
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.workflow import WorkflowError
+
+    cfg = (Config if protocol == "abfe" else RbfeConfig).model_validate({
+        "system": {"protein": "protein.pdb", "ligand" if protocol == "abfe" else "ligands": "poses.sdf"},
+        "resources": {"gpus": [0]}})
+    for digest in (reuse._settings, ordinary._target_digest):
+        other = cfg.model_copy(deep=True)
+        other.resources.gpus = [2, 3]
+        assert digest(cfg) == digest(other)
+        other.backend.precision = "double"
+        assert digest(cfg) != digest(other)
+    cfg.output.reuse_solvent_from = tmp_path / "control"
+    dest = tmp_path / "file"
+    dest.write_text("keep")
+    link = tmp_path / "dangling"
+    link.symlink_to(tmp_path / "absent")
+    for target in (dest, link):
+        cfg.output.dir = target
+        with pytest.raises(WorkflowError, match="directory"):
+            with ordinary.ordinary_run(cfg, False, None, None):
+                pytest.fail("refuse before copying anything")
+    assert dest.read_text() == "keep" and link.is_symlink() and not link.exists()

@@ -1996,6 +1996,7 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
             schedule = Schedule.load(sched_file)
             schedule.check_arrays()
             check_config(schedule, cfg.sampling.gamd)
+            check_placement(cfg, schedule, leg, sched_file)
         except ValueError as exc:
             raise WorkflowError(f"the lambda schedule {sched_file} cannot be used for the {leg} leg: {exc}. Nothing "
                                 "was changed; start the leg anew with --reschedule") from exc
@@ -2364,7 +2365,15 @@ def atom_label(atoms: list, index: int, residues: dict[int, str]) -> str:
     return f"{residues[atom.residue.index]}:{atom.name}"
 
 
-def check_interaction_inputs(cfg: Config, ligands) -> None:
+def has_guest_anchors(ligand) -> bool:
+    """Whether the ligand graph admits an L1-L2-L3 triple for the interaction search."""
+    from cufep.alchemy.interaction_anchors import LigandGraph
+    from cufep.analysis.interactions import with_rdkit_aromaticity
+
+    return LigandGraph.from_rdkit(with_rdkit_aromaticity(ligand.to_rdkit())).has_guest_anchors()
+
+
+def check_interaction_inputs(cfg: Config, ligands, *, septop: bool = False) -> None:
     """Refuse, before anything is written, a run with ``restraints.selection: interactions`` that
     cannot choose a restraint: ProLIF or MDAnalysis cannot be imported, or a ligand has no three
     bonded heavy atoms that can be guest anchors (L1 with two heavy atoms bonded to it, L2 and L3
@@ -2373,19 +2382,20 @@ def check_interaction_inputs(cfg: Config, ligands) -> None:
     without one there is no restraint to choose and nothing is asked."""
     if cfg.restraints.selection != "interactions" or not ligands:
         return
-    from cufep.alchemy.interaction_anchors import LigandGraph
-    from cufep.analysis.interactions import packages_problem, with_rdkit_aromaticity
+    from cufep.analysis.interactions import packages_problem
 
     problem = packages_problem()
     if problem:
         raise WorkflowError(problem)
-    without = [lig.name for lig in ligands
-               if not LigandGraph.from_rdkit(with_rdkit_aromaticity(lig.to_rdkit())).has_guest_anchors()]
+    without = [lig.name for lig in ligands if not has_guest_anchors(lig)]
     if without:
+        setting = "alchemy.septop_restraints" if septop else "restraints"
+        remedy = ("Use alchemy.septop_restraints.selection: pose" if septop else
+                  "Give the anchors (restraints.selection: manual) or use restraints.selection: auto")
         raise WorkflowError(
-            f"restraints.selection: interactions cannot give {', '.join(without)} a restraint: the ligand has no "
+            f"{setting}.selection: interactions cannot give {', '.join(without)} a restraint: the ligand has no "
             "atom with two heavy atoms bonded to it from which two more bonded heavy atoms that are no chain ends "
-            "lead on (L1-L2-L3). Give the anchors (restraints.selection: manual) or use restraints.selection: auto")
+            f"lead on (L1-L2-L3). {remedy}")
 
 
 def check_restraint_start(stored: dict, rfile: Path, eq, name: str = "equil.npz") -> None:
@@ -5345,6 +5355,7 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
                 pocket_waters=eq.pocket_waters, area_nm2=eq.area_nm2,
                 made_with=json.dumps(equil_made_with(cfg, leg, in_membrane, seed)),
                 membrane_drift=json.dumps(eq.drift),
+                **({"septop_digest": prep["septop_digest"]} if "septop_digest" in prep else {}),
                 # the mean cell of the second half of the MD: the cell a leg without a barostat is fixed in
                 # (alchemical_box)
                 **({} if eq.mean_box is None else {"mean_box": np.asarray(eq.mean_box, dtype=float)}))
@@ -6099,7 +6110,7 @@ def als_settings(cfg, leg: str, rest2_scale: float = 1.0):
 
     a = cfg.lambda_schedule.adaptive
     return AlsSettings(overlap_threshold=a.threshold(leg), overlap_matrix=a.matrix(leg),
-                       bar_iterations=a.bar_iterations,
+                       **a.placement_settings(),
                        candidates=a.candidates_of(leg), initial_windows=a.initial_windows.for_leg(leg),
                        window_ps=a.window(leg), equilibration_ps=a.equilibration(leg),
                        sample_interval_ps=a.sample_interval_ps,
@@ -6107,6 +6118,33 @@ def als_settings(cfg, leg: str, rest2_scale: float = 1.0):
                        max_windows=int(getattr(a.max_windows, leg)), rest2_scale=float(rest2_scale),
                        # the windows and the candidates of a precalculation are states of the path of the leg
                        path=None if path_of(cfg, leg).is_first_path else path_of(cfg, leg).to_dict())
+
+
+def check_placement(cfg, schedule, leg: str, source: Path) -> None:
+    """A changed placement request must not silently inherit an old schedule."""
+    from cufep.config.schema import AdaptivePlacement, BarOptions
+
+    ls = getattr(cfg, "lambda_schedule", None)
+    adaptive = getattr(ls, "adaptive", None)
+    if not isinstance(adaptive, AdaptivePlacement):
+        return
+    if leg not in ls.precalculated_legs() and not (
+            leg == "complex" and getattr(adaptive, "legs", None) == "solvent" and ls.mode == "adaptive"):
+        return
+    saved = schedule.provenance
+    rounds = saved.get("bar_iterations", 0)
+    old = "bar" if saved.get("method") == "bar" else ("bar_then_overlap" if rounds else "overlap")
+    # A plain input has always kept existing windows (including a fixed grid).
+    # New pure-BAR records and explicitly requested methods must agree both ways.
+    if adaptive.method == "auto" and not adaptive.bar_rounds and old != "bar":
+        return
+    if schedule.mode != "adaptive":
+        old = schedule.mode
+    if (old != adaptive.placement_method or rounds != adaptive.bar_rounds
+            or (rounds and saved.get("bar_options", BarOptions().model_dump()) != adaptive.bar_options.model_dump())):
+        raise WorkflowError(f"{source}: saved placement {old} ({rounds} BAR rounds) differs from the requested "
+                            f"{adaptive.placement_method} ({adaptive.bar_rounds} BAR rounds) or its bar_options. "
+                            "Keep the original settings or use --reschedule to replace the windows")
 
 
 def read_schedule(path: Path, leg: str, own: bool = True):

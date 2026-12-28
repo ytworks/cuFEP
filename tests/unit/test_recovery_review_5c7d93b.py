@@ -57,6 +57,8 @@ def _w_set(tmp_path,monkeypatch):
     monkeypatch.setattr(configs,"prepared_already",lambda *a:True)
     monkeypatch.setattr(relative,"experiment",lambda *a:{})
     monkeypatch.setattr(net,"ligands_of",lambda *a,**kw:ls)
+    # The recovery fixture has names only and substitutes its own network and preparation.
+    monkeypatch.setattr(net, "resolve_single_edge", lambda cfg, *a, **kw: cfg)
     monkeypatch.setattr(net,"edges_of",lambda *a,**kw:([("a","b")],"explicit"))
     monkeypatch.setattr(net,"check_before_writing",lambda *a,**kw:None)
     monkeypatch.setattr(prep,"prepare_edge",lambda *a,**kw:{"legs":{k:{"n_atoms_a":5} for k in ("complex","solvent")}})

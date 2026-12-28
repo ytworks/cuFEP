@@ -82,6 +82,62 @@ def test_benchmark_preserves_an_explicit_example_start_and_recomputes_an_implici
         set_configuration("tyk2", "rbfe", "full", tmp_path, {"lambda_schedule": {"adaptive": {"max_windows": 9}}})
 
 
+def test_only_an_implicit_gcmc_yields_to_a_benchmark_water_override(tmp_path, monkeypatch):
+    from cufep.benchmarks.configs import set_configuration
+
+    settings = {"sampling": {"water_swap": {"enabled": True}}}
+    data = set_configuration("tyk2", "rbfe", "smoke", tmp_path, settings)
+    assert data["sampling"]["water_swap"]["enabled"] and not data["sampling"]["gcmc"]["enabled"]
+    example = tmp_path / "explicit.yaml"
+    example.write_text("system: {protein: p.pdb, ligands: l.sdf}\nsampling: {gcmc: {enabled: true}}\n")
+    monkeypatch.setattr(relative, "example_path", lambda _: example)
+    with pytest.raises(ValueError, match="gcmc"):
+        set_configuration("tyk2", "rbfe", "full", tmp_path, settings)
+    settings["sampling"]["gcmc"] = {"enabled": "auto"}
+    restored = set_configuration("tyk2", "rbfe", "full", tmp_path, settings)
+    assert restored["sampling"]["gcmc"] == data["sampling"]["gcmc"]
+    example.write_text("system: {protein: p.pdb, ligands: l.sdf}\nsampling: {gcmc: {attempts: 5000}}\n")
+    with pytest.raises(ValueError, match="gcmc"):
+        set_configuration("tyk2", "rbfe", "full", tmp_path, settings)
+
+
+@pytest.mark.needs("prolif", "MDAnalysis")
+def test_benchmark_checks_the_requested_endpoint_md_before_writing(tmp_path, monkeypatch):
+    from cufep.benchmarks import configs
+    from cufep.workflow import WorkflowError
+
+    settings = {"alchemy": {"septop_restraints": {"selection": "interactions"}}}
+    with pytest.raises(configs.BenchmarkFilesError, match="septop_restraints"):
+        configs.set_configuration("tyk2", "rbfe", "smoke", tmp_path, settings)
+    settings["alchemy"]["topology"] = "septop"
+    monkeypatch.setattr("cufep.workflow.has_guest_anchors", lambda ligand: ligand.name != "ejm_46")
+    with pytest.raises(WorkflowError, match="ejm_46"):
+        configs.write_files("tyk2", "rbfe", "smoke", tmp_path, settings=settings)
+    assert not (tmp_path / "configs").exists()
+
+
+@pytest.mark.parametrize("gcmc", [False, True])
+def test_benchmark_disallows_mixed_topology_in_settings_and_files(tmp_path, gcmc):
+    import yaml
+
+    from cufep.benchmarks import configs
+
+    settings = {"alchemy": {"septop_edges": [["ejm_31", "ejm_46"]]}}
+    with pytest.raises(configs.BenchmarkFilesError, match="septop_edges"):
+        configs.set_configuration("tyk2", "rbfe", "smoke", tmp_path, settings)
+    folder = configs.write_files("tyk2", "rbfe", "smoke", tmp_path, settings={"sampling": {"gcmc": {"enabled": gcmc}}})
+    index = configs.read_index(tmp_path)
+    for file in (index["set"], index["compounds"][0]["file"]):
+        path = folder / file
+        original = path.read_text()
+        data = yaml.safe_load(original)
+        data["alchemy"].update(settings["alchemy"])
+        path.write_text(yaml.safe_dump(data))
+        with pytest.raises(configs.BenchmarkFilesError, match="septop_edges"):
+            configs.load_files(tmp_path, index)
+        path.write_text(original)
+
+
 def test_the_smoke_tier_runs_the_first_edge_of_the_example_and_never_lengthens_a_setting(tmp_path, monkeypatch):
     smoke = benchmark_rbfe_config("tyk2", "smoke", tmp_path / "s")
     assert smoke.network.edges == [("ejm_31", "ejm_46")] and smoke.system.ligand_names == ["ejm_31", "ejm_46"]

@@ -123,13 +123,10 @@ def test_refuse_incomplete_energetic_terms(tmp_path, remove, pattern):
         prepare_protein(pdb, forcefield=make_forcefield(spec))
 
 
-def test_custom_cysteine_donor_keeps_peptide_links_and_its_own_parameters(tmp_path):
+def _coordinated_cysteine(tmp_path):
     # Use the installed backbone only as a test fixture. Metal-bound SG has its own
     # charge and type. Its graph alone is indistinguishable from the default CYX.
     from xml.etree import ElementTree as ET
-
-    from cufep.config.schema import Rest2Config
-    from cufep.workflow import _solute_of, rest2_region
 
     base = app.ForceField("amber14/protein.ff14SB.xml")._templates["CYM"]
     tree = ET.fromstring(_TERMS)
@@ -161,7 +158,14 @@ def test_custom_cysteine_donor_keeps_peptide_links_and_its_own_parameters(tmp_pa
                                                      "CONECT   77   70"])
     pdb.write_text(pdb.read_text().replace("HETATM    8", _atom(70, "SG", "CZS", "A", 2, (3.7, 1.75, 3.1), "S")
                                           + "\nHETATM    8"))
-    protein = prepare_protein(pdb, forcefield=ff)
+    return prepare_protein(pdb, forcefield=ff), ff
+
+
+def test_custom_cysteine_donor_keeps_peptide_links_and_its_own_parameters(tmp_path):
+    from cufep.config.schema import Rest2Config
+    from cufep.workflow import _solute_of, rest2_region
+
+    protein, ff = _coordinated_cysteine(tmp_path)
     sg = next(a for a in protein.topology.atoms() if a.name == "SG")
     assert _charges(ff, protein)[sg.index] == pytest.approx(-.8844)
     assert sum(a.residue != b.residue for a, b in protein.topology.bonds()) == 3

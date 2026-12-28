@@ -73,7 +73,22 @@ def example_notices(name: str) -> tuple[Path, list[str]]:
     return path, load_config_with_notices(path)[1]
 
 
+def benchmark_example_data(example) -> dict:
+    """Keep omitted receptor parameters automatic until the benchmark's PDB and overrides are known."""
+    data = example.model_dump(mode="json")
+    if "phosphorylated" not in example.forcefield.model_fields_set:
+        del data["forcefield"]["phosphorylated"]
+    return data
+
+
 def benchmark_config(name: str, tier: str, out_dir: str | Path | None = None) -> Config:
+    """The configuration of the whole absolute benchmark, with its receptor settings resolved."""
+    from cufep.benchmarks.configs import set_configuration
+
+    return Config.model_validate(set_configuration(name, "abfe", tier, out_dir, {}))
+
+
+def benchmark_abfe_data(name: str, tier: str, out_dir: str | Path | None) -> dict:
     """Configuration of a benchmark tier.
 
     The settings are those of the set's example (``example`` in the registry): everything in its
@@ -91,7 +106,7 @@ def benchmark_config(name: str, tier: str, out_dir: str | Path | None = None) ->
         raise KeyError(f"unknown tier '{tier}' (available: {', '.join(TIERS)})")
     from cufep.benchmarks.published import inputs
     entry, root = inputs(name, "abfe"), data_root()
-    data = load_config(root / entry["example"]).model_dump(mode="json")
+    data = benchmark_example_data(load_config(root / entry["example"]))
     data["system"].update(protein=str(root / entry["protein"]), ligand=str(root / entry["ligands"]))
     data["output"]["dir"] = str(out_dir or Path("runs") / f"benchmark_{name}_{tier}")
     data["system"]["ligand_names"] = {"smoke": entry["subset"][:1], "subset": list(entry["subset"]), "full": None}[tier]
@@ -101,7 +116,7 @@ def benchmark_config(name: str, tier: str, out_dir: str | Path | None = None) ->
                         "membrane": {"equilibration_ns": 0.5},
                         # the MD from which a restraint is chosen (restraints.selection: interactions)
                         "restraints": {"interactions": {"length_ns": 0.3, "discard_ns": 0.1}}})
-    return Config.model_validate(data)
+    return data
 
 
 #: what a ligand's result can say about its legs: key in the summary and how the report names it.

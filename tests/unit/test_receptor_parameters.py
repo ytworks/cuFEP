@@ -61,14 +61,14 @@ def _peptide(path, name="ALA", extra=()):
               "C": (4.95, .1, 0), "O": (4.95, -1.13, 0)}
     right = {"N": (6.15, .75, 0), "CA": (7.4, 0, 0), "C": (8.65, .85, 0),
              "O": (8.65, 2.08, 0), "OXT": (9.75, .25, 0)}
-    if name in ("SEP", "S1P", "TPO", "PTR"):
-        if name == "TPO":
+    if name in ("SEP", "S1P", "TPO", "T1P", "PTR", "Y1P"):
+        if name in ("TPO", "T1P"):
             middle["CG2"] = (4.94, 2.63, 1.49)
-        if name == "PTR":
+        if name in ("PTR", "Y1P"):
             middle.update(CG=(3.7, 1.75, 2.8), CD1=(2.49, 1.75, 3.5), CD2=(4.91, 1.75, 3.5),
                           CE1=(2.49, 1.75, 4.9), CE2=(4.91, 1.75, 4.9), CZ=(3.7, 1.75, 5.6))
-        z = 7 if name == "PTR" else 2.7
-        middle[{"PTR": "OH", "TPO": "OG1"}.get(name, "OG")] = (3.7, 1.75, z)
+        z = 7 if name in ("PTR", "Y1P") else 2.7
+        middle[{"PTR": "OH", "TPO": "OG1", "T1P": "OG1"}.get(name, "OG")] = (3.7, 1.75, z)
         middle.update(P=(2.3, 1.75, z+.8), O1P=(2.4, 1.75, z+2.3),
                       O2P=(1.6, .55, z+.3), O3P=(1.6, 2.95, z+.3))
     lines = []
@@ -156,7 +156,70 @@ def test_phosphate_resolution_respects_the_input_state_and_explicit_overrides(tm
     assert not resolve_phosphorylation(cfg).forcefield.phosphorylated
 
 
-@pytest.mark.parametrize(("name", "charge"), [("SEP", -2), ("TPO", -2), ("PTR", -2), ("S1P", -1)])
+def test_mixed_case_phosphate_reaches_atom_selection_before_any_md(tmp_path):
+    from cufep.config.schema import Config
+    from cufep.run import check_protein_selectors
+
+    pdb = _peptide(tmp_path/"protein.pdb", "SEP")
+    pdb.write_text(pdb.read_text().replace("SEP", "sEp"))
+    cfg = Config.model_validate({"system": {"protein": pdb, "ligand": "pose.sdf"},
+                                 "sampling": {"rest2": {"region": "ligand", "atoms": ["A:2:P"]}}})
+    protein = check_protein_selectors(cfg)
+    assert [r.name for r in protein.topology.residues()] == ["GLY", "SEP", "GLY"]
+    assert "phosphorylated" not in cfg.forcefield.model_fields_set
+    cfg.forcefield.phosphorylated = False
+    with pytest.raises(ProteinError, match="modified residues.*SEP"):
+        check_protein_selectors(cfg)
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit", "kartograf", "lomap")
+@pytest.mark.parametrize("protocol", ["abfe", "rbfe"])
+def test_benchmark_phosphate_selection_uses_the_set_pdb_after_overrides(tmp_path, monkeypatch, protocol):
+    from click.testing import CliRunner
+
+    from cufep.benchmarks import configs, published, relative, runner
+    from cufep.cli import main
+
+    # The examples are ordinary TYK2 inputs. Only the set receptor needs phosphate parameters.
+    pdb = _peptide(tmp_path/"set.pdb", "TPO")
+    registry = runner.load_registry()
+    registry["tyk2"]["protein"] = str(pdb)
+    for module in (runner, relative, published):
+        monkeypatch.setattr(module, "load_registry", lambda: registry)
+    settings = tmp_path/"settings.yaml"
+    settings.write_text('sampling: {rest2: {region: ligand, atoms: ["A:2:P"]}, gcmc: {enabled: false}, '
+                        'water_swap: {enabled: true, center_atom: "A:2:OG1"}}\n')
+    args = ["benchmark", "plan", "tyk2", "--protocol", protocol, "--tier", "smoke", "--settings", str(settings)]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 0, result.output
+    dest = tmp_path/"run"
+    folder = configs.write_files("tyk2", protocol, "smoke", dest, settings_file=settings)
+    index = configs.read_index(dest)
+    whole, parts, errors = configs.load_files(dest, index)
+    assert not errors and len(parts) == 1
+    assert whole.forcefield.phosphorylated and parts[0][1].forcefield.phosphorylated
+    # A hand-edited member must agree with the set on the actual receptor.
+    member = folder/index["compounds"][0]["file"]
+    member.write_text(member.read_text().replace("phosphorylated: true", "phosphorylated: auto"))
+    assert configs.load_files(dest, index)[1][0][1].forcefield.phosphorylated
+    member.write_text(member.read_text().replace("phosphorylated: auto", "phosphorylated: false"))
+    with pytest.raises(configs.BenchmarkFilesError, match="phosphorylated"):
+        configs.load_files(dest, index)
+    settings.write_text(settings.read_text() + "forcefield: {phosphorylated: false}\n")
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code and "modified residues" in result.output, result.output
+    # The example can pin false, but an explicit auto in the settings regains inference.
+    example = tmp_path/"example.yaml"
+    key = "ligand" if protocol == "abfe" else "ligands"
+    example.write_text(f"system: {{protein: p.pdb, {key}: l.sdf}}\nforcefield: {{phosphorylated: false}}\n")
+    registry["tyk2"]["example" if protocol == "abfe" else "rbfe_example"] = str(example)
+    assert not configs.set_configuration("tyk2", protocol, "full", dest, {})["forcefield"]["phosphorylated"]
+    restored = configs.set_configuration("tyk2", protocol, "full", dest, {"forcefield": {"phosphorylated": "auto"}})
+    assert restored["forcefield"]["phosphorylated"]
+
+
+@pytest.mark.parametrize(("name", "charge"), [("SEP", -2), ("TPO", -2), ("PTR", -2),
+                                              ("S1P", -1), ("T1P", -1), ("Y1P", -1)])
 def test_phosphate_state_and_both_peptide_bonds(tmp_path, name, charge):
     pdb = _peptide(tmp_path/"input.pdb", name)
     with pytest.raises(ProteinError, match="explicit parameters"):

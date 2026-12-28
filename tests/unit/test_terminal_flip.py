@@ -26,6 +26,22 @@ def _mol(smiles: str):
     return Chem.AddHs(Chem.MolFromSmiles(smiles))
 
 
+@pytest.mark.parametrize("smiles,angle", [("CCCC", 120), ("C=CCC", 60)])
+def test_suggested_bond_is_unique_and_passes_the_same_hybrid_checks(smiles, angle):
+    from cufep.sampling.terminal_flip import mapped_flip_groups, suggested_axes
+
+    a = _mol(smiles)
+    mapping = {i: i for i in range(a.GetNumAtoms())}
+    candidates = suggested_axes(a, a, mapping)
+    assert candidates == [(("A", 1, 2), angle)]
+    groups, _ = mapped_flip_groups(a, a, mapping, axes=[axis for axis, _ in candidates])
+    assert [g.explicit_degrees for g in groups] == [angle]
+    ring = _mol("C1CCC1")
+    assert suggested_axes(ring, ring, {}) == []
+    # SP2–SP3 on one endpoint and SP3–SP3 on the other give incompatible proposals.
+    assert suggested_axes(_mol("C=CCC"), _mol("CCCC"), {i: i for i in range(4)}) == []
+
+
 @pytest.mark.parametrize("smiles, axis, degrees", [
     ("C=CCC", (1, 2), 60), ("CCCC", (1, 2), 120), ("Cc1ccccc1", (0, 1), 180),
 ])

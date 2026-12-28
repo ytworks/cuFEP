@@ -144,6 +144,55 @@ def test_the_protein_has_the_charges_of_its_force_field_residue_by_residue(tyk2)
     assert sorted(set(formal.values())) == [-1, 0, 1] and sum(formal.values()) == round(sum(of_force_field.values()))
 
 
+@pytest.mark.needs("mdtraj", "openmmforcefields")
+@pytest.mark.parametrize(("name", "charge"), [
+    ("SEP", -2), ("TPO", -2), ("PTR", -2), ("S1P", -1), ("T1P", -1), ("Y1P", -1), ("TYS", -1), ("CZS", -1),
+])
+def test_modified_peptide_ionic_contact_and_backbone_columns(tmp_path, name, charge):
+    """ProLIF sees the anion of GLY–X–GLY even after the coordinated zinc has been left out.
+    A methylammonium nitrogen 3 Å away gives a contact with X. The next frame has no contact.
+    """
+    import openmm.app as app
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+    from test_coordination import _coordinated_cysteine
+    from test_receptor_parameters import _peptide
+
+    from cufep.alchemy.restraints import stable_structure_fractions
+    from cufep.analysis.interactions import InteractionFinder
+    from cufep.prep.forcefield import ForceFieldSpec, make_forcefield
+    from cufep.prep.protein import prepare_protein
+
+    if name == "CZS":
+        protein, _ = _coordinated_cysteine(tmp_path)
+    else:
+        pdb = _peptide(tmp_path / "peptide.pdb", "PTR" if name == "TYS" else name)
+        protein = prepare_protein(pdb, forcefield=make_forcefield(ForceFieldSpec(phosphorylated=True)))
+    top, pos = protein.topology, protein.positions_nm()
+    middle = list(top.residues())[1]
+    if name == "TYS":
+        # Synthetic aryl sulfate for connectivity perception only. The holo cofactor has
+        # an explicitly protonated sulfate and must not serve as a peptide anion.
+        middle.name = "TYS"
+        sulfur = next(a for a in middle.atoms() if a.name == "P")
+        sulfur.name, sulfur.element = "S", app.element.sulfur
+    # Include a cofactor among the saved atoms. Neither it nor zinc is an anchor or ProLIF residue.
+    top.addAtom("O", app.element.oxygen, top.addResidue("X01", top.addChain("I")))
+    pos = np.vstack((pos, pos[-1]))
+    ligand = Chem.AddHs(Chem.MolFromSmiles("C[NH3+]"))
+    AllChem.EmbedMolecule(ligand, randomSeed=19)
+    finder = InteractionFinder(top, np.arange(ligand.GetNumAtoms()) + len(pos), ligand)
+    assert finder.protein_atoms.tolist() == [a.index for a in top.atoms() if a.residue.index in (0, 1, 2)]
+    formal = {int(i): a.GetFormalCharge() for i, a in zip(finder.protein_atoms, finder.protein.GetAtoms())}
+    assert sum(formal[a.index] for a in middle.atoms()) == charge
+    site = next(a.index for a in middle.atoms() if a.name in ("O3P", "SG"))
+    xyz = ligand.GetConformer().GetPositions() / 10
+    xyz += pos[site] + [0, 0.3, 0] - xyz[1]
+    assert (1, 1, "Cationic") in finder.frame(pos[finder.protein_atoms], xyz)
+    assert finder.frame(pos[finder.protein_atoms], xyz + 3) == []
+    assert stable_structure_fractions(top, pos[None], range(len(pos))) == {0: 0.0, 1: 0.0, 2: 0.0}
+
+
 def test_a_membrane_protein_with_charged_histidines_and_an_ion_is_read_as_its_force_field_has_it(repo):
     """The A2A example: three peptide segments, two histidines with both hydrogens (HIS 264 and 278,
     +1 each) and a sodium ion. Residue by residue the formal charge of the protein that ProLIF gets

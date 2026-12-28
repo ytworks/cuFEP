@@ -536,6 +536,15 @@ def prepare_protein(pdb_path: str | Path, forcefield: app.ForceField | None = No
         model = app.Modeller(fixer0.topology, fixer0.positions)
         model.delete(removed)
         fixer0.topology, fixer0.positions = model.topology, model.positions
+    # Keep the scan of the input PDB and the residue keys used by PDBFixer and
+    # the templates in agreement. Do not case-fold arbitrary user template names.
+    from cufep.prep.forcefield import PHOSPHORYLATED
+
+    for residue in fixer0.topology.residues():
+        name = residue.name.upper()
+        if name in PHOSPHORYLATED and name != residue.name:
+            report.notes.append(f"{_label(residue)}: normalized phosphate residue name to {name}")
+            residue.name = name
     _select_ions(fixer0.topology, pdb_path, forcefield, report)
     # These public inputs carry covalent modifications. PDBFixer would silently
     # remove the modified group when replacing the residue with its parent.

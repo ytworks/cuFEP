@@ -18,9 +18,11 @@ from typing import Literal
 from pydantic import Field, StrictInt, field_validator, model_validator
 
 from cufep.config.schema import (
+    AdaptivePlacement,
     AnalysisConfig,
     CommonConfig,
     GcmcConfig,
+    InteractionsConfig,
     LegLengths,
     OutputConfig,
     PrecalculationLengths,
@@ -30,6 +32,7 @@ from cufep.config.schema import (
     _Section,
     common_problems,
     gcmc_problems,
+    interaction_frame_problems,
 )
 
 
@@ -94,13 +97,40 @@ class MappingConfig(_Section):
                                allow_bond_breaks=self.allow_bond_breaks)
 
 
+class SepTopRestraints(_Section):
+    """Use the supplied pose for explicit legacy SepTop, or independent physical endpoint MD."""
+
+    selection: Literal["auto", "pose", "interactions"] = "auto"
+    interactions: InteractionsConfig = Field(default_factory=InteractionsConfig)
+
+    @model_validator(mode="after")
+    def _selection(self):
+        if self.interactions.model_fields_set and self.selection == "auto":
+            self.selection = "interactions"
+        if self.selection == "pose" and self.interactions != InteractionsConfig():
+            raise ValueError("septop_restraints.interactions requires selection: interactions")
+        return self
+
+
+# Minimum separation used for co-alchemical water selection before it was configurable.
+ION_MIN_DISTANCE_NM = 0.8
+
+
 class HybridAlchemyConfig(_Section):
     #: Two complete ligands, independent Boresch restraints and no common atom mapping.
     topology: Literal["hybrid", "septop"] = "hybrid"
+    septop_edges: list[tuple[str, str]] = Field(default_factory=list, exclude_if=lambda pairs: not pairs)
+    septop_restraints: SepTopRestraints = Field(
+        default_factory=SepTopRestraints,
+        exclude_if=lambda r: r.selection == "auto" and not r.interactions.model_fields_set,
+    )
     #: Equivalent binding orientations omitted by a single-pose SepTop calculation (one per ligand by default).
     septop_multiplicity: dict[str, StrictInt] = Field(default_factory=dict)
-    #: A change of ligand charge needs an explicit protocol in both legs.
+    #: Resolved for both legs from charge differences in ordinary calculations.
     charge_change: Literal["reject", "water_to_ion"] = "reject"
+    #: All sites of a selected water from both solutes and any other selected water.
+    ion_min_distance_nm: float = Field(default=ION_MIN_DISTANCE_NM, ge=ION_MIN_DISTANCE_NM, strict=True,
+                                       allow_inf_nan=False, exclude_if=lambda d: d == ION_MIN_DISTANCE_NM)
     #: alpha of the soft-core Lennard-Jones of Gapsys et al. 2012 (OpenFE's softcore_alpha)
     softcore_alpha: float = Field(default=0.85, gt=0.0, le=1.0)
     #: the bonded terms between the atoms that are dummies at an end and the physical atoms. separated (the default;
@@ -113,7 +143,7 @@ class HybridAlchemyConfig(_Section):
 DEFAULT_RBFE_WINDOWS = 12
 
 
-class HybridAdaptiveConfig(_Section):
+class HybridAdaptiveConfig(AdaptivePlacement):
     """Adaptive lambda scheduling for relative transformations (Midgley et al. 2025).
 
     By default each leg starts from up to 12 windows and adapts independently (docs/rbfe.md).
@@ -121,7 +151,6 @@ class HybridAdaptiveConfig(_Section):
 
     overlap_threshold: float = Field(default=0.04, gt=0.0, lt=0.5)
     overlap_matrix: Literal["stage", "pair"] = "stage"
-    bar_iterations: int = Field(default=0, ge=0, strict=True, exclude_if=lambda n: not n)
     candidates: int = Field(default=101, ge=3)
     #: the windows of the first iteration: a number of evenly spaced windows or the lambda values
     initial_windows: int | list[float] = DEFAULT_RBFE_WINDOWS
@@ -376,8 +405,7 @@ class RbfeSampling(SamplingConfig):
             raise ValueError("sampling.record_torsions is a record of the legs of the ABFE; a relative calculation "
                              "does not make it")
         if self.record_whole_system_frames:
-            raise ValueError("sampling.record_whole_system_frames is a record of the MD for the restraint of the ABFE; "
-                             "a relative calculation does not make that MD")
+            raise ValueError("sampling.record_whole_system_frames is available only for ABFE restraint MD")
         if self.boosted_end_replicas:
             raise ValueError("sampling.boosted_end_replicas are replicas of the complex leg of the ABFE; a relative "
                              "calculation does not have them")
@@ -414,9 +442,30 @@ class RbfeConfig(CommonConfig):
     analysis: RbfeAnalysis = Field(default_factory=RbfeAnalysis)
     output: RbfeOutput = Field(default_factory=RbfeOutput)
 
+    @property
+    def implicit_gcmc_off(self):
+        return not self.sampling.gcmc.model_fields_set and not self.sampling.gcmc.enabled
+
     @model_validator(mode="after")
     def _agree(self):
+        edges = self.alchemy.septop_edges
+        separated = self.alchemy.topology == "septop"
+        # Omitted RBFE GCMC follows the selected water protocol. Never discard a
+        # user's detailed GCMC settings, and do this before common_problems checks both movers.
+        moves = self.sampling.gcmc
+        default_moves = not (separated or edges or self.sampling.water_swap.enabled)
+        if not moves.model_fields_set and moves.enabled != default_moves:
+            # A caller can reuse a sampling model for a different topology. Detach
+            # both levels without turning the derived value into an explicit input.
+            sampling = self.sampling.model_copy()
+            object.__setattr__(sampling, "gcmc", moves.model_copy())
+            object.__setattr__(sampling.gcmc, "enabled", default_moves)
+            object.__setattr__(self, "sampling", sampling)
         problems = common_problems(self)
+        if self.alchemy.septop_restraints.selection == "interactions":
+            problems += interaction_frame_problems(self.alchemy.septop_restraints.interactions,
+                                                   self.dynamics.timestep_fs,
+                                                   "alchemy.septop_restraints.interactions")
         if self.analysis.state_populations:
             if len(self.analysis.state_populations) < 2:
                 problems.append("relative state_populations requires at least two compounds")
@@ -424,7 +473,14 @@ class RbfeConfig(CommonConfig):
                 problems.append("system.experiment is for individual states, incompatible with state_populations")
         if self.network.edges is not None:
             self.sampling.terminal_flip.check_edges(self.network.edges)
-        if self.alchemy.topology == "septop":
+        if edges:
+            if separated:
+                problems.append("alchemy.septop_edges requires topology: hybrid")
+            if len(set(map(frozenset, edges))) != len(edges) or any(a == b for a, b in edges):
+                problems.append("alchemy.septop_edges requires distinct ligand pairs, once per edge")
+            if self.network.edges is not None and not set(edges) <= set(self.network.edges):
+                problems.append("alchemy.septop_edges must match the direction and selection of network.edges")
+        if separated or edges:
             if self.sampling.gcmc.enabled or self.sampling.water_swap.enabled or self.sampling.gamd.enabled:
                 problems.append("septop requires sampling.gcmc.enabled, sampling.water_swap.enabled and "
                                 "sampling.gamd.enabled false")
