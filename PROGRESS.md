@@ -114,7 +114,8 @@ Open items:
 
 ### 2026-12-29 — [design] Compare binding parameters on complete series
 - What: check both GPU backends before short integration runs and paired full-map studies.
-  Include JNK1 ion selection and population sensitivity. Production accuracy is still open.
+  Replaced stale rejected trial coordinates before GCNCMC uploads. The Thrombin probe now completes.
+  GPU checks include 14 new cases. Full-series production accuracy remains open.
 - Why: separate the effects of new sampling parameters before deciding on ordinary defaults.
 - Refs: PR #47, docs/plans/2026-12-29-binding-defaults.md.
 

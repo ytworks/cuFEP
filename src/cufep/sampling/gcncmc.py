@@ -52,7 +52,6 @@ class GrandCanonicalMover(GcmcMover):
         indices[[0, water]] = indices[[water, 0]]
         trial_on = self.on[indices]
         trial_on[0] = True  # controlled by the continuous parameters only
-        self.trial_switch.apply(trial_on)
         order = np.arange(len(x))
         order[self.waters] = self.waters[indices]
         coords = x[order]
@@ -66,6 +65,9 @@ class GrandCanonicalMover(GcmcMover):
         else:
             coords[slot] = coords[slot[0]] + relative
         self.path._start(box, coords, self.spec.radius_nm, insert)
+        # CUDA may inspect coordinates while uploading parameters. Install the new
+        # proposal first: the last rejected trial can have nonfinite positions.
+        self.trial_switch.apply(trial_on)
         _, delta_k = self.path._propagate()
         if not math.isfinite(delta_k):
             return None

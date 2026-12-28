@@ -133,6 +133,40 @@ def _ideal_mover():
     return water_movers(spec, ctx)[2]
 
 
+def test_gcncmc_replaces_failed_trial_positions_before_updating_ghosts(monkeypatch):
+    """CUDA can check positions while updating nonbonded parameters for the next proposal."""
+    mover = _ideal_mover()
+    trial = mover.path.trial
+    x, _, box, *_ = _snapshot(mover.context)
+    active = mover.on
+    active[0] = True  # swap a live water out of the switching slot on each insertion
+    mover.set_on(active)
+    water = int(np.flatnonzero(~mover.on)[0])
+    before = mover.on.copy()
+
+    def failed_step():
+        trial.setPositions(np.full_like(x, np.nan))
+        return 1, np.nan
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mover.path, "_propagate", failed_step)
+        assert mover._proposal(x, box, water, True) is None
+
+    apply = mover.trial_switch.apply
+
+    def check_and_apply(mask):
+        # The Reference platform tolerates stale NaNs at this point. CUDA does not.
+        assert np.isfinite(_snapshot(trial)[0]).all()
+        changed = apply(mask)
+        assert changed > 0
+        return changed
+
+    monkeypatch.setattr(mover.trial_switch, "apply", check_and_apply)
+    assert mover._proposal(x, box, water + 1, True) is not None
+    np.testing.assert_array_equal(mover.on, before)
+    np.testing.assert_array_equal(_snapshot(mover.context)[0], x)
+
+
 def test_gcncmc_ideal_gas_has_the_adams_occupancy():
     """The switched path must sample the same Poisson law as an instantaneous move."""
     mover = _ideal_mover()

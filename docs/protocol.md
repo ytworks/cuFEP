@@ -79,7 +79,10 @@ over 12.8 ps. Water-Swap and GCNCMC reconstruct each water from nearest-image
 O–H vectors before rotation, including when it straddles a box face.
 If OpenMM reports a NaN coordinate during propagation or a subsequent force
 or monitor read, the private trial is rejected. Errors in the initial
-Hamiltonian or in the live replica still stop the calculation.
+Hamiltonian or in the live replica still stop the calculation. For GCNCMC,
+the next trial installs its coordinates before changing the ghost mask. CUDA
+can inspect positions when nonbonded parameters are uploaded, even before
+the first force evaluation of that trial.
 The proposal is rejected if either water crosses the boundary. Other waters can diffuse.
 The logarithm of the acceptance ratio is
 `log(N_source(start) V_target / (N_target(end) V_source)) − work / kT`.

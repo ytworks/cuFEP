@@ -77,10 +77,20 @@ def probe(directory, label):
     return data
 
 
-def generate(directory):
+def generate(directory, dense=False):
     files = {}
     for label in PAIRS:
-        blob = yaml.safe_dump(probe(directory, label), sort_keys=False)
+        data = probe(directory, label)
+        if dense:
+            ls = data["lambda_schedule"]
+            if label == "holo":
+                ls["windows"] = {leg: {"discharge": 21, "vanish": 44} for leg in ("complex", "solvent")}
+            elif label in ("tyk2", "jnk1", "septop"):
+                ls["windows"] = {"tyk2": 12, "jnk1": 32, "septop": 40}[label]
+                if label == "tyk2":
+                    ls["adaptive"].update(window_ps=5.0, initial_windows=12, max_windows=12, candidates=101,
+                                          equilibration_ps=1.0)
+        blob = yaml.safe_dump(data, sort_keys=False)
         model = Config if label == "holo" else RbfeConfig
         model.model_validate(yaml.safe_load(blob))
         files[label] = blob
@@ -94,4 +104,6 @@ def generate(directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    generate(parser.parse_args().directory)
+    parser.add_argument("--dense", action="store_true", help="separate, denser short probe after disconnected windows")
+    args = parser.parse_args()
+    generate(args.directory, args.dense)
