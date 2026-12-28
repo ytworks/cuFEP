@@ -111,6 +111,14 @@ Open items:
 
 ## Change Log
 
+### 2026-12-28 — [amendment] Revise the eight-leg RBFE proposal after review
+- What: Keep five directed edges across six comparisons. Test amide transitions on TYK2
+  ejm_50→ejm_48 and both exchange changes on ejm_49→ejm_50. Separate OH creation from
+  Cl addition, require new two-end LRC records and budget controls before any full run.
+  Planning only. The pilot remains stopped.
+- Why: A2A has no monitored amides. Single-edge shifts cannot establish accuracy gains.
+- Refs: PR #46, review 8151876627, docs/plans/2026-12-28-rbfe-accuracy.md.
+
 ### 2026-12-28 — [amendment] Pause the RBFE pilot and narrow the proposed comparisons
 - What: Stopped the pilot launched on 2026-12-28. Both w12 r0 records cover 11 edges.
   Exclude r1. The revised plan proposes at most eight new legs for review. Phases 2 and 3
