@@ -497,10 +497,12 @@ def _check_and_record(index: dict, resolved, report, protein, ligands, out_dir: 
         return
     from cufep.benchmarks.relative import experiment
     from cufep.rbfe.prep import edge_name
-    from cufep.rbfe.run import check_before_writing, write_run_files
+    from cufep.rbfe.run import check_before_writing, check_water_swap_center, write_run_files
 
     edges = [tuple(e) for e in resolved.network.edges]
     selected = [e for e in edges if edge_name(*e) in chosen]
+    if selected:
+        check_water_swap_center(resolved, protein)
     left_out = {**units_not_run(out_dir), **{name: "its file could not be read" for name in unreadable}}
     check_before_writing(resolved, out_dir, ligands, edges, selected, None, False, log, left_out=left_out)
     write_run_files(out_dir, resolved, [lig.name for lig in ligands], edges, index["compounds_from"],
@@ -558,6 +560,11 @@ RUN_COMPOUND = _run_compound
 STOPPED_IN_ITS_RUN = "its run in the set began and did not end (the set was stopped)"
 
 
+def check_parallel_edges(protocol: str, parallel_edges: bool) -> None:
+    if parallel_edges and protocol != "rbfe":
+        raise BenchmarkFilesError("--parallel-edges requires --protocol rbfe")
+
+
 def run_benchmark(name: str, protocol: str, tier: str, out_dir, settings_file=None, settings: dict | None = None,
                   only=None, log=None, *, parallel_edges: bool = False,
                   runtime_gpus: list[int] | None = None) -> tuple[object, list[str], str]:
@@ -568,9 +575,8 @@ def run_benchmark(name: str, protocol: str, tier: str, out_dir, settings_file=No
     without changing the benchmark files. Returns (the summary of the set, what failed, the report)."""
     from cufep.run import _Log, lock_output_directory
 
+    check_parallel_edges(protocol, parallel_edges)
     benchmark_entry(name, protocol)
-    if parallel_edges and protocol != "rbfe":
-        raise BenchmarkFilesError("--parallel-edges requires --protocol rbfe")
     if runtime_gpus is not None:
         if not parallel_edges:
             raise BenchmarkFilesError("runtime_gpus requires parallel_edges")

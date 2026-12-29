@@ -48,6 +48,8 @@ pair. Changing the placement method, BAR grid, precalculation times,
 starting procedure or source leg on a saved BAR schedule requires
 `--reschedule`, which starts sampling again. When `adaptive.legs: solvent`
 is used, the complex copies the solvent grid and its placement history.
+`cufep rbfe plan` shows the window count, maximum number of BAR
+redistributions and error ratio threshold when this method is selected.
 
 ## Record every window, including water
 
@@ -70,6 +72,10 @@ replica. The segment's `states` row maps replicas to windows **before** the
 exchange. For GCMC and GCNCMC, `water_on` gives the active mask in the water
 order stored with the topology in the first snapshot segment. Snapshots
 are committed with the energy rows and follow checkpoint truncation.
+The controller writes the compressed topology with the first snapshot.
+Workers receive no trajectory topology. Export requires a known end of
+equilibration and a hybrid λ for each window. A completed legacy run can
+still establish a zero equilibration length from its result record.
 
 Export a leg to a new directory with
 

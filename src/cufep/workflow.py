@@ -5134,6 +5134,16 @@ def fatal_gpu_error_record(equil_file: Path) -> Path:
     return Path(equil_file).with_name(Path(equil_file).stem + ".fatal_gpu_error.json")
 
 
+def recovery_time_step(record: Path, made_with: dict, first: float) -> float:
+    """Carry a reduced step across processes only for the same pre-equilibration and initial step."""
+    lowered = _read_json(record) if record.exists() else None
+    if (lowered is not None and lowered.get("made_with") == made_with
+            and float(lowered.get("asked_fs", -1.0)) == first
+            and float(lowered.get("timestep_fs", first)) < first):
+        return float(lowered["timestep_fs"])
+    return first
+
+
 def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: str, membrane_info: dict, seed: int,
                           equil_file: Path, device, log=print, what: str = "pre-equilibration",
                           timestep_fs: float | None = None) -> None:
@@ -5187,13 +5197,8 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
     # MD of other settings)
     record = fatal_gpu_error_record(equil_file)
     made_with = json.loads(json.dumps(equil_made_with(cfg, leg, in_membrane, seed)))
-    lowered = _read_json(record) if record.exists() else None
-    lowered_in_a_new_process = (lowered is not None and lowered.get("made_with") == made_with
-                                and float(lowered.get("asked_fs", -1.0)) == first
-                                and float(lowered.get("timestep_fs", first)) < first)
     asked_first = first
-    if lowered_in_a_new_process:
-        first = float(lowered["timestep_fs"])
+    first = recovery_time_step(record, made_with, asked_first)
     settings = plain_md_settings(
         cfg, first, barostat, seed,
         nvt_ns=pre.nvt_ns, npt_ns=2.0 * pre.npt_ns if in_membrane else pre.npt_ns, production_ns=production,
@@ -5222,7 +5227,7 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
         # a fault lowers the time step for the new process without a run at it in this one
         keep_lowered(exc.timestep_fs, exc)
         raise
-    if lowered_in_a_new_process:
+    if first < asked_first:
         eq.notes.append(f"{what} made at {first:g} fs in a new process: the process before ended with an error after "
                         f"which it could not use the GPU again at {asked_first:g} fs ({record.name})")
         log(eq.notes[-1])

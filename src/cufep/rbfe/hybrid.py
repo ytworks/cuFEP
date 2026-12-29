@@ -613,6 +613,12 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
 
     # ---- torsions ------------------------------------------------------------------------
     standard_torsions = mm.PeriodicTorsionForce()
+    # Common terms share one force, so both endpoints must use the same imaging rule.
+    periodicities = {f.usesPeriodicBoundaryConditions() for forces in (forces_a, forces_b)
+                     if (f := forces.get("PeriodicTorsionForce")) is not None and f.getNumTorsions()}
+    if len(periodicities) > 1:
+        raise AlchemyError("the torsions of A and B use different periodic boundary conditions")
+    standard_torsions.setUsesPeriodicBoundaryConditions(True in periodicities)
     core_torsions = []           # (atoms, [periodicity1, phase1, K1, periodicity2, phase2, K2])
 
     def torsion_terms(f, to_h, unique: str):
@@ -951,6 +957,7 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
                                     else CORE_TORSION_ENERGY)
     propers.setName(CORE_PROPER_TORSION_FORCE_NAME)
     for force in (impropers, propers):
+        force.setUsesPeriodicBoundaryConditions(standard_torsions.usesPeriodicBoundaryConditions())
         for p in ("periodicity1", "phase1", "K1", "periodicity2", "phase2", "K2"):
             force.addPerTorsionParameter(p)
         force.addGlobalParameter(LAMBDA_TORSIONS, 0.0)
@@ -962,6 +969,7 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
             raise AlchemyError("boundary_torsions requires perturbed REST2")
         boundary = mm.CustomTorsionForce(f"(1+rest2_ds)^exponent*U; U = {CORE_TORSION_ENERGY}")
         boundary.setName("cufep_rest2_boundary")
+        boundary.setUsesPeriodicBoundaryConditions(standard_torsions.usesPeriodicBoundaryConditions())
         boundary.setForceGroup(BOUNDARY_GROUP)
         boundary.addGlobalParameter(REST2_DS, 0.0)
         boundary.addGlobalParameter(LAMBDA_TORSIONS, 0.0)
@@ -977,6 +985,7 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
                 term = [period, phase.value_in_unit(_RAD), k.value_in_unit(_KJ)]
                 boundary.addTorsion(*atoms, term + term + [n / 4])
                 standard_torsions.setTorsionParameters(i, *atoms, period, phase, 0.0)
+    n_hot_core = 0
     for atoms, values in core_torsions:
         if boundary is not None and proper(atoms):
             n = sum(atom in region for atom in atoms)
@@ -985,7 +994,12 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
                 continue
         # a proper torsion carries s if its four atoms are hot, as those of the PeriodicTorsionForce
         # (_move_hot_torsions); the whole ligand is hot unless the region is the perturbed one
-        (propers if proper(atoms) and set(atoms) <= region else impropers).addTorsion(*atoms, values)
+        if proper(atoms) and set(atoms) <= region:
+            propers.addTorsion(*atoms, values)
+            if rest2 and (values[2] or values[5]):
+                n_hot_core += 1
+        else:
+            impropers.addTorsion(*atoms, values)
     impropers.setForceGroup(HYBRID_GROUP)
     propers.setForceGroup(HYBRID_HOT_GROUP)
     out.addForce(impropers)
@@ -1006,7 +1020,8 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     return HybridSystem(system=out, positions=positions, core=tuple(core), unique_old=tuple(unique_old),
                         unique_new=tuple(unique_new), a_to_hybrid=a_to_h, b_to_hybrid=b_to_h,
                         parameters_a=params_a, parameters_b=params_b, softcore_alpha=float(softcore_alpha),
-                        rest2=bool(rest2), rest2_atoms=hot_env, rest2_torsions=n_rest2_torsions + n_boundary,
+                        rest2=bool(rest2), rest2_atoms=hot_env,
+                        rest2_torsions=n_rest2_torsions + n_hot_core + n_boundary,
                         boundary_terms=n_boundary,
                         bonds=frozenset(bonds_hybrid), junctions=tuple(j.to_dict() for j in junctions),
                         torsions_off_at_an_end=sum(atoms in torsions_off["old"] for atoms, *_rest in old_unique)

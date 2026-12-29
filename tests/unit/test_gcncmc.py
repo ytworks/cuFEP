@@ -1,6 +1,8 @@
 """Grand canonical switching proposals and the conditions of their samples."""
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import openmm as mm
 import openmm.unit as u
@@ -32,8 +34,9 @@ def _ideal_mover():
 
 
 @pytest.mark.parametrize("grand", [False, True])
+@pytest.mark.parametrize("live", [2, 4])
 @pytest.mark.parametrize("step", [None, 1, 2, 4])
-def test_private_step_preserves_trial_duration_and_production_interval(grand, step):
+def test_private_step_preserves_trial_duration_and_production_interval(grand, live, step):
     from cufep.rbfe.config import NcmcConfig
     from cufep.sampling.swap_spec import WaterSwapSpec
 
@@ -48,13 +51,70 @@ def test_private_step_preserves_trial_duration_and_production_interval(grand, st
     else:
         kwargs["relocation"] = WaterSwapSpec(old.waters, 0, 0.75, 25.6, np.linalg.det(box), **settings)
     spec = LegSpec("complex", mm.XmlSerializer.serialize(system), [], len(x), backend="openmm",
-                   timestep_fs=4., **kwargs)
+                   timestep_fs=live, **kwargs)
+    if step is not None and step > live:
+        with pytest.raises(ValueError, match="switching_timestep_fs"):
+            water_movers(spec, reference_context(system, x, box))
+        return
     swap, w_steps, gc, c_steps = water_movers(spec, reference_context(system, x, box))
     path, period = (gc.path, c_steps) if grand else (swap.mover, w_steps)
     dt = path.md.getStepSize().value_in_unit(u.femtosecond)
-    assert dt == pytest.approx(step or 4.)
+    assert dt == pytest.approx(step or live)
     assert dt * path.steps_per_stage * path.stages == pytest.approx(12800.)
     assert period * spec.timestep_fs == 25600.
+
+
+@pytest.mark.parametrize("grand", [False, True])
+@pytest.mark.parametrize("step,dynamics,reason", [
+    (4, {"timestep_fs": 2, "hmr_mass_amu": 1}, "switching_timestep_fs"),
+    (4, {"hmr_mass_amu": 1}, "hmr_mass_amu"),
+    (None, {"constraints": "none"}, "constraints"),
+])
+def test_switching_rejects_unsupported_four_fs_trials(grand, step, dynamics, reason):
+    trial = {"switching_timestep_fs": step}
+    sampling = {"gcmc": {"ncmc": trial}} if grand else {"water_swap": {"enabled": True, **trial}}
+    with pytest.raises(ValidationError, match=reason):
+        RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"}, "dynamics": dynamics,
+                                   "sampling": sampling})
+
+
+def test_explicit_switch_cannot_override_lowered_step_on_restart(tmp_path):
+    from cufep.alchemy.schedule import fixed_schedule
+    from cufep.rbfe.leg import check_leg_reuse
+    from cufep.rbfe.run import check_pre_equilibrations
+    from cufep.workflow import equil_made_with, fatal_gpu_error_record, leg_seed
+
+    cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"},
+                                     "sampling": {"terminal_flip": {"enabled": False},
+                                                  "gcmc": {"ncmc": {"switching_timestep_fs": 4}}}})
+    edge = tmp_path / "edges" / "a~b"
+    leg = edge / "repeat_0" / "complex"
+    leg.mkdir(parents=True)
+    made = equil_made_with(cfg, "complex", False, leg_seed(cfg, 0, "complex"))
+    np.savez(leg / "equil.npz", timestep_fs=2., made_with=json.dumps(made))
+    infos = {"a~b": {"legs": {"complex": {"barostat": "isotropic"}}}}
+    with pytest.raises(WorkflowError, match="switching_timestep_fs"):
+        check_pre_equilibrations(cfg, tmp_path, [("a", "b")], infos, ["complex"])
+
+    (leg / "equil.npz").unlink()
+    # A previous pre-equilibration can have lowered the step and asked for a new process
+    # before it produced equilibrated coordinates or lambda windows.
+    record = fatal_gpu_error_record(leg / "equil.npz")
+    record.write_text(json.dumps({"made_with": made, "asked_fs": 4., "timestep_fs": 2.}))
+    for prepared in (infos, {"a~b": None}):
+        with pytest.raises(WorkflowError, match="switching_timestep_fs"):
+            check_pre_equilibrations(cfg, tmp_path, [("a", "b")], prepared, ["complex"])
+    record.write_text(json.dumps({"made_with": {}, "asked_fs": 4., "timestep_fs": 2.}))
+    check_pre_equilibrations(cfg, tmp_path, [("a", "b")], infos, ["complex"])
+
+    # The start checkpoint also keeps the lower step if equil.npz needs to be made again.
+    fixed_schedule(["morph"], {"morph": 2}, rest2_scale=1.5).save(leg / "schedule.yaml")
+    hrex = leg / "hrex"
+    hrex.mkdir()
+    (hrex / "checkpoint.npz").touch()
+    (hrex / "manifest.json").write_text(json.dumps({"parts": [], "attrs": {"conditions": {"timestep_fs": 2.}}}))
+    with pytest.raises(WorkflowError, match="switching_timestep_fs"):
+        check_leg_reuse(cfg, edge, "complex", 0)
 
 
 def test_gcncmc_replaces_failed_trial_positions_before_updating_ghosts(monkeypatch):
@@ -268,8 +328,6 @@ def test_switching_protocol_is_specific_to_compatible_complex_starts(tmp_path, s
 @pytest.mark.needs("openff.toolkit", "rdkit", "openmmforcefields")
 @pytest.mark.parametrize("grand", [False, True])
 def test_trial_records_follow_each_hybrid_state_through_a_restart(tmp_path, grand):
-    import json
-
     import openmm.app as app
     from conftest import build_hybrid_edge
     from test_rbfe_gcmc import _hybrid, _spec

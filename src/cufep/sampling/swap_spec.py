@@ -17,6 +17,20 @@ class WaterSwapSpec:
     switching_timestep_fs: float | None = None
 
 
+def explicit_center(selector: str, protein, input_chains: dict[str, str]) -> int:
+    """Resolve an input-PDB selector in either the prepared protein or the final hybrid."""
+    from cufep.workflow import WorkflowError
+
+    chain, number, name = selector.split(":")
+    matches = [a.index for a in protein if a.name == name and a.residue.chain.id in input_chains
+               and (input_chains[a.residue.chain.id] or "").strip() == chain
+               and str(a.residue.id).strip() + (a.residue.insertionCode or "").strip() == number]
+    if len(matches) != 1:
+        raise WorkflowError(f"sampling.water_swap.center_atom: {selector!r} matches "
+                            f"{len(matches)} atoms in the input protein")
+    return matches[0]
+
+
 def water_swap_spec(config, prep, *, ligand=None) -> WaterSwapSpec:
     """Use the pose of A for the hybrid, excluding dummy atoms of B."""
     from cufep.alchemy.lrc import nearest_image
@@ -38,15 +52,7 @@ def water_swap_spec(config, prep, *, ligand=None) -> WaterSwapSpec:
         distances = np.linalg.norm(nearest_image(positions[alpha] - mean, box), axis=1)
         centre = alpha[int(np.argmin(distances))]
     else:
-        chain, number, name = config.center_atom.split(":")
-        chains = prep.get("input_chains") or {}
-        matches = [a.index for a in protein if a.name == name and a.residue.chain.id in chains
-                   and (chains[a.residue.chain.id] or "").strip() == chain
-                   and str(a.residue.id).strip() + (a.residue.insertionCode or "").strip() == number]
-        if len(matches) != 1:
-            raise WorkflowError(f"sampling.water_swap.center_atom: {config.center_atom!r} matches "
-                                f"{len(matches)} atoms in the input protein")
-        centre = matches[0]
+        centre = explicit_center(config.center_atom, protein, prep.get("input_chains") or {})
     waters = []
     for r in topology.residues():
         if r.name == "HOH":

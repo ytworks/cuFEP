@@ -37,7 +37,9 @@ The number of physical waters stays constant. The site follows one protein
 atom. With `auto`, cuFEP chooses the Cα nearest the heavy-atom centre of
 ligand A in the prepared complex, using periodic distances. A selector such
 as `"B:123A:CA"` names the input chain, residue number with optional insertion
-code, and atom name. It must identify exactly one atom. The radius scales
+code, and atom name. For runs that include the complex, cuFEP checks that
+an explicit selector identifies exactly one protein atom before recording
+the network or preparing any edge. The radius scales
 with the cube root of the ratio of current to prepared box volumes. This
 keeps the site at a constant fraction of the cell volume, including in
 semi-isotropic runs. The choice of centre and volume scaling are cuFEP
@@ -101,10 +103,15 @@ Attempts due during an HREX iteration run at its end, before the energy
 evaluation and exchange. The iteration number determines how many attempts
 are due, also on restart. A complete trial consists of 80 perturbations
 and 12.8 ps of propagation. By default (`switching_timestep_fs: null`),
-the trial uses the production time step. Set `switching_timestep_fs` in
-`sampling.water_swap` or `sampling.gcmc.ncmc` to 1, 2 or 4 fs to change
-only the trial integrator. This leaves production dynamics and the attempt
-interval unchanged. With `steps_per_stage: null`, a full block is
+the trial follows the production time step, including a fallback to 2 fs.
+An explicit `switching_timestep_fs` in `sampling.water_swap` or
+`sampling.gcmc.ncmc` can be 1, 2 or 4 fs, up to the actual MD step.
+A 4 fs trial requires constraints on bonds to hydrogen (`hbonds`) and
+hydrogen mass repartitioning (`dynamics.hmr_mass_amu > 1.01`).
+If pre-equilibration lowers the MD step to 2 fs, an explicit 4 fs trial
+stops the run before window preparation. Choose `null` to follow the MD
+step or specify a smaller step. The trial setting leaves production dynamics
+and the attempt interval unchanged. With `steps_per_stage: null`, a full block is
 160 fs (160 steps at 1 fs, 80 at 2 fs, 40 at 4 fs). An explicit step
 count sets the block length to that count times the switching time step.
 The first and last propagation

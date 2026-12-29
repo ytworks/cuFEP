@@ -164,6 +164,53 @@ def test_the_smoke_tier_runs_the_first_edge_of_the_example_and_never_lengthens_a
         benchmark_rbfe_config("tyk2", "subset")
 
 
+@pytest.mark.parametrize("runner", ["direct", "serial", "parallel"])
+def test_water_swap_centre_is_checked_before_the_network_is_written(tmp_path, monkeypatch, runner):
+    from types import SimpleNamespace
+
+    import openmm.app as app
+
+    from cufep import run
+    from cufep.benchmarks import configs
+    from cufep.config.auto import AutoReport
+    from cufep.rbfe import run as network
+    from cufep.workflow import WorkflowError
+
+    target = "brd41_ash106"
+    settings = {"sampling": {"gcmc": {"enabled": False},
+                             "water_swap": {"enabled": True, "center_atom": "Z:2A:CA"}}}
+    configs.write_files(target, "rbfe", "smoke", tmp_path, settings=settings)
+    cfg, _, _ = configs.load_files(tmp_path, configs.read_index(tmp_path))
+    top = app.Topology()
+    protein = SimpleNamespace(topology=top, input_chains={"X": "Z", "Y": "Z"})
+    monkeypatch.setattr(run, "prepare_protein_and_settings", lambda c, pdb, log: (c, AutoReport(), protein))
+
+    def stop(*args, **kwargs):
+        raise RuntimeError("writing the network")
+
+    monkeypatch.setattr(network, "write_run_files", stop)
+
+    def invoke():
+        if runner == "direct":
+            network.run_rbfe(cfg, log=lambda line: None)
+        else:
+            configs.run_benchmark(target, "rbfe", "smoke", tmp_path, parallel_edges=runner == "parallel",
+                                  log=lambda line: None)
+
+    with pytest.raises(WorkflowError, match="Z:2A:CA.*0 atoms"):
+        invoke()
+    if runner == "direct":
+        with pytest.raises(RuntimeError, match="writing the network"):
+            network.run_rbfe(cfg, only_legs=["solvent"], log=lambda line: None)
+    # Lookup uses the input chain and insertion code. Two segments can map to the same input chain.
+    top.addAtom("CA", app.element.carbon, top.addResidue("GLY", top.addChain("X"), "2", "A"))
+    with pytest.raises(RuntimeError, match="writing the network"):
+        invoke()
+    top.addAtom("CA", app.element.carbon, top.addResidue("GLY", top.addChain("Y"), "2", "A"))
+    with pytest.raises(WorkflowError, match="Z:2A:CA.*2 atoms"):
+        invoke()
+
+
 def test_parallel_edges_use_one_locked_network_and_leave_the_saved_gpu_settings_alone(tmp_path, monkeypatch):
     from cufep import cli
     from cufep.benchmarks import configs
@@ -188,20 +235,55 @@ def test_parallel_edges_use_one_locked_network_and_leave_the_saved_gpu_settings_
     result = CliRunner().invoke(cli.main, args)
     assert result.exit_code == 0 and "network report" in result.output, result.output
     edges = benchmark_rbfe_config(target, "full").network.edges
-    assert calls == [(edges, None, "auto", experiment(target))]
+    expected = (edges, None, "auto", experiment(target))
+    assert calls == [expected]
     selected = ["~".join(edge) for edge in edges[:2]]
     index = configs.read_index(out)
     saved = {p: p.read_bytes() for p in (out / "configs").iterdir()}
+    # With a saved index, the protocol can be omitted even for an RBFE-only target.
+    result = CliRunner().invoke(cli.main, ["benchmark", "run", target, "--parallel-edges", "-o", str(out)])
+    assert result.exit_code == 0 and calls == [expected, expected], result.output
     _, failed, _ = configs.run_benchmark(target, "rbfe", "full", out, only=selected, parallel_edges=True,
                                         runtime_gpus=[0, 1])
-    assert failed == ["failed leg"] and calls[1] == (edges, selected, [0, 1], experiment(target))
+    assert failed == ["failed leg"] and calls[2] == (edges, selected, [0, 1], experiment(target))
     assert all(p.read_bytes() == data for p, data in saved.items())
     with pytest.raises(configs.BenchmarkFilesError, match="not compounds"):
         configs.run_benchmark(target, "rbfe", "full", out, only=["missing"], parallel_edges=True)
     (out / "configs" / index["compounds"][-1]["file"]).unlink()
     with pytest.raises(configs.BenchmarkFilesError, match="cannot be read"):
         configs.run_benchmark(target, "rbfe", "full", out, parallel_edges=True)
-    assert len(calls) == 2
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("name", ["tyk2", "hsp90_kung"])
+def test_parallel_edges_refuse_abfe_before_reading_its_example(tmp_path, name, monkeypatch):
+    from cufep import cli
+    from cufep.benchmarks import runner
+
+    # TYK2 may have notices from its absolute example, HSP90 has no absolute example at all.
+    if name == "tyk2":
+        monkeypatch.setattr(runner, "example_notices", lambda name: ("example", ["unrelated notice"]))
+    out = tmp_path / "set"
+    result = CliRunner().invoke(cli.main, ["benchmark", "run", name, "--parallel-edges", "-o", str(out)])
+    assert result.exit_code and result.output.strip() == "Error: --parallel-edges requires --protocol rbfe"
+    assert not out.exists()
+
+
+def test_relative_plan_describes_bar_instead_of_overlap(tmp_path):
+    import yaml
+
+    from cufep import cli
+    from cufep.rbfe.config import load_rbfe_config
+
+    cfg = load_rbfe_config(example_path("hsp90_kung")).model_dump(mode="json")
+    cfg["lambda_schedule"]["adaptive"] = {"placement": "bar", "initial_windows": [0., 0.5, 1.],
+                                          "bar_iterations": 3, "bar_options": {"ratio_threshold": 1.75}}
+    path = tmp_path / "bar.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    result = CliRunner().invoke(cli.main, ["rbfe", "plan", str(path)])
+    assert result.exit_code == 0, result.output
+    assert "BAR" in result.output and "overlap threshold" not in result.output
+    assert "3 windows" in result.output and "up to 3" in result.output and "ratio threshold 1.75" in result.output
 
 
 def test_parallel_edges_require_rbfe_and_respect_explicit_gpu_selection(tmp_path):

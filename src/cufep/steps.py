@@ -20,6 +20,20 @@ of PR 1). With a segment of at least ``frequency`` steps every configuration get
 """
 from __future__ import annotations
 
+#: Above this hydrogen mass the System builder requests hydrogen mass repartitioning.
+HMR_THRESHOLD_AMU = 1.01
+
+
+def water_switch_step(timestep_fs: float, switching_timestep_fs: float | None) -> float:
+    """The private trial integrator may subdivide the actual MD step, including after a fallback."""
+    step = timestep_fs if switching_timestep_fs is None else switching_timestep_fs
+    if step not in (1, 2, 4):
+        raise ValueError("use 1, 2 or 4 fs for water switching")
+    if step > timestep_fs:
+        raise ValueError(f"switching_timestep_fs ({step:g} fs) exceeds the MD step ({timestep_fs:g} fs). "
+                         "Set switching_timestep_fs to null to follow the MD step or use a smaller value.")
+    return step
+
 
 def md_steps(ps: float, timestep_fs: float, least: int = 1) -> int:
     """Whole MD steps of ``timestep_fs`` in ``ps`` picoseconds, at least ``least``."""

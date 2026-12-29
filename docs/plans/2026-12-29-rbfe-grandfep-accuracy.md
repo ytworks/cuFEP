@@ -1,10 +1,13 @@
 # 水の移動と変換経路を比較してRBFEの共通の既定値を選ぶ
-Status: Planned
+Status: Dropped
 Refs: [初期窓数](2026-12-25-rbfe-initial-windows.md), [Hui and de Groot](https://doi.org/10.1021/acs.jctc.6c00593), [GrandFEP](https://github.com/deGrootLab/GrandFEP/tree/5e94f82e10c657dbeccace07fe3febd077828524)
 
 ## Context
 
-**現在の提案は4辺の簡易評価のみ。未開始。** 全辺の探索は停止した。
+**この評価案は撤回した。** 精度検証は停止中。中断した試行から採否は決めていない。
+以下は旧案の記録。計算の再開や各段階の採否はオーナーが判断する。
+
+### 撤回した4辺の簡易評価案
 対象は過去の窓数比較と同じ TYK2 の `ejm_55~ejm_54`、`ejm_31~ejm_48` と
 A2A の `4o~4e`、`4a~4o`。既存の12窓の完走結果（3c78d37f317e、seed 20261118）と
 調製済み入力を再利用する。対照の再計算も試料の切り出しもしない。

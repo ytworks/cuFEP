@@ -418,9 +418,17 @@ def rbfe_plan(config: str) -> None:
         click.echo(f"edge {r['ligand_a']} -> {r['ligand_b']}: {r['mapped']} atoms mapped, {r['unique_a']} unique to "
                    f"{r['ligand_a']}, {r['unique_b']} unique to {r['ligand_b']}; LOMAP score {r['lomap_score']:.2f}")
     ls = rcfg.lambda_schedule
-    click.echo(f"lambda windows: {ls.mode}" + (f" from {ls.adaptive.initial_windows}, overlap threshold "
-                                                 f"{ls.adaptive.overlap_threshold:g} ({ls.adaptive.legs} leg decides)"
-                                                 if ls.mode == "adaptive" else f", {ls.windows_text()}"))
+    if ls.mode == "fixed":
+        click.echo(f"lambda windows: fixed, {ls.windows_text()}")
+    else:
+        a = ls.adaptive
+        if a.placement == "bar":
+            count = len(a.initial_windows) if isinstance(a.initial_windows, list) else a.initial_windows
+            method = (f"BAR with {count} windows, up to {a.bar_iterations} redistributions, "
+                      f"ratio threshold {a.bar_options.ratio_threshold:g}")
+        else:
+            method = f"from {a.initial_windows}, overlap threshold {a.overlap_threshold:g}"
+        click.echo(f"lambda windows: adaptive {method} ({a.legs} leg decides)")
     exp = experiment_of(rcfg, ligands)
     click.echo(f"per window {rcfg.sampling.equilibration('complex'):g} ns equilibration and "
                f"{rcfg.sampling.production_text()} ns production; dG of every ligand from the edges, relative to the "
@@ -635,12 +643,13 @@ def benchmark_run(name: str, tier, output, settings_file, gpus, repeats, edges, 
     """Run benchmark NAME and write its report under one directory lock. By default compounds run one after another
     while the next is prepared. Use --parallel-edges for a shared RBFE job queue. The run resumes from the existing
     configuration files, or writes them first as `cufep benchmark configs` does."""
-    from cufep.benchmarks.configs import run_benchmark
+    from cufep.benchmarks.configs import check_parallel_edges, run_benchmark
 
     try:
         tier, protocol, out = _benchmark_set(name, tier, protocol, output)
         if edges and protocol != "rbfe":
             raise click.ClickException("--edge is an option of a relative benchmark (--protocol rbfe)")
+        check_parallel_edges(protocol, parallel_edges)
         settings = _benchmark_settings(name, tier, repeats, gpus, protocol)
         summary, failed, text = run_benchmark(name, protocol, tier, out, settings_file, settings,
                                               only=list(edges) or None, parallel_edges=parallel_edges)

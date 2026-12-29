@@ -4,9 +4,9 @@
 [Overview](https://github.com/ytworks/cuFEP/wiki/Accuracy) ·
 [ABFE](https://github.com/ytworks/cuFEP/wiki/Accuracy-ABFE)
 
-The [four-target study](https://github.com/ytworks/cuFEP/blob/main/docs/plans/2026-12-29-rbfe-grandfep-accuracy.md)
-selects a protocol on TYK2 and A2A before confirming it on these two targets plus HSP90 Kung and BRD4 ASH106.
-The new targets use the published directed maps. Short smoke runs are excluded from the accuracy tables.
+The HSP90 Kung and BRD4 ASH106 benchmarks use the published directed maps.
+The [previous study plan](https://github.com/ytworks/cuFEP/blob/main/docs/plans/2026-12-29-rbfe-grandfep-accuracy.md)
+was withdrawn. The tables below exclude smoke runs and interrupted calculations.
 
 Relative binding free energies (`cufep rbfe`) on the LOMAP network of each set used the defaults at the
 recorded commits, with 9 initial windows per leg and 5 ns of

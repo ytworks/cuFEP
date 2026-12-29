@@ -81,6 +81,58 @@ def test_fixed_cell_correction_refuses_a_new_volume_for_a_kept_checkpoint(tmp_pa
         fixed_box_system(cfg, None, object(), 3.4 * np.eye(3), tmp_path)
 
 
+@pytest.mark.parametrize("starts, checkpoint", [(True, False), (True, True), (False, True)])
+def test_fixed_cell_is_checked_before_resuming_windows_without_samples(tmp_path, starts, checkpoint):
+    from cufep.alchemy.schedule import fixed_schedule
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.leg import STAGES, check_leg_reuse, hybrid_settings
+    from cufep.sampling.storage import LegStorage
+    from cufep.workflow import WorkflowError, publish_windows
+
+    cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"},
+                                     "alchemy": {"ligand_lj_lrc": True},
+                                     "sampling": {"terminal_flip": {"enabled": False}}})
+    leg = tmp_path / "repeat_0" / "complex"
+    leg.mkdir(parents=True)
+    schedule = fixed_schedule(STAGES, {"morph": 2}, rest2_scale=cfg.sampling.rest2.scale)
+    xyz, box = np.zeros((1, 3)), np.eye(3) * 3.2
+    record = {"settings": hybrid_settings(cfg, "complex")}
+    publish_windows(leg, schedule, [(xyz, box, xyz)] * 3, record, leg="complex")
+    if checkpoint:
+        store = LegStorage(leg / "hrex", 3, 3)
+        store.check_conditions(record)
+        np.savez(store.ckpt_path, boxes=[box] * 3)
+    if starts:
+        np.savez(leg / "equil.npz", box=box, timestep_fs=4.)
+        check_leg_reuse(cfg, tmp_path, "complex", 0)
+        np.savez(leg / "equil.npz", box=np.eye(3) * 3.4, timestep_fs=4.)
+    else:
+        (leg / "start_configs.npz").unlink()
+    before = {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
+    with pytest.raises(WorkflowError, match="saved fixed cell.*equil.npz"):
+        check_leg_reuse(cfg, tmp_path, "complex", 0)
+    assert before == {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
+
+
+def test_interrupted_leg_without_its_preparation_cannot_bypass_restart_checks(tmp_path):
+    from types import SimpleNamespace
+
+    from cufep.alchemy.schedule import fixed_schedule
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.run import check_before_writing
+    from cufep.workflow import WorkflowError
+
+    cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"},
+                                     "alchemy": {"ligand_lj_lrc": True}})
+    leg = tmp_path / "edges" / "a~b" / "repeat_0" / "complex"
+    leg.mkdir(parents=True)
+    fixed_schedule(["morph"], {"morph": 2}, rest2_scale=1.5).save(leg / "schedule.yaml")
+    ligands = [SimpleNamespace(name=name) for name in ("a", "b")]
+    edges = [("a", "b")]
+    with pytest.raises(WorkflowError, match="prep/prep.json"):
+        check_before_writing(cfg, tmp_path, ligands, edges, edges, ["complex"], False, print)
+
+
 def _without_water(edge, water: list[int]):
     """The hybrid built from end states in which the atoms of ``water`` have no charge and no epsilon: what a ghost
     is, built from the start."""

@@ -44,6 +44,7 @@ from cufep.sampling.relocation_mc import (
     image_within_half_a_cell,
     random_rotations,
 )
+from cufep.steps import water_switch_step
 
 _ENERGY = u.kilojoule_per_mole
 _VELOCITY = u.nanometer / u.picosecond
@@ -267,10 +268,7 @@ class WaterSwapMover:
                  steps_per_stage: int | None = None, reference_volume_nm3: float | None = None,
                  trial_source=None, grand=False, switching_timestep_fs: float | None = None):
         # Only the private trial integrator changes. Scheduling is by live MD steps.
-        if switching_timestep_fs is not None:
-            timestep_fs = switching_timestep_fs
-        if timestep_fs not in (1, 2, 4):
-            raise ValueError("use 1, 2 or 4 fs for water switching")
+        timestep_fs = water_switch_step(timestep_fs, switching_timestep_fs)
         if steps_per_stage is None:
             steps_per_stage = 160 // int(timestep_fs)
         if (not isinstance(stages, int) or stages < 1 or not isinstance(steps_per_stage, int)

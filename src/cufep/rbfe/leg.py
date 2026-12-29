@@ -367,19 +367,37 @@ def hybrid_gcmc(rcfg, built: HybridLeg, leg: str, log=print):
     return spec
 
 
+def _check_fixed_cell(leg_dir: Path, box: np.ndarray | None) -> None:
+    """The live correction must use the cell of the checkpoint or the retained window starts."""
+    from cufep.workflow import fixed_cell_of
+
+    kept = fixed_cell_of(leg_dir)
+    if kept is not None and (box is None or not np.allclose(kept, box, atol=1e-6, rtol=0)):
+        reason = "has no matching pre-equilibration" if box is None else "differs from the pre-equilibration"
+        raise WorkflowError(f"{leg_dir}: saved fixed cell {reason} for the dispersion correction. "
+                            "Restore the matching equil.npz or use --reschedule")
+
+
 def fixed_box_system(rcfg, built, gcmc, box, leg_dir=None):
     if gcmc is not None and rcfg.alchemy.ligand_lj_lrc:
         import openmm as mm
 
         from cufep.rbfe.dispersion import fixed_cell_correction
-        from cufep.workflow import fixed_cell_of
 
-        kept = fixed_cell_of(leg_dir) if leg_dir is not None else None
-        if kept is not None and not np.allclose(kept, box, atol=1e-6, rtol=0):
-            raise WorkflowError(f"{leg_dir}: saved fixed cell differs from the pre-equilibration used for "
-                                "the dispersion correction. Restore the matching equil.npz or use --reschedule")
+        if leg_dir is not None:
+            _check_fixed_cell(leg_dir, box)
         fixed_cell_correction(built.hybrid, gcmc, box)
         built.xml = mm.XmlSerializer.serialize(built.hybrid.system)
+
+
+def _trajectory_spec(rcfg, built: HybridLeg, gcmc):
+    """The same atom order and stride for HREX and its restart check. Window preparation records no frames."""
+    if rcfg.sampling.trajectory_interval_ps is None:
+        return None
+    from cufep.sampling.trajectory import TrajectorySpec
+
+    stride = round(rcfg.sampling.trajectory_interval_ps / rcfg.sampling.time_per_iteration_ps)
+    return TrajectorySpec.from_topology(stride, built.prep["topology"], gcmc, built.hybrid.bonds)
 
 
 def hybrid_leg_spec(rcfg, built: HybridLeg, gcmc, leg: str, name: str, states: list[dict], backend: str,
@@ -394,11 +412,6 @@ def hybrid_leg_spec(rcfg, built: HybridLeg, gcmc, leg: str, name: str, states: l
     from cufep.workflow import _precision
 
     barostat = built.barostat
-    if rcfg.sampling.trajectory_interval_ps is not None:
-        from cufep.sampling.trajectory import TrajectorySpec
-
-        stride = round(rcfg.sampling.trajectory_interval_ps / rcfg.sampling.time_per_iteration_ps)
-        more["trajectory"] = TrajectorySpec.from_topology(stride, built.prep["topology"], gcmc, built.hybrid.bonds)
     swap = None
     if leg == "complex" and rcfg.sampling.water_swap.enabled:
         from cufep.sampling.swap_spec import water_swap_spec
@@ -460,6 +473,18 @@ def check_bar_placement(rcfg, schedule, source, leg: str) -> None:
     raise WorkflowError(f"{source}: saved and requested BAR placement differ. Use --reschedule to replace the windows")
 
 
+def check_switching_step(rcfg, leg: str, timestep_fs: float) -> None:
+    """An explicit trial step must also fit the step the pre-equilibration actually reached."""
+    from cufep.steps import water_switch_step
+
+    switch = rcfg.sampling.water_switch
+    if leg == "complex" and switch is not None:
+        try:
+            water_switch_step(timestep_fs, switch.switching_timestep_fs)
+        except ValueError as exc:
+            raise WorkflowError(str(exc)) from exc
+
+
 def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     """Before a run writes or samples anything: the lambda windows and the samples (or the checkpoint of their
     start) that the directory of a leg holds must be ones this run can go on from. The checks the leg makes where
@@ -477,6 +502,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
         _schedule_of_this_leg,
         check_no_unfinished_archive,
         check_windows_settings,
+        gcmc_in,
         has_starts_of,
         kept_time_step,
         planned_iterations,
@@ -518,8 +544,21 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
             # (the windows and their start configurations are made without terminal flip moves: their record
             # holds the settings without them)
             check_windows_settings(made, hybrid_settings(rcfg, leg), start_file, quiet)
+    equil_file = leg_dir / "equil.npz"
     n_stored, conditions = stored_conditions(hrex)
     if n_stored == 0:
+        # check_pre_equilibrations checks an existing file. Without one, even a checkpoint
+        # with start configurations can require the lower step for the new pre-equilibration.
+        if leg == "complex" and rcfg.sampling.water_switch is not None and not equil_file.exists():
+            check_switching_step(rcfg, leg, kept_time_step(rcfg, leg_dir))
+        # Window starts alone already fix the volume used by the dispersion correction.
+        # A new NPT pre-equilibration would not reconstruct a missing one at that volume.
+        if rcfg.alchemy.ligand_lj_lrc and gcmc_in(rcfg, leg):
+            box = None
+            if equil_file.exists():
+                with np.load(equil_file) as eq:
+                    box = eq["box"]
+            _check_fixed_cell(leg_dir, box)
         # no samples. A leg stopped at the checkpoint of the start of its replica exchange, whose start
         # configurations are made again, holds the conditions recorded with that checkpoint against those of this
         # run (check_kept_windows in run_hybrid_leg), as it does those of samples: they are compared here too
@@ -537,7 +576,6 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
         if differing:
             raise other_conditions(n_stored, hrex, differing)
     # then every condition, with the checksum of the System this run would sample: the hybrid System is built
-    equil_file = leg_dir / "equil.npz"
     if equil_file.exists():
         with np.load(equil_file) as eq:
             timestep_fs = float(eq["timestep_fs"])
@@ -565,7 +603,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
                                int(gpus[0]) if isinstance(gpus, list) and gpus else None)[0])
     spec = hybrid_leg_spec(rcfg, built, gcmc, leg, f"{Path(edge_dir).name}/r{repeat}/{leg}",
                            [state.to_dict() for state in schedule.states], backend, timestep_fs,
-                           plan.steps_per_iteration)
+                           plan.steps_per_iteration, trajectory=_trajectory_spec(rcfg, built, gcmc))
     check_kept_windows(leg_dir, schedule, spec.conditions())
 
 
@@ -741,6 +779,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
     # ---- 1. pre-equilibration of the hybrid System at lambda 0 ---------------------------------
     eq, _recorded = pre_equilibrated(run, prep, hybrid.system, barostat, built.membrane_info)
     timestep_fs = float(eq["timestep_fs"])
+    check_switching_step(rcfg, job.leg, timestep_fs)
     start = (np.asarray(eq["positions"]), np.asarray(eq["box"]), np.asarray(eq["velocities"]))
     fixed_box_system(rcfg, built, gcmc, start[1], leg_dir)
     # (with grand canonical moves of water the windows and the replica exchange have no barostat: they keep the cell
@@ -762,12 +801,19 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
     # the moves, and a leg keeps them when the setting changes; the samples record the moves, hybrid_leg_spec)
     settings = hybrid_settings(rcfg, job.leg)
     ends = [stage_state(STAGES[0], 0.0).to_dict(), stage_state(STAGES[-1], 1.0).to_dict()]
+    trajectory = None
 
     def spec_of(states: list[dict], backend: str, **more):
         return hybrid_leg_spec(rcfg, built, gcmc, job.leg, job.tag, states, backend, timestep_fs,
                                plan.steps_per_iteration, mps_thread_percentage=thread_percentage(job.oversubscription),
                                **more)
 
+    def production_spec(schedule, backend):
+        nonlocal trajectory
+        if trajectory is None:
+            trajectory = _trajectory_spec(rcfg, built, gcmc)
+        return spec_of([st.to_dict() for st in schedule.states], backend, seed=seed + 17, frame_atoms=frame_atoms,
+                       frame_ligand=frame_ligand, frame_ca=frame_ca, trajectory=trajectory)
 
     #: how windows that the leg does not choose itself start by default (lambda_schedule.start_configurations)
     starting = {"start_configurations": PRE_EQUILIBRATION_START, "start_md_ps": START_MD_PS,
@@ -847,8 +893,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                 schedule = _schedule_of_this_leg(leg_dir / "schedule.yaml", job.leg, STAGES)
                 check_scale(schedule)
                 check_reuse(run, schedule, timestep_fs)
-                production = spec_of([st.to_dict() for st in schedule.states], backend, seed=seed + 17,
-                                     frame_atoms=frame_atoms, frame_ligand=frame_ligand, frame_ca=frame_ca)
+                production = production_spec(schedule, backend)
                 check_kept_windows(leg_dir, schedule, production.conditions())
                 record_of_kept_windows(leg_dir, schedule, settings, log)   # the settings the windows were chosen with
                 log(f"lambda schedule ({schedule.mode}): the {len(schedule.states)} windows this leg has, without "
@@ -899,8 +944,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
             log(f"lambda schedule ({schedule.mode}): {len(schedule.states)} windows in {time.perf_counter() - t0:.0f} s"
                 f" ({how['windows']})")
         # ---- 4. replica exchange ----------------------------------------------------------------
-        spec = spec_of([s.to_dict() for s in schedule.states], backend, seed=seed + 17, frame_atoms=frame_atoms,
-                       frame_ligand=frame_ligand, frame_ca=frame_ca)
+        spec = production_spec(schedule, backend)
         return sample_leg(spec, leg_dir / "hrex", job, configs, n_equil, n_equil + n_prod, rcfg, log, run.timing,
                           run.timed, ckpt_stride), schedule
 

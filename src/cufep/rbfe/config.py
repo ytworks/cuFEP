@@ -371,6 +371,11 @@ class RbfeSampling(SamplingConfig):
     water_swap: WaterSwapConfig = Field(default_factory=WaterSwapConfig, exclude_if=lambda v: v == WaterSwapConfig())
     terminal_flip: TerminalFlipConfig = Field(default_factory=TerminalFlipConfig)
 
+    @property
+    def water_switch(self) -> NcmcConfig | None:
+        """The one active switching protocol of the complex leg, if any."""
+        return self.water_swap if self.water_swap.enabled else self.gcmc.ncmc
+
     @model_validator(mode="after")
     def _relative_sampling(self):
         if self.water_swap.enabled and "gcmc" not in self.model_fields_set:
@@ -461,11 +466,23 @@ class RbfeConfig(CommonConfig):
                             f"its first windows; with {schedule.adaptive.start_configurations} there is no such "
                             "start for given windows")
         problems += gcmc_problems(self)
-        if self.sampling.water_swap.enabled or self.sampling.gcmc.ncmc is not None:
+        switch = self.sampling.water_switch
+        if switch is not None:
+            from cufep.steps import HMR_THRESHOLD_AMU, water_switch_step
+
             if self.forcefield.water != "amber14/tip3p.xml":
                 problems.append("sampling.water_swap and sampling.gcmc.ncmc support amber14/tip3p.xml only")
             if self.dynamics.timestep_fs not in (2, 4) or self.sampling.gamd.enabled:
                 problems.append("sampling.water_swap and sampling.gcmc.ncmc require 2 or 4 fs without GaMD")
+            try:
+                step = water_switch_step(self.dynamics.timestep_fs, switch.switching_timestep_fs)
+            except ValueError as exc:
+                problems.append(str(exc))
+            else:
+                if step == 4 and (self.dynamics.constraints != "hbonds"
+                                  or not self.dynamics.hmr_mass_amu > HMR_THRESHOLD_AMU):
+                    problems.append("4 fs water switching requires dynamics.constraints: hbonds and hydrogen "
+                                    f"mass repartitioning (dynamics.hmr_mass_amu > {HMR_THRESHOLD_AMU:g})")
         if rest2.region == "perturbed" and rest2.residues:
             problems.append("sampling.rest2.region: perturbed heats atoms of the ligand only, and "
                             f"sampling.rest2.residues names {len(rest2.residues)} residue(s) of the protein; "

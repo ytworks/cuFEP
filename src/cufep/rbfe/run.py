@@ -210,7 +210,8 @@ def check_legs_have_their_windows(out_dir: Path, edges, repeats: int, only_legs)
                 check_samples_have_their_windows(leg_dir, states)
 
 
-def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict, only_legs) -> None:
+def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict, only_legs,
+                             reschedule: bool = False) -> None:
     """Before a run moves or writes anything: the pre-equilibration that a leg it runs has is one this run can use
     (:func:`cufep.workflow.check_equil_file` and :func:`cufep.rbfe.leg.check_equil_terms`, the checks the leg makes
     when it begins). Review of PR #21: a
@@ -218,17 +219,39 @@ def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict
     its legs one by one, after the run had replaced ``resolved_config.yaml`` and every leg had set its result
     aside, and the edges that had a ddG had none. The refusal of such a directory says how it is continued as it
     was made."""
-    from cufep.rbfe.leg import check_equil_terms
-    from cufep.workflow import check_equil_file, gcmc_in, leg_seed
+    from cufep.rbfe.leg import check_equil_terms, check_switching_step
+    from cufep.workflow import (
+        check_equil_file,
+        equil_made_with,
+        fatal_gpu_error_record,
+        gcmc_in,
+        leg_seed,
+        recovery_time_step,
+    )
 
     for a, b in edges:
+        edge_dir = out_dir / "edges" / edge_name(a, b)
         info = infos.get(edge_name(a, b))
-        if info is None:
-            continue                                        # not prepared yet: it has no legs
         for r in range(rcfg.sampling.repeats):
             for leg in ("solvent", "complex"):
-                equil_file = out_dir / "edges" / edge_name(a, b) / f"repeat_{r}" / leg / "equil.npz"
-                if (only_legs and leg not in only_legs) or not equil_file.exists():
+                if only_legs and leg not in only_legs:
+                    continue
+                path = edge_dir / f"repeat_{r}" / leg
+                equil_file = path / "equil.npz"
+                has_equil = equil_file.exists()
+                # An interrupted leg may already have a fixed cell. Rebuilding the preparation
+                # would bypass the checks on its retained pre-equilibration or windows.
+                if info is None and (has_equil or (not reschedule and (path / "schedule.yaml").exists())):
+                    raise WorkflowError(f"{path} has no record of its prepared systems. "
+                                        f"Restore {edge_dir}/prep/prep.json or run in a new output directory. "
+                                        "Nothing was changed.")
+                if not has_equil:
+                    # A process can leave a reduced step before it writes any coordinates or windows.
+                    record = fatal_gpu_error_record(equil_file)
+                    if leg == "complex" and rcfg.sampling.water_switch is not None and record.exists():
+                        made = equil_made_with(rcfg, leg, rcfg.membrane.enabled, leg_seed(rcfg, r, leg))
+                        step = recovery_time_step(record, json.loads(json.dumps(made)), rcfg.dynamics.timestep_fs)
+                        check_switching_step(rcfg, leg, step)
                     continue
                 with np.load(equil_file) as eq:
                     stored = json.loads(str(eq["made_with"])) if "made_with" in eq.files else None
@@ -243,6 +266,8 @@ def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict
                                 "calculation makes in its complex leg by default: with sampling.gcmc.enabled: false "
                                 "the calculation is continued as it was made.") from exc
                         raise
+                    if "timestep_fs" in eq.files:
+                        check_switching_step(rcfg, leg, float(eq["timestep_fs"]))
                 check_equil_terms(equil_file, rcfg)
 
 
@@ -633,6 +658,17 @@ def run_rbfe(rcfg: RbfeConfig, reschedule: bool = False, log=None, only_edges=No
         lock.close()
 
 
+def check_water_swap_center(rcfg: RbfeConfig, protein) -> None:
+    """Check a named site before preparing edges. Auto needs the pose in each prepared complex."""
+    swap = rcfg.sampling.water_swap
+    if swap.enabled and swap.center_atom != "auto":
+        from cufep.prep.protein import AMINO_ACIDS, CAPS
+        from cufep.sampling.swap_spec import explicit_center
+
+        atoms = (a for a in protein.topology.atoms() if a.residue.name in AMINO_ACIDS or a.residue.name in CAPS)
+        explicit_center(swap.center_atom, atoms, protein.input_chains)
+
+
 def check_before_writing(rcfg: RbfeConfig, out_dir: Path, ligands, edges, selected, only_legs, reschedule: bool,
                          log, left_out: dict[str, str] | None = None, left_legs: dict | None = None) -> None:
     """Before a run writes anything, for every edge of the network (``edges``) and those it runs (``selected``): what
@@ -679,7 +715,7 @@ def check_before_writing(rcfg: RbfeConfig, out_dir: Path, ligands, edges, select
     by_name = {lig.name: lig for lig in ligands}
     prepared = {edge_name(a, b): prepared_edge(rcfg, by_name[a], by_name[b], out_dir / "edges" / edge_name(a, b),
                                                rcfg.solvation.box_shape) for a, b in combined}
-    check_pre_equilibrations(rcfg, out_dir, selected, prepared, only_legs)
+    check_pre_equilibrations(rcfg, out_dir, selected, prepared, only_legs, reschedule)
     if not reschedule:
         # (with --reschedule the windows and samples of the legs are set aside: they start anew)
         check_legs_have_their_windows(out_dir, selected, rcfg.sampling.repeats, only_legs)
@@ -747,6 +783,8 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
     if unknown:
         raise WorkflowError(f"--edge: {', '.join(unknown)} is not an edge of the run (edges: {', '.join(names)})")
     check_windows_of_the_solvent_leg(rcfg, out_dir, selected, only_legs)
+    if not only_legs or "complex" in only_legs:
+        check_water_swap_center(rcfg, protein)
     by_name = {lig.name: lig for lig in ligands}
     box_shape = rcfg.solvation.box_shape
     check_before_writing(rcfg, out_dir, ligands, edges, selected, only_legs, reschedule, log, left_out=left_out,

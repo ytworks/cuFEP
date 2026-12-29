@@ -225,7 +225,8 @@ def test_boundary_propers_scale_by_hot_atom_count_and_endpoints_are_unchanged(ed
 
 
 @pytest.mark.parametrize("n_hot", range(5))
-def test_rest2_proper_energy_and_forces_match_a_scaled_periodic_torsion(n_hot):
+@pytest.mark.parametrize("periodic", [False, True])
+def test_rest2_proper_energy_and_forces_match_a_scaled_periodic_torsion(n_hot, periodic):
     """Only LJ changes mark the hot atoms. Atom 4 keeps the hot region nonempty even for a cold torsion."""
     from cufep.rbfe.hybrid import make_hybrid_system
     from cufep.rbfe.states import HybridState
@@ -233,6 +234,8 @@ def test_rest2_proper_energy_and_forces_match_a_scaled_periodic_torsion(n_hot):
     atoms = list(range(5))
     xyz = np.array([[0., 0., 0.], [.1, .1, 0.], [.2, .1, 0.], [.3, .2, .1], [.4, .2, .2]])
     box = np.eye(3) * 3
+    if periodic:
+        xyz[3] += box[2]  # the last atom of the proper dihedral is in the next periodic image
     hot = set(range(n_hot)) | {4}
 
     def endpoint(b):
@@ -246,7 +249,11 @@ def test_rest2_proper_energy_and_forces_match_a_scaled_periodic_torsion(n_hot):
                 bonds.addBond(i - 1, i, 0.14, 100.)
         # The reverse listing makes the same physical term pass through both interpolation branches.
         chain = (3, 2, 1, 0) if b and n_hot in (1, 3) else (0, 1, 2, 3)
-        torsion.addTorsion(*chain, 3, 0.4, 5.)
+        torsion.setUsesPeriodicBoundaryConditions(periodic)
+        # With four hot atoms, two nonzero interpolated terms replace one common term.
+        torsion.addTorsion(*chain, 3, 0.4, 7. if b and n_hot == 4 else 5.)
+        if b:
+            torsion.addTorsion(*chain, 2, 0.4, 0.)
         for force in (nb, bonds, torsion):
             system.addForce(force)
         return system
@@ -254,6 +261,9 @@ def test_rest2_proper_energy_and_forces_match_a_scaled_periodic_torsion(n_hot):
     hybrid = make_hybrid_system(endpoint(False), xyz, atoms, endpoint(True), xyz, atoms, {i: i for i in atoms},
                                 rest2=True, rest2_region="perturbed", boundary_torsions=True)
     assert set(hybrid.rest2_ligand_atoms) == hot
+    # The reverse listing also gives one entry for each endpoint. Zero-amplitude terms never count.
+    assert hybrid.rest2_torsions == [0, 2, 1, 2, 2][n_hot]
+    assert hybrid.boundary_terms == [0, 2, 1, 2, 0][n_hot]
     system = hybrid.system
     for i in reversed(range(system.getNumForces())):
         if not isinstance(system.getForce(i), (mm.PeriodicTorsionForce, mm.CustomTorsionForce)):
@@ -264,7 +274,9 @@ def test_rest2_proper_energy_and_forces_match_a_scaled_periodic_torsion(n_hot):
     for _ in atoms:
         direct.addParticle(12.)
     torsion = mm.PeriodicTorsionForce()
-    torsion.addTorsion(0, 1, 2, 3, 3, 0.4, 5. * (1 / 1.8) ** (n_hot / 4))
+    torsion.setUsesPeriodicBoundaryConditions(periodic)
+    amplitude = (1 - 0.42) * 5 + 0.42 * 7 if n_hot == 4 else 5.
+    torsion.addTorsion(0, 1, 2, 3, 3, 0.4, amplitude * (1 / 1.8) ** (n_hot / 4))
     direct.addForce(torsion)
     expected = reference_context(direct, xyz, box)
     assert potential(actual) == pytest.approx(potential(expected), abs=1e-10)
@@ -407,6 +419,15 @@ def _copy_with(system, kind, add):
     copy = mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(system))
     add(next(f for f in copy.getForces() if isinstance(f, kind)))
     return copy
+
+
+def test_shared_torsions_cannot_have_two_periodicity_conventions(edge):
+    from cufep.alchemy.factory import AlchemyError
+
+    changed = list(edge)
+    changed[3] = _copy_with(edge[3], mm.PeriodicTorsionForce, lambda f: f.setUsesPeriodicBoundaryConditions(True))
+    with pytest.raises(AlchemyError, match="torsion.*periodic"):
+        _hybrid(changed)
 
 
 def test_a_torsion_that_a_system_has_twice_counts_twice_at_its_end(edge):

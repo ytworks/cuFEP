@@ -16,7 +16,7 @@ import json
 import multiprocessing as mp
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -104,10 +104,16 @@ def mix_replicas(
     return np.array(s, dtype=int), accepted, attempted
 
 
+def _worker_spec(spec: LegSpec) -> LegSpec:
+    """Only the controller snapshots shared arrays and needs the trajectory topology."""
+    return replace(spec, trajectory=None) if spec.trajectory is not None else spec
+
+
 class _Process:
     """A worker in its own process."""
 
     def __init__(self, ctx, spec: LegSpec, device, shm_names: dict, worker_id: int, start: int = 0) -> None:
+        spec = _worker_spec(spec)
         self.parent, child = ctx.Pipe()
         self.proc = ctx.Process(target=worker_main, args=(child, spec, device, shm_names, worker_id, start,
                                                           os.getpid()), daemon=True)
@@ -662,7 +668,7 @@ class _Inline:
     """A worker in the controller's own process (tests, CPU platforms)."""
 
     def __init__(self, spec: LegSpec, device, arrays: SharedArrays, worker_id: int, start: int = 0) -> None:
-        self.worker = ReplicaWorker(spec, device, arrays, worker_id, start)
+        self.worker = ReplicaWorker(_worker_spec(spec), device, arrays, worker_id, start)
         self.device, self.worker_id, self.start = device, worker_id, start
         self._pending = None
 
@@ -690,8 +696,6 @@ class ReplicaExchangeSampler:
         # the leg is continued (review of PR 1: exchange=False ran independent windows whose samples
         # were recorded as replica exchange, from the default of the spec)
         if exchange is not None:
-            from dataclasses import replace
-
             spec = replace(spec, exchange="hrex" if exchange else "none")
         if spec.exchange not in ("hrex", "none"):
             raise ValueError(f"exchange {spec.exchange!r} of the leg: 'hrex' or 'none'")

@@ -2,6 +2,7 @@
 import json
 import struct
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import h5py
 import numpy as np
@@ -28,6 +29,66 @@ def _topology():
         for name in ("H1", "H2"):
             top.addBond(oxygen, top.addAtom(name, app.element.hydrogen, water))
     return top
+
+
+@pytest.mark.parametrize("missing", ["equilibration", "lambda_hybrid"])
+def test_export_refuses_unknown_frame_metadata_before_creating_the_directory(tmp_path, missing):
+    leg = tmp_path / "complex"
+    store = LegStorage(leg / "hrex", 1, 1)
+    spec = TrajectorySpec.from_topology(1, _topology())
+    store.check_conditions({"trajectory": spec.conditions()})
+    store.set_meta(states=[{} if missing == "lambda_hybrid" else {"lambda_hybrid": 0.}], iteration_ps=2.5)
+    if missing != "equilibration":
+        store.set_plan(0, 1)
+    arrays = SimpleNamespace(pos=np.zeros((1, 1, 6, 3)), box=np.array([[3 * np.eye(3)]]))
+    store.append(np.zeros((1, 1)), [0], [27.], trajectory=spec.snapshot(0, arrays, 0, False))
+    store.close()
+    out = tmp_path / "new" / "windows"
+    with pytest.raises(StorageError, match=missing):
+        export_trajectory(leg, out)
+    assert not out.parent.exists()
+    if missing == "equilibration":
+        manifest = leg / "hrex" / "manifest.json"
+        data = json.loads(manifest.read_text())
+        del data["attrs"]["n_equilibration_iterations"]
+        manifest.write_text(json.dumps(data))
+        with pytest.raises(StorageError, match="equilibration"):
+            export_trajectory(leg, out)
+        # A zero boundary without a plan is known for a finished legacy run.
+        (leg / "result.json").write_text("{}")
+        assert export_trajectory(leg, out) == (1, 1)
+        assert not json.loads((out / "window_000.jsonl").read_text())["equilibration"]
+
+
+def test_trajectory_is_not_sent_to_workers_and_the_controller_keeps_it(monkeypatch):
+    from cufep.sampling import hrex
+
+    trajectory = TrajectorySpec.from_topology(2, _topology())
+    controller = LegSpec("complex", "", [], 6, trajectory=trajectory)
+    ctx = Mock()
+    ctx.Pipe.return_value = (Mock(), Mock())
+    hrex._Process(ctx, controller, None, {}, 1)
+    sent = ctx.Process.call_args.kwargs["args"][1]
+    assert sent.trajectory is None
+    worker = Mock()
+    monkeypatch.setattr(hrex, "ReplicaWorker", worker)
+    hrex._Inline(controller, None, Mock(), 1)
+    assert worker.call_args.args[0].trajectory is None
+    assert controller.conditions()["trajectory"] == trajectory.conditions()
+
+
+def test_window_precalculation_does_not_build_the_hrex_trajectory():
+    from cufep.rbfe.leg import HybridLeg, hybrid_leg_spec
+
+    config = RbfeConfig.model_validate({"system": {"protein": "p.pdb", "ligands": "l.sdf"},
+                                        "sampling": {"trajectory_interval_ps": 5.}})
+    system = mm.System()
+    for _ in range(6):
+        system.addParticle(12.)
+    built = HybridLeg(SimpleNamespace(system=system, bonds=[]), mm.XmlSerializer.serialize(system),
+                      {"topology": _topology()}, [], [], "isotropic", {}, {})
+    pool = hybrid_leg_spec(config, built, None, "solvent", "test", [], "openmm", 4., 625)
+    assert pool.trajectory is None
 
 
 def test_synchronised_export_after_truncation_and_mixing(tmp_path):
@@ -119,7 +180,8 @@ def test_recording_does_not_change_the_dynamics_and_survives_resume(tmp_path):
                 rows.extend(h5["trajectory/row"][:])
                 assert "water_on" not in h5["trajectory"]
     assert rows == [1, 3, 5]
-    for name, changed in (("plain", recorded), ("all", None)):
+    other = TrajectorySpec.from_topology(2, _topology(), hybrid_bonds=[(0, 5)])
+    for name, changed in (("plain", recorded), ("all", None), ("all", other)):
         with pytest.raises(ConditionsError, match="trajectory"):
             sampler(name, changed)
 

@@ -107,6 +107,8 @@ The rules of the HybridTopologyFactory of OpenFE's relative protocol (openfe 1.1
   at the other, as OpenFE's hybrid;
 - a bonded term that a System has twice counts twice (OpenFE keeps one of them); the bonds, angles and torsions
   of the environment are those of A, and an edge whose B has other ones is refused.
+  If both endpoints have torsions, they must agree on whether these terms use
+  periodic boundary conditions. All hybrid torsion forces retain that convention.
 
 Junctions (`alchemy.dummy_bonded_terms`, default `separated` since 2026-11-30 by the owner's decision; until then
 `all`, every bonded term of a dummy kept, as OpenFE's hybrid topology keeps them; `src/cufep/rbfe/junctions.py`): at
@@ -308,7 +310,9 @@ torsion by `s^(n/4)` for n hot atoms. Here s is the inverse temperature scale of
 window. This applies to the complete interpolated energy and to terms common to the two
 ligands. Improper torsions keep their energy. The two endpoints always have s = 1.
 See [the source of the rule](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/relative.py#L3456-L3473).
-The default is false. The leg reports how many boundary terms were scaled.
+The default is false. In the leg result, `rest2.torsion_terms_scaled` counts
+nonzero scaled proper terms, including interpolated core terms. The subset
+with one to three hot atoms is reported as `rest2.boundary_torsions_scaled`.
 
 The [water sampling settings](rbfe-water.md) cover NPT water transfer and fixed-cell
 grand canonical insertion and deletion. The [window and trajectory settings](rbfe-windows.md)
@@ -520,6 +524,10 @@ the short-range potential. The analytic form requires the soft core to
 end before the cutoff. The sum over identical waters scales with the number
 currently interacting, including at both endpoints of insertion or deletion.
 The pre-equilibration and NPT legs use OpenMM's volume-dependent integral.
+When resuming with the fixed-cell correction, the box in `equil.npz` must
+match the checkpoint or, in its absence, the starts of the retained windows.
+This check precedes replacement of the run records even if sampling has yet
+to start. Restore the matching file or use `--reschedule` to replace the windows.
 
 With `sampling.record_lrc: true` and `analysis.lrc: none`, save the paired observations
 for a subsequent comparison while leaving the primary estimate unchanged. This is a

@@ -16,13 +16,13 @@ from pathlib import Path
 
 import numpy as np
 
-from cufep.sampling.storage import StorageError, open_samples, stored_layout
+from cufep.sampling.storage import StorageError, equilibration_boundary, open_samples, stored_layout
 
 
 @dataclass(frozen=True)
 class TrajectorySpec:
     stride: int
-    topology: bytes
+    topology_json: bytes
     topology_sha256: str
 
     @classmethod
@@ -38,7 +38,7 @@ class TrajectorySpec:
             "waters": [] if gcmc is None else np.asarray(gcmc.waters, dtype=int).tolist(),
         }
         data = json.dumps(table, separators=(",", ":")).encode()
-        return cls(stride, zlib.compress(data, level=1), hashlib.sha256(data).hexdigest())
+        return cls(stride, data, hashlib.sha256(data).hexdigest())
 
     def conditions(self):
         return {"stride": self.stride, "topology_sha256": self.topology_sha256}
@@ -47,8 +47,10 @@ class TrajectorySpec:
         """Copy from the completed buffer before workers can reuse it."""
         if (row + 1) % self.stride:
             return None
+        # A restart needs the checksum, but only the first frame ever writes the topology.
+        topology = zlib.compress(self.topology_json, level=1) if row + 1 == self.stride else None
         return (row, np.array(arrays.pos[current], dtype="f4"), np.array(arrays.box[current], dtype="f8"),
-                arrays.won[current] > 0.5 if has_ghosts else None, self.topology if row + 1 == self.stride else None)
+                arrays.won[current] > 0.5 if has_ghosts else None, topology)
 
 
 def write_snapshots(h5, frames):
@@ -123,12 +125,20 @@ def export_trajectory(leg, output):
     output = Path(output)
     if output.exists() or output.is_symlink():
         raise StorageError(f"{output} already exists. Choose a new directory")
+    boundary = equilibration_boundary(attrs, leg)
+    if boundary is None:
+        raise StorageError(f"{leg}: these samples do not record the end of equilibration")
+    windows = attrs.get("states") or []
+    if not windows or any(not isinstance(w, dict) or w.get("lambda_hybrid") is None for w in windows):
+        raise StorageError(f"{leg}: the stored windows must record lambda_hybrid for an RBFE trajectory")
     output.parent.mkdir(parents=True, exist_ok=True)
     dt, stride = float(attrs["iteration_ps"]), int(info["stride"])
     writers, frames = [], 0
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         with ExitStack() as files:
             for row, top, waters, states, xyz, boxes, on in _snapshots(parts, info):
+                if len(states) != len(windows):
+                    raise StorageError(f"{leg}: trajectory state count differs from the stored windows at row {row}")
                 for state, replica in enumerate(np.argsort(states)):
                     box = tuple(mm.Vec3(*v) for v in boxes[replica]) * unit.nanometer
                     if not frames:
@@ -144,8 +154,8 @@ def export_trajectory(leg, output):
                     writer.writeModel(xyz[replica] * unit.nanometer, periodicBoxVectors=box)
                     ghosts = [] if on is None else waters[~on[replica]].tolist()
                     meta = {"row": row, "time_ps": (row + 1) * dt, "replica": int(replica), "state": state,
-                            "lambda": attrs["states"][state]["lambda_hybrid"], "ghost_water_atoms": ghosts,
-                            "equilibration": row < attrs["n_equilibration_iterations"]}
+                            "lambda": windows[state]["lambda_hybrid"], "ghost_water_atoms": ghosts,
+                            "equilibration": row < boundary}
                     index.write(json.dumps(meta, allow_nan=False) + "\n")
                 frames += 1
         Path(tmp).rename(output)

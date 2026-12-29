@@ -7,6 +7,8 @@ import openmm as mm
 import openmm.app as app
 import openmm.unit as unit
 
+from cufep.steps import HMR_THRESHOLD_AMU
+
 
 @dataclass
 class ForceFieldSpec:
@@ -65,7 +67,7 @@ def create_system(forcefield: app.ForceField, topology: app.Topology, spec: Syst
         ewaldErrorTolerance=spec.ewald_tolerance,
         removeCMMotion=spec.remove_cm_motion,
     )
-    if spec.hydrogen_mass_amu and spec.hydrogen_mass_amu > 1.01:
+    if spec.hydrogen_mass_amu and spec.hydrogen_mass_amu > HMR_THRESHOLD_AMU:
         kwargs["hydrogenMass"] = spec.hydrogen_mass_amu * unit.amu
     system = forcefield.createSystem(topology, **kwargs)
     for force in system.getForces():
