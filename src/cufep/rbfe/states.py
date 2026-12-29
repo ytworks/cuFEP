@@ -43,6 +43,7 @@ import openmm.unit as unit
 from cufep.alchemy.factory import MAIN_GROUP, REST2_DQ, REST2_DS, REST2_GROUP, SOFTCORE_GROUP
 from cufep.engine.protocol import HYBRID, canonical_stage, rest2_scale_along_leg
 from cufep.rbfe.hybrid import (
+    BOUNDARY_GROUP,
     HYBRID_GROUP,
     HYBRID_HOT_GROUP,
     HYBRID_LJ_FORCE_NAME,
@@ -182,7 +183,7 @@ class HybridEnergyEvaluator:
                              "is not one that cufep.rbfe.hybrid builds")
         groups = {f.getForceGroup() for f in context.getSystem().getForces()}
         self._has = {g: g in groups for g in (SOFTCORE_GROUP, REST2_GROUP, HYBRID_GROUP, HYBRID_HOT_GROUP,
-                                              HYBRID_MIXED_GROUP)}
+                                              HYBRID_MIXED_GROUP, BOUNDARY_GROUP)}
 
     def _has_hot_environment(self) -> bool:
         for force in self.context.getSystem().getForces():
@@ -286,6 +287,14 @@ class HybridEnergyEvaluator:
             out += self._s * self._per_x(HYBRID_HOT_GROUP)
         if self._has[HYBRID_MIXED_GROUP]:
             out += self._a * self._per_x(HYBRID_MIXED_GROUP)
+        if self._has[BOUNDARY_GROUP]:
+            # The same x may occur at different temperatures. Each torsion has
+            # its own exponent, so this group cannot be scaled as a whole.
+            for i, state in enumerate(self.states):
+                self.context.setParameter(LAMBDA_TORSIONS, state.lambda_hybrid)
+                self.context.setParameter(REST2_DS, state.rest2_energy_scale - 1)
+                out[i] += self._group(BOUNDARY_GROUP)
+            self._set_rest2(1.0)
         return out
 
     def rest2_group(self) -> np.ndarray:

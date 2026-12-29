@@ -20,6 +20,67 @@ def _settings(rcfg) -> dict:
     return data
 
 
+@pytest.mark.parametrize(("name", "n", "first"), [
+    ("hsp90_kung", 19, ("cmpd_16", "cmpd_13")),
+    ("brd41_ash106", 11, ("cmpd_2", "cmpd_5")),
+])
+def test_water_sets_keep_the_input_map_and_the_orientation_of_the_public_results(name, n, first, tmp_path):
+    """The published map is used even on full. Both inputs and predictions identify records by their full title."""
+    from cufep import cli
+    from cufep.benchmarks.configs import BenchmarkFilesError, load_files, read_index, set_configuration
+    from cufep.rbfe.run import edges_of, experiment_of, ligands_of
+
+    config = benchmark_rbfe_config(name, "full")
+    ligands = ligands_of(config)
+    edges, _ = edges_of(config, ligands)
+    assert len(edges) == n and edges[0] == first
+    assert benchmark_rbfe_config(name, "smoke").network.edges == [first]
+    assert experiment_of(config, ligands) == pytest.approx(experiment(name), abs=1e-5)
+    reference = list(published_edges(name).values())
+    assert edges == [(edge["ligand_a"], edge["ligand_b"]) for edge in reference]
+    exp = experiment(name)
+    for edge in reference:
+        assert exp[edge["ligand_b"]] - exp[edge["ligand_a"]] == pytest.approx(edge["exp_ddg"], abs=1e-5)
+    with pytest.raises(BenchmarkFilesError, match="published benchmark map"):
+        set_configuration(name, "rbfe", "full", tmp_path, {"network": {"edges": None}})
+
+    out = tmp_path / "set"
+    for command in ("configs", "run"):
+        refused = CliRunner().invoke(cli.main, ["benchmark", command, name, "--protocol", "abfe", "-o", str(out)])
+        assert refused.exit_code and "--protocol rbfe" in refused.output and not out.exists()
+    args = ["benchmark", "configs", name, "--protocol", "rbfe", "--tier", "full", "-o", str(out)]
+    result = CliRunner().invoke(cli.main, args)
+    assert result.exit_code == 0, result.output
+    whole, files, failed = load_files(out, read_index(out))
+    assert not failed and whole.network.edges == edges
+    assert [cfg.network.edges for _, cfg in files] == [[edge] for edge in edges]
+
+
+def test_water_set_report_preserves_diagnostics_and_rejects_the_other_target_with_identical_ids(tmp_path):
+    import json
+
+    import yaml
+
+    pair = ("cmpd_7", "cmpd_8")
+    ref = experiment("hsp90_kung")
+    edge = _edge(*pair, ref[pair[1]] - ref[pair[0]])
+    diagnostics = {"complex": {"round_trips": 2, "swap_acceptance_neighbour": [0.5],
+                               "gcmc": {"insertions_attempted": [8, 9]}}}
+    edge["repeats"][0]["sampling_diagnostics"] = diagnostics
+    run = _synthetic_run(tmp_path, {lig: ref[lig] for lig in pair}, [edge])
+    (run / "configs").mkdir()
+    (run / "configs" / "benchmark.yaml").write_text(yaml.safe_dump({"benchmark": "hsp90_kung"}))
+    relative.report("hsp90_kung", run)
+    before = (run / "rbfe_report.json").read_text()
+    fields = json.loads(before)
+    assert fields["dg_metrics"]["kendall_tau"] == pytest.approx(1.)
+    assert fields["ddg_metrics"]["rmse"] == pytest.approx(0.)
+    assert fields["edges"][0]["sampling_diagnostics"]["0"] == diagnostics
+    with pytest.raises(ValueError, match="its index names hsp90_kung"):
+        relative.report("brd41_ash106", run)
+    assert (run / "rbfe_report.json").read_text() == before
+
+
 @pytest.mark.parametrize("name", ["tyk2", "a2a"])
 def test_a_relative_benchmark_runs_with_the_settings_of_its_example_on_every_compound_of_the_set(name, tmp_path):
     """The full tier: the settings of the relative example, the protein and every compound of the set, the LOMAP
@@ -101,6 +162,60 @@ def test_the_smoke_tier_runs_the_first_edge_of_the_example_and_never_lengthens_a
     assert benchmark_rbfe_config("tyk2", "smoke", tmp_path / "s").sampling.production_ns == 0.05
     with pytest.raises(KeyError):
         benchmark_rbfe_config("tyk2", "subset")
+
+
+def test_parallel_edges_use_one_locked_network_and_leave_the_saved_gpu_settings_alone(tmp_path, monkeypatch):
+    from cufep import cli
+    from cufep.benchmarks import configs
+    from cufep.rbfe import run
+    from cufep.run import lock_output_directory
+    from cufep.workflow import WorkflowError
+
+    out = (tmp_path / "network").resolve()
+    target = "brd41_ash106"
+    calls = []
+
+    def network(cfg, root, reschedule, log, only_edges=None, experiment=None):
+        assert root == out and not reschedule
+        with pytest.raises(WorkflowError, match="another cufep run"):
+            lock_output_directory(out)
+        calls.append((cfg.network.edges, only_edges, cfg.resources.gpus, experiment))
+        return {"edges": [], "failed_in_this_run": ["failed leg"] if only_edges else []}
+
+    monkeypatch.setattr(run, "_run", network)
+    monkeypatch.setattr(relative, "report", lambda *args: "network report")
+    args = ["benchmark", "run", target, "--protocol", "rbfe", "--tier", "full", "--parallel-edges", "-o", str(out)]
+    result = CliRunner().invoke(cli.main, args)
+    assert result.exit_code == 0 and "network report" in result.output, result.output
+    edges = benchmark_rbfe_config(target, "full").network.edges
+    assert calls == [(edges, None, "auto", experiment(target))]
+    selected = ["~".join(edge) for edge in edges[:2]]
+    index = configs.read_index(out)
+    saved = {p: p.read_bytes() for p in (out / "configs").iterdir()}
+    _, failed, _ = configs.run_benchmark(target, "rbfe", "full", out, only=selected, parallel_edges=True,
+                                        runtime_gpus=[0, 1])
+    assert failed == ["failed leg"] and calls[1] == (edges, selected, [0, 1], experiment(target))
+    assert all(p.read_bytes() == data for p, data in saved.items())
+    with pytest.raises(configs.BenchmarkFilesError, match="not compounds"):
+        configs.run_benchmark(target, "rbfe", "full", out, only=["missing"], parallel_edges=True)
+    (out / "configs" / index["compounds"][-1]["file"]).unlink()
+    with pytest.raises(configs.BenchmarkFilesError, match="cannot be read"):
+        configs.run_benchmark(target, "rbfe", "full", out, parallel_edges=True)
+    assert len(calls) == 2
+
+
+def test_parallel_edges_require_rbfe_and_respect_explicit_gpu_selection(tmp_path):
+    from cufep.benchmarks.configs import BenchmarkFilesError, run_benchmark, write_files
+
+    out = tmp_path / "set"
+    with pytest.raises(BenchmarkFilesError, match="rbfe"):
+        run_benchmark("tyk2", "abfe", "full", out, parallel_edges=True)
+    with pytest.raises(BenchmarkFilesError, match="parallel"):
+        run_benchmark("tyk2", "rbfe", "smoke", out, runtime_gpus=[1])
+    assert not out.exists()
+    write_files("tyk2", "rbfe", "smoke", out, settings={"resources": {"gpus": [0]}})
+    with pytest.raises(BenchmarkFilesError, match="resources.gpus"):
+        run_benchmark("tyk2", "rbfe", "smoke", out, parallel_edges=True, runtime_gpus=[1])
 
 
 @pytest.mark.needs("pdbfixer")

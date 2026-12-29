@@ -93,6 +93,8 @@ class MappingConfig(_Section):
 
 
 class HybridAlchemyConfig(_Section):
+    #: Apply the homogeneous ligand-environment correction in the Hamiltonian, including MC and NPT.
+    ligand_lj_lrc: bool = False
     #: alpha of the soft-core Lennard-Jones of Gapsys et al. 2012 (OpenFE's softcore_alpha)
     softcore_alpha: float = Field(default=0.85, gt=0.0, le=1.0)
     #: the bonded terms between the atoms that are dummies at an end and the physical atoms. separated (the default;
@@ -105,12 +107,24 @@ class HybridAlchemyConfig(_Section):
 DEFAULT_RBFE_WINDOWS = 12
 
 
+class BarOptions(_Section):
+    """Bounds on one redistribution in stage lambda and as a fraction of the adjacent interval."""
+
+    ratio_threshold: float = Field(default=1.4, ge=1.0, strict=True, allow_inf_nan=False)
+    damping: float = Field(default=0.8, gt=0, le=1, strict=True)
+    max_shift: float = Field(default=0.08, gt=0, lt=1, strict=True)
+    max_relative_shift: float = Field(default=0.8, gt=0, lt=1, strict=True)
+
+
 class HybridAdaptiveConfig(_Section):
     """Adaptive lambda scheduling for relative transformations (Midgley et al. 2025).
 
     By default each leg starts from up to 12 windows and adapts independently (docs/rbfe.md).
     """
 
+    placement: Literal["overlap", "bar"] = "overlap"
+    bar_iterations: int = Field(default=2, ge=1, strict=True)
+    bar_options: BarOptions = Field(default_factory=BarOptions)
     overlap_threshold: float = Field(default=0.04, gt=0.0, lt=0.5)
     overlap_matrix: Literal["stage", "pair"] = "stage"
     candidates: int = Field(default=101, ge=3)
@@ -134,6 +148,8 @@ class HybridAdaptiveConfig(_Section):
 
     @model_validator(mode="after")
     def _fit_default_start_to_limits(self):
+        if self.placement == "overlap" and (self.bar_iterations != 2 or self.bar_options != BarOptions()):
+            raise ValueError("bar_iterations and bar_options require lambda_schedule.adaptive.placement: bar")
         if "initial_windows" not in self.model_fields_set:
             # Keep this implicit so later overrides of either limit can also raise the count again.
             self.__dict__["initial_windows"] = min(DEFAULT_RBFE_WINDOWS, self.candidates, self.max_windows)
@@ -227,6 +243,8 @@ def initial_window_problems(schedule: HybridLambdaSchedule, gamd: bool = False, 
 
     if schedule.mode != "adaptive":
         problems = []
+        if schedule.adaptive.placement == "bar":
+            problems.append("lambda_schedule.adaptive.placement: bar needs lambda_schedule.mode: adaptive")
         for leg in ("complex", "solvent"):
             windows = schedule.windows_of(leg)
             n = windows if isinstance(windows, int) else len(windows)
@@ -256,12 +274,50 @@ def initial_window_problems(schedule: HybridLambdaSchedule, gamd: bool = False, 
     return []
 
 
+class NcmcConfig(_Section):
+    """A symmetric switch. With no override, 160 fs per stage at the production timestep."""
+
+    stages: int = Field(default=80, ge=2, multiple_of=2, strict=True)
+    steps_per_stage: int | None = Field(default=None, ge=2, multiple_of=2, strict=True)
+    switching_timestep_fs: float | None = Field(default=None, strict=True, exclude_if=lambda v: v is None)
+
+    @field_validator("switching_timestep_fs")
+    @classmethod
+    def _switching_step(cls, value):
+        if value not in (None, 1, 2, 4):
+            raise ValueError("switching_timestep_fs must be 1, 2 or 4 fs, or null for the production step")
+        return value
+
+
+class WaterSwapConfig(NcmcConfig):
+    enabled: bool = False
+    radius_nm: float = Field(default=0.85, gt=0.0, allow_inf_nan=False)
+    interval_ps: float = Field(default=25.6, gt=0.0, allow_inf_nan=False)
+    center_atom: str = Field(default="auto", min_length=1)
+
+    @field_validator("center_atom")
+    @classmethod
+    def _selector(cls, value):
+        fields = value.split(":")
+        if value != "auto" and (len(fields) != 3 or not all(f.strip() for f in fields[1:])):
+            raise ValueError("water_swap.center_atom must be auto or chain:residue:atom")
+        return value
+
+
 class RbfeGcmcConfig(GcmcConfig):
     """Grand canonical moves of water in the complex leg, on by default in a relative calculation (the owner's
     decision of 2026-11-28), also where the YAML gives only some of their settings; the settings and their basis
     are those of the ABFE (docs/configuration.md), where they are off by default."""
 
     enabled: bool = True
+    ncmc: NcmcConfig | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _single_trial(cls, data):
+        if isinstance(data, dict) and data.get("ncmc") is not None:
+            return {"attempts": 1, "batch_size": 1, "interval_ps": 25.6, **data}
+        return data
 
 
 class TerminalFlipConfig(_Section):
@@ -289,6 +345,7 @@ class RbfeRest2Config(Rest2Config):
     of a relative run until 2026-11-30) also the residues around it in the complex leg."""
 
     region: Literal["ligand", "pocket", "perturbed"] = "perturbed"
+    boundary_torsions: bool = False
 
     @field_validator("scale")
     @classmethod
@@ -299,6 +356,10 @@ class RbfeRest2Config(Rest2Config):
 
 
 class RbfeSampling(SamplingConfig):
+    #: Also measure the two physical tails when the primary estimate is uncorrected.
+    record_lrc: bool = False
+    #: All windows, all atoms (independent of the sparse state-0 solute frames).
+    trajectory_interval_ps: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     #: per lambda window, used for the estimate: 5 ns, the default of OpenFE's relative protocol; one number or
     #: {complex: ..., solvent: ...}
     production_ns: float | LegLengths = 5.0
@@ -307,10 +368,23 @@ class RbfeSampling(SamplingConfig):
     repeats: int = Field(default=1, ge=1)
     rest2: RbfeRest2Config = Field(default_factory=RbfeRest2Config)
     gcmc: RbfeGcmcConfig = Field(default_factory=RbfeGcmcConfig)
+    water_swap: WaterSwapConfig = Field(default_factory=WaterSwapConfig, exclude_if=lambda v: v == WaterSwapConfig())
     terminal_flip: TerminalFlipConfig = Field(default_factory=TerminalFlipConfig)
 
     @model_validator(mode="after")
-    def _no_water_moves(self):
+    def _relative_sampling(self):
+        if self.water_swap.enabled and "gcmc" not in self.model_fields_set:
+            self.gcmc.enabled = False
+        if self.water_swap.enabled and self.gcmc.enabled:
+            raise ValueError("sampling.water_swap requires sampling.gcmc.enabled: false")
+        if self.gcmc.ncmc is not None and (not self.gcmc.enabled or self.gcmc.attempts != 1
+                                           or self.gcmc.batch_size != 1 or not math.isfinite(self.gcmc.interval_ps)):
+            raise ValueError("sampling.gcmc.ncmc requires enabled, one attempt, batch_size: 1 and a finite interval")
+        if self.trajectory_interval_ps is not None:
+            steps = self.trajectory_interval_ps / self.time_per_iteration_ps
+            if not math.isfinite(steps) or round(steps) < 1 or not math.isclose(steps, round(steps), rel_tol=1e-12):
+                raise ValueError("sampling.trajectory_interval_ps must be a positive multiple of "
+                                 "sampling.time_per_iteration_ps")
         if self.relocation_mc.enabled:
             raise ValueError("sampling.relocation_mc is a move of the ABFE; a relative calculation does not have it "
                              "(it has sampling.gcmc)")
@@ -340,7 +414,7 @@ class RbfeSampling(SamplingConfig):
 class RbfeAnalysis(AnalysisConfig):
     #: the Lennard-Jones of the ligand with its surroundings beyond the cutoff is not corrected (OpenFE's
     #: use_dispersion_correction: False for the hybrid; the NonbondedForce of the environment keeps its own)
-    lrc: Literal["none"] = "none"
+    lrc: Literal["none", "reweight"] = "none"
 
 
 class RbfeOutput(OutputConfig):
@@ -368,6 +442,12 @@ class RbfeConfig(CommonConfig):
             problems.append("membrane.complex_leg: water is a setting of the ABFE; a relative calculation runs the "
                             "complex leg in the bilayer")
         rest2 = self.sampling.rest2
+        if rest2.boundary_torsions and (rest2.scale <= 1 or rest2.region != "perturbed"):
+            problems.append("sampling.rest2.boundary_torsions requires region perturbed and scale > 1")
+        if self.alchemy.ligand_lj_lrc and (self.analysis.lrc != "none" or self.sampling.record_lrc):
+            problems.append("alchemy.ligand_lj_lrc requires analysis.lrc none and sampling.record_lrc false")
+        if self.sampling.record_lrc and not self.analysis.lrc_cutoff_nm > self.dynamics.cutoff_nm:
+            problems.append("sampling.record_lrc requires analysis.lrc_cutoff_nm above dynamics.cutoff_nm")
         problems += initial_window_problems(self.lambda_schedule, gamd=self.sampling.gamd.enabled,
                                             rest2_scale=rest2.scale)
         if self.lambda_schedule.mode == "fixed":
@@ -381,6 +461,11 @@ class RbfeConfig(CommonConfig):
                             f"its first windows; with {schedule.adaptive.start_configurations} there is no such "
                             "start for given windows")
         problems += gcmc_problems(self)
+        if self.sampling.water_swap.enabled or self.sampling.gcmc.ncmc is not None:
+            if self.forcefield.water != "amber14/tip3p.xml":
+                problems.append("sampling.water_swap and sampling.gcmc.ncmc support amber14/tip3p.xml only")
+            if self.dynamics.timestep_fs not in (2, 4) or self.sampling.gamd.enabled:
+                problems.append("sampling.water_swap and sampling.gcmc.ncmc require 2 or 4 fs without GaMD")
         if rest2.region == "perturbed" and rest2.residues:
             problems.append("sampling.rest2.region: perturbed heats atoms of the ligand only, and "
                             f"sampling.rest2.residues names {len(rest2.residues)} residue(s) of the protein; "

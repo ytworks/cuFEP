@@ -129,6 +129,7 @@ SOFTCORE_ALPHA = 0.85
 HYBRID_GROUP = 4          # core bonds, angles and improper torsions (not scaled by REST2)
 HYBRID_HOT_GROUP = 5      # Lennard-Jones inside the ligand and core proper torsions (times s with REST2)
 HYBRID_MIXED_GROUP = 6    # Lennard-Jones inside the ligand of a hot and a cold atom (times sqrt(s) with REST2)
+BOUNDARY_GROUP = 7        # proper torsions crossing the REST2 boundary, s^(n_hot/4)
 
 HYBRID_LJ_FORCE_NAME = "cufep_hybrid_lj"
 LIGAND_COULOMB_FORCE_NAME = "cufep_ligand_coulomb"
@@ -236,6 +237,7 @@ class HybridSystem:
     rest2: bool = False
     rest2_atoms: tuple[int, ...] = ()
     rest2_torsions: int = 0
+    boundary_terms: int = 0
     #: pairs of bonded atoms of the hybrid System (bonds and constraints of both end states)
     bonds: frozenset = field(default_factory=frozenset)
     #: with dummy_bonded_terms "separated": the junctions of both ends (cufep.rbfe.junctions.Junction.to_dict) and
@@ -334,7 +336,8 @@ def perturbed_atoms(core: set[int], unique: set[int], terms_with_unique, core_te
 
 def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.System, positions_b, ligand_b,
                        core_map: dict[int, int], softcore_alpha: float = SOFTCORE_ALPHA, rest2: bool = False,
-                       rest2_atoms=(), dummy_bonded_terms: str = "all", rest2_region: str = "ligand") -> HybridSystem:
+                       rest2_atoms=(), dummy_bonded_terms: str = "all", rest2_region: str = "ligand",
+                       boundary_torsions: bool = False, ligand_lj_lrc: bool = False) -> HybridSystem:
     """The hybrid System of two end states.
 
     ``system_a`` and ``system_b`` hold the same environment, atom for atom in the same order, and the
@@ -907,9 +910,8 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     sc.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic)
     sc.setCutoffDistance(nb.getCutoffDistance())
     sc.setUseSwitchingFunction(False)
-    # no correction of the ligand-environment Lennard-Jones beyond the cutoff, as OpenFE's relative protocol
-    # (`use_dispersion_correction: False` for the hybrid; analysis.lrc: none)
-    sc.setUseLongRangeCorrection(False)
+    # Only ligand-environment interaction groups. The environment's own correction is unchanged.
+    sc.setUseLongRangeCorrection(ligand_lj_lrc)
     environment = set(env)
     for group in (core_set, old_set, new_set):
         if group:
@@ -954,7 +956,33 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
         force.addGlobalParameter(LAMBDA_TORSIONS, 0.0)
     if rest2:
         propers.addGlobalParameter(REST2_DS, 0.0)
+    boundary = None
+    if boundary_torsions:
+        if not rest2 or rest2_region != "perturbed":
+            raise AlchemyError("boundary_torsions requires perturbed REST2")
+        boundary = mm.CustomTorsionForce(f"(1+rest2_ds)^exponent*U; U = {CORE_TORSION_ENERGY}")
+        boundary.setName("cufep_rest2_boundary")
+        boundary.setForceGroup(BOUNDARY_GROUP)
+        boundary.addGlobalParameter(REST2_DS, 0.0)
+        boundary.addGlobalParameter(LAMBDA_TORSIONS, 0.0)
+        for i in range(propers.getNumPerTorsionParameters()):
+            boundary.addPerTorsionParameter(propers.getPerTorsionParameterName(i))
+        boundary.addPerTorsionParameter("exponent")
+        # A common term has identical parameters at both ends. Remove it from the
+        # unscaled force exactly once. Only bonded chains are proper dihedrals.
+        for i in range(standard_torsions.getNumTorsions()):
+            *atoms, period, phase, k = standard_torsions.getTorsionParameters(i)
+            n = sum(atom in region for atom in atoms)
+            if 0 < n < 4 and proper(atoms) and k.value_in_unit(_KJ):
+                term = [period, phase.value_in_unit(_RAD), k.value_in_unit(_KJ)]
+                boundary.addTorsion(*atoms, term + term + [n / 4])
+                standard_torsions.setTorsionParameters(i, *atoms, period, phase, 0.0)
     for atoms, values in core_torsions:
+        if boundary is not None and proper(atoms):
+            n = sum(atom in region for atom in atoms)
+            if 0 < n < 4 and (values[2] or values[5]):
+                boundary.addTorsion(*atoms, [*values, n / 4])
+                continue
         # a proper torsion carries s if its four atoms are hot, as those of the PeriodicTorsionForce
         # (_move_hot_torsions); the whole ligand is hot unless the region is the perturbed one
         (propers if proper(atoms) and set(atoms) <= region else impropers).addTorsion(*atoms, values)
@@ -962,6 +990,9 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     propers.setForceGroup(HYBRID_HOT_GROUP)
     out.addForce(impropers)
     out.addForce(propers)
+    n_boundary = boundary.getNumTorsions() if boundary is not None else 0
+    if n_boundary:
+        out.addForce(boundary)
     if "CMMotionRemover" in forces_a:
         out.addForce(mm.CMMotionRemover(forces_a["CMMotionRemover"].getFrequency()))
     n_rest2_torsions = _move_hot_torsions(out, region, bonds_hybrid) if rest2 else 0
@@ -975,7 +1006,8 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     return HybridSystem(system=out, positions=positions, core=tuple(core), unique_old=tuple(unique_old),
                         unique_new=tuple(unique_new), a_to_hybrid=a_to_h, b_to_hybrid=b_to_h,
                         parameters_a=params_a, parameters_b=params_b, softcore_alpha=float(softcore_alpha),
-                        rest2=bool(rest2), rest2_atoms=hot_env, rest2_torsions=n_rest2_torsions,
+                        rest2=bool(rest2), rest2_atoms=hot_env, rest2_torsions=n_rest2_torsions + n_boundary,
+                        boundary_terms=n_boundary,
                         bonds=frozenset(bonds_hybrid), junctions=tuple(j.to_dict() for j in junctions),
                         torsions_off_at_an_end=sum(atoms in torsions_off["old"] for atoms, *_rest in old_unique)
                         + sum(atoms in torsions_off["new"] for atoms, *_rest in new_unique),

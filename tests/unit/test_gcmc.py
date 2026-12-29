@@ -395,7 +395,7 @@ def test_a_window_of_the_precalculation_starts_with_the_waters_of_its_configurat
     assert np.array_equal(plain["config"][3], moves.initial_on())
 
 
-def test_the_walk_back_from_the_decoupled_end_has_the_waters_of_the_md_there(water_ligand_system):
+def test_the_walk_back_from_the_decoupled_end_has_the_waters_of_the_md_there(water_ligand_system, monkeypatch):
     """Review of 7d9b4eb: windows started from the decoupled end (``lambda_schedule.decoupled_end_start``) in a leg
     with grand canonical moves of water whose windows run on workers. The MD at the end ran on a worker, which made
     the moves (insertions), and the walk back from its end ran in the Context of the leg, which had nothing that
@@ -454,19 +454,32 @@ def test_the_walk_back_from_the_decoupled_end_has_the_waters_of_the_md_there(wat
     # decoupled-side windows give up, a move every 20 steps (sampling.gcmc.interval_ps of the spec, 0.04 ps)
     settings = AlsSettings(window_ps=0.1, equilibration_ps=0.04, sample_interval_ps=0.02, walk_ps=0.02)
     leg = context(62)
+    # The test needs a changed mask. With CPU PME even the high chemical potential
+    # can leave all 245 original waters and no insertion (OPENMM_CPU_THREADS=1).
+    # Script the two insertions at the end only, keeping the real switch and MD.
+    inserted = iter(moves.ghosts[:2])
+
+    def insert(mover, state):
+        assert mover.context is leg[0] and state == states[-1]
+        on = mover.on
+        on[next(inserted)] = True
+        mover.set_on(on)
+
     streams = []
     original = worker_module.stream_seed
-    worker_module.stream_seed = lambda *key: streams.append(key) or original(*key)
-    try:
+    with monkeypatch.context() as patch:
+        patch.setattr(worker_module, "stream_seed", lambda *key: streams.append(key) or original(*key))
+        patch.setattr(GcmcMover, "attempt", insert)
         # the leg as it is started (no start in a new process before: start number 0)
         run = types.SimpleNamespace(log=lambda line: None, job=types.SimpleNamespace(recoveries=[]))
         made, (leg_mover, _steps) = from_both_ends(run, spec, *leg, states, settings,
                                                    {"windows": 2, "end_md_ps": None})
-    finally:
-        worker_module.stream_seed = original
     assert streams == [(5, 0, LEG_PROCESS_WORKER, GCMC_STREAM)]          # no worker of a pool has it
     waters = made["starts"][-1][3]                  # what the MD at the end left (the last window starts there)
-    assert int(waters.sum()) > int(moves.initial_on().sum())                     # (insertions were made)
+    expected = moves.initial_on()
+    expected[moves.ghosts[:2]] = True
+    np.testing.assert_array_equal(waters, expected)
+    np.testing.assert_array_equal(leg_mover.switch.on, expected)
     workers = pool_workers(Pool(), spec, leg[0], leg_mover)
     assert workers["mover"] is leg_mover                                         # one mover of the Context
     precalculation_starts(*leg, states, 300.0, 2.0, settings, decoupled_end=made, **workers)

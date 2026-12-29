@@ -4,6 +4,10 @@
 [概要](https://github.com/ytworks/cuFEP/wiki/Accuracy-ja) ·
 [ABFE](https://github.com/ytworks/cuFEP/wiki/Accuracy-ABFE-ja)
 
+[4標的の検証計画](https://github.com/ytworks/cuFEP/blob/main/docs/plans/2026-12-29-rbfe-grandfep-accuracy.md)
+では TYK2 と A2A で候補を選び、両標的に HSP90 Kung と BRD4 ASH106 を加えて独立確認します。
+新標的は公開マップの辺と方向を固定します。短縮試験は精度表から除外します。
+
 相対結合自由エネルギー (`cufep rbfe`) は各セットの LOMAP ネットワーク上で、計算当時の既定値で
 求めました。各 leg の初期窓数は 9、lambda window あたり 5 ns の
 production、edge ごとに 1 回の計算: TYK2 はコミット 172ef9f、A2A はコミット 773cb0f。化合物の dG はネットワークから求めた

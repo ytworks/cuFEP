@@ -249,6 +249,12 @@ must fit the candidate grid and the cap. In fixed mode, omitting `lambda_schedul
 gives each leg 12 evenly spaced λ values, including 0 and 1. RBFE with REST2 requires
 a nonempty hot region and at least one intermediate window with a scale above 1 per leg.
 
+RBFE has optional [fixed-count BAR placement and all-window trajectories](rbfe-windows.md),
+[Water-Swap and GCNCMC](rbfe-water.md), [boundary torsions](rbfe.md#lambda-windows)
+and [two forms of ligand dispersion correction](rbfe.md#ligandenvironment-dispersion).
+The [comparison plan](plans/2026-12-29-rbfe-grandfep-accuracy.md) uses one control
+with the existing defaults and the same prepared systems for every protocol.
+
 For ABFE the precalculation starts from `lambda_schedule.adaptive.initial_windows`. Each stage is given
 either as a number of evenly spaced windows or as its lambda values, an increasing list from
 0.0 to 1.0. The values need not be evenly spaced, and each must be one of the `candidates`

@@ -35,6 +35,17 @@ def load_registry() -> dict:
     return yaml.safe_load((Path(__file__).parent / "registry.yaml").read_text())
 
 
+def benchmark_entry(name: str, protocol: str) -> dict:
+    """Validate protocol support before creating a directory or reading another protocol's results."""
+    registry = load_registry()
+    if name not in registry:
+        raise KeyError(f"unknown benchmark '{name}' (available: {', '.join(registry)})")
+    entry = registry[name]
+    if protocol == "abfe" and "example" not in entry:
+        raise ValueError(f"{name} is an RBFE-only benchmark. Use --protocol rbfe with --tier smoke or full.")
+    return entry
+
+
 def read_reference(name: str) -> dict[str, dict]:
     entry = load_registry()[name]
     with open(data_root() / entry["reference"]) as fh:
@@ -64,10 +75,7 @@ def example_notices(name: str) -> tuple[Path, list[str]]:
     says of it what ``cufep run`` says."""
     from cufep.config.schema import load_config_with_notices
 
-    registry = load_registry()
-    if name not in registry:
-        raise KeyError(f"unknown benchmark '{name}' (available: {', '.join(registry)})")
-    path = data_root() / registry[name]["example"]
+    path = data_root() / benchmark_entry(name, "abfe")["example"]
     return path, load_config_with_notices(path)[1]
 
 
@@ -82,12 +90,9 @@ def benchmark_config(name: str, tier: str, out_dir: str | Path | None = None) ->
     """
     from cufep.config.schema import load_config
 
-    registry = load_registry()
-    if name not in registry:
-        raise KeyError(f"unknown benchmark '{name}' (available: {', '.join(registry)})")
+    entry, root = benchmark_entry(name, "abfe"), data_root()
     if tier not in TIERS:
         raise KeyError(f"unknown tier '{tier}' (available: {', '.join(TIERS)})")
-    entry, root = registry[name], data_root()
     data = load_config(root / entry["example"]).model_dump(mode="json")
     data["system"].update(protein=str(root / entry["protein"]), ligand=str(root / entry["ligands"]))
     data["output"]["dir"] = str(out_dir or Path("runs") / f"benchmark_{name}_{tier}")
@@ -240,6 +245,7 @@ def report(name: str, run_dir: str | Path, write: bool = True) -> str:
     no ligand at all is written as such, so that the files of an earlier, better state of the
     directory are not left to be read as the current result.
     """
+    benchmark_entry(name, "abfe")
     run_dir = Path(run_dir)
     reference = read_reference(name)
     summary = json.loads((run_dir / "summary.json").read_text())
@@ -572,6 +578,7 @@ def freeze_schedules(name: str, run_dir: str | Path, dest: str | Path | None = N
     from cufep.files import publish
     from cufep.workflow import WorkflowError, _kind_of, refuse_links_on_the_way
 
+    benchmark_entry(name, "abfe")
     run_dir = Path(run_dir)
     dest = Path(dest) if dest else run_dir / "frozen_schedules"
     # the schedules of the legs of the repeats of the run: repeat_<n> as a run names them, and no other directory

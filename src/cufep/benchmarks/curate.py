@@ -10,6 +10,10 @@ A2A: the source SDF holds 29 records for 17 compounds (rotamers "U"/"D", enantio
 record per compound in its results file. The rule is therefore: take the record that the
 FEP+ results file reports, which is neutral for every compound.
 
+HSP90 Kung and BRD4 ASH106: one neutral record per compound. Preserve the number in
+the source name ("cmpd 2 (methyl)" becomes "cmpd_2"), and keep the original name for
+joining the input edge list and the predictions.
+
 Run from the repository root:  python -m cufep.benchmarks.curate
 """
 from __future__ import annotations
@@ -46,6 +50,9 @@ def read_fepplus(path: Path) -> list[tuple[str, float, float]]:
 
 def compound_id(record_name: str) -> str:
     """'4b D' -> '4b', '4jS' -> '4j', '4kU' -> '4k', 'ejm_31' -> 'ejm_31'."""
+    numbered = re.fullmatch(r"cmpd (\d+)(?: \(.+\))?", record_name)
+    if numbered:
+        return f"cmpd_{numbered[1]}"
     name = record_name.split()[0]
     m = re.fullmatch(r"(4[a-z])[A-Z]?", name)
     return m.group(1) if m else name
@@ -70,6 +77,9 @@ def curate(set_dir: Path, sdf_name: str, results_name: str, rule: str) -> list[d
         out_records.append("\n".join(lines))
         rows.append({"compound": cid, "sdf_record": name, "formal_charge": charge, "exp_dg_kcal_mol": f"{exp:.3f}",
                      "fepplus_dg_kcal_mol": f"{pred:.3f}", "selection_rule": rule})
+    if set_dir.name in {"hsp90_kung", "brd41_ash106"} and len(rows) != len(records):
+        raise SystemExit(f"{set_dir.name}: expected one neutral compound for each input record")
+
     from cufep.files import publish_text, publish_with
 
     publish_text(set_dir / "ligands.sdf", "".join(r + "$$$$\n" for r in out_records))
@@ -94,6 +104,10 @@ def main(root: Path = Path(".")) -> None:
     tyk2 = curate(bench / "tyk2", "tyk2_ligands.sdf", "tyk2_out.csv", "only record of the compound (neutral)")
     a2a = curate(bench / "a2a", "a2a_hip278_ligands.sdf", "a2a_hip278_sbpkacorr_out.csv",
                  "neutral record reported in the FEP+ results file")
+    for source in ("hsp90_kung", "brd41_ASH106"):
+        rows = curate(bench / source.lower(), f"{source}_ligands.sdf", f"{source}_out.csv",
+                      "only record of the compound (neutral)")
+        print(f"{source}: {len(rows)} compounds, published network")
     for name, rows in (("tyk2", tyk2), ("a2a", a2a)):
         exp = [float(r["exp_dg_kcal_mol"]) for r in rows]
         print(f"{name}: {len(rows)} compounds, exp dG {min(exp):.2f} .. {max(exp):.2f} kcal/mol, "

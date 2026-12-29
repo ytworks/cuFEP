@@ -35,7 +35,9 @@ def test_documented_defaults_are_the_defaults_of_the_code(repo):
     ({"membrane": {"enabled": True, "complex_leg": "water"}}, "complex_leg"),
     ({"network": {"edges": [["a", "a"]]}}, "to itself"),
     ({"network": {"edges": [["a", "b"], ["b", "a"]]}}, "twice"),
-    ({"analysis": {"lrc": "reweight"}}, "lrc"),
+    ({"analysis": {"lrc": "isotropic"}}, "lrc"),
+    ({"analysis": {"lrc": "reweight"}, "alchemy": {"ligand_lj_lrc": True}}, "ligand_lj_lrc"),
+    ({"sampling": {"rest2": {"scale": 1, "boundary_torsions": True}}}, "boundary_torsions"),
     # Explicit starts must fit both limits.
     ({"lambda_schedule": {"adaptive": {"initial_windows": 12, "candidates": 11}}},
      "12 windows do not fit on 11 candidates"),
@@ -306,7 +308,8 @@ def test_the_defaults_of_a_relative_run_are_the_perturbed_region_of_rest2_and_th
     from cufep.config.schema import Rest2Config
 
     default = RbfeConfig.model_validate(_minimal()).sampling
-    assert default.rest2.model_dump(mode="json") == {**Rest2Config().model_dump(mode="json"), "region": "perturbed"}
+    assert default.rest2.model_dump(mode="json") == {
+        **Rest2Config().model_dump(mode="json"), "region": "perturbed", "boundary_torsions": False}
     assert default.terminal_flip.model_dump(mode="json") == {
         "enabled": True, "interval_ps": 2.5, "opposite_substituent_stays": True}
     for region in ("pocket", "ligand"):

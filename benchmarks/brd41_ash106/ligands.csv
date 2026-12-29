@@ -1,0 +1,9 @@
+compound,sdf_record,formal_charge,exp_dg_kcal_mol,fepplus_dg_kcal_mol,selection_rule
+cmpd_5,cmpd 5 (1-Butenyl),0,-7.640,-8.530,only record of the compound (neutral)
+cmpd_2,cmpd 2 (methyl),0,-9.590,-7.550,only record of the compound (neutral)
+cmpd_3,cmpd 3 (Allyl),0,-7.090,-7.710,only record of the compound (neutral)
+cmpd_9,cmpd 9 (methoxyethyl),0,-7.220,-6.930,only record of the compound (neutral)
+cmpd_6,cmpd 6 (ethyl),0,-8.590,-7.850,only record of the compound (neutral)
+cmpd_8,cmpd 8 (n-Butyl),0,-7.660,-8.590,only record of the compound (neutral)
+cmpd_7,cmpd 7 (n-propyl),0,-7.020,-7.910,only record of the compound (neutral)
+cmpd_4,cmpd 4 (Crotyl),0,-8.640,-8.390,only record of the compound (neutral)

@@ -57,8 +57,9 @@ exchange をマシンの全 GPU で行い、結合自由エネルギーを標準
   GPU 1 枚に複数載せます。GPU 1 枚でも動きます。
 - **再開できる。** 計算は止めて続きから再開できます。1 つの leg だけを、長くしたり lambda window を
   増やしたりして計算し直すことができ、残りの結果はそのまま使われます。
-- **ベンチマーク。** Schrödinger の公開結合自由エネルギーベンチマークのキナーゼ (TYK2) と、脂質
-  二重膜中の GPCR (A2A) で、実験値と、そこで公開されている FEP+ の予測値に対して比較します。
+- **ベンチマーク。** Schrödinger の公開結合自由エネルギーベンチマークの実験値と FEP+ の予測値を
+  使って比較します。TYK2 と A2A は ABFE と RBFE に対応します。HSP90 Kung と BRD4 ASH106 では
+  水の置換を調べるために公開されたネットワークで RBFE を計算できます。
 
 ## 仕組み
 
@@ -288,6 +289,8 @@ move を行い、`membrane.enabled` のときは complex leg を二重膜に入�
 |---|---|---|
 | [examples/rbfe_tyk2](examples/rbfe_tyk2) | TYK2 キナーゼ (PDB 4GIH)、水中 | ejm_31 -9.54、ejm_46 -11.31、ejm_49 -7.75 |
 | [examples/rbfe_a2a_membrane](examples/rbfe_a2a_membrane) | アデノシン A2A 受容体 (PDB 5OLZ)、POPC 二重膜中 | 4e -12.07、4b -9.96、4o -11.36 |
+| [examples/rbfe_hsp90_kung](examples/rbfe_hsp90_kung) | HSP90 Kung (PDB 3RLP)、水中 | cmpd_16 -10.33、cmpd_13 -10.15 |
+| [examples/rbfe_brd41_ash106](examples/rbfe_brd41_ash106) | BRD4 (PDB 5I88)、Asp106 をプロトン化 | cmpd_2 -9.59、cmpd_5 -7.64 |
 
 ```bash
 cufep rbfe plan examples/rbfe_tyk2/config.yaml
@@ -305,6 +308,8 @@ cufep benchmark run tyk2 --tier subset    # 5 リガンド
 cufep benchmark run a2a --tier full       # 全リガンド
 cufep benchmark report tyk2 runs/benchmark_tyk2_subset
 cufep benchmark configs tyk2 --tier full --settings settings.yaml -o runs/tyk2_openff230   # 設定ファイルだけ
+cufep benchmark plan hsp90_kung --protocol rbfe
+cufep benchmark run brd41_ash106 --protocol rbfe --tier smoke
 ```
 
 ベンチマークは、セットの化合物ごと(リガンド。`--protocol rbfe` ではネットワークの辺)に 1 つの設定ファイルを
@@ -314,17 +319,21 @@ cufep benchmark configs tyk2 --tier full --settings settings.yaml -o runs/tyk2_o
 `forcefield: {ligand: openff-2.3.0}`)をセットの例の設定の上に重ねます。`configs` は何も流さずにファイルだけを書き、`run` は
 あるファイルをそのまま流します。止まったセットは同じコマンドで続きを流し、違う設定は違いを示して断ります。
 
-| セット | 標的 | リガンド |
-|---|---|---|
-| `tyk2` | TYK2 キナーゼ (PDB 4GIH) | 16 |
-| `a2a` | アデノシン A2A 受容体 (PDB 5OLZ)、二重膜中 | 17 化合物 (29 状態) |
+| セット | 標的 | リガンド | RBFE の辺数 | 計算法 |
+|---|---|---:|---:|---|
+| `tyk2` | TYK2 キナーゼ (PDB 4GIH) | 16 | 22 | ABFE、RBFE |
+| `a2a` | アデノシン A2A 受容体 (PDB 5OLZ)、二重膜中 | 17 化合物 (29 状態) | 21 | ABFE、RBFE |
+| `hsp90_kung` | HSP90 Kung (PDB 3RLP) | 11 | 19 | RBFE |
+| `brd41_ash106` | BRD4 ASH106 (PDB 5I88) | 8 | 11 | RBFE |
 
-セットは、その example の設定 (`examples/kinase_tyk2/config.yaml`、`examples/membrane_a2a/config.yaml`:
+絶対計算のセットは、その example の設定 (`examples/kinase_tyk2/config.yaml`、`examples/membrane_a2a/config.yaml`:
 lambda window あたり 5 ns の production、それ以外は既定値) で動きます。`--settings`、`--repeats`、`--gpus` が
 なければ、違うのは入力ファイル、計算するリガンドの選び方と出力先だけで (smoke はさらにサンプリングを短くし、計算は
 1 回)、example のリガンドはセットのリガンドの 1 つです。リガンドごとに 3 回計算します (既定値)。`--repeats` で回数を
 変えられます。相対計算のセット (`--protocol rbfe`) は、そのセットの相対計算の example の設定で、edge ごとに 1 回
-計算します。入力は
+計算します。`--tier smoke` は 1 辺の短縮計算、`--tier full` は全辺の計算です。TYK2 と A2A は LOMAP を
+使います。HSP90 と BRD4 は公開された変換マップの辺と向きを保ちます。レポートの `rbfe_report.json` には
+順位相関、誤差、記録されたレプリカ交換と水移動の統計が入ります。入力は
 [Schrödinger の公開結合自由エネルギーベンチマーク](https://github.com/schrodinger/public_binding_free_energy_benchmark)
 (Ross ら 2023、MIT ライセンス。[benchmarks/README.md](benchmarks/README.md)) のものです。レポートは
 cuFEP を、実験値と、セットとともに公開されている FEP+ の予測値と比較します。FEP+ の値は相対計算を

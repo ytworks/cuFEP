@@ -1161,7 +1161,8 @@ def test_a_leg_whose_ghosts_run_out_stops_and_no_worker_is_restarted(tmp_path, g
 
 
 # ---- relative transformations (cufep.rbfe) ------------------------------------------------------------------
-@pytest.fixture(scope="module", params=[False, True, "perturbed"], ids=["plain", "rest2", "rest2-perturbed"])
+@pytest.fixture(scope="module", params=[False, True, "perturbed", "boundary-lrc"],
+                ids=["plain", "rest2", "rest2-perturbed", "boundary-lrc"])
 def hybrid_leg(request):
     """Toluene into phenol in a 3.2 nm box of water (large enough for the plugin), the hybrid System of the two;
     with REST2 a dozen water atoms are hot too, or, with the perturbed region, a part of the ligand alone is hot
@@ -1172,9 +1173,11 @@ def hybrid_leg(request):
 
     system_a, pos_a, ligand_a, system_b, pos_b, ligand_b, core, box = build_hybrid_edge(box_nm=3.2)
     rest2 = bool(request.param)
-    perturbed = request.param == "perturbed"
+    enhanced = request.param == "boundary-lrc"
+    perturbed = request.param == "perturbed" or enhanced
     hot = list(range(len(ligand_a), len(ligand_a) + 12)) if rest2 and not perturbed else []
     hybrid = make_hybrid_system(system_a, pos_a, ligand_a, system_b, pos_b, ligand_b, core, rest2=rest2,
+                                boundary_torsions=enhanced, ligand_lj_lrc=enhanced,
                                 rest2_atoms=hot, rest2_region="perturbed" if perturbed else "ligand")
     assert (set(hybrid.rest2_ligand_atoms) != set(hybrid.ligand_atoms)) == (perturbed or not rest2)
     schedule = fixed_schedule(["morph"], {"morph": 8}, rest2_scale=3.0 if rest2 else 1.0)
@@ -1494,16 +1497,29 @@ def test_the_trial_energies_of_a_hybrid_ligand_on_the_gpu_are_those_of_the_proce
 
 @needs_cuda
 @pytest.mark.parametrize("backend", ["openmm", pytest.param("cupotential", marks=needs_plugin)])
-def test_waters_switched_in_a_hybrid_context_give_the_energies_of_a_system_built_so(hybrid_gcmc_leg, backend):
+@pytest.mark.parametrize("live_tail", [False, True])
+def test_waters_switched_in_a_hybrid_context_give_the_energies_of_a_system_built_so(
+    hybrid_gcmc_leg, backend, live_tail
+):
     """A Context of the hybrid leg (the ghosts of the start off) whose ghosts are switched on gives the energies of the
     hybrid with every water in every window, and switched back those it had (the NonbondedForce, or the plugin's
     force in its place, and the Lennard-Jones of the hybrid ligand with its environment)."""
+    from dataclasses import replace
+
     import openmm.unit as u
 
-    from cufep.sampling.gcmc import WaterSwitch
+    from cufep.rbfe.dispersion import fixed_cell_correction
+    from cufep.sampling.gcmc import WaterSwitch, hybrid_lj_force
 
     hybrid, every, schedule, box, moves = hybrid_gcmc_leg
     be = get_backend(backend)
+    if live_tail:
+        # Compare the changing mask to OpenMM's native correction on a static reference.
+        hybrid = replace(hybrid, system=mm.XmlSerializer.clone(hybrid.system))
+        every = mm.XmlSerializer.clone(every)
+        for system in (hybrid.system, every):
+            hybrid_lj_force(system)[0].setUseLongRangeCorrection(True)
+        fixed_cell_correction(hybrid, moves, box)
 
     def context_of(system):
         ctx = be.make_context(be.prepare_system(system),
@@ -1557,6 +1573,43 @@ def test_replica_exchange_of_a_hybrid_leg_with_grand_canonical_moves_of_water(tm
         [0, k * moves.attempts] * 5
     assert counts[:, :, 1].sum() > 0                                        # (insertions were made)
     assert np.allclose(data["volume"], abs(np.linalg.det(box)), rtol=1e-6)  # no barostat
+
+
+@needs_cuda
+@pytest.mark.parametrize("backend", ["openmm", pytest.param("cupotential", marks=needs_plugin)])
+@pytest.mark.parametrize("grand", [False, True])
+def test_hybrid_switching_trials_on_gpu(tmp_path, hybrid_gcmc_leg, backend, grand):
+    """The private CUDA proposal and production Context share a device on each worker."""
+    from dataclasses import replace
+
+    from cufep.sampling.swap_spec import WaterSwapSpec
+
+    hybrid, every, schedule, box, moves = hybrid_gcmc_leg
+    switch = {"stages": 4, "steps_per_stage": 4, "switching_timestep_fs": 1.0}
+    gcmc, swap = None, None
+    if grand:
+        gcmc = replace(moves, attempts=1, batch_size=1, interval_ps=0.2, ncmc=switch)
+    else:
+        swap = WaterSwapSpec(moves.waters, int(moves.ligand_heavy[0]), moves.radius_nm,
+                              0.2, float(np.linalg.det(box)), **switch)
+    system = hybrid.system if grand else every
+    spec = LegSpec("hybrid-ncmc", mm.XmlSerializer.serialize(system), [s.to_dict() for s in schedule.states],
+                   system.getNumParticles(), protocol="hybrid", backend=backend, temperature_K=300.,
+                   pressure_bar=None if grand else 1., barostat="none" if grand else "membrane",
+                   timestep_fs=2., steps_per_iteration=100, seed=3, gcmc=gcmc, relocation=swap)
+    devices = [0, 1] if _gpu_count() >= 2 else [0]
+    with ReplicaExchangeSampler(spec, tmp_path / "hrex", devices=devices, log=lambda _: None) as sampler:
+        sampler.initialize(hybrid.positions, box)
+        sampler.run(4, record_stride=1, checkpoint_stride=2)
+    samples = read_samples(tmp_path / "hrex")
+    trials = samples["ncmc"]
+    assert trials.shape == (4, len(schedule.states), 1, 6)
+    assert np.isfinite(trials[..., 2]).any()
+    assert np.isfinite(trials[..., 3:]).all()
+    assert np.isfinite(samples["u"][np.arange(4)[:, None], np.arange(spec.n_states), samples["states"]]).all()
+    if grand:
+        np.testing.assert_array_equal(trials[:, :, 0, 4], samples["gcmc"][..., 4])
+        np.testing.assert_allclose(samples["volume"], abs(np.linalg.det(box)), rtol=1e-6)
 
 
 # ------------------------------------------------------------------------- the restraint on the receptor

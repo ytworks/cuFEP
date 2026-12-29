@@ -141,7 +141,7 @@ def check_windows_of_the_solvent_leg(rcfg: RbfeConfig, out_dir: Path, edges, onl
     started again in a new process, is started by no run of complex legs alone (review of 8913d6d: the complex leg
     was set aside first, and then ended, or waited 89 looks for a start that never came)."""
     from cufep.alchemy.schedule import rest2_scale_differs, scale_named
-    from cufep.rbfe.leg import STAGES, check_rest2_windows
+    from cufep.rbfe.leg import STAGES, check_bar_placement, check_rest2_windows
     from cufep.workflow import _kind_of, _schedule_of_this_leg, leg_state, link_on_the_way
 
     s = rcfg.lambda_schedule
@@ -173,6 +173,7 @@ def check_windows_of_the_solvent_leg(rcfg: RbfeConfig, out_dir: Path, edges, onl
 
                 schedule = _schedule_of_this_leg(solvent / "schedule.yaml", "solvent", STAGES)
                 check_rest2_windows(schedule, solvent / "schedule.yaml")
+                check_bar_placement(rcfg, schedule, solvent / "schedule.yaml", "solvent")
                 if hasattr(getattr(rcfg, "sampling", None), "gamd"):
                     check_config(schedule, rcfg.sampling.gamd)
             except Exception as exc:  # noqa: BLE001  (what it cannot be read as is said)
@@ -983,6 +984,14 @@ def dummy_terms_of_leg(result: dict, leg_dir: Path) -> str | None:
     return "separated" if hybrid.get("junctions") else DUMMY_TERMS_NOT_NAMED
 
 
+def _sampling_diagnostics(result: dict) -> dict:
+    """Keep the per-window numbers with the edge even when the run's large leg directories are removed."""
+    analysis = result.get("analysis") or {}
+    values = {key: analysis[key] for key in ("round_trips", "swap_acceptance_neighbour") if key in analysis}
+    values.update({key: result[key] for key in ("md_ps", "gcmc", "water_swap", "ncmc") if result.get(key) is not None})
+    return values
+
+
 def edge_result(edge_dir: Path, a: str, b: str, repeats: int, failed_now: dict | None = None) -> dict:
     """ddG of an edge from the results of its legs (kcal/mol); repeats are averaged, their standard deviation
     given (as the ABFE combines repeats).
@@ -1058,6 +1067,7 @@ def edge_result(edge_dir: Path, a: str, b: str, repeats: int, failed_now: dict |
             # the legs with a window below the level of independent samples of the analysis (Mey et al. 2020)
             "few_samples": [leg for leg in legs if legs[leg]["quality"]["samples"].get("ok") is False],
             "water_moves": water_moves_of_leg(c, Path(edge_dir) / f"repeat_{r}" / "complex"),
+            "sampling_diagnostics": {leg: _sampling_diagnostics(result) for leg, result in legs.items()},
             # None: an edge without dummies, which either treatment leaves the same
             "dummy_bonded_terms": terms["complex"] if terms["complex"] is not None else terms["solvent"],
             "backend": {leg: legs[leg].get("backend") for leg in legs},
@@ -1108,6 +1118,9 @@ def edge_result(edge_dir: Path, a: str, b: str, repeats: int, failed_now: dict |
         # with the values of the water from a repeat that records them; and the repeats that do not, which stay
         # named whatever the others record
         merged = {"enabled": bool(moves[0][1].get("enabled"))}
+        for option in ("water_swap", "ncmc"):
+            if option in moves[0][1]:
+                merged[option] = moves[0][1][option]
         for key in WATER_VALUES:
             recorded = [value[key] for _repeat, value in moves if value.get(key) is not None]
             if recorded and merged["enabled"]:
@@ -1147,7 +1160,8 @@ def water_rules(results: list[dict]) -> dict[str | None, list[str]]:
 #: treatment of the dispersion tail. (The prepared systems differ from edge to edge; what they are made from besides
 #: the ligands is compared by network_differences.)
 NETWORK_CONDITIONS = (("temperature_K", "temperature (K)"), ("pressure_bar", "pressure (bar)"),
-                      ("lrc_method", "correction for the dispersion tail"))
+                      ("lrc_method", "correction for the dispersion tail"),
+                      ("lrc_long_cutoff_nm", "outer radius of the dispersion tail (nm)"))
 #: what the prepared systems of all edges of one network must have been made from alike (rbfe.prep.edge_made_from)
 SHARED_PREPARATION = ("protein_sha256", "forcefield", "membrane", "solvation", "box_shape", "backend",
                       "thermodynamics", "dynamics")
@@ -1167,6 +1181,9 @@ def network_differences(out_dir: Path, results: list[dict]) -> list[str]:
     done = [r for r in results if "ddg" in r]
     for key, name in NETWORK_CONDITIONS:
         values = [(r["edge"], (r.get("conditions") or {}).get(key)) for r in done]
+        if key == "lrc_long_cutoff_nm":
+            values = [(r["edge"], r["conditions"].get(key)) for r in done
+                      if (r.get("conditions") or {}).get("lrc_method") == "reweight"]
         known = [(edge, value) for edge, value in values if value is not None]
         if any(not _same(value, known[0][1]) for _edge, value in known[1:]):
             out.append(f"{name}: " + ", ".join(f"{edge} {value}" for edge, value in known))

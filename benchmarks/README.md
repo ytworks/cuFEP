@@ -1,11 +1,15 @@
 # cuFEP benchmarks
 
-| Set | Target | Source subset | Ligands |
-|---|---|---|---|
-| `tyk2` | TYK2 kinase (PDB 4GIH) | `jacs_set/tyk2` | 16 |
-| `a2a` | Adenosine A2A receptor (PDB 5OLZ), membrane | `gpcrs/a2a_hip278` | 17 compounds (29 states) |
+| Set | Target | Source subset | Compounds | RBFE network | Protocols |
+|---|---|---|---:|---|---|
+| `tyk2` | TYK2 kinase (PDB 4GIH) | `jacs_set/tyk2` | 16 | LOMAP, 22 edges | ABFE, RBFE |
+| `a2a` | Adenosine A2A receptor in a bilayer (PDB 5OLZ) | `gpcrs/a2a_hip278` | 17 (29 states) | LOMAP, 21 edges | ABFE, RBFE |
+| `hsp90_kung` | HSP90 Kung (PDB 3RLP) | `waterset/hsp90_kung` | 11 | Published, 19 edges | RBFE |
+| `brd41_ash106` | BRD4 with protonated Asp106 (PDB 5I88) | `waterset/brd41_ASH106` | 8 | Published, 11 edges | RBFE |
 
-A set runs with the settings of its example (`examples/kinase_tyk2/config.yaml`,
+## Absolute benchmarks
+
+An absolute set runs with the settings of its example (`examples/kinase_tyk2/config.yaml`,
 `examples/membrane_a2a/config.yaml`; `src/cufep/benchmarks/registry.yaml`): everything in that
 configuration but the input files, the choice of ligands and the output directory (the smoke tier
 also shortens the sampling, never lengthening a setting of the example, and runs one calculation per ligand; the
@@ -18,11 +22,49 @@ has none and runs them one after another, each as a run of that compound alone, 
 processor while one runs. The same command again continues a set that was stopped; other settings are refused with
 what differs.
 
-By relative calculations (`--protocol rbfe`, tiers `smoke` and `full`; `docs/rbfe.md`, "Benchmarks") a set runs with
-the settings of its relative example (`examples/rbfe_tyk2/config.yaml`, `examples/rbfe_a2a_membrane/config.yaml`)
-on every compound of the set and the LOMAP network of `cufep rbfe` (TYK2 22 edges, A2A 21), one configuration file
-and one calculation per edge; its report compares the dG and the ddG with experiment, FEP+ (the published map,
-`edge_predictions_*_out.csv`) and OpenFE (TYK2 only).
+## Relative benchmarks
+
+Use `--protocol rbfe` for all four sets. The official image includes the data and the examples.
+The `smoke` tier shortens sampling and runs the first edge of the example. The `full` tier uses all
+compounds, with one file and one calculation per edge. TYK2 and A2A use LOMAP. HSP90 and BRD4
+use the ordered, directed edge lists in their original `*_edges.csv` files. Their first edges are
+`cmpd_16~cmpd_13` and `cmpd_2~cmpd_5`, respectively. Use `--edge` to select edges of a full run.
+
+Run these commands inside the official image. Replace `hsp90_kung` with `brd41_ash106` for BRD4.
+
+```bash
+cufep benchmark list
+cufep benchmark plan hsp90_kung --protocol rbfe
+cufep benchmark run hsp90_kung --protocol rbfe --tier smoke
+cufep benchmark configs hsp90_kung --protocol rbfe --tier full -o runs/hsp
+cufep benchmark run hsp90_kung --protocol rbfe --tier full -o runs/hsp
+cufep benchmark report hsp90_kung runs/hsp --protocol rbfe
+```
+
+Use `--parallel-edges` with `--protocol rbfe` to schedule the selected edges as one network.
+All selected inputs are prepared first. The default processes one edge at a time.
+Set `--settings FILE` and `--gpus` when first creating the files. Repeating the run in the
+same directory uses the saved files. Each benchmark report compares dG and ddG with experiment,
+FEP+ (the published map, `edge_predictions_*_out.csv`) and OpenFE where included (TYK2).
+The report contains Markdown, CSV tables and scatter plots when estimates are available.
+`rbfe_report.json` includes the underlying rows, cuFEP's centred compound metrics and direct
+edge metrics, and the per-repeat sampling diagnostics recorded in the summary. For each leg
+these include neighbouring exchange acceptance and round trips. Counts of water moves and
+occupancy are available for methods recording them.
+
+## Sources and curation
+
+The two water displacement sets use
+[revision b93b888](https://github.com/schrodinger/public_binding_free_energy_benchmark/tree/b93b88882ddd6808d0930d74ff32a3c5c6ef3f5e).
+Their PDB files, SDF files, metadata and maps are from `fep_benchmark_inputs/structure_inputs/waterset`.
+The ligand and edge predictions come from the corresponding `waterset` directories under
+`21_4_results/ligand_predictions` and `21_4_results/edge_predictions`. The latter files have an
+`edge_predictions_` prefix here to keep both sets of predictions together. The BRD4 input PDB
+specifies protonated Asp106 via HD2. Both sets retain the crystallographic water records of the
+input and the original ligand coordinates. Names such as `cmpd 2 (methyl)` become `cmpd_2`
+within a set. The `sdf_record` column retains the complete name used by the input map and results.
+Each compound in these sets has one neutral record. To reproduce the curated SDF and CSV files
+for all sets, run `scripts/in_docker.sh python -m cufep.benchmarks.curate` from the repository root.
 
 The full runs recorded in `results/` used the defaults at the commits listed in `results/README.md`. The accuracy pages of the wiki
 (`docs/wiki/Accuracy*.md`) are made from those records.
@@ -32,7 +74,7 @@ The full runs recorded in `results/` used the defaults at the commits listed in 
 (MIT licence, see `THIRD_PARTY/`): protein PDB, ligand SDF with experimental dG
 (`r_exp_dg`, kcal/mol), perturbation edges, and the FEP+ per-ligand predictions
 (`*_out.csv`, columns `Exp. dG` / `Pred. dG`). `THIRD_PARTY/SHA256SUMS` pins the
-downloaded files (retrieved 2026-11-18 from the `main` branch). The FEP+ per-edge predictions
+downloaded files (TYK2 and A2A retrieved 2026-11-18 from the `main` branch). The FEP+ per-edge predictions
 (`edge_predictions_*_out.csv`, from `21_4_results/edge_predictions/`, columns `Exp. ddG`, `Bennett ddG`,
 `CCC ddG` and their errors) were retrieved on 2026-11-25 for the relative examples (`examples/rbfe_*`).
 

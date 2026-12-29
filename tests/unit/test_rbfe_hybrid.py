@@ -165,14 +165,14 @@ def test_rest2_scales_the_whole_core_proper_torsion_and_the_evaluator_gives_ever
     _check_the_evaluator(pyridine, True)
 
 
-def _check_the_evaluator(edge, rest2, region="ligand"):
+def _check_the_evaluator(edge, rest2, region="ligand", **kwargs):
     from cufep.alchemy.schedule import fixed_schedule
     from cufep.rbfe.states import HybridEnergyEvaluator, HybridState
     from cufep.sampling.states import R_GAS
 
     *_, box = edge
     hot = list(range(len(edge[2]), len(edge[2]) + 12)) if rest2 and region == "ligand" else []
-    hybrid = _hybrid(edge, rest2=rest2, rest2_atoms=hot, rest2_region=region)
+    hybrid = _hybrid(edge, rest2=rest2, rest2_atoms=hot, rest2_region=region, **kwargs)
     integ = mm.LangevinMiddleIntegrator(298.15 * u.kelvin, 1 / u.picosecond, 0.002 * u.picoseconds)
     integ.setRandomNumberSeed(3)
     ctx = mm.Context(hybrid.system, integ, mm.Platform.getPlatformByName("Reference"))
@@ -193,6 +193,126 @@ def _check_the_evaluator(edge, rest2, region="ligand"):
         _set(ctx, state)
         slow.append(beta * potential(ctx))
     assert np.allclose(fast, slow, rtol=0, atol=2e-6 * np.max(np.abs(slow)))
+
+
+def test_boundary_propers_scale_by_hot_atom_count_and_endpoints_are_unchanged(edge):
+    from cufep.rbfe.hybrid import BOUNDARY_GROUP
+    from cufep.rbfe.states import HybridState
+
+    plain, changed = [_hybrid(edge, rest2=True, rest2_region="perturbed", boundary_torsions=b)
+                      for b in (False, True)]
+    before, after = [reference_context(h.system, h.positions, edge[-1]) for h in (plain, changed)]
+    boundary = next(f for f in changed.system.getForces() if f.getForceGroup() == BOUNDARY_GROUP)
+    hot = set(changed.rest2_ligand_atoms)
+    for x, scale in ((0., 1.), (0.42, 1.8), (1., 1.)):
+        for ctx in (before, after):
+            _set(ctx, HybridState(x, scale))
+        expected = 0.
+        for i in range(boundary.getNumTorsions()):
+            *atoms, params = boundary.getTorsionParameters(i)
+            n = len(hot.intersection(atoms))
+            assert 0 < n < 4
+            p, q, r, t = changed.positions[atoms]
+            axis = (r - q) / np.linalg.norm(r - q)
+            v = (p - q) - np.dot(p - q, axis) * axis
+            w = (t - r) - np.dot(t - r, axis) * axis
+            theta = np.arctan2(np.dot(np.cross(axis, v), w), np.dot(v, w))
+            e = sum(a * params[j+2] * (1 + np.cos(params[j] * theta - params[j+1]))
+                    for j, a in ((0, 1-x), (3, x)))
+            expected += (scale ** (-n / 4) - 1) * e
+        assert potential(after) - potential(before) == pytest.approx(expected, abs=1e-7)
+    _check_the_evaluator(edge, True, region="perturbed", boundary_torsions=True, ligand_lj_lrc=True)
+
+
+@pytest.mark.parametrize("n_hot", range(5))
+def test_rest2_proper_energy_and_forces_match_a_scaled_periodic_torsion(n_hot):
+    """Only LJ changes mark the hot atoms. Atom 4 keeps the hot region nonempty even for a cold torsion."""
+    from cufep.rbfe.hybrid import make_hybrid_system
+    from cufep.rbfe.states import HybridState
+
+    atoms = list(range(5))
+    xyz = np.array([[0., 0., 0.], [.1, .1, 0.], [.2, .1, 0.], [.3, .2, .1], [.4, .2, .2]])
+    box = np.eye(3) * 3
+    hot = set(range(n_hot)) | {4}
+
+    def endpoint(b):
+        system = mm.System()
+        nb, bonds, torsion = mm.NonbondedForce(), mm.HarmonicBondForce(), mm.PeriodicTorsionForce()
+        nb.setNonbondedMethod(mm.NonbondedForce.PME)
+        for i in atoms:
+            system.addParticle(12.)
+            nb.addParticle(0., 0.3, 0.5 if b and i in hot else 0.2)
+            if i:
+                bonds.addBond(i - 1, i, 0.14, 100.)
+        # The reverse listing makes the same physical term pass through both interpolation branches.
+        chain = (3, 2, 1, 0) if b and n_hot in (1, 3) else (0, 1, 2, 3)
+        torsion.addTorsion(*chain, 3, 0.4, 5.)
+        for force in (nb, bonds, torsion):
+            system.addForce(force)
+        return system
+
+    hybrid = make_hybrid_system(endpoint(False), xyz, atoms, endpoint(True), xyz, atoms, {i: i for i in atoms},
+                                rest2=True, rest2_region="perturbed", boundary_torsions=True)
+    assert set(hybrid.rest2_ligand_atoms) == hot
+    system = hybrid.system
+    for i in reversed(range(system.getNumForces())):
+        if not isinstance(system.getForce(i), (mm.PeriodicTorsionForce, mm.CustomTorsionForce)):
+            system.removeForce(i)
+    actual = reference_context(system, xyz, box)
+    _set(actual, HybridState(0.42, 1.8))
+    direct = mm.System()
+    for _ in atoms:
+        direct.addParticle(12.)
+    torsion = mm.PeriodicTorsionForce()
+    torsion.addTorsion(0, 1, 2, 3, 3, 0.4, 5. * (1 / 1.8) ** (n_hot / 4))
+    direct.addForce(torsion)
+    expected = reference_context(direct, xyz, box)
+    assert potential(actual) == pytest.approx(potential(expected), abs=1e-10)
+    forces = [ctx.getState(getForces=True).getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer)
+              for ctx in (actual, expected)]
+    np.testing.assert_allclose(*forces, rtol=0, atol=1e-9)
+
+
+def test_hybrid_tail_uses_only_the_physical_ligand_and_interacting_waters(edge):
+    from cufep.alchemy.lrc import TailEnergy
+    from cufep.rbfe.leg import endpoint_tails
+
+    h = _hybrid(edge, rest2=True, rest2_region="perturbed")
+    tails = endpoint_tails(h, 0.9, 2.0)
+    for name, system, pos, atoms in (("a", *edge[:3]), ("b", *edge[3:6])):
+        nb = next(f for f in system.getForces() if isinstance(f, mm.NonbondedForce))
+        params = [[v.value_in_unit_system(u.md_unit_system) for v in nb.getParticleParameters(i)] for i in atoms]
+        physical = TailEnergy.from_system(system, atoms, params, 0.9)
+        hybrid = TailEnergy.from_dict(tails[name])
+        # B's input conformer places the common atoms differently from the hybrid, which starts from A.
+        mapping = h.a_to_hybrid if name == "a" else h.b_to_hybrid
+        pos = h.positions[[mapping[i] for i in range(len(pos))]]
+        assert not set(h.ligand_atoms).intersection(hybrid.env)
+        for count in (0, 9):
+            assert hybrid.energy(h.positions, edge[-1], off=hybrid.env[:count]) == pytest.approx(
+                physical.energy(pos, edge[-1], off=physical.env[:count]), abs=1e-8)
+
+
+def test_in_run_correction_is_the_homogeneous_ligand_tail_at_both_ends(edge):
+    from cufep.rbfe.leg import endpoint_tails
+    from cufep.rbfe.states import HybridState
+
+    plain, live = [_hybrid(edge, ligand_lj_lrc=b) for b in (False, True)]
+    box = edge[-1]
+    before, after = [reference_context(h.system, h.positions, box) for h in (plain, live)]
+    n = live.system.getNumParticles()
+    for x, tail in enumerate(endpoint_tails(plain, 0.9, 2.0).values()):
+        forces = []
+        for ctx in (before, after):
+            _set(ctx, HybridState(float(x)))
+            forces.append(ctx.getState(getForces=True).getForces(asNumpy=True).value_in_unit_system(u.md_unit_system))
+        np.testing.assert_allclose(*forces, atol=1e-7, rtol=0)
+        sigma = (np.array(tail["lig_sigma"])[:, None] + np.array(tail["env_sigma"])) * 0.5
+        eps = np.sqrt(np.outer(tail["lig_epsilon"], tail["env_epsilon"]))
+        integral = 16 * np.pi * np.sum(eps * (sigma**12 / (9 * 0.9**9) - sigma**6 / (3 * 0.9**3)))
+        # OpenMM normalises the pair sum by N(N+1)/2 before multiplying by N^2/2V.
+        expected = integral * n / ((n + 1) * np.linalg.det(box))
+        assert potential(after) - potential(before) == pytest.approx(expected, rel=2e-6)
 
 
 def test_a_group_that_becomes_itself_gives_the_same_energy_forwards_and_backwards():

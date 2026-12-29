@@ -107,12 +107,13 @@ ROW_DATASETS = ("u", "states", "volume")
 #:                     (``restraints.type: lddm``) in the configuration sampled in each state, in the order and the
 #:                     units of the attribute ``restraint_coordinates``
 #:   ``gamd_boost``    states x regions (ligand, then pocket if present), boost applied in kJ/mol
+#:   ``ncmc``          states x trials x [inward, accepted, work (kJ/mol), probability, waters in sphere, steps]
 #: The rows of a part of the samples that lacks one of these (a part written before it was recorded) are read
 #: with the value that says so; samples of which no part has it are read without it.
 RECORD_ROWS = {"box": ("f4", np.nan), "workers": ("i4", -1), "states_after": ("i4", -1),
-               "restraint": ("f8", np.nan), "gamd_boost": ("f8", np.nan)}
+               "restraint": ("f8", np.nan), "gamd_boost": ("f8", np.nan), "ncmc": ("f8", np.nan)}
 OPTIONAL_ROW_DATASETS = ("swaps", "relocations", "gcmc", "flips", "site", *RECORD_ROWS)
-TAIL_DATASETS = ("lrc_iter", "lrc_du")
+TAIL_DATASETS = ("lrc_iter", "lrc_du", "lrc_du_b")
 FRAME_DATASETS = ("frame_iter", "frames", "frame_box")
 #: the dataset in which samples of the previous version say how much of every dataset is stored
 #: (:func:`committed_counts`); this version writes it once, with zeros, in the empty samples.h5 of
@@ -163,7 +164,7 @@ def committed_counts(h5) -> tuple[int, int, int]:
 
 #: conditions that versions before they were recorded always had: their value for samples that do
 #: not record them
-CONDITIONS_OF_EARLIER_VERSIONS = {"exchange": "hrex"}
+CONDITIONS_OF_EARLIER_VERSIONS = {"exchange": "hrex", "trajectory": None}
 
 
 def conditions_differences(stored: dict, current: dict) -> list[str]:
@@ -174,6 +175,12 @@ def conditions_differences(stored: dict, current: dict) -> list[str]:
     """
     differing = []
     stored = dict(stored)
+    # Water-Swap changes only proposals. Neither the NPT box nor the System checksum
+    # distinguishes old MD-only samples from an active swap run.
+    if "settings" not in stored and "water_swap" in (current.get("settings") or {}):
+        differing.append("sampling.water_swap was not active in the stored samples")
+    if "settings" not in stored and ((current.get("settings") or {}).get("gcmc") or {}).get("ncmc"):
+        differing.append("sampling.gcmc.ncmc was not active in the stored samples")
     for key, earlier in CONDITIONS_OF_EARLIER_VERSIONS.items():
         # what every version before the key was recorded did: samples of hrex were stored without it,
         # and a run with exchange: none must not take them as its own (review of PR 1)
@@ -505,7 +512,7 @@ def read_samples(directory: str | Path) -> dict:
 #: the rows whose second axis is the state (one entry per lambda window), and the one whose second axis is the pair
 #: of neighbouring states. (The rows that say what every replica did, ``box``, ``workers`` and ``states_after``,
 #: are by the replicas of the whole exchange and are given as they are stored, as ``replica_states`` is.)
-STATE_ROWS = ("relocations", "gcmc", "flips", "site", "restraint", "gamd_boost")
+STATE_ROWS = ("relocations", "gcmc", "flips", "site", "restraint", "gamd_boost", "ncmc")
 
 
 def path_samples(samples: dict) -> dict:
@@ -843,11 +850,12 @@ class LegStorage:
                relocations: np.ndarray | None = None, gcmc: np.ndarray | None = None,
                flips: np.ndarray | None = None, site: np.ndarray | None = None, box: np.ndarray | None = None,
                workers: np.ndarray | None = None, states_after: np.ndarray | None = None,
-               restraint: np.ndarray | None = None, gamd_boost: np.ndarray | None = None) -> int:
+               restraint: np.ndarray | None = None, gamd_boost: np.ndarray | None = None,
+               ncmc: np.ndarray | None = None, trajectory: tuple | None = None) -> int:
         """Add the row of one iteration; returns its number. ``box``, ``workers``, ``states_after`` and
         ``restraint``, ``gamd_boost``: the rows of :data:`RECORD_ROWS`, of a leg that records them."""
         records = {"box": box, "workers": workers, "states_after": states_after, "restraint": restraint,
-                   "gamd_boost": gamd_boost}
+                   "gamd_boost": gamd_boost, "ncmc": ncmc}
         n = self.n_iterations
         self._mem.rows.append((np.array(u, dtype="f8"), np.array(states, dtype="i4"), np.array(volume, dtype="f8"),
                                None if swaps is None else np.array(swaps, dtype="i8"),
@@ -856,13 +864,15 @@ class LegStorage:
                                None if flips is None else np.array(flips, dtype="i8"),
                                None if site is None else np.array(site, dtype="f4"),
                                {name: np.array(value, dtype=RECORD_ROWS[name][0])
-                                for name, value in records.items() if value is not None}))
+                                for name, value in records.items() if value is not None}, trajectory))
         return n
 
     def append_record(self, iteration: int, record: dict) -> None:
         kept = {}
         if "lrc_du" in record:
             kept["lrc_du"] = float(record["lrc_du"])
+            if "lrc_du_b" in record:
+                kept["lrc_du_b"] = float(record["lrc_du_b"])
         if "frame" in record and self.n_frame_atoms and self._has_frames:
             kept["frame"] = np.array(record["frame"], dtype="f4")
             kept["box"] = np.array(record["box"], dtype="f4")
@@ -917,6 +927,11 @@ class LegStorage:
                     h5.create_dataset(name, data=np.stack([row[8][name] for row in self._rows]))
             h5.create_dataset("lrc_iter", data=np.array([it for it, _ in tail], dtype="i8"))
             h5.create_dataset("lrc_du", data=np.array([du for _, du in tail], dtype="f8"))
+            b = [r["lrc_du_b"] for _, r in self._records if "lrc_du_b" in r]
+            if b:
+                if len(b) != len(tail):
+                    raise StorageError("incomplete pair of RBFE endpoint tail energies")
+                h5.create_dataset("lrc_du_b", data=np.asarray(b, dtype="f8"))
             h5.create_dataset("frame_iter", data=np.array([it for it, _ in frames], dtype="i8"))
             if self._has_frames:
                 if frames:
@@ -926,6 +941,11 @@ class LegStorage:
                 else:
                     h5.create_dataset("frames", data=np.zeros((0, self.n_frame_atoms, 3), dtype="f4"))
                     h5.create_dataset("frame_box", data=np.zeros((0, 3, 3), dtype="f4"))
+            snapshots = [row[9] for row in self._rows if len(row) > 9 and row[9] is not None]
+            if snapshots:
+                from cufep.sampling.trajectory import write_snapshots
+
+                write_snapshots(h5, snapshots)
             h5.attrs["first_row"] = int(self._stored)
         _fsync_path(part)
         _replace(part, target)

@@ -64,7 +64,7 @@ class LegSpec:
     #: grand canonical moves of water (:class:`cufep.sampling.gcmc.GcmcSpec`), or None. The System of such a
     #: leg has the ghosts of the start switched off, and the leg has no barostat
     gcmc: object | None = None
-    #: water relocation moves (:class:`cufep.sampling.relocation_mc.RelocationSpec`), or None
+    #: water relocation moves (RelocationSpec or WaterSwapSpec), or None
     relocation: object | None = None
     #: terminal flip moves of the ligand (:class:`cufep.sampling.terminal_flip.FlipSpec`), or None
     flip: object | None = None
@@ -90,6 +90,8 @@ class LegSpec:
     #: (:meth:`cufep.alchemy.schedule.Schedule.stage_state_ids`), or None. A record for the analysis, not a
     #: condition of the samples
     stage_state_ids: dict | None = None
+    #: All-window recording specification, used by the controller only.
+    trajectory: object | None = None
 
     def __post_init__(self) -> None:
         self.check_segment(self.steps_per_iteration, "the MD of one replica in one iteration")
@@ -138,6 +140,14 @@ class LegSpec:
         """
         import hashlib
 
+        from cufep.sampling.swap_spec import WaterSwapSpec
+
+        # Resolved site geometry belongs to this leg. Different edges of the
+        # same protocol may follow different atoms and have different boxes.
+        site = {}
+        if isinstance(self.relocation, WaterSwapSpec):
+            site["water_swap_site"] = {"center_atom_index": int(self.relocation.centre),
+                                       "reference_volume_nm3": float(self.relocation.reference_volume_nm3)}
         return {"states": [dict(s) for s in self.states], "temperature_K": float(self.temperature_K),
                 "pressure_bar": None if self.pressure_bar is None else float(self.pressure_bar),
                 "barostat": self.barostat, "barostat_frequency": int(self.barostat_frequency),
@@ -147,7 +157,7 @@ class LegSpec:
                 "precision": self.precision, "integrator": self.integrator, "n_atoms": int(self.n_atoms),
                 "system_sha256": hashlib.sha256(self.system_xml.encode()).hexdigest(),
                 "lrc": None if self.lrc is None else tail_summary(self.lrc),
-                **({"settings": dict(self.settings)} if self.settings else {}),
+                **site, **({"settings": dict(self.settings)} if self.settings else {}),
                 # (only where there are boosted replicas: the conditions of every other leg are as they were)
                 **({"boosted_states": int(self.boosted_states)} if self.boosted_states else {}),
                 # the IDs of the states, and of a leg with boosted replicas the window each was made from: a leg
@@ -157,6 +167,7 @@ class LegSpec:
                 **({"parent_state_ids": [None if p is None else int(p) for p in self.parent_state_ids]}
                    if self.parent_state_ids is not None and any(p is not None for p in self.parent_state_ids)
                    else {}),
+                **({"trajectory": self.trajectory.conditions()} if self.trajectory is not None else {}),
                 # the protocol of a leg that is not of the ABFE (the conditions of the ABFE name none)
                 **({"protocol": self.protocol} if self.protocol != ABFE else {})}
 
@@ -310,6 +321,8 @@ def tail_summary(lrc: dict) -> dict:
         return dict(lrc)
     from cufep.alchemy.lrc import TailEnergy
 
+    if "b" in lrc:
+        return {**TailEnergy.from_dict(lrc["a"]).summary(), "endpoint_b": TailEnergy.from_dict(lrc["b"]).summary()}
     return TailEnergy.from_dict(lrc).summary()
 
 
@@ -329,13 +342,24 @@ def water_movers(spec, context, start: int = 0, worker_id: int = 0) -> tuple:
     mover, relocation_steps, gcmc, gcmc_steps = None, 0, None, 0
     if spec.relocation is not None:
         from cufep.sampling.relocation_mc import RelocationMover
+        from cufep.sampling.swap_spec import SwapAdapter, WaterSwapSpec
 
-        mover = RelocationMover(spec.relocation, context, stream_seed(spec.seed, start, worker_id, RELOCATION_STREAM))
+        seed = stream_seed(spec.seed, start, worker_id, RELOCATION_STREAM)
+        if isinstance(spec.relocation, WaterSwapSpec):
+            mover = SwapAdapter(spec, context, seed)
+        else:
+            mover = RelocationMover(spec.relocation, context, seed)
         relocation_steps = md_steps(spec.relocation.interval_ps, spec.timestep_fs)
     if spec.gcmc is not None:
         from cufep.sampling.gcmc import GcmcMover
 
-        gcmc = GcmcMover(spec.gcmc, context, stream_seed(spec.seed, start, worker_id, GCMC_STREAM))
+        seed = stream_seed(spec.seed, start, worker_id, GCMC_STREAM)
+        if spec.gcmc.ncmc:
+            from cufep.sampling.gcncmc import GrandCanonicalMover
+
+            gcmc = GrandCanonicalMover(spec.gcmc, context, seed, spec.system_xml, spec.timestep_fs)
+        else:
+            gcmc = GcmcMover(spec.gcmc, context, seed)
         gcmc_steps = md_steps(spec.gcmc.interval_ps, spec.timestep_fs)
     return mover, relocation_steps, gcmc, gcmc_steps
 
@@ -451,10 +475,12 @@ class ReplicaWorker:
         pressure_for_u = spec.pressure_bar if spec.barostat != "none" else None
         self.evaluator = make_state_evaluator(self.context, self.states, spec.temperature_K, pressure_for_u)
         self.temperature = temperature
-        self.lrc = None
+        self.lrc = self.lrc_b = None
         if spec.lrc is not None:
             from cufep.alchemy.lrc import TailEnergy
-            self.lrc = TailEnergy.from_dict(spec.lrc)
+            self.lrc = TailEnergy.from_dict(spec.lrc.get("a", spec.lrc))
+            if "b" in spec.lrc:
+                self.lrc_b = TailEnergy.from_dict(spec.lrc["b"])
         # the water moves of the leg on this Context (water_movers)
         self.mover, self.relocation_steps, self.gcmc, self.gcmc_steps = water_movers(spec, self.context, start,
                                                                                      worker_id)
@@ -525,6 +551,8 @@ class ReplicaWorker:
                     move = self.mover.attempt(state)
                     out.setdefault("relocation", []).append(
                         (int(state_index), move["direction"], bool(move["accepted"])))
+                    if "trial" in move:
+                        out.setdefault("ncmc", []).append((int(state_index), move["trial"]))
             if self.gcmc is not None and n_steps > 0:
                 # the grand canonical moves in the state the replica is simulated in (cufep.sampling.gcmc)
                 from cufep.sampling.gcmc import COUNTS
@@ -532,6 +560,8 @@ class ReplicaWorker:
                 for _ in range(attempts_due(iteration, n_steps, self.gcmc_steps)):
                     counts = self.gcmc.attempt(state)
                     out.setdefault("gcmc", []).append((int(state_index), [int(counts[key]) for key in COUNTS]))
+                    if "trial" in counts:
+                        out.setdefault("ncmc", []).append((int(state_index), counts["trial"]))
             if self.flip is not None and n_steps > 0:
                 # the terminal flip moves in the state the replica is simulated in (cufep.sampling.terminal_flip)
                 for _ in range(attempts_due(iteration, n_steps, self.flip_steps)):
@@ -572,6 +602,8 @@ class ReplicaWorker:
 
                 out.setdefault("restraint", []).append(
                     (int(state_index), coordinates_in_cell(self.group_restraint, np.asarray(pos), np.asarray(new_box))))
+            if record and state_index == len(self.states) - 1 and self.lrc_b is not None:
+                out["lrc_du_b"] = self.lrc_b.energy(np.asarray(pos), np.asarray(new_box), off=off)
             if record and state_index == 0:
                 rec = {"replica": replica}
                 if self.lrc is not None:
@@ -586,6 +618,8 @@ class ReplicaWorker:
         return out
 
     def close(self) -> None:
+        # The water movers hold the live Context and, for NCMC, a second one.
+        self.mover = self.gcmc = None
         del self.context
         del self.integrator
 

@@ -15,13 +15,13 @@ def edge():
     return build_hybrid_edge(with_topologies=True)
 
 
-def _hybrid(edge, rest2=False):
+def _hybrid(edge, rest2=False, **kwargs):
     from cufep.rbfe.hybrid import make_hybrid_system
     from cufep.rbfe.leg import hybrid_topology
 
     system_a, pos_a, ligand_a, system_b, pos_b, ligand_b, core, box, (top_a, top_b) = edge
     hybrid = make_hybrid_system(system_a, pos_a, ligand_a, system_b, pos_b, ligand_b, core, rest2=rest2,
-                                rest2_atoms=[])
+                                rest2_atoms=[], **kwargs)
     unique_b = sorted(j for j in ligand_b if j not in set(core.values()))
     return hybrid, hybrid_topology(top_a, top_b, unique_b)
 
@@ -42,6 +42,43 @@ def _set(ctx, x, scale=1.0):
     for name, value in HybridState(x, scale).as_parameters().items():
         if name in ctx.getParameters():
             ctx.setParameter(name, value)
+
+
+def test_fixed_cell_tail_matches_openmm_for_each_water_mask_and_state(edge):
+    from cufep.rbfe.dispersion import fixed_cell_correction
+    from cufep.sampling.gcmc import WaterSwitch, ghosts_off
+
+    *_, box, _tops = edge
+    hybrid, topology = _hybrid(edge, True, ligand_lj_lrc=True, rest2_region="perturbed")
+    spec = _spec(edge, hybrid, topology)
+    ghosts_off(hybrid.system, spec.waters[spec.ghosts].ravel())
+    fixed_cell_correction(hybrid, spec, box)
+    ctx = reference_context(hybrid.system, hybrid.positions, box)
+    switch = WaterSwitch(ctx, spec)
+    for n in (4, 0, 15):
+        on = np.arange(len(spec.waters)) >= n
+        switch.apply(on)
+        reference, _ = _hybrid(edge, True, ligand_lj_lrc=True, rest2_region="perturbed")
+        ghosts_off(reference.system, spec.waters[~on].ravel())
+        other = reference_context(reference.system, hybrid.positions, box)
+        for lam, scale in ((0., 1.), (0.26, 1.5), (0.79, 1.2), (1., 1.)):
+            _set(ctx, lam, scale)
+            _set(other, lam, scale)
+            assert potential(ctx) == pytest.approx(potential(other), abs=1e-5)
+        del other
+
+
+def test_fixed_cell_correction_refuses_a_new_volume_for_a_kept_checkpoint(tmp_path):
+    from types import SimpleNamespace
+
+    from cufep.rbfe.leg import fixed_box_system
+    from cufep.workflow import WorkflowError
+
+    (tmp_path / "hrex").mkdir()
+    np.savez(tmp_path / "hrex" / "checkpoint.npz", boxes=[3.2 * np.eye(3)])
+    cfg = SimpleNamespace(alchemy=SimpleNamespace(ligand_lj_lrc=True))
+    with pytest.raises(WorkflowError, match="saved fixed cell"):
+        fixed_box_system(cfg, None, object(), 3.4 * np.eye(3), tmp_path)
 
 
 def _without_water(edge, water: list[int]):

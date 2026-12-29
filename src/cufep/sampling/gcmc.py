@@ -134,6 +134,7 @@ class GcmcSpec:
     #: a hybrid ligand (a leg of a relative calculation): per atom of ``ligand``, its charge, sigma and epsilon
     #: in A and in B and what it is (``kind``: 0 mapped, 1 unique to A, 2 unique to B); None otherwise
     hybrid: dict | None = None
+    ncmc: dict | None = None
 
     @property
     def adams(self) -> float:
@@ -207,10 +208,18 @@ def every_water_on(system, spec: GcmcSpec) -> None:
     (the tail correction, which leaves out the ghosts of each configuration itself)."""
     import openmm as mm
 
+    from cufep.alchemy.factory import SOFTCORE_FORCE_NAME
+
     force = next(f for f in system.getForces() if isinstance(f, mm.NonbondedForce))
     hybrid, columns = hybrid_lj_force(system)
+    soft = next((f for f in system.getForces() if f.getName() == SOFTCORE_FORCE_NAME), None)
+    if soft is not None:
+        names = [soft.getPerParticleParameterName(k) for k in range(soft.getNumPerParticleParameters())]
+        column = names.index("epsilon")
     for i in (int(a) for a in np.asarray(spec.waters).reshape(-1)):
         force.setParticleParameters(i, float(spec.charge[i]), float(spec.sigma[i]), float(spec.epsilon[i]))
+        if soft is not None:
+            _set_hybrid_epsilon(soft, (column,), i, float(spec.epsilon[i]))
         if hybrid is not None:
             _set_hybrid_epsilon(hybrid, columns, i, float(spec.epsilon[i]))
 
@@ -336,6 +345,13 @@ class WaterSwitch:
         self.softcore = soft[0] if soft else None
         # the Lennard-Jones of a hybrid ligand with its environment (a leg of a relative calculation)
         self.hybrid, self.hybrid_columns = hybrid_lj_force(system)
+        self.water_count = None
+        if self.hybrid is not None:
+            from cufep.rbfe.dispersion import ACTIVE_WATERS
+
+            if ACTIVE_WATERS in context.getParameters():
+                self.water_count = ACTIVE_WATERS
+        self.switching_lj = next((f for f in forces if f.getName() == "cufep_switching_water_lj"), None)
         self.charge, self.sigma, self.epsilon = (np.asarray(v, dtype=float) for v in
                                                  (spec.charge, spec.sigma, spec.epsilon))
         self.soft_epsilon = None
@@ -362,11 +378,17 @@ class WaterSwitch:
                     self.softcore.setParticleParameters(i, values)
                 if self.hybrid is not None:
                     _set_hybrid_epsilon(self.hybrid, self.hybrid_columns, i, keep * self.epsilon[i])
+                if self.switching_lj is not None:
+                    _set_hybrid_epsilon(self.switching_lj, (1,), i, keep * self.epsilon[i])
         self.nonbonded.updateParametersInContext(self.context)
         if self.softcore is not None:
             self.softcore.updateParametersInContext(self.context)
         if self.hybrid is not None:
             self.hybrid.updateParametersInContext(self.context)
+        if self.water_count is not None:
+            self.context.setParameter(self.water_count, int(on.sum()))
+        if self.switching_lj is not None:
+            self.switching_lj.updateParametersInContext(self.context)
         self.on = on.copy()
         return len(changed)
 

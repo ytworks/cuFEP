@@ -2,8 +2,8 @@
 
 A set runs with the settings of its relative example (``rbfe_example`` in the registry): everything in that
 configuration but the input files, which are the set's, the ligands and their network, and the output
-directory. ``full`` runs every compound of the set on the LOMAP network of ``cufep rbfe`` (``network.edges``
-of the example is not used); ``smoke`` runs the first edge of the example alone, with shortened sampling (never
+directory. ``full`` runs every compound on the set's published edge list when specified, or the LOMAP
+network of ``cufep rbfe``. ``smoke`` runs the first example edge alone, with shortened sampling (never
 lengthening a setting of the example). The experimental values are those of the set's table
 (``ligands.csv``), which the relative calculation also uses to set the one constant of the dG.
 """
@@ -12,7 +12,7 @@ from __future__ import annotations
 import csv
 from pathlib import Path
 
-from cufep.benchmarks.runner import _shorten, data_root, load_registry, read_reference
+from cufep.benchmarks.runner import _shorten, benchmark_entry, data_root, read_reference
 
 TIERS = ("smoke", "full")
 #: the shortened settings of the smoke tier (the numbers of the absolute smoke tier, for the sections a relative
@@ -25,10 +25,7 @@ SMOKE = {"sampling": {"pre_equilibration": {"complex": {"nvt_ns": 0.02, "npt_ns"
 
 
 def _entry(name: str) -> dict:
-    registry = load_registry()
-    if name not in registry:
-        raise KeyError(f"unknown benchmark '{name}' (available: {', '.join(registry)})")
-    return registry[name]
+    return benchmark_entry(name, "rbfe")
 
 
 def example_path(name: str) -> Path:
@@ -58,8 +55,10 @@ def benchmark_rbfe_data(name: str, tier: str, out_dir: str | Path | None) -> dic
     data["system"].update(protein=str(root / entry["protein"]), ligands=str(root / entry["ligands"]),
                           experiment=None)
     data["output"]["dir"] = str(out_dir or Path("runs") / f"benchmark_rbfe_{name}_{tier}")
+    edges = _fixed_edges(name) if entry.get("rbfe_edges") else None
     if tier == "smoke":
-        first = [list(example.network.edges[0])] if example.network.edges else None
+        source = edges or example.network.edges
+        first = [list(source[0])] if source else None
         if first is None:
             raise ValueError(f"{example_path(name)} gives no edge for the smoke tier")
         data["system"]["ligand_names"] = first[0]
@@ -67,13 +66,28 @@ def benchmark_rbfe_data(name: str, tier: str, out_dir: str | Path | None) -> dic
         _shorten(data, SMOKE)
     else:
         data["system"]["ligand_names"] = None
-        data["network"]["edges"] = None
+        data["network"]["edges"] = edges
     return data
 
 
 def experiment(name: str) -> dict[str, float]:
     """The experimental dG (kcal/mol) of every compound of the set, from its table."""
     return {compound: ref["exp"] for compound, ref in read_reference(name).items()}
+
+
+def _record_ids(name: str) -> dict[str, str]:
+    with open(data_root() / _entry(name)["reference"], newline="") as fh:
+        return {row["sdf_record"].strip(): row["compound"].strip() for row in csv.DictReader(fh)}
+
+
+def _fixed_edges(name: str) -> list[list[str]]:
+    """The directed input map in its published order, independent of any predictions."""
+    compound_of = _record_ids(name)
+    with open(data_root() / _entry(name)["rbfe_edges"], newline="") as fh:
+        edges = [[compound_of[row[key].strip()] for key in ("Ligand 1", "Ligand 2")] for row in csv.DictReader(fh)]
+    if not edges or {ligand for edge in edges for ligand in edge} != set(compound_of.values()):
+        raise ValueError(f"{name}: the input map does not include all compounds")
+    return edges
 
 
 def published_edges(name: str) -> dict[frozenset, dict]:
@@ -83,9 +97,7 @@ def published_edges(name: str) -> dict[frozenset, dict]:
     The map names its records (A2A: "4e D", 4jS ...), the set its compounds: a record is the compound whose record
     it is in the set's table (``sdf_record``), and an edge of another state of a compound (its other rotamer, its
     deprotonated form) is not an edge of the set (review of PR #21: the A2A edges were looked up by record names)."""
-    root = data_root()
-    with open(root / _entry(name)["reference"], newline="") as fh:
-        compound_of = {r["sdf_record"].strip(): r["compound"].strip() for r in csv.DictReader(fh)}
+    root, compound_of = data_root(), _record_ids(name)
     out = {}
     with open(root / _entry(name)["fepplus_edges"], newline="") as fh:
         for row in csv.DictReader(fh):
@@ -209,6 +221,14 @@ def check_run_is_of_the_set(name: str, ligands: list[str], run_dir: Path, every:
     tyk2 <the A2A results>` skipped all 17 compounds, wrote an empty report under the name of TYK2 over the
     report of A2A and removed its figures. A run of some compounds of the set (the smoke tier) is one of the
     set."""
+    from cufep.benchmarks.configs import INDEX, config_dir, read_index
+
+    # The two water sets share some short ids (e.g. cmpd_7), but those are different molecules.
+    if (config_dir(run_dir) / INDEX).is_file():
+        recorded = read_index(run_dir).get("benchmark")
+        if recorded and recorded != name:
+            raise ValueError(f"{run_dir} is not a run of the benchmark {name}: its index names {recorded}. "
+                             "Nothing was written.")
     reference = read_reference(name)
     unknown = [ligand for ligand in ligands if ligand not in reference]
     if (unknown and every) or (ligands and len(unknown) == len(ligands)):
@@ -339,6 +359,8 @@ def _rows(name: str, run_dir: Path, summary: dict) -> tuple[list[dict], list[dic
                 few + [f"{leg} {NOT_RECORDED}" for leg in unknown]),
             # (the two lists behind that text; not columns of the table)
             "few_samples": few, "few_samples_not_recorded": unknown,
+            "sampling_diagnostics": {r["repeat"]: r["sampling_diagnostics"] for r in e.get("repeats", [])
+                                     if r.get("sampling_diagnostics")},
             "why_no_ddg": "" if e.get("ddg") is not None else _why_no_ddg(e)})
     return ligands, edges, shifted
 
@@ -535,6 +557,8 @@ def report(name: str, run_dir: str | Path, write: bool = True) -> str:
 
 
 def _save(run_dir: Path, name: str, text: str, ligands: list[dict], edges: list[dict], with_openfe: bool) -> None:
+    from cufep import jsonio
+    from cufep.benchmarks.stats import centred, metrics
     from cufep.files import publish_text, publish_with
 
     publish_text(run_dir / "rbfe_report.md", text)
@@ -548,6 +572,15 @@ def _save(run_dir: Path, name: str, text: str, ligands: list[dict], edges: list[
         publish_with(path, table, newline="")
     dg_rows = [r for r in ligands if r["cufep"] is not None]
     edge_rows = [e for e in edges if e["cufep_ddg"] is not None and e["exp_ddg"] is not None]
+    exp = [r["exp"] for r in dg_rows]
+    predicted = [r["cufep"] for r in dg_rows]
+    values = {
+        "benchmark": name, "ligands": ligands, "edges": edges,
+        "dg_metrics": metrics(centred(predicted, exp), exp) if dg_rows else None,
+        "ddg_metrics": metrics([e["cufep_ddg"] for e in edge_rows], [e["exp_ddg"] for e in edge_rows])
+        if edge_rows else None,
+    }
+    publish_text(run_dir / "rbfe_report.json", jsonio.dumps(values, indent=2) + "\n")
     for path, rows, plot in ((run_dir / "rbfe_report.png", dg_rows, _plot_dg),
                              (run_dir / "rbfe_report_edges.png", edge_rows, _plot_edges)):
         path.unlink(missing_ok=True)                   # never the figure of an earlier state of the run

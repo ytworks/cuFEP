@@ -914,7 +914,7 @@ class ReplicaExchangeSampler:
                                   | ({} if named["scheme"] == "group_centres" else {"scheme": named["scheme"]}))
         if spec.lrc is not None:
             from cufep.alchemy.lrc import TailEnergy
-            tail = TailEnergy.from_dict(spec.lrc)
+            tail = TailEnergy.from_dict(spec.lrc.get("a", spec.lrc))
             self.storage.set_meta(lrc_s6=tail._s6, lrc_s12=tail._s12, lrc_cutoff_nm=tail.cutoff_nm)  # noqa: SLF001
 
     # -- state ------------------------------------------------------------------------
@@ -1258,18 +1258,33 @@ class ReplicaExchangeSampler:
                 if self._records_what_replicas_sample():
                     followed = {"box": self.arrays.box[self.cur].copy(), "workers": self._workers_of_replicas(),
                                 "states_after": new}
+                if self.spec.relocation is not None or self.spec.gcmc is not None:
+                    from cufep.sampling.swap_spec import trial_row
+
+                    trials = trial_row(self.spec, results)
+                    if trials is not None:
+                        followed["ncmc"] = trials
                 boosts = [entry for res in results for entry in (res or {}).get("gamd_boost", ())]
                 if boosts:
                     by_state = np.full((len(sampled_states), len(boosts[0][1])), np.nan)
                     for state_index, values in boosts:
                         by_state[state_index] = values
                     followed["gamd_boost"] = by_state
+                if self.spec.trajectory is not None:
+                    followed["trajectory"] = self.spec.trajectory.snapshot(
+                        self.storage.n_iterations, self.arrays, self.cur, self.spec.gcmc is not None)
                 row = self.storage.append(u, sampled_states, self.arrays.vol.copy(), swaps=swaps,
                                           relocations=relocations, gcmc=gcmc, flips=flips, site=site,
                                           restraint=restraint, **followed)
-                for res in results:
-                    if res.get("recorded"):
-                        self.storage.append_record(row, res["recorded"])
+                records = [res["recorded"] for res in results if res.get("recorded")]
+                if record and self.spec.lrc and "b" in self.spec.lrc:
+                    # Endpoint states may be assigned to the same worker or to different ones.
+                    b = [res["lrc_du_b"] for res in results if "lrc_du_b" in res]
+                    if len(records) != 1 or "lrc_du" not in records[0] or len(b) != 1:
+                        raise RuntimeError("missing or duplicate endpoint tail energy in an HREX iteration")
+                    records[0]["lrc_du_b"] = b[0]
+                for rec in records:
+                    self.storage.append_record(row, rec)
             self.state_of_replica = new
             self.iteration += 1
             if store and checkpoint_stride > 0 and self.iteration % checkpoint_stride == 0:

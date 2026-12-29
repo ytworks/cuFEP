@@ -119,7 +119,7 @@ OUTPUT_ROOT_NAMES = frozenset({
     # their names)
     "not_run.json", "excluded_legs.json",
     # the output of a relative run (cufep.rbfe.run) and of its benchmark report (cufep.benchmarks.relative)
-    "edges", "network.json", "edges.csv", "ligands.csv", "rbfe_report.md", "rbfe_report.png",
+    "edges", "network.json", "edges.csv", "ligands.csv", "rbfe_report.md", "rbfe_report.png", "rbfe_report.json",
     "rbfe_report_edges.csv", "rbfe_report_edges.png", "rbfe_report_ligands.csv",
     # a benchmark set as configuration files (cufep.benchmarks.configs): its files and the timing of its compounds
     "configs", "timing",
@@ -1177,7 +1177,9 @@ def gcmc_record(cfg: Config) -> dict:
     return {**cfg.sampling.gcmc.model_dump(mode="json"), "excess_chemical_potential_kcal_per_mol": mu,
             # the pressure at which the cell the leg is fixed in was equilibrated
             "cell_pressure_bar": float(cfg.thermodynamics.pressure_bar),
-            "standard_volume_nm3": volume, WATER_RULE: INSERTED_WATER_VELOCITIES}
+            "standard_volume_nm3": volume,
+            WATER_RULE: ("thermal refresh after NCMC" if getattr(cfg.sampling.gcmc, "ncmc", None)
+                         else INSERTED_WATER_VELOCITIES)}
 
 
 def leg_system(cfg: Config, prep: dict, leg: str):
@@ -1519,6 +1521,8 @@ def check_windows_settings(made: dict, settings: dict, where: Path, log=print) -
     (:func:`windows_settings` for the ABFE; a relative leg has its own)."""
     stored = made.get("settings")
     if stored is None:
+        if "water_swap" in settings or (settings.get("gcmc") or {}).get("ncmc"):
+            raise WorkflowError(f"{where}: no record of the requested water protocol. Use --reschedule.")
         log(f"the lambda windows of this leg and their start configurations: {where} was written by a version that "
             "did not record the settings they were made with; they are used as they are")
         return False
@@ -2138,6 +2142,8 @@ def equil_made_with(cfg: Config, leg: str, in_membrane: bool, seed: int) -> dict
     # (cufep.rbfe.leg.check_equil_terms; second review: a record without the key counted as "all", and a
     # pre-equilibration made with separated terms by such a version was used again by a run with all)
     terms = getattr(getattr(cfg, "alchemy", None), "dummy_bonded_terms", None)
+    if getattr(getattr(cfg, "alchemy", None), "ligand_lj_lrc", False):
+        out["ligand_lj_lrc"] = True
     if terms is not None:
         out["dummy_bonded_terms"] = str(terms)
     return out
@@ -6305,11 +6311,17 @@ def production_start(samples: dict, n_equilibration: int, analysis) -> tuple[int
     return int(n_equilibration) + int(found["iterations"]), found
 
 
+def _sample_protocol(samples: dict):
+    conditions = samples["attrs"].get("conditions")
+    return conditions.get("protocol") if isinstance(conditions, dict) else None
+
+
 def analyse_leg_directory(directory, config=None, equilibration_ns: float | None = None,
                           equilibration_iterations: int | None = None) -> dict:
     """The result of the samples in a leg directory (or its hrex/, or an archive previous_<n>/), as
     ``cufep analyze`` gives it and with the settings it uses: those of ``config`` (a whole
-    configuration) if given, else those the leg's result records, else those its run stored with
+    configuration, or a loader taking the protocol of the stored samples) if given, else those
+    the leg's result records, else those its run stored with
     the samples before it began, else those of the result the leg had before, else the defaults.
     Returns {"result", "samples", "n_equilibration", "source", "directory"}. Raises WorkflowError
     (and NoProduction, NoCorrection through it) with the reason. The one way for every tool that
@@ -6366,6 +6378,8 @@ def analyse_leg_directory(directory, config=None, equilibration_ns: float | None
                 continue
     earlier = results.get("result.json") or results.get("result.previous.json")
     of_the_run = attrs.get("analysis_record") if isinstance(attrs.get("analysis_record"), dict) else None
+    if callable(config):
+        config = config(_sample_protocol(samples))
     if config is not None:
         settings, source = config, "the configuration given"
     elif (results.get("result.json") or {}).get("analysis_record"):
@@ -6669,15 +6683,34 @@ def run_record_of(result: dict | None, leg_dir: Path | None = None) -> dict:
 
 def result_from_samples(leg_dir: Path, analysis, run: dict, samples: dict | None = None, schedule=None,
                         n_equilibration: int | None = None) -> dict:
-    """The result of a leg from the samples in its directory, whatever the leg is: a leg of the ABFE
-    (:func:`leg_result_from_samples`), or one that confines the receptor
+    """The result of a leg from the samples in its directory, whatever the leg is: a hybrid transformation
+    (:func:`cufep.rbfe.leg.hybrid_leg_result`), a leg of the ABFE (:func:`leg_result_from_samples`), or
+    one that confines the receptor
     (:func:`cufep.receptor_cycle.receptor_leg_result`; the record of its run, or its directory, names it). The
     one way for a result that is made again and for ``cufep analyze`` (review of 8266aef: both took every leg
     for a leg of the ABFE)."""
+    from cufep.engine.protocol import HYBRID
     from cufep.receptor_cycle import LEGS, receptor_leg_result
+    from cufep.sampling.storage import read_samples
 
-    name = run.get("leg") or Path(leg_dir).name
-    made = receptor_leg_result if name in LEGS else leg_result_from_samples
+    if samples is None:
+        samples = read_samples(leg_dir / "hrex")
+    if _sample_protocol(samples) == HYBRID:
+        from cufep.rbfe.leg import hybrid_leg_result
+
+        # Before a first result use Job.tag from the samples. This also identifies an archived leg.
+        if "edge" not in run:
+            import re
+
+            run = dict(run)
+            run["edge"] = run.pop("ligand", None)
+            tag = re.fullmatch(r"(.+)/r(\d+)/(solvent|complex)", str(samples["attrs"].get("leg", "")))
+            if tag:
+                run.update(edge=tag[1], repeat=int(tag[2]), leg=tag[3])
+        made = hybrid_leg_result
+    else:
+        name = run.get("leg") or Path(leg_dir).name
+        made = receptor_leg_result if name in LEGS else leg_result_from_samples
     return made(leg_dir, analysis, run, samples=samples, schedule=schedule, n_equilibration=n_equilibration)
 
 
@@ -8324,12 +8357,16 @@ def water_moves_of(conditions: dict | None) -> dict | None:
     if not isinstance(conditions, dict):
         return None
     settings = conditions.get("settings") if isinstance(conditions.get("settings"), dict) else {}
+    if isinstance(settings.get("water_swap"), dict):
+        return {"enabled": False, "water_swap": settings["water_swap"]}
     moves = settings.get("gcmc")
     if not isinstance(moves, dict):
         return {"enabled": False}
     return {"enabled": True,
             "excess_chemical_potential_kcal_per_mol": float(moves["excess_chemical_potential_kcal_per_mol"]),
             "standard_volume_nm3": float(moves["standard_volume_nm3"]),
+            **({"ncmc": {**moves["ncmc"], "interval_ps": moves["interval_ps"],
+                         "radius_margin_nm": moves["radius_margin_nm"]}} if moves.get("ncmc") else {}),
             WATER_RULE: moves.get(WATER_RULE)}
 
 
@@ -8393,6 +8430,8 @@ def water_moves_differ(a: dict, b: dict) -> bool:
 
     if bool(a.get("enabled")) != bool(b.get("enabled")):
         return True
+    if any(not _same(a.get(k), b.get(k)) for k in ("water_swap", "ncmc")):
+        return True
     return any(a.get(key) is not None and b.get(key) is not None and not _same(a[key], b[key])
                for key in WATER_VALUES)
 
@@ -8402,12 +8441,15 @@ def any_water_moves_differ(moves: list[dict]) -> bool:
 
 
 def water_moves_text(moves: dict) -> str:
+    if "water_swap" in moves:
+        return f"Water-Swap {moves['water_swap']}"
     if not moves.get("enabled"):
         return "none"
     if not water_values_recorded(moves):
         return "made, the values of the water not recorded"
-    return (f"excess chemical potential {moves['excess_chemical_potential_kcal_per_mol']:g} kcal/mol, standard "
-            f"volume {moves['standard_volume_nm3']:g} nm3")
+    prefix = f"GCNCMC {moves['ncmc']}, " if "ncmc" in moves else ""
+    return (prefix + f"excess chemical potential {moves['excess_chemical_potential_kcal_per_mol']:g} kcal/mol, "
+            f"standard volume {moves['standard_volume_nm3']:g} nm3")
 
 
 def water_moves_differences(legs: list[tuple[str, dict]]) -> tuple[list[str], list[str]]:

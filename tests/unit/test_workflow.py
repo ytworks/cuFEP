@@ -2763,7 +2763,8 @@ def test_a_new_result_replaces_the_old_one_only_when_it_is_complete(tmp_path, mo
     (leg / "hrex" / "samples.h5").write_text("")
     old = {"analysis_record": {"version": 0}, "delta_g_decouple": 1.0}
     (leg / "result.json").write_text(json.dumps(old))
-    monkeypatch.setattr(workflow, "leg_result_from_samples", lambda *args, **kwargs: {"delta_g_decouple": 2.0})
+    # Stub the protocol dispatch as well as the analysis. The empty samples file stands for a finished leg.
+    monkeypatch.setattr(workflow, "result_from_samples", lambda *args, **kwargs: {"delta_g_decouple": 2.0})
     monkeypatch.setattr(workflow, "run_record_of", lambda *args, **kwargs: {})
     real = workflow._write_json
 
