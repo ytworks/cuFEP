@@ -285,6 +285,61 @@ def test_rest2_proper_energy_and_forces_match_a_scaled_periodic_torsion(n_hot, p
     np.testing.assert_allclose(*forces, rtol=0, atol=1e-9)
 
 
+@pytest.mark.parametrize("region,residues", [("pocket", []), ("ligand", ["A:1"])])
+def test_protein_boundary_torsion_matches_scaled_reference(region, residues):
+    """Two atoms of the peptide torsion belong to a hot residue. Its improper stays cold."""
+    import openmm.app as app
+
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.hybrid import make_hybrid_system
+    from cufep.rbfe.states import HybridState
+    from cufep.workflow import rest2_region
+
+    cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"},
+                                     "sampling": {"rest2": {"region": region, "residues": residues,
+                                                             "boundary_torsions": True}}})
+    top = app.Topology()
+    chain = top.addChain("A")
+    xyz = np.array([[0., 0., 0.], [.12, .05, 0.], [.25, .04, .06], [.36, .12, .10], [-.21, 0., .04]])
+    for rid, count in enumerate([2, 2, 1], start=1):
+        res = top.addResidue("ALA" if rid < 3 else "MOL", chain, str(rid))
+        for _ in range(count):
+            top.addAtom("C", app.element.carbon, res)
+    hot, _ = rest2_region(cfg.sampling.rest2, top, xyz, [4], range(4), {"A": "A"})
+    assert set(hot) == {0, 1}
+
+    def torsions(k):
+        force = mm.PeriodicTorsionForce()
+        force.addTorsion(0, 1, 2, 3, 3, 0.4, k)
+        force.addTorsion(0, 2, 1, 3, 2, 0.2, 7.)
+        return force
+
+    original, direct = mm.System(), mm.System()
+    nb, bonds = mm.NonbondedForce(), mm.HarmonicBondForce()
+    nb.setNonbondedMethod(mm.NonbondedForce.PME)
+    for i in range(5):
+        original.addParticle(12.)
+        direct.addParticle(12.)
+        nb.addParticle(0., 0.3, 0.1)
+        if 0 < i < 4:
+            bonds.addBond(i-1, i, 0.14, 100.)
+    for force in (nb, bonds, torsions(5.)):
+        original.addForce(force)
+    hybrid = make_hybrid_system(original, xyz, [4], original, xyz, [4], {4: 4}, rest2=True,
+                                rest2_atoms=hot, boundary_torsions=True)
+    assert hybrid.boundary_terms == 1
+    for i in reversed(range(hybrid.system.getNumForces())):
+        if not isinstance(hybrid.system.getForce(i), (mm.PeriodicTorsionForce, mm.CustomTorsionForce)):
+            hybrid.system.removeForce(i)
+    direct.addForce(torsions(5. / math.sqrt(1.5)))
+    actual, expected = [reference_context(sys, xyz, 3. * np.eye(3)) for sys in (hybrid.system, direct)]
+    _set(actual, HybridState(0.45, 1.5))
+    assert potential(actual) == pytest.approx(potential(expected), abs=1e-10)
+    forces = [ctx.getState(getForces=True).getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer)
+              for ctx in (actual, expected)]
+    np.testing.assert_allclose(*forces, rtol=0, atol=1e-9)
+
+
 def test_in_run_correction_is_the_homogeneous_ligand_tail_at_both_ends(edge):
     from cufep.rbfe.states import HybridState
 

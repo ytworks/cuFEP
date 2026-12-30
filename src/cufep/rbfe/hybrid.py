@@ -966,8 +966,8 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
         propers.addGlobalParameter(REST2_DS, 0.0)
     boundary = None
     if boundary_torsions:
-        if not rest2 or rest2_region != "perturbed":
-            raise AlchemyError("boundary_torsions requires perturbed REST2")
+        if not rest2:
+            raise AlchemyError("boundary_torsions requires REST2")
         boundary = mm.CustomTorsionForce(f"(1+rest2_ds)^exponent*U; U = {CORE_TORSION_ENERGY}")
         boundary.setName("cufep_rest2_boundary")
         boundary.setUsesPeriodicBoundaryConditions(standard_torsions.usesPeriodicBoundaryConditions())

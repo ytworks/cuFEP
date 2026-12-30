@@ -367,6 +367,13 @@ def hybrid_gcmc(rcfg, built: HybridLeg, leg: str, log=print):
     return spec
 
 
+def _require_water_starts(hrex: Path) -> None:
+    """Neither an empty samples file nor a checkpoint describes the restrained NPT starts."""
+    if any((hrex / name).exists() for name in ("checkpoint.npz", "samples.h5")):
+        raise WorkflowError(f"Missing restrained GrandFEP window starts for {hrex.parent}. "
+                            "Restore start_configs.npz or use --reschedule")
+
+
 def _check_fixed_cell(leg_dir: Path, box: np.ndarray | None) -> None:
     """The live correction must use the cell of the checkpoint or the retained window starts."""
     from cufep.workflow import fixed_cell_of
@@ -620,9 +627,8 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
         stored = stored_windows(leg_dir, leg, STAGES, hybrid_settings(rcfg, leg), quiet)
         if stored is not None:
             check_starts(stored[1], stored[2], gcmc_in(rcfg, leg))
-        elif (hrex / "checkpoint.npz").exists():
-            raise WorkflowError(f"Missing restrained GrandFEP window starts for {hrex}. "
-                                "Restore start_configs.npz or use --reschedule")
+        else:
+            _require_water_starts(hrex)
     if "gamd" in schedule.provenance:
         has_starts_of(leg_dir, schedule)
     if start_file.exists():
@@ -678,7 +684,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     if gcmc is not None and rcfg.alchemy.ligand_lj_lrc:
         if grand and stored is not None:
             fixed_box_system(rcfg, built, gcmc, stored[1][1][0], leg_dir)
-        elif equil_file.exists():
+        elif not grand and equil_file.exists():
             with np.load(equil_file) as eq:
                 fixed_box_system(rcfg, built, gcmc, eq["box"], leg_dir)
     plan = planned_iterations(rcfg.sampling.time_per_iteration_ps, timestep_fs, rcfg.sampling.equilibration(leg),
@@ -980,9 +986,8 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                 check_starts(configs, _made, gcmc is not None)
             log(f"lambda schedule ({schedule.mode}): the {len(schedule.states)} windows this leg already has")
         else:
-            if grand and (leg_dir / "hrex" / "checkpoint.npz").exists():
-                raise WorkflowError(f"Missing restrained GrandFEP window starts for {leg_dir}. "
-                                    "Restore start_configs.npz or use --reschedule")
+            if grand:
+                _require_water_starts(leg_dir / "hrex")
             t0 = time.perf_counter()
             a = ls.adaptive
             if (leg_dir / "schedule.yaml").exists():

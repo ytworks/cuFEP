@@ -114,6 +114,33 @@ def test_fixed_cell_is_checked_before_resuming_windows_without_samples(tmp_path,
     assert before == {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
 
 
+def test_ncmc_saved_samples_require_the_original_window_starts(tmp_path):
+    from cufep.alchemy.schedule import fixed_schedule
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.leg import STAGES, check_leg_reuse, hybrid_settings
+    from cufep.sampling.storage import LegStorage
+    from cufep.workflow import WorkflowError, publish_windows
+
+    cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"},
+                                     "alchemy": {"ligand_lj_lrc": True},
+                                     "sampling": {"terminal_flip": {"enabled": False}, "gcmc": {"ncmc": {}}}})
+    leg = tmp_path / "repeat_0" / "complex"
+    leg.mkdir(parents=True)
+    schedule = fixed_schedule(STAGES, {"morph": 2}, rest2_scale=cfg.sampling.rest2.scale)
+    xyz, box = np.zeros((1, 3)), np.eye(3) * 3.2
+    record = {"settings": hybrid_settings(cfg, "complex")}
+    publish_windows(leg, schedule, [(xyz, box, xyz)] * 3, record, leg="complex")
+    store = LegStorage(leg / "hrex", 3, 3)
+    store.check_conditions(record)
+    store.close()
+    (leg / "start_configs.npz").unlink()
+    np.savez(leg / "equil.npz", box=box, timestep_fs=4.)
+    before = {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
+    with pytest.raises(WorkflowError, match="start_configs.npz"):
+        check_leg_reuse(cfg, tmp_path, "complex", 0)
+    assert before == {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
+
+
 def test_interrupted_leg_without_its_preparation_cannot_bypass_restart_checks(tmp_path):
     from types import SimpleNamespace
 

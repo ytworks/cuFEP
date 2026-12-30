@@ -504,8 +504,8 @@ class RbfeConfig(CommonConfig):
             problems.append("membrane.complex_leg: water is a setting of the ABFE; a relative calculation runs the "
                             "complex leg in the bilayer")
         rest2 = self.sampling.rest2
-        if rest2.boundary_torsions and (rest2.scale <= 1 or rest2.region != "perturbed"):
-            problems.append("sampling.rest2.boundary_torsions requires region perturbed and scale > 1")
+        if rest2.boundary_torsions and rest2.scale <= 1:
+            problems.append("sampling.rest2.boundary_torsions requires sampling.rest2.scale > 1")
         problems += initial_window_problems(self.lambda_schedule, gamd=self.sampling.gamd.enabled,
                                             rest2_scale=rest2.scale, rest2_schedule=rest2.schedule)
         if self.lambda_schedule.mode == "fixed":

@@ -305,9 +305,10 @@ carries s if its four atoms are hot; the first and the last window are not scale
 the ligand, the System is that of `region: ligand`. If it finds no atoms with REST2 enabled,
 the leg stops before sampling. Set `sampling.rest2.region: ligand` to heat the entire ligand.
 
-With `sampling.rest2.boundary_torsions: true`, the perturbed region scales a proper
-torsion by `s^(n/4)` for n hot atoms. Here s is the inverse temperature scale of that
-window. This applies to the complete interpolated energy and to terms common to the two
+With `sampling.rest2.boundary_torsions: true`, every region scales a proper
+torsion by `s^(n/4)` for n hot atoms. This includes the protein boundary of
+`region: pocket` and of `region: ligand` with explicit `residues`. The peak
+temperature scale must exceed 1. Here s is its reciprocal at that window. This applies to the complete interpolated energy and to terms common to the two
 ligands. Improper torsions keep their energy. The two endpoints always have s = 1.
 See [the source of the rule](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/relative.py#L3456-L3473).
 The default is false. In the leg result, `rest2.torsion_terms_scaled` counts

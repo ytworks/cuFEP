@@ -112,6 +112,11 @@ Open items:
 
 ## Change Log
 
+### 2026-12-30 — [amendment] Apply REST2 boundary scaling to protein regions
+- What: Scale proper torsions at the hot boundary and check for missing NCMC starts before cell reuse.
+- Why: The same fractional exponent applies to protein and ligand. The preparation cell cannot replace the GC cell.
+- Refs: PR #102 comment 8215859773, docs/rbfe.md, tests/unit/test_rbfe_hybrid.py, tests/unit/test_rbfe_gcmc.py.
+
 ### 2026-12-30 — [amendment] Run continuous BAR placement in RBFE
 - What: Sample each placement anew in wet NPT with alternating exchanges and decorrelated BAR errors.
 - Why: The final redistribution can be used without another round. A saved history must reproduce the same path.
