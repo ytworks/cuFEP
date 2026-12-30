@@ -550,6 +550,7 @@ mapping:
   allow_partial_fused_rings: true
   allow_bond_breaks: false
 alchemy:
+  lambda_path: openfe
   softcore_alpha: 0.85
   dummy_bonded_terms: separated   # separated (the terms of Fleck, Wieder and Boresch 2021) | all (every term kept)
   ligand_lj_lrc: false
@@ -582,6 +583,7 @@ sampling:
   equilibration_ns: 1.0
   repeats: 1                      # one calculation per edge (the ABFE runs three)
   rest2:
+    schedule: lambda_linear
     boundary_torsions: false
     scale: 1.5
     region: perturbed             # perturbed (the atoms of the ligand the transformation changes) | ligand | pocket
@@ -611,10 +613,27 @@ output:
   dir: runs/cufep_rbfe
 ```
 
+## Independent lambda paths and REST2 schedules
+
+`alchemy.lambda_path: openfe` uses the original two-stage path. With `grandfep`,
+unique A charges vanish in the first third, steric interactions switch in the
+middle third, and unique B charges appear in the last third. Core interactions
+and bonded terms still interpolate over the entire path.
+
+`sampling.rest2.schedule: lambda_linear` keeps the temperature a function of
+lambda. For `index_square_h` and `index_linear_h`, let u be the window index
+divided by the last index. The weights are u(1−u) and min(u, 1−u), respectively.
+Divide by the largest weight and interpolate the energy multiplier from 1
+to the reciprocal of the requested peak temperature scale. This normalisation
+also puts the requested peak at the centre for an odd number of windows.
+After insertion, adaptive placement samples the updated ladder again. Select
+the path, schedule, placement and water method independently.
+
 ## Basis of the recommended values
 
 | settings | recommended value | basis |
 |---|---|---|
+| `alchemy.lambda_path`, `sampling.rest2.schedule` | `openfe`, `lambda_linear` | Original cuFEP path and temperature scale. The three-stage and window-index alternatives follow [GrandFEP LambdaOpt](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/mdrun/lambda_opt.py#L104-L159). |
 | `mapping.*` | Kartograf's defaults | Kartograf (Ries et al. 2024); the defaults of OpenFE's relative protocol (since openfe 1.7) |
 | `alchemy.softcore_alpha` | 0.85 | Gapsys et al. 2012; OpenFE's `softcore_alpha` |
 | `alchemy.dummy_bonded_terms` | separated | the owner's decision of 2026-11-30 (plan of 2026-11-28, issue #27): the terms of Fleck, Wieder and Boresch 2021 (three nonredundant terms per dummy), with the dihedral that anchors a dummy of a dual or triple junction counted from an atom on its bridge, which is cuFEP's own ("Hybrid topology" above, with what was measured); `all` keeps every bonded term of a dummy, as OpenFE's hybrid topology does, and was the default until then |

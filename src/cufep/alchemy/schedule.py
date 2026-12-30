@@ -24,7 +24,8 @@ Adaptive mode: adaptive lambda scheduling (ALS)
        one; among equally long ones the one that contains the lowest overlap.
     4. Keep the two end windows of that section, add one window between them and space all
        windows of the section evenly. Only lambda values that have not been simulated yet
-       are run; data of the others are kept. Go to 2.
+       are run; data of the others are kept. With index-based REST2, inserting a window
+       changes the ladder, so all windows run again against the new states. Go to 2.
 
     So one window is added per iteration, only where neighbouring windows overlap too
     little, and windows are never removed.
@@ -80,6 +81,7 @@ from cufep.alchemy import gamd_schedule
 from cufep.alchemy.candidates import initial_indices, initial_window_indices
 from cufep.engine.protocol import (
     ABFE,
+    HYBRID,
     STAGE_ALIASES,
     canonical_stage,
     make_state_evaluator,
@@ -248,7 +250,8 @@ class Schedule:
         """This schedule with one more window, at lambda ``lam`` inside ``stage`` (the two ends of a stage are
         windows already): the state of the leg there (:func:`state_at`, on the path of the schedule and with
         its REST2 scale). The new window gets an ID no state of the schedule has (:func:`new_state_id`); every
-        other window keeps its ID and its state, so what is stored of them is still theirs."""
+        unchanged window keeps its ID. Index-based REST2 can also change the Hamiltonian of existing
+        windows, which must then get fresh IDs."""
         name = canonical_stage(stage)
         if name not in self.stages:
             raise ValueError(f"'{name}' is not a stage of this schedule ({', '.join(self.stages)})")
@@ -259,11 +262,24 @@ class Schedule:
             raise ValueError(f"a window is added inside a stage, where it has none: not at lambda {lam:g} of the "
                              f"{name} stage of this schedule")
         at = later[0]
+        values = [*self.stage_lambda[:at], lam, *self.stage_lambda[at:]]
+        ids = [*self.state_ids[:at], new_state_id(self.state_ids), *self.state_ids[at:]]
         state = state_at(name, lam, self.stages, self.rest2_scale, self.path)
-        return replace(self, states=[*self.states[:at], state, *self.states[at:]],
+        states = [*self.states[:at], state, *self.states[at:]]
+        if self.protocol == HYBRID:
+            from cufep.rbfe.states import hybrid_states_from_lambdas
+
+            ladder = self.provenance.get("rest2_schedule", "lambda_linear")
+            path = "grandfep" if self.states[0].three_stage else "openfe"
+            if path != "openfe" or ladder != "lambda_linear":
+                target = hybrid_states_from_lambdas(values, self.rest2_scale, lambda_path=path, rest2_schedule=ladder)
+                states[at] = target[at]
+                for i, st in enumerate(target):
+                    if states[i].rest2_scale != st.rest2_scale and ladder != "lambda_linear":
+                        ids[i] = new_state_id(ids)
+                        states[i] = st
+        return replace(self, states=states, stage_lambda=values, state_ids=ids,
                        stage_of_state=[*self.stage_of_state[:at], k, *self.stage_of_state[at:]],
-                       stage_lambda=[*self.stage_lambda[:at], lam, *self.stage_lambda[at:]],
-                       state_ids=[*self.state_ids[:at], new_state_id(self.state_ids), *self.state_ids[at:]],
                        provenance=dict(self.provenance), notes=list(self.notes))
 
     def check_arrays(self) -> None:
@@ -472,13 +488,24 @@ def stage_values(spec, recommended) -> list[float]:
 
 
 def _assemble(stages: list[str], values: dict[str, list[float]], mode: str, rest2_scale: float = 1.0,
-              path=None, **extra) -> Schedule:
+              path=None, *, lambda_path="openfe", rest2_schedule="lambda_linear", **extra) -> Schedule:
     """The schedule of the lambda ``values`` per stage. ``path`` (cufep.alchemy.paths.LegPath) gives the
     states of a leg that is not on the path of the first versions; its stages are then the leg's. The states
     have the IDs of their positions unless ``state_ids`` gives them (a precalculation that made its windows one
     after another)."""
     if path is not None and list(path.stages) != list(stages):
         raise ValueError(f"the stages {', '.join(stages)} are not those of the path ({', '.join(path.stages)})")
+    if lambda_path != "openfe" or rest2_schedule != "lambda_linear":
+        from cufep.rbfe.states import MORPH, hybrid_states_from_lambdas
+
+        if list(stages) != [MORPH]:
+            raise ValueError("hybrid lambda paths and index-based REST2 apply only to the morph stage")
+        lam = list(values[MORPH])
+        states = hybrid_states_from_lambdas(lam, rest2_scale, lambda_path=lambda_path, rest2_schedule=rest2_schedule)
+        validate_states(states)
+        extra.setdefault("provenance", {}).update(lambda_path=lambda_path, rest2_schedule=rest2_schedule)
+        return Schedule(stages=[MORPH], states=states, stage_of_state=[0] * len(lam), stage_lambda=lam, mode=mode,
+                        rest2_scale=float(rest2_scale), **extra)
     states, stage_of, lam = [], [], []
     for k, name in enumerate(stages):
         for j, v in enumerate(values[name]):
@@ -495,11 +522,12 @@ def _assemble(stages: list[str], values: dict[str, list[float]], mode: str, rest
 
 
 def schedule_from_windows(stages: list[str], windows: dict, recommended: dict, rest2_scale: float = 1.0,
-                          path=None) -> Schedule:
+                          path=None, *, lambda_path="openfe", rest2_schedule="lambda_linear") -> Schedule:
     """Fixed schedule from the ``lambda_schedule.windows`` section of the configuration."""
     stages = [canonical_stage(s) for s in stages]
     values = {name: stage_values(windows[name], recommended[name]) for name in stages}
-    return _assemble(stages, values, "fixed", rest2_scale, path=path)
+    return _assemble(stages, values, "fixed", rest2_scale, path=path, lambda_path=lambda_path,
+                     rest2_schedule=rest2_schedule)
 
 
 def schedule_from_table(path, rest2_scale: float = 1.0) -> Schedule:
@@ -633,6 +661,8 @@ class AlsSettings:
     #: states of that path
     path: dict | None = None
     gamd: dict | None = None
+    lambda_path: str = "openfe"
+    rest2_schedule: str = "lambda_linear"
     bar_iterations: int = 0
     placement: str = "overlap"
     bar_options: dict | None = None
@@ -740,10 +770,17 @@ def run_window(context, integrator, task: dict, mover=None, interval_steps: int 
     grid = np.linspace(0.0, 1.0, int(task["candidates"]))
     state = state_from_dict(task["state"], task.get("protocol"))
     leg_stages, peak = task.get("leg_stages"), float(task.get("rest2_scale", 1.0))
-    # one evaluator per stage over its candidates; terms common to all candidates cancel in the overlap
-    evaluators = {name: make_state_evaluator(context, [state_at(name, lam, leg_stages, peak, task.get("path"))
-                                                       for lam in grid],
-                                             task["temperature_K"], None) for name in task["stages"]}
+    # With an index-based ladder only the current windows have a temperature. Evaluate those exact
+    # states and store their energies in the corresponding columns of the candidate grid.
+    columns = task.get("candidate_indices", slice(None))
+
+    def targets(name):
+        if "hybrid_targets" in task:
+            return [state_from_dict(st, HYBRID) for st in task["hybrid_targets"]]
+        return [state_at(name, lam, leg_stages, peak, task.get("path")) for lam in grid]
+
+    evaluators = {name: make_state_evaluator(context, targets(name), task["temperature_K"], None)
+                  for name in task["stages"]}
     _load(context, task["config"], mover)
     set_state(context, state)
     if task.get("grandfep_reference"):
@@ -780,13 +817,13 @@ def run_window(context, integrator, task: dict, mover=None, interval_steps: int 
             set_state(context, state)
         extra = {"statistics": stats, "calibrated_state": state, "basis": []}
     md(task["equilibration_steps"])
-    energies = {name: np.empty((int(task["n_samples"]), len(grid))) for name in task["stages"]}
+    energies = {name: np.full((int(task["n_samples"]), len(grid)), np.nan) for name in task["stages"]}
     for i in range(int(task["n_samples"])):
         md(task["steps_per_sample"])
         if extra:
             extra["basis"].append(basis_values(context))
         for name in task["stages"]:
-            energies[name][i] = evaluators[name].reduced_potentials(restore=state)[0]
+            energies[name][i, columns] = evaluators[name].reduced_potentials(restore=state)[0]
     return {"energies": energies, "config": _snapshot(context, mover), **extra}
 
 
@@ -1059,7 +1096,13 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
     def path(nd: tuple[int, int]) -> float:
         return nd[0] + nd[1] / top
 
+    indexed = s.rest2_schedule != "lambda_linear" and s.rest2_scale > 1
+    hybrid_states = {}
+    targets = {}
+
     def state_of(nd: tuple[int, int]):
+        if hybrid_states:
+            return hybrid_states[nd]
         return state_at(stages[nd[0]], nd[1] / top, stages, s.rest2_scale, s.path)
 
     windows = {k: initial_window_indices(s.initial_windows.get(name, 3), s.candidates)
@@ -1073,7 +1116,7 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
         return {"state": state_of(nd).to_dict(), "config": config, "stages": member, "candidates": s.candidates,
                 "temperature_K": temperature_K, "equilibration_steps": equilibration_steps, "n_samples": n_samples,
                 "steps_per_sample": steps_per_sample, "leg_stages": list(stages), "rest2_scale": s.rest2_scale,
-                "path": s.path,
+                "path": s.path, **targets,
                 **({"gamd": s.gamd, "progress": path(nd) / len(stages)} if s.gamd else {}),
                 "protocol": protocol_of_stages(stages)}
 
@@ -1139,6 +1182,7 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
     #: the persistent ID of every window the precalculation has made: those of its start 0, 1, ... in their
     #: order, each window an iteration adds the next number (a window that is taken up again has the one it had)
     ids: dict[tuple[int, int], int] = {}
+    ladder_ids = {}
     iteration = simulated = 0
     previous = set()
     while True:
@@ -1147,8 +1191,25 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
         current = {node(k, i) for k in windows for i in windows[k]}
         todo = sorted(current - (previous if bar_only else set(runs)), key=path)
         previous = current
+        if indexed or s.lambda_path != "openfe" and not hybrid_states:
+            from cufep.rbfe.states import MORPH, hybrid_states_from_lambdas
+
+            if stages != [MORPH]:
+                raise ValueError("a hybrid ladder requires the morph stage")
+            indices = windows[0] if indexed else range(s.candidates)
+            states = hybrid_states_from_lambdas([i / top for i in indices], s.rest2_scale,
+                                                lambda_path=s.lambda_path, rest2_schedule=s.rest2_schedule)
+            hybrid_states = {(0, i): st for i, st in zip(indices, states, strict=True)}
+            targets = {"hybrid_targets": [st.to_dict() for st in states]}
+            if indexed:
+                # The old reduced potentials have columns for the old temperatures only. Keep
+                # their last configurations as starts but resample the full updated ladder.
+                targets["candidate_indices"] = list(indices)
+                todo = sorted(current, key=path)
         for nd in todo:
-            if nd not in ids:
+            if indexed:
+                ids[nd] = ladder_ids.setdefault(hybrid_states[nd], len(ladder_ids))
+            elif nd not in ids:
                 ids[nd] = new_state_id(ids.values())
         run_all(todo)
         simulated += len(todo)
@@ -1224,6 +1285,7 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
                  {"method": "adaptive lambda scheduling", "overlap_threshold": s.overlap_threshold,
                   "overlap_matrix": s.overlap_matrix})
     schedule = _assemble(stages, values, "adaptive", s.rest2_scale, path=_path_of(s), notes=notes,
+                         lambda_path=s.lambda_path, rest2_schedule=s.rest2_schedule,
                          state_ids=[ids[nd] for nd in final],
                          provenance={**placement,
                                      **({"bar_options": dict(s.bar_options)} if s.bar_options else {}),

@@ -112,6 +112,11 @@ Open items:
 
 ## Change Log
 
+### 2026-12-30 — [amendment] Separate the RBFE path from the temperature ladder
+- What: Add independent three-stage couplings and index-based REST2. Keep the original defaults.
+- Why: An inserted window changes the index ladder, including states at unchanged lambda.
+- Refs: PR #102 comment 8215859773, docs/rbfe.md, tests/unit/test_grandfep_path.py.
+
 ### 2026-12-30 — [amendment] Limit RBFE dispersion corrections to sampling
 - What: Remove endpoint collection, estimation, old study drivers and their packaging. Keep ABFE,
   in-run LRC, the score calculation and the product CLI. Read old hybrid legs without a tail.

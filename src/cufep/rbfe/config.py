@@ -93,6 +93,7 @@ class MappingConfig(_Section):
 
 
 class HybridAlchemyConfig(_Section):
+    lambda_path: Literal["openfe", "grandfep"] = "openfe"
     #: Apply the homogeneous ligand-environment correction in the Hamiltonian, including MC and NPT.
     ligand_lj_lrc: bool = False
     #: alpha of the soft-core Lennard-Jones of Gapsys et al. 2012 (OpenFE's softcore_alpha)
@@ -227,7 +228,8 @@ class HybridLambdaSchedule(_Section):
         return v if isinstance(v, LegWindows) else _check_stage(v)
 
 
-def initial_window_problems(schedule: HybridLambdaSchedule, gamd: bool = False, rest2_scale: float = 1.0) -> list[str]:
+def initial_window_problems(schedule: HybridLambdaSchedule, gamd: bool = False, rest2_scale: float = 1.0,
+                            rest2_schedule: str = "lambda_linear") -> list[str]:
     """REST2 and GaMD need an interior window on the single morph stage of each leg, including the first
     placement of an adaptive schedule. Why adaptive lambda scheduling could not start from
     ``initial_windows`` (review of PR #17: nine windows to
@@ -238,6 +240,9 @@ def initial_window_problems(schedule: HybridLambdaSchedule, gamd: bool = False, 
     from cufep.engine.protocol import rest2_scale_along_leg
 
     def heated(values):
+        if rest2_schedule != "lambda_linear":
+            # The middle window(s) reach the peak independently of their lambda values.
+            return any(True for _ in values)
         # A point so close to an endpoint that the scale rounds to 1 does not heat the replica.
         return any(rest2_scale_along_leg(["morph"], "morph", x, rest2_scale) > 1 for x in values)
 
@@ -357,6 +362,7 @@ class RbfeRest2Config(Rest2Config):
     of a relative run until 2026-11-30) also the residues around it in the complex leg."""
 
     region: Literal["ligand", "pocket", "perturbed"] = "perturbed"
+    schedule: Literal["lambda_linear", "index_square_h", "index_linear_h"] = "lambda_linear"
     boundary_torsions: bool = False
 
     @field_validator("scale")
@@ -477,10 +483,15 @@ class RbfeConfig(CommonConfig):
         if rest2.boundary_torsions and (rest2.scale <= 1 or rest2.region != "perturbed"):
             problems.append("sampling.rest2.boundary_torsions requires region perturbed and scale > 1")
         problems += initial_window_problems(self.lambda_schedule, gamd=self.sampling.gamd.enabled,
-                                            rest2_scale=rest2.scale)
+                                            rest2_scale=rest2.scale, rest2_schedule=rest2.schedule)
         if self.lambda_schedule.mode == "fixed":
             for leg in ("complex", "solvent"):
-                problems += self.sampling.gamd.window_problems(leg, [self.lambda_schedule.windows_of(leg)])
+                windows = self.lambda_schedule.windows_of(leg)
+                independent = self.alchemy.lambda_path != "openfe" or rest2.schedule != "lambda_linear"
+                if independent and isinstance(windows, list):
+                    if windows[0] != 0 or windows[-1] != 1 or not all(map(math.isfinite, windows)):
+                        problems.append(f"{leg} needs finite lambda windows with exact endpoints 0 and 1")
+                problems += self.sampling.gamd.window_problems(leg, [windows])
         schedule = self.lambda_schedule
         if schedule.start_configurations == "precalculation" and schedule.adaptive.start_configurations != "walk":
             # (review of 3367749: such windows were started by the walk whatever the precalculation was set to)

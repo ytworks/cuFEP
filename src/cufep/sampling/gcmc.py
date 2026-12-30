@@ -243,7 +243,7 @@ def hybrid_parameters(hybrid, ligand: np.ndarray) -> dict:
     return out
 
 
-def hybrid_ligand_parameters(spec: GcmcSpec, x: float) -> tuple:
+def hybrid_ligand_parameters(spec: GcmcSpec, x: float, *, three_stage: bool = False) -> tuple:
     """(charge, sigma, epsilon, soft-core term, factor of the Lennard-Jones) of every atom of the hybrid ligand at
     lambda ``x``, for the stand-in: the charges and Lennard-Jones of the hybrid topology at that lambda (mapped
     atoms interpolated, a unique atom of A losing its charge, then its Lennard-Jones, one of B gaining its
@@ -258,7 +258,7 @@ def hybrid_ligand_parameters(spec: GcmcSpec, x: float) -> tuple:
     )
     from cufep.rbfe.states import lambda_functions
 
-    h, lf = spec.hybrid, lambda_functions(float(x))
+    h, lf = spec.hybrid, lambda_functions(float(x), three_stage=three_stage)
     kind = np.asarray(h["kind"])
     core, old = kind == 0, kind == 1                         # the others (2) are unique to B
     qa, qb = np.asarray(h["charge_a"], dtype=float), np.asarray(h["charge_b"], dtype=float)
@@ -472,10 +472,11 @@ class GcmcMover:
         active = np.ones(len(self.spec.charge), dtype=bool)
         active[self.waters[~on].reshape(-1)] = False
         if self.spec.hybrid is not None:                        # a state of a hybrid ligand: lambda_hybrid
-            ligand = hybrid_ligand_parameters(self.spec, state.lambda_hybrid)
+            ligand = hybrid_ligand_parameters(self.spec, state.lambda_hybrid, three_stage=state.three_stage)
             if self.gpu is not None:
-                return self.gpu.load(x, box, 1.0, 1.0, active=active, ligand=ligand,
-                                     state_key=round(float(state.lambda_hybrid), 12))
+                lam = float(state.lambda_hybrid)
+                key = ("three_stage", lam) if state.three_stage else round(lam, 12)
+                return self.gpu.load(x, box, 1.0, 1.0, active=active, ligand=ligand, state_key=key)
             return StandIn(self.spec, x, box, 1.0, 1.0, active=active, ligand=ligand)
         if self.gpu is not None:
             return self.gpu.load(x, box, state.lambda_electrostatics, state.lambda_sterics, active=active)

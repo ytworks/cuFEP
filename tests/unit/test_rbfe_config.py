@@ -310,7 +310,8 @@ def test_the_defaults_of_a_relative_run_are_the_perturbed_region_of_rest2_and_th
 
     default = RbfeConfig.model_validate(_minimal()).sampling
     assert default.rest2.model_dump(mode="json") == {
-        **Rest2Config().model_dump(mode="json"), "region": "perturbed", "boundary_torsions": False}
+        **Rest2Config().model_dump(mode="json"), "region": "perturbed",
+        "boundary_torsions": False, "schedule": "lambda_linear"}
     assert default.terminal_flip.model_dump(mode="json") == {
         "enabled": True, "interval_ps": 2.5, "opposite_substituent_stays": True}
     for region in ("pocket", "ligand"):

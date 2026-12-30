@@ -67,8 +67,9 @@ only charges; ``docs/plans/2026-11-25-rbfe.md``, ``spikes/m36``):
         cuts the pairs that are not exceptions at the cutoff; the ABFE keeps them all, ``docs/protocol.md``).
     core bonds, angles and improper torsions (group 4), core proper torsions (group 5).
 
-Groups: 0 is an exact quadratic in the charges, so in each half of lambda an exact quadratic in lambda
-(and with REST2 in (lambda sqrt(s), sqrt(s))); 1, 4 and 5 are evaluated per lambda value
+Groups: 0 is an exact quadratic in the charges, so in each linear interval of the charge schedule an exact
+quadratic in lambda (and with REST2 in (lambda sqrt(s), sqrt(s))). The default path has two intervals,
+GrandFEP's path three. Both use the same forces. Groups 1, 4 and 5 are evaluated per lambda value
 (:mod:`cufep.rbfe.states`).
 
 REST2 (Wang, Friesner and Berne 2011) as in the ABFE (``cufep.alchemy.factory``): the hot region is the
@@ -84,8 +85,8 @@ sqrt(s), a pair of two cold atoms 1, and a proper torsion carries s if its four 
 whole-ligand region. The charge of a cold core atom is q_A + ``lambda_electrostatics_core_cold`` (q_B - q_A),
 under a lambda that does not carry sqrt(s); the Lennard-Jones pairs inside the ligand are in three forces
 (two hot atoms: group 5; one: group 6, "cufep_ligand_lj_mixed"; none: group 4, "cufep_ligand_lj_cold"), and
-the core proper torsions that are not all hot join the improper ones in group 4. Group 0 is then, in each half
-of lambda, an exact quadratic in lambda for each power of sqrt(s) up to the second. If the rule finds every
+the core proper torsions that are not all hot join the improper ones in group 4. Group 0 is then, in each
+interval, an exact quadratic in lambda for each power of sqrt(s) up to the second. If the rule finds every
 atom of the ligand, the System is that of the whole-ligand region.
 """
 from __future__ import annotations

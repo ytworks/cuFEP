@@ -141,7 +141,7 @@ def check_windows_of_the_solvent_leg(rcfg: RbfeConfig, out_dir: Path, edges, onl
     started again in a new process, is started by no run of complex legs alone (review of 8913d6d: the complex leg
     was set aside first, and then ended, or waited 89 looks for a start that never came)."""
     from cufep.alchemy.schedule import rest2_scale_differs, scale_named
-    from cufep.rbfe.leg import STAGES, check_bar_placement, check_rest2_windows
+    from cufep.rbfe.leg import STAGES, check_bar_placement, check_hybrid_path, check_rest2_windows
     from cufep.workflow import _kind_of, _schedule_of_this_leg, leg_state, link_on_the_way
 
     s = rcfg.lambda_schedule
@@ -173,6 +173,7 @@ def check_windows_of_the_solvent_leg(rcfg: RbfeConfig, out_dir: Path, edges, onl
 
                 schedule = _schedule_of_this_leg(solvent / "schedule.yaml", "solvent", STAGES)
                 check_rest2_windows(schedule, solvent / "schedule.yaml")
+                check_hybrid_path(rcfg, schedule, solvent / "schedule.yaml")
                 check_bar_placement(rcfg, schedule, solvent / "schedule.yaml", "solvent")
                 if hasattr(getattr(rcfg, "sampling", None), "gamd"):
                     check_config(schedule, rcfg.sampling.gamd)

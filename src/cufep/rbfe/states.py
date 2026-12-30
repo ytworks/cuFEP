@@ -3,7 +3,7 @@
 A state is the position ``lambda_hybrid`` (x) on the one alchemical coordinate of a relative transformation,
 from ligand A (0) to ligand B (1), and with REST2 the temperature scale of the hot region. The leg has one
 stage, ``morph`` (the name of the stage of Sire's standard_morph schedule, which SOMD2 uses for relative
-transformations). Each lambda of the hybrid System is OpenFE's default function of x (the
+transformations). By default each lambda of the hybrid System is OpenFE's function of x (the
 ``LambdaProtocol`` of perses, ``openfe/protocols/openmm_rfe/_rfe_utils/lambdaprotocol.py``):
 
     lambda_sterics_core = lambda_electrostatics_core = lambda_bonds = lambda_angles = lambda_torsions = x
@@ -12,13 +12,15 @@ transformations). Each lambda of the hybrid System is OpenFE's default function 
     lambda_sterics_delete        = 0 for x < 0.5, else 2(x - 0.5)
     lambda_electrostatics_insert = 0 for x < 0.5, else 2(x - 0.5)
 
+GrandFEP's three intervals for unique atoms and its index-based REST2 ladders can each be
+selected independently of window placement. Core and bonded parameters still follow x.
 The three electrostatic lambdas of the System carry sqrt(s) with REST2 (``cufep.rbfe.hybrid``).
 
 Energy of all states (``cufep.rbfe.hybrid`` for the groups):
 
     U(x) = G0(x) + G1(x) + G4(x) + s G5(x) + s G3
 
-G0 holds the NonbondedForce and the Coulomb energy inside the ligand: in each half of x the charges are
+G0 holds the NonbondedForce and the Coulomb energy inside the ligand. On the default path in each half the charges are
 linear in x (and with REST2 linear in g = x sqrt(s) and a = sqrt(s)), so G0 is an exact quadratic there:
 three evaluations per half give it (with REST2 six per half, the quadratic in (g, a) of the ABFE). G1 (the
 Lennard-Jones of the ligand with the environment), G4 (core bonds, angles and improper torsions) and G5 (the
@@ -33,6 +35,7 @@ Lennard-Jones inside the ligand of a hot and a cold atom, G6, carries a: U(x) ga
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -68,16 +71,19 @@ _KJ = unit.kilojoule_per_mole
 MORPH = "morph"
 
 
-def lambda_functions(x: float) -> dict[str, float]:
-    """OpenFE's default lambda functions at ``x`` (the lambda of the charges of cold core atoms, which a System
-    has with the perturbed region of REST2, is that of the core)."""
+def lambda_functions(x: float, *, three_stage: bool = False) -> dict[str, float]:
+    """Unscaled hybrid parameters. Only the unique atoms change path under GrandFEP."""
     x = float(x)
-    first = x < 0.5
+    if three_stage:
+        delete = min(1.0, 3.0 * x)
+        lj_insert = lj_delete = min(1.0, max(0.0, 3.0 * x - 1.0))
+        insert = max(0.0, 3.0 * x - 2.0)
+    else:
+        delete = lj_insert = 2.0 * x if x < 0.5 else 1.0
+        insert = lj_delete = 0.0 if x < 0.5 else 2.0 * (x - 0.5)
     return {LAMBDA_STERICS_CORE: x, LAMBDA_ELECTROSTATICS_CORE: x, LAMBDA_ELECTROSTATICS_CORE_COLD: x,
-            LAMBDA_STERICS_INSERT: 2.0 * x if first else 1.0,
-            LAMBDA_STERICS_DELETE: 0.0 if first else 2.0 * (x - 0.5),
-            LAMBDA_ELECTROSTATICS_INSERT: 0.0 if first else 2.0 * (x - 0.5),
-            LAMBDA_ELECTROSTATICS_DELETE: 2.0 * x if first else 1.0,
+            LAMBDA_STERICS_INSERT: lj_insert, LAMBDA_STERICS_DELETE: lj_delete,
+            LAMBDA_ELECTROSTATICS_INSERT: insert, LAMBDA_ELECTROSTATICS_DELETE: delete,
             LAMBDA_BONDS: x, LAMBDA_ANGLES: x, LAMBDA_TORSIONS: x}
 
 
@@ -89,8 +95,11 @@ class HybridState:
     #: REST2: effective temperature of the hot region relative to that of the run (as AlchemicalState)
     rest2_scale: float = 1.0
     gamd: gamd.Boost | None = None
+    three_stage: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.three_stage, bool):
+            raise ValueError("three_stage must be a boolean")
         gamd.check_state(self)
 
     @property
@@ -100,7 +109,7 @@ class HybridState:
     def as_parameters(self) -> dict[str, float]:
         s = self.rest2_energy_scale
         a = math.sqrt(s)
-        out = lambda_functions(self.lambda_hybrid)
+        out = lambda_functions(self.lambda_hybrid, three_stage=self.three_stage)
         for name in (LAMBDA_ELECTROSTATICS_CORE, LAMBDA_ELECTROSTATICS_DELETE, LAMBDA_ELECTROSTATICS_INSERT):
             out[name] = out[name] * a          # the ligand is hot: its charges carry sqrt(s)
         out[REST2_DQ] = a - 1.0
@@ -108,7 +117,57 @@ class HybridState:
         return out
 
     def to_dict(self) -> dict:
-        return gamd.state_dict(self)
+        data = gamd.state_dict(self)
+        if not self.three_stage:
+            del data["three_stage"]  # keep existing schedules and checkpoints byte-for-byte compatible
+        return data
+
+
+def rest2_ladder(n_windows: int, rest2_scale: float, schedule: str) -> list[float]:
+    """Temperature multipliers for GrandFEP's square_H and linear_H (lambda_opt.py, 5e94f82).
+
+    cuFEP specifies peak T_eff/T, the reciprocal of the minimum k_rest2. Normalize on the
+    actual window indices so the requested peak is reached for both odd and even counts.
+    """
+    if n_windows < 2 or not math.isfinite(rest2_scale) or rest2_scale < 1.0:
+        raise ValueError("REST2 needs at least two windows and a finite temperature scale of at least 1")
+    i = np.arange(n_windows, dtype=float)
+    if schedule == "index_square_h":
+        weight = i * (n_windows - 1 - i)
+    elif schedule == "index_linear_h":
+        weight = np.minimum(i, n_windows - 1 - i)
+    else:
+        raise ValueError(f"unknown window index REST2 schedule {schedule!r}")
+    if rest2_scale == 1.0:
+        return [1.0] * n_windows
+    if n_windows < 3:
+        raise ValueError("REST2 needs an intermediate window")
+    weight /= weight.max()
+    k = (1.0 - weight) + weight / rest2_scale
+    return (1.0 / k).tolist()
+
+
+def hybrid_states_from_lambdas(windows: Sequence[float], rest2_scale: float, *,
+                               lambda_path: str = "openfe", rest2_schedule: str = "lambda_linear") -> list[HybridState]:
+    """Build a whole RBFE ladder. Number-based tempering depends on the current count and order."""
+    x = np.asarray(windows, dtype=float)
+    if x.ndim != 1 or len(x) < 2 or x[0] != 0.0 or x[-1] != 1.0 or not np.all(np.diff(x) > 0):
+        raise ValueError("RBFE needs strictly increasing lambda windows from 0 to 1")
+    if not math.isfinite(rest2_scale) or rest2_scale < 1.0:
+        raise ValueError("REST2 temperature scale must be finite and at least 1")
+    if lambda_path not in ("openfe", "grandfep"):
+        raise ValueError(f"unknown RBFE lambda path {lambda_path!r}")
+    if rest2_schedule == "lambda_linear":
+        scales = [rest2_scale_along_leg([MORPH], MORPH, v, rest2_scale) for v in x]
+    else:
+        scales = rest2_ladder(len(x), rest2_scale, rest2_schedule)
+    return [HybridState(float(v), t, three_stage=lambda_path == "grandfep") for v, t in zip(x, scales, strict=True)]
+
+
+def _three_stage(states: list[HybridState]) -> bool:
+    if not states or any(s.three_stage != states[0].three_stage for s in states):
+        raise ValueError("the hybrid states use different lambda paths")
+    return states[0].three_stage
 
 
 def validate_hybrid_states(states: list[HybridState]) -> None:
@@ -116,6 +175,7 @@ def validate_hybrid_states(states: list[HybridState]) -> None:
         raise ValueError("the states are not all hybrid states")
     if len(states) < 2:
         raise ValueError("at least two thermodynamic states are needed")
+    _three_stage(states)
     for s in states:
         if not 0.0 <= s.lambda_hybrid <= 1.0:
             raise ValueError(f"lambda outside [0, 1] in {s}")
@@ -164,6 +224,7 @@ class HybridEnergyEvaluator:
                  pressure_bar: float | None) -> None:
         self.context = context
         self.states = list(states)
+        self._three_stage = _three_stage(self.states)
         self.beta = 1.0 / (R_GAS * temperature_K)
         self.pressure_bar = pressure_bar
         params = context.getParameters()
@@ -210,10 +271,17 @@ class HybridEnergyEvaluator:
 
     def _set_x(self, x: float) -> None:
         """Every lambda at ``x`` without REST2 scaling (the charges included)."""
-        self._set(lambda_functions(x))
+        self._set(lambda_functions(x, three_stage=self._three_stage))
 
     def main_group(self) -> np.ndarray:
         out = np.empty(len(self.states))
+        if self._three_stage:
+            # The two-half polynomial below does not hold across 1/3 or 2/3. Evaluate the actual
+            # windows directly instead of fitting three quadratics across the three intervals.
+            for i, state in enumerate(self.states):
+                set_state(self.context, state)
+                out[i] = self._group(MAIN_GROUP)
+            return out
         halves = (self._x <= 0.5, self._x > 0.5)
         at: dict[tuple[float, float], float] = {}       # (x, sqrt(s)) -> energy: x = 0.5 is in both halves
         for half, members in enumerate(halves):
@@ -355,5 +423,6 @@ class _Hybrid:
 
 PROTOCOL = _Hybrid()
 
-__all__ = ["HybridState", "HybridEnergyEvaluator", "lambda_functions", "validate_hybrid_states", "MORPH",
-           "STERIC_LAMBDAS", "PROTOCOL"]
+__all__ = ["HybridState", "HybridEnergyEvaluator", "hybrid_states_from_lambdas", "rest2_ladder",
+           "lambda_functions", "validate_hybrid_states",
+           "MORPH", "STERIC_LAMBDAS", "PROTOCOL"]

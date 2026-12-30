@@ -292,6 +292,8 @@ def hybrid_settings(rcfg, leg: str | None = None, edge_dir: Path | None = None) 
     from cufep.workflow import gcmc_in, gcmc_record
 
     alchemy = rcfg.alchemy.model_dump(mode="json")
+    if alchemy.get("lambda_path") == "openfe":
+        del alchemy["lambda_path"]
     if not alchemy.get("ligand_lj_lrc"):
         alchemy.pop("ligand_lj_lrc", None)
     if alchemy.get("dummy_bonded_terms") == DUMMY_TERMS_NOT_NAMED:
@@ -299,6 +301,8 @@ def hybrid_settings(rcfg, leg: str | None = None, edge_dir: Path | None = None) 
     settings = {"rbfe": {"alchemy": alchemy,
                          "mapping": rcfg.mapping.model_dump(mode="json")},
                 "sampling.rest2": rcfg.sampling.rest2.model_dump(mode="json")}
+    if settings["sampling.rest2"].get("schedule") == "lambda_linear":
+        del settings["sampling.rest2"]["schedule"]
     if not settings["sampling.rest2"].get("boundary_torsions"):
         settings["sampling.rest2"].pop("boundary_torsions", None)
     if rcfg.sampling.gamd.enabled:
@@ -454,6 +458,33 @@ def check_rest2_windows(schedule, source) -> None:
                             "Use --reschedule with at least 3 windows including the two endpoints")
 
 
+def check_hybrid_path(rcfg, schedule, source) -> None:
+    """Check the saved path and ladder before using either a leg's own or its solvent leg's windows."""
+    from cufep.engine.protocol import HYBRID
+    from cufep.rbfe.states import hybrid_states_from_lambdas
+
+    if schedule.protocol != HYBRID:
+        return  # The leg checks the protocol separately.
+    path = getattr(getattr(rcfg, "alchemy", None), "lambda_path", "openfe")
+    rest2 = getattr(getattr(rcfg, "sampling", None), "rest2", None)
+    ladder = getattr(rest2, "schedule", "lambda_linear")
+    saved = schedule.provenance
+    if (saved.get("lambda_path", "openfe") != path or saved.get("rest2_schedule", "lambda_linear") != ladder
+            or any(st.three_stage != (path == "grandfep") for st in schedule.states)):
+        raise WorkflowError(f"{source}: different RBFE lambda path or REST2 schedule. Use --reschedule")
+    if path == "openfe" and ladder == "lambda_linear":
+        return  # Keep support for older user-supplied windows with individual scales.
+    try:
+        expected = hybrid_states_from_lambdas(schedule.stage_lambda, schedule.rest2_scale,
+                                              lambda_path=path, rest2_schedule=ladder)
+    except ValueError as exc:
+        raise WorkflowError(f"{source}: invalid RBFE ladder: {exc}. Use --reschedule") from exc
+    if any(st.lambda_hybrid != ref.lambda_hybrid or st.rest2_scale != ref.rest2_scale
+           for st, ref in zip(schedule.states, expected, strict=True)):
+        raise WorkflowError(f"{source}: states differ from the saved RBFE lambda path or REST2 schedule. "
+                            "Use --reschedule")
+
+
 def check_bar_placement(rcfg, schedule, source, leg: str) -> None:
     """An existing BAR schedule and a requested one must agree, including a solvent grid copied to a complex."""
     from cufep.alchemy.candidates import initial_window_indices
@@ -545,6 +576,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
                             f"{scale_named(rcfg.sampling.rest2.scale)}. Nothing was changed. Use the same value, or "
                             "start the leg anew with --reschedule.")
     check_rest2_windows(schedule, sched_file)
+    check_hybrid_path(rcfg, schedule, sched_file)
     check_bar_placement(rcfg, schedule, sched_file, leg)
     grand = _grandfep(rcfg, leg)
     if grand:
@@ -724,6 +756,7 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
             if _windows_there(solvent):
                 schedule = Schedule.load(solvent / "schedule.yaml")
                 check_rest2_windows(schedule, solvent / "schedule.yaml")
+                check_hybrid_path(rcfg, schedule, solvent / "schedule.yaml")
                 check_bar_placement(rcfg, schedule, solvent / "schedule.yaml", "solvent")
                 schedule.notes.append("the windows of the solvent leg (lambda_schedule.adaptive.legs: solvent)")
                 return schedule
@@ -766,9 +799,9 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         starts_as_a_precalculation,
         starts_from,
     )
-    from cufep.engine.protocol import stage_state
     from cufep.mps import thread_percentage
     from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.states import hybrid_states_from_lambdas
     from cufep.workflow import (
         _schedule_of_this_leg,
         planned_iterations,
@@ -825,7 +858,8 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
     # (the terminal flip moves are not among them: the windows and their start configurations are made without
     # the moves, and a leg keeps them when the setting changes; the samples record the moves, hybrid_leg_spec)
     settings = hybrid_settings(rcfg, job.leg)
-    ends = [stage_state(STAGES[0], 0.0).to_dict(), stage_state(STAGES[-1], 1.0).to_dict()]
+    path_options = {"lambda_path": rcfg.alchemy.lambda_path, "rest2_schedule": rest2.schedule}
+    ends = [st.to_dict() for st in hybrid_states_from_lambdas([0.0, 1.0], 1.0, **path_options)]
     trajectory = None
 
     def spec_of(states: list[dict], backend: str, *, production=False, **more):
@@ -866,7 +900,8 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                            candidates=a.candidates, initial_windows={"morph": a.initial_windows},
                            window_ps=a.window(job.leg), equilibration_ps=a.equilibration(job.leg),
                            sample_interval_ps=a.sample_interval_ps, start_configurations=a.start_configurations,
-                           walk_ps=a.walk_ps, max_windows=a.max_windows, rest2_scale=float(rest2_scale))
+                           walk_ps=a.walk_ps, max_windows=a.max_windows, rest2_scale=float(rest2_scale),
+                           **path_options)
 
     def starts_of_given_windows(schedule, backend: str) -> tuple[list, dict]:
         """The start configurations of windows that the leg does not choose itself, and how they were made
@@ -893,6 +928,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                                 f"{scale_named(schedule.rest2_scale)} but sampling.rest2.scale is "
                                 f"{scale_named(rest2.scale)}")
         check_rest2_windows(schedule, job.leg)
+        check_hybrid_path(rcfg, schedule, leg_dir / "schedule.yaml")
         check_bar_placement(rcfg, schedule, leg_dir / "schedule.yaml", job.leg)
 
     def run_with(backend: str):
@@ -944,7 +980,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                 values = ls.windows_of(job.leg)
                 schedule = schedule_from_windows(STAGES, {"morph": values},
                                                  {"morph": values if isinstance(values, int) else len(values)},
-                                                 rest2_scale)
+                                                 rest2_scale, **path_options)
                 cfgs, made = starts_of_given_windows(schedule, backend)
                 how = {**made, "windows": "given"}
             elif a.legs == "each" or job.leg == "solvent":
