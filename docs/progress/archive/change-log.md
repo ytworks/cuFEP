@@ -5,6 +5,31 @@ Frozen history: entries are inserted at the marker and never edited or deleted.
 
 <!-- ARCHIVE-INSERT-POINT -->
 
+### 2026-12-30 — [amendment] Export wrapped RBFE trajectories and retain water diagnostics
+- What: Record molecule images, MD timing, coupling terms and site details. Reject inconsistent restarts.
+- Why: Trajectory timing and the GCNCMC common cell must match the simulation that generated the samples.
+- Refs: PR #102 comment 8215859773, docs/rbfe-grandfep-audit.md, docs/rbfe-windows.md.
+
+### 2026-12-30 — [amendment] Apply REST2 boundary scaling to protein regions
+- What: Scale proper torsions at the hot boundary and check for missing NCMC starts before cell reuse.
+- Why: The same fractional exponent applies to protein and ligand. The preparation cell cannot replace the GC cell.
+- Refs: PR #102 comment 8215859773, docs/rbfe.md, tests/unit/test_rbfe_hybrid.py, tests/unit/test_rbfe_gcmc.py.
+
+### 2026-12-30 — [amendment] Run continuous BAR placement in RBFE
+- What: Sample each placement anew in wet NPT with alternating exchanges and decorrelated BAR errors.
+- Why: The final redistribution can be used without another round. A saved history must reproduce the same path.
+- Refs: PR #102 comment 8215859773, docs/rbfe-windows.md, tests/unit/test_bar_method.py.
+
+### 2026-12-30 — [amendment] Align water moves and starts with GrandFEP
+- What: Use 79 interior propagation intervals, endpoint checks, NPT Swap and fixed-cell GCNCMC.
+- Why: Both switching methods need the specified velocities, volumes, water clock and restart conditions.
+- Refs: PR #102 comment 8215859773, docs/rbfe-water.md, tests/unit/test_grandfep_switching.py.
+
+### 2026-12-30 — [amendment] Separate the RBFE path from the temperature ladder
+- What: Add independent three-stage couplings and index-based REST2. Keep the original defaults.
+- Why: An inserted window changes the index ladder, including states at unchanged lambda.
+- Refs: PR #102 comment 8215859773, docs/rbfe.md, tests/unit/test_grandfep_path.py.
+
 ### 2026-12-30 — [amendment] Limit RBFE dispersion corrections to sampling
 - What: Remove endpoint collection, estimation, old study drivers and their packaging. Keep ABFE,
   in-run LRC, the score calculation and the product CLI. Read old hybrid legs without a tail.
