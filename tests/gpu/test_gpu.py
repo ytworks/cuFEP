@@ -68,12 +68,29 @@ def stock_md_steps(monkeypatch):
 
 
 @needs_cuda
-def test_check_environment_passes(stock_md_steps):
+def test_check_environment_passes(stock_md_steps, monkeypatch):
+    import openmm.unit as u
+
+    # Both forces must be evaluated on the same thermal configuration. Forces
+    # at the minimum can be too small for a relative comparison.
+    configurations = []
+    get_state = mm.Context.getState
+
+    def record_forces(self, *args, **kwargs):
+        state = get_state(self, *args, **kwargs)
+        if kwargs.get("getForces"):
+            pos = get_state(self, getPositions=True).getPositions(asNumpy=True)
+            configurations.append((self.getStepCount(), pos.value_in_unit(u.nanometer)))
+        return state
+
+    monkeypatch.setattr(mm.Context, "getState", record_forces)
     lines = []
     assert check_environment(0, lines.append)
     assert any("stock OpenMM on GPU 0: OK" in line for line in lines)
     if HAS_PLUGIN:
         assert sum(stock_md_steps) == 0
+        assert sorted(step for step, _ in configurations) == [0, 1000]
+        np.testing.assert_allclose(configurations[0][1], configurations[1][1], atol=1e-6)
 
 
 #: How far a backend may lie from stock OpenMM in double precision with an Ewald tolerance of 1e-6, at the
@@ -809,6 +826,42 @@ def test_the_pre_equilibration_of_a_leg_runs_in_single_precision_where_it_is_ask
     assert result.frames.shape == (4, len(solute), 3) and np.all(np.isfinite(result.positions))
     assert np.all(np.isfinite(result.velocities)) and np.abs(result.box - box).max() < 0.2
     assert not [line for line in lines if "stock OpenMM" in line or "2 fs" in line]
+
+
+@needs_plugin
+def test_pre_equilibrate_a_popc_bilayer_on_cupotential(monkeypatch, stock_md_steps):
+    """Use OpenMM's solvated POPC patch with the water wall, then release the wall after NPT."""
+    import openmm.app as app
+    import openmm.unit as u
+
+    from cufep.sampling.equilibrate import EquilibrationSettings, pre_equilibrate
+
+    patch = app.PDBFile(str(Path(app.__file__).parent / "data" / "POPC.pdb"))
+    ff = app.ForceField("amber19/lipid21.xml", "amber14/tip3p.xml")
+    system = ff.createSystem(patch.topology, nonbondedMethod=app.PME, nonbondedCutoff=.9 * u.nanometer,
+                             constraints=app.HBonds)
+    pos = patch.getPositions(asNumpy=True).value_in_unit(u.nanometer)
+    box = np.asarray(patch.topology.getPeriodicBoxVectors().value_in_unit(u.nanometer))
+    phosphorus = [a.index for a in patch.topology.atoms() if a.element == app.element.phosphorus]
+    water = [a.index for a in patch.topology.atoms() if a.residue.name == "HOH" and a.element == app.element.oxygen]
+    settings = EquilibrationSettings(barostat="membrane", nvt_ns=.001, npt_ns=.002, production_ns=.002,
+                                     frame_interval_ps=1., timestep_fs=2., seed=19, minimize_iterations=200,
+                                     md_backend="cupotential", fallback="none", wall_atoms=water,
+                                     wall_centre_nm=float(pos[phosphorus, 2].mean()), wall_half_width_nm=.8)
+    seen = []
+    make = CuPotentialBackend.make_context
+
+    def context(self, system, integrator, device_index=None):
+        membrane = any(isinstance(f, mm.MonteCarloMembraneBarostat) for f in system.getForces())
+        seen.append((self.box_safety, membrane, integrator.getComFrequency()))
+        return make(self, system, integrator, device_index)
+
+    monkeypatch.setattr(CuPotentialBackend, "make_context", context)
+    result = pre_equilibrate(system, pos, box, phosphorus, settings, 0)
+    assert seen[:2] == [(1.3, False, 0), (1.3, True, 0)]
+    assert len(seen) == 3 and seen[2][:2] == (1.3, True) and seen[2][2] > 0
+    assert result.backend == "cupotential" and not result.notes and sum(stock_md_steps) == 0
+    assert np.isfinite(result.frames).all() and np.isfinite(result.frame_boxes).all()
 
 
 @needs_cuda
@@ -1717,6 +1770,15 @@ def test_cupotential_water_trials_at_every_perturbation(hybrid_gcmc_leg, gc, sto
                                rtol=0., atol=kt * EWALD_LEVEL_KT["cupotential"])
     relative = np.linalg.norm(measured_f - ref_f, axis=(1, 2)) / np.linalg.norm(ref_f, axis=(1, 2))
     assert np.all(relative < PLUGIN_FORCE_LEVEL), relative
+    assert sum(stock_md_steps) == 0
+
+
+@needs_plugin
+@pytest.mark.cupotential
+def test_cupotential_reverses_all_eighty_interacting_perturbations(stock_md_steps):
+    from conftest import check_ncmc_round_trip
+
+    check_ncmc_round_trip(get_backend("cupotential"), position_tol=1e-5, velocity_tol=5e-4, work_tol=1e-3)
     assert sum(stock_md_steps) == 0
 
 

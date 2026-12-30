@@ -48,6 +48,7 @@ def _restrained_npt(run, built, wet, schedule, configs):
     import openmm as mm
 
     from cufep.alchemy.schedule import run_window
+    from cufep.backends.base import release_runtime_contexts
     from cufep.engine.leg import granted_devices, leg_context, start_of_the_process
     from cufep.sampling.hrex import FAILURES_DIR, WindowPool
     from cufep.steps import md_steps
@@ -85,6 +86,7 @@ def _restrained_npt(run, built, wet, schedule, configs):
                                  start=start, log=run.log)
         results = [run_window(ctx, integ, task) for task in tasks]
         del ctx, integ
+        release_runtime_contexts(run.log)
     return [row["config"] for row in results], len(heavy)
 
 
@@ -121,6 +123,7 @@ def _relax_common_cell(run, spec, states, configs, cell, masks, gcmc):
     import openmm as mm
     import openmm.unit as u
 
+    from cufep.backends.base import release_runtime_contexts
     from cufep.engine.leg import leg_context, start_of_the_process
     from cufep.rbfe.leg import MINIMIZE_STEPS
     from cufep.sampling.gcmc import WaterSwitch, hybrid_lj_force
@@ -162,6 +165,8 @@ def _relax_common_cell(run, spec, states, configs, cell, masks, gcmc):
                 and np.isfinite(final.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole))):
             raise WorkflowError("GrandFEP common-cell minimisation produced a nonfinite configuration")
         out.append((x, cell, v, mask))
+    del switch, ctx, integ
+    release_runtime_contexts(run.log)
     return out
 
 
@@ -174,15 +179,16 @@ def _digest(arrays):
     return digest.hexdigest()
 
 
-def check_starts(configs, record, gc):
+def check_starts(configs, record, gc, backend):
     """A retained set of starts includes the masks derived from these NPT windows."""
     saved = record.get("grandfep_npt") or {}
-    if (not isinstance(saved, dict) or saved.get("integrator") != "lfmiddle" or len(configs) != (4 if gc else 3)
+    if (not isinstance(saved, dict) or saved.get("integrator") != "lfmiddle" or saved.get("backend") != backend
+            or len(configs) != (4 if gc else 3)
             or saved.get("starts_sha256") != _digest(configs)
             or saved.get("ps_per_window") != NPT_PS or saved.get("spring_kj_mol_nm2") != SPRING_K
             or (gc and saved.get("box_scale") != BOX_SCALE)):
-        raise WorkflowError("GrandFEP start_configs.npz has incompatible restrained starts, velocity convention "
-                            "or water masks. Use --reschedule to make new windows")
+        raise WorkflowError("GrandFEP start_configs.npz has incompatible restrained starts, backend, velocity "
+                            "convention or water masks. Use --reschedule to make new windows")
 
 
 def prepare_starts(run, built, wet, schedule, configs, gcmc):

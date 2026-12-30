@@ -292,7 +292,7 @@ def hybrid_settings(rcfg, leg: str | None = None, edge_dir: Path | None = None) 
     for a leg of ``edge_dir`` with terminal flip moves those (:func:`flip_settings`). Settings that came after the
     first records are in the record only where they change the samples, so that the samples made before them are
     those of their defaults."""
-    from cufep.workflow import gcmc_in, gcmc_record
+    from cufep.workflow import gcmc_in, gcmc_record, switching_record
 
     alchemy = rcfg.alchemy.model_dump(mode="json")
     if alchemy.get("lambda_path") == "openfe":
@@ -313,7 +313,7 @@ def hybrid_settings(rcfg, leg: str | None = None, edge_dir: Path | None = None) 
     if gcmc_in(rcfg, leg):
         settings["gcmc"] = gcmc_record(rcfg)
     if leg == "complex" and rcfg.sampling.water_swap.enabled:
-        settings["water_swap"] = rcfg.sampling.water_swap.model_dump(mode="json")
+        settings["water_swap"] = switching_record(rcfg.sampling.water_swap)
     flips = flip_settings(rcfg, edge_dir, leg)
     if flips is not None:
         settings["terminal_flip"] = flips
@@ -652,6 +652,22 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     check_rest2_windows(schedule, sched_file)
     check_hybrid_path(rcfg, schedule, sched_file)
     check_bar_placement(rcfg, schedule, sched_file, leg)
+    n_stored, conditions = stored_conditions(hrex)
+
+    def backend_of_leg(built=None):
+        # As in chosen_backend, keep the backend of existing samples. A retained set of starts
+        # without samples must match the effective choice, including fallback, before any write.
+        if n_stored:
+            return str((conditions or {}).get("backend") or rcfg.backend.name)
+        if rcfg.backend.name == "openmm":
+            return "openmm"
+        if built is None:
+            built = build_leg(rcfg, Path(edge_dir), leg)
+        # The leg has no GPU yet. Ask the plugin on the first GPU of the run (review of 5ba5c8a).
+        gpus = rcfg.resources.gpus
+        return _choose_backend(rcfg, built.hybrid.system, quiet,
+                               int(gpus[0]) if isinstance(gpus, list) and gpus else None)[0]
+
     grand = _grandfep(rcfg, leg)
     if grand:
         from cufep.rbfe.water_start import check_starts
@@ -660,7 +676,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
         with _reading_window_file(start_file):
             stored = stored_windows(leg_dir, leg, STAGES, hybrid_settings(rcfg, leg), quiet)
         if stored is not None:
-            check_starts(stored[1], stored[2], gcmc_in(rcfg, leg))
+            check_starts(stored[1], stored[2], gcmc_in(rcfg, leg), backend_of_leg())
             if rcfg.alchemy.ligand_lj_lrc and gcmc_in(rcfg, leg):
                 _check_fixed_cell(leg_dir, stored[1][1][0], common_cell=True)
         else:
@@ -676,7 +692,6 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
             # holds the settings without them)
             check_windows_settings(made, hybrid_settings(rcfg, leg), start_file, quiet)
     equil_file = leg_dir / "equil.npz"
-    n_stored, conditions = stored_conditions(hrex)
     if n_stored == 0:
         # check_pre_equilibrations checks an existing file. Without one, even a checkpoint
         # with start configurations can require the lower step for the new pre-equilibration.
@@ -728,14 +743,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
                 fixed_box_system(rcfg, built, gcmc, eq["box"], leg_dir)
     plan = planned_iterations(rcfg.sampling.time_per_iteration_ps, timestep_fs, rcfg.sampling.equilibration(leg),
                               rcfg.sampling.production(leg))
-    # the samples of a leg stay on the backend they were made with; a leg without samples runs on the one this
-    # run chooses for its System (cufep.engine.leg.chosen_backend). The leg has no GPU yet: what the plugin has to
-    # be asked about the System, it is asked on the first GPU of the run (review of 5ba5c8a: never on a GPU the run
-    # was not given)
-    gpus = rcfg.resources.gpus
-    backend = (str(conditions.get("backend") or rcfg.backend.name) if n_stored else
-               _choose_backend(rcfg, built.hybrid.system, quiet,
-                               int(gpus[0]) if isinstance(gpus, list) and gpus else None)[0])
+    backend = backend_of_leg(built)
     spec = hybrid_leg_spec(rcfg, built, gcmc, leg, f"{Path(edge_dir).name}/r{repeat}/{leg}",
                            [state.to_dict() for state in schedule.states], backend, timestep_fs,
                            plan.steps_per_iteration, trajectory=_trajectory_spec(rcfg, built, gcmc))
@@ -861,15 +869,18 @@ def relaxed_starts(run, spec, schedule, start, system):
 
     A very large force can make LocalEnergyMinimizer use the CPU platform, where
     the plugin has no kernels. Only this zero-MD pass requires stock OpenMM.
-    Carry each window's own positions, cell, velocities and any water mask
-    into the second pass, for both BAR placement and production starts.
+    A stock leg can minimise and run MD in the same Context. Otherwise carry each
+    window's positions, cell, velocities and any water mask into the second pass,
+    for both BAR placement and production starts.
     """
     from cufep.engine.leg import starts_from
     from cufep.workflow import _precision
 
-    stock = replace(spec, backend="openmm", precision=_precision(run.cfg, "openmm"))
-    run.log(f"{len(schedule.states)} windows: minimisation on openmm (0 MD steps), "
+    run.log(f"{len(schedule.states)} windows: minimisation on openmm, "
             f"then {START_MD_PS:g} ps per window on {spec.backend}")
+    if spec.backend == "openmm":
+        return starts_from(run, spec, schedule, start, system, spec.n_atoms, MINIMIZE_STEPS, START_MD_PS)
+    stock = replace(spec, backend="openmm", precision=_precision(run.cfg, "openmm"))
     minimized = starts_from(run, stock, schedule, start, system, spec.n_atoms, MINIMIZE_STEPS, 0.)
     return starts_from(run, spec, schedule, minimized, system, spec.n_atoms, 0, START_MD_PS)
 
@@ -1025,7 +1036,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
             if grand:
                 from cufep.rbfe.water_start import check_starts
 
-                check_starts(configs, _made, gcmc is not None)
+                check_starts(configs, _made, gcmc is not None, backend)
             log(f"lambda schedule ({schedule.mode}): the {len(schedule.states)} windows this leg already has")
         else:
             if grand:

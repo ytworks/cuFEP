@@ -176,7 +176,11 @@ def granted_devices(job, n_windows: int, work_per_window: float, what: str) -> l
     if job.control is not None:
         granted = job.control.request_devices(n_windows, n_windows * work_per_window / max(1, job.oversubscription),
                                               pinned=True, what=what)
-        devices = granted or devices
+        if granted:
+            # The next inline Context must use the current grant. On a
+            # return to serial work the scheduler keeps its first GPU.
+            job.devices = granted[:1]
+            devices = granted
     return devices
 
 
@@ -340,6 +344,7 @@ def starts_from(run: LegRun, start_spec, schedule, start: tuple | list, system, 
     either way (:func:`cufep.sampling.worker.window_mover_on`), and a configuration of a leg with grand canonical
     moves of water comes with the waters that interact in it."""
     from cufep.alchemy.schedule import run_window
+    from cufep.backends.base import release_runtime_contexts
     from cufep.sampling.hrex import FAILURES_DIR, WindowPool
     from cufep.sampling.worker import window_mover_on
     from cufep.steps import md_steps
@@ -352,7 +357,10 @@ def starts_from(run: LegRun, start_spec, schedule, start: tuple | list, system, 
               "temperature_K": start_spec.temperature_K, "equilibration_steps": steps,
               "n_samples": 0, "steps_per_sample": 1, "minimize_steps": minimize_steps}
              for state, config in zip(schedule.states, configs, strict=True)]
-    devices = granted_devices(job, len(tasks), md_work(md_ps, n_atoms, run.cfg.sampling.time_per_iteration_ps),
+    # For scheduling only, count one force evaluation per minimiser iteration as one MD step.
+    # A minimisation without any MD still competes for workers with the other legs.
+    work_ps = md_ps + minimize_steps * start_spec.timestep_fs / 1000.
+    devices = granted_devices(job, len(tasks), md_work(work_ps, n_atoms, run.cfg.sampling.time_per_iteration_ps),
                               f"the start of {len(tasks)} lambda windows")
     if not job.inline and len(devices) >= 2:
         with WindowPool(start_spec, devices[:len(tasks)], run.log,
@@ -360,11 +368,12 @@ def starts_from(run: LegRun, start_spec, schedule, start: tuple | list, system, 
             done = pool.run(tasks)
     else:
         positions, box, velocities = configs[0][:3]
-        ctx, integ = leg_context(start_spec, system, box, positions, velocities, run.device0, run.seed,
+        ctx, integ = leg_context(start_spec, system, box, positions, velocities, run.device0, start_spec.seed,
                                  start=start_of_the_process(job), log=run.log)
         mover, interval_steps = window_mover_on(start_spec, ctx, start=start_of_the_process(job))
         done = [run_window(ctx, integ, task, mover, interval_steps) for task in tasks]
         del ctx, integ, mover
+        release_runtime_contexts(run.log)  # A leg granted one worker can use a pool in the next pass (issue #37).
     return [d["config"] for d in done]
 
 

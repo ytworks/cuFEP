@@ -30,8 +30,9 @@ are [independent choices](rbfe.md#independent-lambda-paths-and-rest2-schedules).
 
 Each round samples **all** windows anew in NPT, all waters active, without
 water trials, terminal flips or GaMD boosts. For the initial placement,
-cuFEP minimises each window on stock OpenMM with zero MD steps. The leg's
-backend runs the 10 ps relaxation in each window and every BAR round.
+cuFEP minimises each window on stock OpenMM. A cuPotential leg transfers the
+minimised states before the first MD step. A stock leg reuses the same Context.
+The leg's backend runs the 10 ps relaxation in each window and every BAR round.
 `schedule.yaml` records the relaxation backend in `provenance.bar_start_backend`.
 Each subsequent round starts from the
 configurations assigned to the windows after the last exchange. The default

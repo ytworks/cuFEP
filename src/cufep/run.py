@@ -16,6 +16,7 @@ from cufep.receptor_cycle import check_before_a_run, prepare_apo, receptor_jobs,
 from cufep.scheduler import GpuMonitor, run_jobs
 from cufep.workflow import (
     KCAL,
+    RESTRAINT_EQUIL,
     SETTINGS_ADDED,
     EndsOnASignal,
     LegJob,
@@ -269,11 +270,10 @@ def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, res
                                     reschedule, log)
                 elif resolved.backend.name == "cupotential":
                     leg_dir = lig_dirs[lig.name] / f"repeat_{r}" / leg
-                    if (leg_dir / "equil.npz").exists():
+                    if (leg_dir / "equil.npz").exists() or (leg == "complex" and (leg_dir / RESTRAINT_EQUIL).exists()):
                         raise WorkflowError(f"Cannot verify the pre-equilibration of {leg_dir}. Restore "
                                             f"{lig_dirs[lig.name]}/prep/prep.json or use a new output.dir.")
-                    if not reschedule:
-                        check_missing_equilibration(resolved, leg_dir)
+                    check_missing_equilibration(resolved, leg_dir, reschedule=reschedule)
     except Exception as exc:
         dump_config(resolved, out_dir / "resolved_config.refused.yaml")
         log(f"refused: {exc}")

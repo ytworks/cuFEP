@@ -214,8 +214,7 @@ def test_an_edge_runs_from_its_preparation_to_its_ddg_and_again_to_the_same(tmp_
         assert start["water_on"].shape[0] == n_windows                      # the waters of every start
     if mode == "fixed" or legs == "solvent":
         assert made["start_backend"] == complex_["backend"]
-        assert start_phases == [(r["leg"], backend, minimize, md) for r in (results if mode == "fixed" else [complex_])
-                                for backend, minimize, md in (("openmm", 100, 0.), (r["backend"], 0, 0.2))]
+        assert start_phases == [(r["leg"], "openmm", 100, 0.2) for r in (results if mode == "fixed" else [complex_])]
         # review of PR #21 (P2): the windows a leg does not choose start with 0.2 ps of MD each (here), in which a
         # move is due every 0.1 ps: two per window, also where the process of the leg runs them itself (a leg
         # with workers made them, this one made none)

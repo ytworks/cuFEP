@@ -66,8 +66,9 @@ The default backend supplies `nv.NonbondedForce`, `nv.LangevinMiddleIntegrator`
 and, in isotropic NPT, `nv.MonteCarloBarostat`. Membrane NPT uses OpenMM's
 semi-isotropic barostat. Set `backend.name: openmm` to use stock OpenMM for MD.
 With cuPotential available, `cufep check-env` minimises a water box on stock
-OpenMM, compares energy and forces at the same coordinates, then runs 1,000
-MD steps on cuPotential. Without the plugin those steps run on stock OpenMM.
+OpenMM and runs 1,000 MD steps on cuPotential. It compares the energy and forces
+of both backends at the final coordinates, away from the small forces at the
+minimum. Without the plugin those steps run on stock OpenMM.
 `cufep validate` relaxes each leg and generates comparison frames on the
 selected backend. On a cuPotential run the stock mixed and double precision
 Contexts evaluate the same frames without taking MD steps.
@@ -310,7 +311,7 @@ dispersion correction](rbfe.md#ligandenvironment-dispersion).
 Both water protocols use LFMiddle for window-specific restrained NPT,
 ordinary MD and switching. The trial Context runs on the same backend
 and device as the replica. [Switching and records](rbfe-water.md#switching-and-records)
-describes how velocities are converted at the boundaries of a trial.
+describes how velocities are converted before and after each propagation block.
 The [GrandFEP comparison](rbfe-grandfep-audit.md) records the reference
 implementation and the choices specific to cuFEP.
 
@@ -327,9 +328,15 @@ implementation and the choices specific to cuFEP.
    `membrane.equilibration_ns` to close around the protein, with the solute held (the
    owner's decision of 2026-11-21: after 10 ns of free MD two runs of the A2A example had
    the ligand in two states and chose two restraints). The alchemical run starts where the
-   pre-equilibration ends, in every case. If that backend cannot run the system (found before the run, as constraints
-   the integrator of the installed plugin cannot solve), stock OpenMM runs it and the log and the result say so; with
-   `backend.fallback: none` it does not, and the leg stops with the reason. A run that fails on its backend is repeated at 2 fs on the same backend, never on stock OpenMM (the owner's decision of 2026-12-15). This MD and the MD from which a restraint is chosen run in the precision of
+   pre-equilibration ends, in every case. Restraints on positions and the membrane
+   wall disable centre-of-mass motion removal while active. Membrane runs on
+   cuPotential use `box_safety=1.3` during pre-equilibration as in the alchemical leg.
+   The final NPT state must be finite even when the leg ends there. Before further
+   MD, cuFEP checks the relaxed cell against the backend's box limits again.
+   If the system is unsupported at either check, the affected MD runs on stock
+   OpenMM and is recorded in the log and result. With `backend.fallback: none`
+   the leg stops with the reason. A run that fails on its backend is repeated at
+   2 fs on the same backend (the owner's decision of 2026-12-15). This MD and the MD from which a restraint is chosen run in the precision of
    the alchemical run (`backend.precision`), single too; where double is asked, the plugin,
    which does not have it, runs in mixed precision. Versions before 2026-11-21 ran them in
    mixed precision where single was asked, and a pre-equilibration they made with
@@ -1817,10 +1824,13 @@ belong together:
   NVT and NPT even when the last part of the MD ran on cuPotential. Use a new
   `output.dir` in that case. `--reschedule` keeps the pre-equilibration. Completed
   results remain available for analysis. The `backend` field in new pre-equilibration
-  files records what ran the MD, including any fallback at preflight.
-  If the pre-equilibration is missing, restore it before using retained starts,
-  checkpoints or samples. With no pre-equilibration on disk, `--reschedule`
-  sets the old windows aside and starts with a fresh pre-equilibration.
+  files records the backend of the final MD stage. The notes record any fallback,
+  including one after NPT. Restore a missing pre-equilibration before using a
+  retained schedule, start configurations, checkpoints or samples. With no
+  pre-equilibration on disk, `--reschedule` can set the old windows aside and
+  start afresh only if no retained restraint depends on the missing file.
+  A restraint survives `--reschedule`. Restore its original pre-equilibration
+  or choose a new `output.dir`.
 - The prepared systems, the pre-equilibration, the trajectories from which a restraint is
   chosen and the restraint are used again only if the
   input files and the settings that went into them are the same (a trajectory also only if the

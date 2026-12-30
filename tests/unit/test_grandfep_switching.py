@@ -24,8 +24,19 @@ def test_plugin_integrator_uses_the_leapfrog_clock():
     assert _constraint_tolerance(LangevinMiddleIntegrator()) == 1e-6
 
 
-@pytest.mark.parametrize("bad_knot,expected_steps", [(1, 0), (79, 3160)])
-def test_nonfinite_half_kick_rejects_at_the_trial_boundary(monkeypatch, bad_knot, expected_steps):
+def test_all_eighty_interacting_perturbations_are_reversible_at_zero_friction():
+    from conftest import check_ncmc_round_trip
+
+    from cufep.backends import get_backend
+
+    check_ncmc_round_trip(get_backend("openmm", platform="Reference"),
+                          position_tol=1e-12, velocity_tol=1e-11, work_tol=1e-10)
+
+
+@pytest.mark.parametrize("bad_knot,sign", [(1, -1), (37, -1), (37, 1), (79, 1)])
+def test_nonfinite_half_kick_rejects_before_the_next_block(monkeypatch, bad_knot, sign):
+    from cufep.sampling import water_swap
+
     path, x, box = _small(n=1)
     start = np.vstack((x, x[1:] - x[1] + [1.49, 1.09, 1.0]))
     path._start(box, start, np.zeros_like(start), True)
@@ -36,21 +47,19 @@ def test_nonfinite_half_kick_rejects_at_the_trial_boundary(monkeypatch, bad_knot
         switch(k)
         last.append(k)
 
-    shift = path._shift_trial_velocities
-    seen = []
+    shift = water_swap._half_kick
 
-    def inject(sign):
-        seen.append((last[-1], path.trial.getStepCount(), sign))
-        if last[-1] == bad_knot:
-            path.trial.setVelocities(np.full_like(start, np.nan))
-        return shift(sign)
+    def inject(velocities, forces, mass, dt):
+        if last[-1] == bad_knot and np.sign(dt) == sign:
+            velocities = np.full_like(start, np.nan)
+        return shift(velocities, forces, mass, dt)
 
     monkeypatch.setattr(path, "_switch", record)
-    monkeypatch.setattr(path, "_shift_trial_velocities", inject)
+    monkeypatch.setattr(water_swap, "_half_kick", inject)
     steps, work = path._protocol_work()
+    expected_steps = 40 * (bad_knot - (sign < 0))
     assert steps == expected_steps and np.isnan(work)
     assert last[-1] == bad_knot
-    assert seen == ([(1, 0, -1.)] if bad_knot == 1 else [(1, 0, -1.), (79, 3160, 1.)])
 
 
 @pytest.mark.parametrize("grand", [False, True])

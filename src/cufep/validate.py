@@ -169,7 +169,7 @@ def _compare(resolved, ligand, protein, lig_dir, device: int, echo) -> bool:
         try:
             CuPotentialBackend.check_system(system, device_index=device)
         except Exception as exc:  # noqa: BLE001
-            not_compared[leg] = f"cuPotential cannot relax this system ({exc})"
+            not_compared[leg] = f"cuPotential cannot evaluate this system ({exc})"
             echo(f"{leg}: NOT COMPARED: {not_compared[leg]}")
             continue
         # Only minimisation needs stock OpenMM. Keep the two stock references static on a cuPotential run.

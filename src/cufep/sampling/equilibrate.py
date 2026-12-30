@@ -33,7 +33,9 @@ from cufep.backends.base import (
     raised_by_a_backend,
     refused_by_the_mps_server,
     release_runtime_contexts,
+    remove_forces,
 )
+from cufep.sampling.grandfep import disable_com_removal
 
 
 class EquilibrationError(RuntimeError):
@@ -104,7 +106,7 @@ class EquilibrationResult:
     pocket_waters: np.ndarray | None = None  # waters within 0.6 nm of the ligand per frame
     #: membrane systems: how the bilayer area and the pocket hydration changed at the end (membrane_drift)
     drift: dict | None = None
-    #: the actual backend of all MD stages, including a run that ends at restrained NPT
+    #: the last MD stage's backend. A fallback after NPT is also recorded in notes.
     backend: str = "openmm"
     #: the whole system at the frames after ``EquilibrationSettings.whole_frames_after_ps``: positions,
     #: velocities, boxes (float32) and time_ps; None where it was not asked for
@@ -127,7 +129,10 @@ def _context(system: mm.System, backend, settings: EquilibrationSettings, dt_fs:
         else:
             prepared.addForce(backend.make_isotropic_barostat(pressure, temperature, settings.barostat_frequency,
                                                               seed=barostat_seed))
-    if restraint_reference is not None and settings.restrained_atoms:
+    held = restraint_reference is not None and bool(settings.restrained_atoms)
+    use_wall = (wall and restraint_reference is not None and bool(settings.wall_atoms)
+                and settings.wall_half_width_nm > 0)
+    if held:
         force = mm.CustomExternalForce("0.5*k_posres*periodicdistance(x,y,z,x0,y0,z0)^2")
         force.addGlobalParameter("k_posres", settings.restraint_k)
         for name in ("x0", "y0", "z0"):
@@ -135,7 +140,7 @@ def _context(system: mm.System, backend, settings: EquilibrationSettings, dt_fs:
         for i in settings.restrained_atoms:
             force.addParticle(int(i), [float(v) for v in restraint_reference[i]])
         prepared.addForce(force)
-    if wall and restraint_reference is not None and settings.wall_atoms and settings.wall_half_width_nm > 0:
+    if use_wall:
         wall = mm.CustomExternalForce(
             "k_wall*step(wall_d-dz)*(wall_d-dz)^2; dz=periodicdistance(x,y,z,x,y,wall_z)")
         wall.addGlobalParameter("k_wall", settings.wall_k)
@@ -146,6 +151,10 @@ def _context(system: mm.System, backend, settings: EquilibrationSettings, dt_fs:
         prepared.addForce(wall)
     integrator = backend.make_integrator(temperature, settings.friction_per_ps / u.picosecond,
                                          dt_fs * u.femtoseconds, seed=seed)
+    if held or use_wall:
+        # The external restraints exchange momentum with the system.
+        remove_forces(prepared, mm.CMMotionRemover)
+        disable_com_removal(integrator)
     return backend.make_context(prepared, integrator, device), integrator
 
 
@@ -201,6 +210,8 @@ def _run_once(system, positions, box, frame_atoms, settings: EquilibrationSettin
     pos, vel, bx = _state_arrays(ctx)
     del ctx, integ
     release_runtime_contexts(log)
+    if not (np.isfinite(pos).all() and np.isfinite(vel).all() and np.isfinite(bx).all()):
+        raise EquilibrationError("non-finite positions, velocities or box after restrained NPT")
 
     if settings.production_ns <= 0:
         # no MD after the NPT: its end is the end of the pre-equilibration, and its one frame
@@ -212,7 +223,9 @@ def _run_once(system, positions, box, frame_atoms, settings: EquilibrationSettin
             area_nm2=np.array([float(bx[0][0] * bx[1][1])]), pocket_waters=np.array([]), drift=None,
             backend=backend.name)
     # ---- production: frames for the restraint search; the solute free, or held where it was given ----
-    system.setDefaultPeriodicBoxVectors(*[mm.Vec3(*row) for row in bx])
+    # The NPT cell can have contracted below the plugin's three-cutoff minimum.
+    system, backend, extra = _md_system(system, bx, settings, device, log, "MD after restrained NPT", backend)
+    notes.extend(extra)
     return _production(system, backend, (pos, vel, bx), frame_atoms, settings, dt_fs, device, log, notes,
                        held_at=np.asarray(positions) if settings.hold_solute else None)
 
@@ -236,22 +249,30 @@ def unrestrained_md(system, start, frame_atoms, settings: EquilibrationSettings,
                        barostat_seed, held_at)
 
 
-def _md_system(system, box, settings, device, log, what):
-    """Choose once before the first MD step. Never retry an execution failure on stock."""
+def _md_system(system, box, settings, device, log, what, backend=None):
+    """Check the starting cell of each stage. After NPT reuse the private System and the
+    selected backend, including any earlier fallback. Never retry an execution failure on stock."""
     notes: list[str] = []
     # the System in the box the MD starts in: the backend is asked about that box, and makes its Context of
     # the same System. Asked about the start and given the System of the preparation, whose box can be the
     # smaller one, the plugin refused it after it had been found able, outside the fallback (review of eb6f89f)
-    system = mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(system))
+    if backend is None:
+        system = mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(system))
     system.setDefaultPeriodicBoxVectors(*[mm.Vec3(*row) for row in np.asarray(box, dtype=float)])
+    if backend is not None and backend.name == "openmm":
+        return system, backend, notes
     if settings.md_backend != "openmm":
         try:
-            md_backend = get_backend(settings.md_backend, platform=settings.platform,
-                                     precision=backend_precision(settings.md_backend, settings.precision),
-                                     cpu_threads=settings.cpu_threads)
-            if hasattr(md_backend, "check_system"):
-                md_backend.check_system(system, device_index=device)
-            return system, md_backend, notes
+            if backend is None:
+                kwargs = {}
+                if settings.barostat == "membrane" and settings.md_backend.lower() in ("cupotential", "cupo", "nv"):
+                    kwargs["box_safety"] = 1.3
+                backend = get_backend(settings.md_backend, platform=settings.platform,
+                                      precision=backend_precision(settings.md_backend, settings.precision),
+                                      cpu_threads=settings.cpu_threads, **kwargs)
+            if hasattr(backend, "check_system"):
+                backend.check_system(system, device_index=device)
+            return system, backend, notes
         except Exception as exc:  # noqa: BLE001 - any reason the backend cannot run this system
             if settings.fallback == "none":
                 raise BackendError(f"the {settings.md_backend} backend cannot run the {what} ({str(exc)[:150]}) and "

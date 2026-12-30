@@ -13,6 +13,16 @@ REPO = Path(__file__).resolve().parents[1]
 PREPARATION = ("openff.toolkit", "rdkit", "pdbfixer")
 
 
+def record_equilibration(leg_dir, cfg):
+    """Give a retained test schedule its original MD settings for repeat zero."""
+    import json
+
+    from cufep.workflow import equil_made_with, leg_seed
+
+    made = equil_made_with(cfg, leg_dir.name, False, leg_seed(cfg, 0, leg_dir.name))
+    np.savez(leg_dir / "equil.npz", made_with=json.dumps(made))
+
+
 def _missing(packages) -> list[str]:
     import importlib.util
 
@@ -555,3 +565,63 @@ def check_hot_protein_and_tail(make_context, tolerance):
                       for c in (ctx, other)]
             np.testing.assert_allclose(*forces, rtol=0., atol=tolerance)
         del other
+
+
+def check_ncmc_round_trip(backend, *, position_tol, velocity_tol, work_tol):
+    """Displace a harmonic bond (reduced mass 3 Da) at all 80 water perturbations.
+
+    The water is ideal so the only force changing with lambda is the bond. With
+    zero friction and a fixed cell we can reverse the entire interacting path.
+    """
+    import openmm as mm
+    import openmm.unit as u
+
+    from cufep.sampling.gcncmc import _WaterPath
+
+    box = np.eye(3) * 3.2
+    system = mm.System()
+    system.setDefaultPeriodicBoxVectors(*box)
+    nb = mm.NonbondedForce()
+    nb.setNonbondedMethod(nb.PME if backend.name == "cupotential" else nb.CutoffPeriodic)
+    nb.setEwaldErrorTolerance(5e-4)
+    nb.setCutoffDistance(.9)
+    nb.setUseDispersionCorrection(False)
+    x = np.array([[.5, .5, .5], [1.04, .5, .5], [2., 2., 2.], [2.096, 2., 2.], [2., 2.096, 2.]])
+    v = np.zeros_like(x)
+    v[:2, 0] = [-.25, .25]
+    for mass in (6., 6., 16., 1., 1.):
+        system.addParticle(mass)
+        nb.addParticle(0., .3, 0.)
+    for i, j in ((2, 3), (2, 4), (3, 4)):
+        system.addConstraint(i, j, np.linalg.norm(x[i] - x[j]))
+        nb.addException(i, j, 0., 1., 0.)
+    system.addForce(nb)
+    md = backend.make_integrator(300 * u.kelvin, 0 / u.picosecond, 4 * u.femtosecond, seed=3)
+    live = backend.make_context(backend.prepare_system(system, 0), md, 0)
+    # A period close to 40 steps makes missed half kicks accumulate coherently.
+    spring = mm.CustomBondForce("0.5*4650*(r-0.5-0.12*(ws_old_lj+ws_old_q))^2")
+    spring.addGlobalParameter("ws_old_lj", 1.)
+    spring.addGlobalParameter("ws_old_q", 1.)
+    spring.addBond(0, 1, [])
+    system.addForce(spring)
+    path = _WaterPath(live, [[2, 3, 4]], 0, 300., 7, grand=True, friction_per_ps=0.,
+                      trial_source=system, trial_backend=backend, device=0)
+
+    def run(positions, velocities, insert):
+        path._start(box, positions, velocities, insert)  # reverses on-step velocities
+        steps, work = path._protocol_work()
+        assert steps == 3160
+        state = path.trial.getState(getPositions=True, getVelocities=True)
+        return (state.getPositions(asNumpy=True).value_in_unit(u.nanometer),
+                state.getVelocities(asNumpy=True).value_in_unit(u.nanometer / u.picosecond), work)
+
+    y, end, forward = run(x, -v, True)
+    returned, reversed_v, reverse = run(y, end, False)
+    assert abs(forward) > 0.1
+    # With kicks only at the two path endpoints, Reference missed the start
+    # by 0.0121 nm and 0.425 nm/ps and the two works summed to -7.05 kJ/mol.
+    print(f"NCMC round trip: {np.max(abs(returned[:2] - x[:2])):.3g} nm, "
+          f"{np.max(abs(reversed_v[:2] + v[:2])):.3g} nm/ps, {forward + reverse:.3g} kJ/mol")
+    np.testing.assert_allclose(returned[:2], x[:2], rtol=0., atol=position_tol)
+    np.testing.assert_allclose(reversed_v[:2], -v[:2], rtol=0., atol=velocity_tol)
+    assert forward + reverse == pytest.approx(0., abs=work_tol)

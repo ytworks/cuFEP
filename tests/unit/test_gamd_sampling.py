@@ -63,6 +63,8 @@ def test_each_window_discards_before_calibration_then_freezes_its_weighted_boost
 
 @pytest.mark.parametrize("relative", [False, True])
 def test_missing_starts_cannot_be_replaced_under_a_saved_calibration(tmp_path, relative):
+    from conftest import record_equilibration
+
     from cufep.config.schema import Config
     from cufep.rbfe.config import RbfeConfig
     from cufep.rbfe.leg import check_leg_reuse as check_edge
@@ -90,6 +92,7 @@ def test_missing_starts_cannot_be_replaced_under_a_saved_calibration(tmp_path, r
         else:
             cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
                                          "alchemy": {"torsion_softening": "off"}, "sampling": sampling})
+            record_equilibration(leg, cfg)
             check_leg_reuse(cfg, tmp_path, "solvent", 0, {}, 5.0)
     with pytest.raises(WorkflowError, match=r"start_configs\.npz.*--reschedule"):
         stored_windows(leg, "solvent", list(counts), {})

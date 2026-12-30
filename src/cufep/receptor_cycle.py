@@ -310,6 +310,7 @@ def run_receptor_leg(job: ReceptorLegJob) -> dict:
         _schedule_of_this_leg,
         check_equil_file,
         check_missing_equilibration,
+        leg_seed,
         load_prepared,
         planned_iterations,
         publish_windows,
@@ -336,7 +337,7 @@ def run_receptor_leg(job: ReceptorLegJob) -> dict:
         if not equil_file.exists():
             raise WorkflowError(f"{equil_file} is not there: this leg starts from the end of the pre-equilibration "
                                 "of the complex leg of its repeat")
-        eq = np.load(equil_file)
+        equil_seed = leg_seed(cfg, job.repeat, "complex")
     else:
         apo_info = json.loads((lig_dir / "prep" / "apo.json").read_text())
         prep, barostat = load_prepared(lig_dir / "prep", APO_SYSTEM), apo_info["barostat"]
@@ -349,8 +350,9 @@ def run_receptor_leg(job: ReceptorLegJob) -> dict:
                                   equil_file, run.device0, log,
                                   what="pre-equilibration of the receptor without the ligand")
             run.timed("pre_equilibration", t0)
-        eq = np.load(equil_file)
-        check_equil_file(eq, equil_file, cfg, "complex", barostat == "membrane", seed, log)
+        equil_seed = seed
+    eq = np.load(equil_file)
+    check_equil_file(eq, equil_file, cfg, "complex", barostat == "membrane", equil_seed, log)
     system = mm.XmlSerializer.deserialize(prep["system_xml"])
     system.setDefaultPeriodicBoxVectors(*[mm.Vec3(*row) for row in np.asarray(eq["box"], dtype=float)])
     system.addForce(restraint.create_force(group=RECEPTOR_GROUP))

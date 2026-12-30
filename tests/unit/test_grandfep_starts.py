@@ -1,4 +1,5 @@
 """All-water NPT, per-window masks and retained starts of the GrandFEP protocols."""
+import weakref
 from types import SimpleNamespace
 
 import numpy as np
@@ -110,6 +111,38 @@ def _toy():
     return run, built, wet, schedule, configs
 
 
+def test_minimisation_alone_requests_work_and_releases_the_single_grant(tmp_path, monkeypatch):
+    from cufep.engine.leg import LegRun, leg_context, leg_seeds, starts_from
+
+    toy, _, wet, schedule, configs = _toy()
+    run = LegRun(toy.job, toy.cfg, tmp_path, toy.log, wet.seed - 29)
+    run.job.inline = False
+    run.job.devices = [1]
+    run.job.oversubscription = 1
+    work, seeds, released, used = [], [], [], []
+    run.job.control = SimpleNamespace(request_devices=lambda n, w, **kw: work.append(w) or [0])
+    contexts = []
+
+    def context(spec, system, box, positions, velocities, device, *args, **kwargs):
+        used.append(device)
+        return leg_context(spec, system, box, positions, velocities, None, *args, **kwargs)
+
+    def minimise(ctx, *args):
+        contexts.append(weakref.ref(ctx))
+        seeds.append(ctx.getIntegrator().getRandomNumberSeed())
+
+    def release(log):
+        assert all(c() is None for c in contexts)
+        released.append(log)
+
+    monkeypatch.setattr("cufep.engine.leg.leg_context", context)
+    monkeypatch.setattr(mm.LocalEnergyMinimizer, "minimize", minimise)
+    monkeypatch.setattr("cufep.backends.base.release_runtime_contexts", release)
+    starts_from(run, wet, schedule, configs, mm.XmlSerializer.deserialize(wet.system_xml), wet.n_atoms, 100, 0.)
+    assert (work[0] > 0, seeds, released) == (True, [leg_seeds(wet.seed)[0]] * len(configs), [run.log])
+    assert used == [0] and run.device0 == 0
+
+
 def test_each_final_window_gets_200_ps_on_a_disposable_npt_system(monkeypatch):
     run, built, wet, schedule, configs = _toy()
     tasks = []
@@ -124,8 +157,11 @@ def test_each_final_window_gets_200_ps_on_a_disposable_npt_system(monkeypatch):
         tasks.append(task)
         return {"config": task["config"]}
 
+    released = []
+    monkeypatch.setattr("cufep.backends.base.release_runtime_contexts", released.append)
     monkeypatch.setattr("cufep.alchemy.schedule.run_window", capture)
     _, n_heavy = ws._restrained_npt(run, built, wet, schedule, configs)
+    assert released == [run.log]
     assert n_heavy == 2
     assert [task["state"] for task in tasks] == [s.to_dict() for s in schedule.states]
     assert all(t["grandfep_reference"] and t["equilibration_steps"] == 50000 for t in tasks)
@@ -142,12 +178,19 @@ def test_swap_keeps_npt_starts_gc_relaxes_and_restarts_with_its_own_masks(tmp_pa
                            cutoff_nm=0.8, charge=np.zeros(15), sigma=np.full(15, 0.3), epsilon=np.zeros(15),
                            initial_on=lambda: np.ones(12, dtype=bool))
     boxes = []
+    contexts, released = [], []
     minimise = mm.LocalEnergyMinimizer.minimize
 
     def capture(ctx, *args):
+        contexts.append(weakref.ref(ctx))
         boxes.append(ctx.getState().getPeriodicBoxVectors(asNumpy=True).value_in_unit(u.nanometer))
         minimise(ctx, *args)
 
+    def release(log):
+        assert all(c() is None for c in contexts)
+        released.append(log)
+
+    monkeypatch.setattr("cufep.backends.base.release_runtime_contexts", release)
     monkeypatch.setattr(mm.LocalEnergyMinimizer, "minimize", capture)
     if gc:
         gcmc.radius_nm = .999  # fits both NPT cells, but not the compressed cell
@@ -159,6 +202,7 @@ def test_swap_keeps_npt_starts_gc_relaxes_and_restarts_with_its_own_masks(tmp_pa
     assert (meta["integrator"], meta["backend"]) == ("lfmiddle", wet.backend)
     assert meta["restraints_released"] and meta["npt_active_waters"] == 12
     if gc:
+        assert released == [run.log]
         assert len(out[0]) == 4
         assert len(boxes) == 5 * len(out)
         for i, (_, final_cell, v, _) in enumerate(out):
@@ -174,19 +218,21 @@ def test_swap_keeps_npt_starts_gc_relaxes_and_restarts_with_its_own_masks(tmp_pa
     record = {"grandfep_npt": meta, "settings": {}, "states": [s.to_dict() for s in schedule.states]}
     publish_windows(tmp_path, schedule, out, record, leg="complex")
     _, saved, made = stored_windows(tmp_path, "complex", STAGES, {})
-    ws.check_starts(saved, made, gc)
+    ws.check_starts(saved, made, gc, wet.backend)
+    with pytest.raises(WorkflowError, match="backend"):
+        ws.check_starts(saved, made, gc, "cupotential")
     old = {k: v for k, v in meta.items() if k != "integrator"}
     for previous in (old, dict(meta, integrator="baoab")):
         with pytest.raises(WorkflowError, match="reschedule"):
-            ws.check_starts(saved, {"grandfep_npt": previous}, gc)
+            ws.check_starts(saved, {"grandfep_npt": previous}, gc, wet.backend)
     with pytest.raises(WorkflowError, match="reschedule"):
-        ws.check_starts(saved, {"grandfep_npt": ["bad record"]}, gc)
+        ws.check_starts(saved, {"grandfep_npt": ["bad record"]}, gc, wet.backend)
     if gc:
         saved[3][1, 2] = not saved[3][1, 2]
     else:
         saved[1][0, 1, 1] *= 1.01
     with pytest.raises(WorkflowError, match="reschedule"):
-        ws.check_starts(saved, made, gc)
+        ws.check_starts(saved, made, gc, wet.backend)
 
 
 def test_trial_half_kicks_prevent_first_step_heating_and_reverse_the_oscillator():

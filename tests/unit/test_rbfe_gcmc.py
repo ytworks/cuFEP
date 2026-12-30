@@ -160,8 +160,10 @@ def test_water_result_reports_a_damaged_start_record(tmp_path, monkeypatch):
         hybrid_leg_result(tmp_path, {}, {})
 
 
-@pytest.mark.parametrize("damage", ["missing", "cell", "baoab", "no clock"])
-def test_ncmc_saved_samples_require_the_original_window_starts(tmp_path, damage):
+@pytest.mark.parametrize("damage", ["missing", "cell", "baoab", "no clock", "backend", "no backend"])
+def test_ncmc_saved_samples_require_the_original_window_starts(tmp_path, monkeypatch, damage):
+    from types import SimpleNamespace
+
     from cufep.alchemy.schedule import fixed_schedule
     from cufep.rbfe import water_start as ws
     from cufep.rbfe.config import RbfeConfig
@@ -170,6 +172,7 @@ def test_ncmc_saved_samples_require_the_original_window_starts(tmp_path, damage)
     from cufep.workflow import WorkflowError, publish_windows
 
     cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"},
+                                     "backend": {"name": "openmm"},
                                      "alchemy": {"ligand_lj_lrc": True},
                                      "sampling": {"terminal_flip": {"enabled": False}, "gcmc": {"ncmc": {}}}})
     leg = tmp_path / "repeat_0" / "complex"
@@ -180,11 +183,15 @@ def test_ncmc_saved_samples_require_the_original_window_starts(tmp_path, damage)
     digest = ws._digest(np.stack(c) for c in zip(*cfgs, strict=True))
     record = {"settings": hybrid_settings(cfg, "complex"), "states": [s.to_dict() for s in schedule.states],
               "grandfep_npt": dict(integrator="lfmiddle", ps_per_window=ws.NPT_PS, spring_kj_mol_nm2=ws.SPRING_K,
-                                   box_scale=ws.BOX_SCALE, starts_sha256=digest)}
+                                   backend="openmm", box_scale=ws.BOX_SCALE, starts_sha256=digest)}
     if damage == "baoab":
         record["grandfep_npt"]["integrator"] = "baoab"
     elif damage == "no clock":
         del record["grandfep_npt"]["integrator"]
+    elif damage == "backend":
+        record["grandfep_npt"]["backend"] = "cupotential"
+    elif damage == "no backend":
+        del record["grandfep_npt"]["backend"]
     publish_windows(leg, schedule, cfgs, record, leg="complex")
     store = LegStorage(leg / "hrex", 3, 3)
     store.check_conditions(record)
@@ -195,9 +202,14 @@ def test_ncmc_saved_samples_require_the_original_window_starts(tmp_path, damage)
     elif damage == "cell":
         np.savez(store.ckpt_path, boxes=[box] * 3)
         check_leg_reuse(cfg, tmp_path, "complex", 0)
+        # A requested plugin can also have selected stock for this leg before its first sample.
+        cfg.backend.name, cfg.backend.platform = "cupotential", "CPU"
+        built = SimpleNamespace(hybrid=SimpleNamespace(system=mm.System()))
+        monkeypatch.setattr("cufep.rbfe.leg.build_leg", lambda *args: built)
+        check_leg_reuse(cfg, tmp_path, "complex", 0)
         np.savez(store.ckpt_path, boxes=[box, box * 1.05, box])
     before = {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
-    with pytest.raises(WorkflowError, match="reschedule" if damage in ("baoab", "no clock") else "start_configs.npz"):
+    with pytest.raises(WorkflowError, match="start_configs.npz" if damage in ("missing", "cell") else "reschedule"):
         check_leg_reuse(cfg, tmp_path, "complex", 0)
     assert before == {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
 

@@ -574,13 +574,21 @@ def equil_lengths(eq, cfg: Config, leg: str, in_membrane: bool) -> tuple[float, 
     return float(asked), done, 0.5 * dt * 1.0e-6
 
 
-def check_missing_equilibration(cfg, leg_dir: Path, *, equil_file: Path | None = None) -> None:
-    """A new equilibration cannot establish the backend of retained starts or a checkpoint."""
+def check_missing_equilibration(cfg, leg_dir: Path, *, equil_file: Path | None = None,
+                                reschedule: bool = False) -> None:
+    """A new equilibration cannot establish the backend of retained restraints, windows or samples."""
     from cufep.sampling.storage import stored_conditions
 
     if cfg.backend.name != "cupotential":
         return
-    starts = (leg_dir / "schedule.yaml").exists() and (leg_dir / "start_configs.npz").exists()
+    # --reschedule keeps the restraint, including auto/manual restraints that
+    # carry no digest of the configuration used to choose them.
+    if (leg_dir / "restraint.json").exists():
+        raise WorkflowError(f"Missing {leg_dir / 'equil.npz'}: the MD backend of the retained restraint "
+                            "cannot be verified. Restore the file or use a new output.dir.")
+    if reschedule:
+        return
+    starts = (leg_dir / "schedule.yaml").exists() or (leg_dir / "start_configs.npz").exists()
     hrex = leg_dir / "hrex"
     if starts or (hrex / "checkpoint.npz").exists() or stored_conditions(hrex)[0]:
         raise WorkflowError(f"Missing {equil_file or leg_dir / 'equil.npz'}: the MD backend of the retained start "
@@ -595,7 +603,8 @@ def check_equil_file(eq, equil_file: Path, cfg: Config, leg: str, in_membrane: b
     current = equil_made_with(cfg, leg, in_membrane, seed)
     # Until PR #102 even a file that says backend=cupotential began on stock.
     # --reschedule keeps equil.npz, so it cannot change those first MD steps.
-    if "initial_md_backend" in current and (stored is None or "initial_md_backend" not in stored):
+    if "initial_md_backend" in current and (stored is None or (
+            stored.get("backend") != "openmm" and "initial_md_backend" not in stored)):
         raise WorkflowError(f"The pre-equilibration in {equil_file} predates backend selection for warming, "
                             "NVT and NPT. Nothing was changed. Use a new output.dir to equilibrate again "
                             "(--reschedule keeps the pre-equilibration).")
@@ -1185,6 +1194,16 @@ def gcmc_water_values(cfg: Config) -> tuple[float, float]:
     return float(mu), float(volume)
 
 
+def switching_record(switch) -> dict:
+    """Identify the propagation and work convention even for identical input YAML.
+
+    Earlier LFMiddle records omitted the velocity conversions or made them
+    only at the ends of the path. Water-Swap also lacked the bulk correction
+    in the first version. Keep those records unmodified on analysis.
+    """
+    return {**switch.model_dump(mode="json"), "protocol": "lfmiddle-blocks-v1"}
+
+
 def gcmc_record(cfg: Config) -> dict:
     """What of ``sampling.gcmc`` the files of a leg with the moves depend on, the two numbers of the
     water as they are used (``auto`` resolved), and the rule of the mover where versions differ in it
@@ -1193,12 +1212,16 @@ def gcmc_record(cfg: Config) -> dict:
     from cufep.sampling.gcmc import INSERTED_WATER_VELOCITIES
 
     mu, volume = gcmc_water_values(cfg)
-    return {**cfg.sampling.gcmc.model_dump(mode="json"), "excess_chemical_potential_kcal_per_mol": mu,
+    switch = getattr(cfg.sampling.gcmc, "ncmc", None)
+    moves = cfg.sampling.gcmc.model_dump(mode="json")
+    if switch is not None:
+        moves["ncmc"] = switching_record(switch)
+    return {**moves, "excess_chemical_potential_kcal_per_mol": mu,
             # the pressure at which the cell the leg is fixed in was equilibrated
             "cell_pressure_bar": float(cfg.thermodynamics.pressure_bar),
             "standard_volume_nm3": volume,
             WATER_RULE: ("reverse before NCMC, propagate momenta"
-                         if getattr(cfg.sampling.gcmc, "ncmc", None) is not None
+                         if switch is not None
                          else INSERTED_WATER_VELOCITIES)}
 
 
@@ -1903,10 +1926,10 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
             else:
                 check_start_trajectory(leg_dir, md_made_with, quiet, cfg.lambda_schedule.start_from,
                                        float(cfg.restraints.interactions.discard_ns) * 1000)
+    if not equil_file.exists():
+        check_missing_equilibration(cfg, leg_dir, reschedule=reschedule)
     if reschedule:
         return                           # the windows and samples the leg has are set aside; it starts anew
-    if not equil_file.exists():
-        check_missing_equilibration(cfg, leg_dir)
     rest2_scale = cfg.sampling.rest2.scale if cfg.sampling.rest2.scale > 1.0 else 1.0
     sched_file = leg_dir / "schedule.yaml"
     # samples (or the checkpoint of their start) need the windows they are of: the leg's schedule, or the one it is
@@ -5272,7 +5295,7 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
                 frames=eq.frames[-n_keep:], frame_boxes=eq.frame_boxes[-n_keep:],
                 frame_atoms=np.array(eq.frame_atoms), timestep_fs=eq.timestep_fs, notes=json.dumps(eq.notes),
                 simulated_ns=eq.simulated_ns, simulated_ns_is_integrated=True,
-                # All stages from warming through the final MD use this single backend.
+                # Last MD backend. The notes record any fallback, including a change after NPT.
                 backend=eq.backend,
                 backend_precision=precision_that_ran(cfg, eq.backend),
                 pocket_waters=eq.pocket_waters, area_nm2=eq.area_nm2,
@@ -8400,7 +8423,8 @@ def water_moves_of(conditions: dict | None) -> dict | None:
     if not isinstance(conditions, dict):
         return None
     settings = conditions.get("settings") if isinstance(conditions.get("settings"), dict) else {}
-    # Keep completed BAOAB runs readable but separate from LFMiddle results.
+    # Keep the stored protocol from switching_record verbatim. Never assign
+    # today's version to old samples. BAOAB has its own velocity convention.
     # The nv and stock LFMiddle implementations share the same velocity convention.
     clock = {"integrator": "baoab"} if conditions.get("integrator") == "baoab" else {}
     if isinstance(settings.get("water_swap"), dict):

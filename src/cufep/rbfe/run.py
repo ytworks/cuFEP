@@ -273,7 +273,10 @@ def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict
                         try:
                             check_equil_file(eq, equil_file, rcfg, leg, in_membrane, seed, lambda _message: None)
                         except WorkflowError as exc:
-                            if stored is not None and "gcmc" not in stored and gcmc_in(rcfg, leg):
+                            # GCNCMC introduces ghosts only after pre-equilibration.
+                            # Offer this remedy only if it removes the sole mismatch.
+                            expected = equil_made_with(rcfg, leg, in_membrane, seed)
+                            if "gcmc" in expected and stored == {k: v for k, v in expected.items() if k != "gcmc"}:
                                 raise WorkflowError(
                                     f"{exc} This leg was made without grand canonical moves of water, which a relative "
                                     "calculation makes in its complex leg by default: with sampling.gcmc.enabled: "

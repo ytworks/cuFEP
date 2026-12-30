@@ -387,9 +387,11 @@ class WaterSwapMover:
         self.trial.setVelocities(-velocities)
         self.trial.applyVelocityConstraints(_constraint_tolerance(self.md))
 
-    def _shift_trial_velocities(self, sign: float) -> bool:
-        """Convert the trial's velocities between on-step and leapfrog at its two boundaries."""
-        state = self.trial.getState(getVelocities=True, getForces=True, groups=self.md.getIntegrationForceGroups())
+    def _shift_trial_velocities(self, sign: float, state=None) -> bool:
+        """Convert between on-step and leapfrog using the current block's forces."""
+        groups = self.md.getIntegrationForceGroups()
+        if state is None or groups != -1:
+            state = self.trial.getState(getVelocities=True, getForces=True, groups=groups)
         velocities = state.getVelocities(asNumpy=True).value_in_unit(_VELOCITY)
         forces = state.getForces(asNumpy=True).value_in_unit(_ENERGY / u.nanometer)
         dt_fs = self.md.getStepSize().value_in_unit(u.femtosecond)
@@ -418,27 +420,32 @@ class WaterSwapMover:
         The caller adds the difference of the live energies at the two endpoint
         configurations, including their actual boxes.
         """
-        def energy():
-            return self.trial.getState(getEnergy=True).getPotentialEnergy().value_in_unit(_ENERGY)
+        def energy_and_shift(shift):
+            state = self.trial.getState(getEnergy=True, getForces=bool(shift), getVelocities=bool(shift))
+            value = state.getPotentialEnergy().value_in_unit(_ENERGY)
+            if math.isfinite(value) and shift and not self._shift_trial_velocities(shift, state):
+                return math.nan
+            return value
 
         steps, work = 0, 0.
         try:
             for k in range(1, 81):
-                before = energy()
+                # Finish the old block's kick before changing the force at fixed x.
+                # Start the next block on its own leapfrog clock. Both endpoints
+                # are on-step and have no propagation of their own.
+                before = energy_and_shift(1. if k > 1 else 0.)
+                if not math.isfinite(before):
+                    return steps, math.nan
                 self._switch(k)
-                after = energy()
-                if not math.isfinite(before) or not math.isfinite(after):
+                after = energy_and_shift(-1. if k < 80 else 0.)
+                if not math.isfinite(after):
                     return steps, math.nan
                 work += after - before
                 if self.live_endpoints and k == 1:
                     work += before
-                if k == 1 and not self._shift_trial_velocities(-1.):
-                    return steps, math.nan
                 if k < 80:
                     self.md.step(40)
                     steps += 40
-                if k == 79 and not self._shift_trial_velocities(1.):
-                    return steps, math.nan
             if self.live_endpoints:
                 work -= after
             return steps, work

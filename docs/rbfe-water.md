@@ -122,11 +122,13 @@ and applies velocity constraints. Each replica carries its own water mask
 throughout sampling in the common cell.
 
 The start record identifies the integrator as `lfmiddle` and names the backend.
-Each sample file records its backend and integrator settings. Earlier starts
-without this velocity convention and BAOAB starts cannot be resumed. Completed
-estimates remain readable. BAOAB and LFMiddle results cannot share a network,
-even if both use 3,160 steps. Older 3,200-step records retain their original
-trial definitions.
+Reusing a start requires both to match the leg. The `water_swap` or `gcmc.ncmc`
+settings in the windows and samples record `protocol: lfmiddle-blocks-v1`.
+The same identifier in the leg's `water_moves` distinguishes these trials from
+BAOAB and earlier LFMiddle trials, even those with 3,160 steps. Earlier starts
+cannot be resumed. Completed estimates remain readable separately and cannot
+be combined with this protocol. Older 3,200-step records retain their original
+trial definitions. Legs without switching keep their original settings.
 
 ## Switching and records
 
@@ -179,17 +181,19 @@ pressure control. Membranes use OpenMM's semi-isotropic barostat in NPT.
 Restrained NPT and switching both omit centre-of-mass motion removal.
 
 LFMiddle stores velocities half a step behind positions. Between ordinary
-MD segments and on restart, cuFEP keeps that convention. A trial converts
-velocities only at the following boundaries, applying velocity constraints
-after each conversion.
+MD segments and on restart, cuFEP keeps that convention. Each perturbation
+changes forces at fixed positions. The velocities at a perturbation must
+therefore refer to the time of the positions. cuFEP applies velocity
+constraints after each conversion.
 
 1. Advance the physical velocities by `F Δt / (2m)` using the live forces
    before relabelling waters. Only a newly placed water gets a random
    orientation and fresh thermal velocities. Reverse the trial velocities.
-2. After perturbation 1, subtract the half step using the **trial** forces
-   with the trial water mask, then begin propagation.
-3. After the last 40 steps at point 79, advance by half a step using the
-   forces at that point, before perturbation 80.
+2. At each point from 1 through 79, subtract a half step using the new
+   **trial** forces and water mask, then propagate for 40 steps.
+3. Advance by a half step at the resulting positions, with the forces of
+   that same point. Only then change the Hamiltonian at the next perturbation.
+   After perturbation 80 the velocities remain at the time of the positions.
 4. On acceptance, restore physical atom order. Water-Swap reverses velocities
    again and GCNCMC keeps the single reversal. Subtract the half step using
    the **live** forces at the accepted coordinates, cell and water mask.

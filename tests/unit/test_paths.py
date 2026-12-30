@@ -1,7 +1,7 @@
 """The path of a leg: the reference table, the states at (stage, lambda), the schedule of a path."""
 import numpy as np
 import pytest
-from conftest import PATH_CHECK_CASES, path_check_case, potential, reference_context
+from conftest import PATH_CHECK_CASES, path_check_case, potential, record_equilibration, reference_context
 
 from cufep.alchemy.path_check import UNITS, beyond_tolerance, path_state_record
 from cufep.alchemy.paths import BOUND_ROWS, FREE_ROWS, LegPath, bound_table, free_table
@@ -965,6 +965,7 @@ def test_windows_of_the_first_version_of_the_path_staged_are_refused_before_the_
     leg_dir.mkdir(parents=True)
     sched_file = leg_dir / "schedule.yaml"
     production = cfg.sampling.production("complex")
+    record_equilibration(leg_dir, cfg)
     now.save(sched_file, leg="complex")
     check_leg_reuse(cfg, tmp_path / "lig", "complex", 0, {"made_from": {}}, production)
     # the same windows as version 1 wrote them: the angles not named, the version 1
@@ -1016,6 +1017,7 @@ def test_the_windows_a_leg_has_are_held_to_its_path_and_read_safely_before_the_r
     leg_dir.mkdir(parents=True)
     sched_file = leg_dir / "schedule.yaml"
     production = cfg.sampling.production("complex")
+    record_equilibration(leg_dir, cfg)
 
     def check():
         check_leg_reuse(cfg, tmp_path / "lig", "complex", 0, {"made_from": {}}, production)
@@ -1121,6 +1123,8 @@ def test_a_window_with_a_rest2_scale_is_refused_for_a_leg_without_rest2(tmp_path
         settings = {"file": str(target)} if given else {"mode": "reference_table"}
         cfg = _config(alchemy={"restraint_schedule": "staged", "torsion_softening": "rotatable"},
                       lambda_schedule=settings, sampling={"rest2": {"scale": run}})
+        if not given:
+            record_equilibration(leg_dir, cfg)
         written = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
 
         def check(cfg=cfg):

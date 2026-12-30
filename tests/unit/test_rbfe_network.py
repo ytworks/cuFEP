@@ -460,6 +460,31 @@ def _with_moves(dg_kcal: float, moves: dict | None, **more) -> dict:
     return result
 
 
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("integrator", ["nv", "baoab"])
+def test_switching_edges_from_earlier_velocity_conventions_stay_separate(tmp_path, swap, integrator):
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.leg import hybrid_settings
+    from cufep.rbfe.run import combine_network
+    from cufep.workflow import water_moves_of
+
+    sampling = {"water_swap": {"enabled": True}} if swap else {"gcmc": {"ncmc": {}}}
+    cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"}, "sampling": sampling})
+    settings = hybrid_settings(cfg, "complex")
+    current = water_moves_of({"settings": settings, "integrator": "nv"})
+    # Earlier versions wrote only the user's switching parameters.
+    if swap:
+        settings["water_swap"] = cfg.sampling.water_swap.model_dump(mode="json")
+    else:
+        settings["gcmc"]["ncmc"] = cfg.sampling.gcmc.ncmc.model_dump(mode="json")
+    earlier = water_moves_of({"settings": settings, "integrator": integrator})
+    for edge, record in (("a~b", earlier), ("b~c", current)):
+        _write_legs(tmp_path, edge, 0, _with_moves(-12., record), _with_moves(-10.5, NO_MOVES))
+    summary = combine_network(tmp_path, ["a", "b", "c"], [("a", "b"), ("b", "c")], 1, {"a": -9.})
+    assert all(edge["ddg"] == pytest.approx(-1.5) for edge in summary["edges"])
+    assert summary["dg"] is None and summary["inconsistent_edges"]
+
+
 def test_complex_legs_of_other_grand_canonical_moves_of_water_are_not_combined(tmp_path):
     """Review of PR #21 (P1): `--edge a~b`, then another sampling.gcmc.excess_chemical_potential_kcal_per_mol and
     `--edge b~c` in the same directory: the samples of a~b were not looked at again, the conditions compared among
