@@ -34,7 +34,7 @@ Snapshot date: 2026-12-30. OpenMM 8.6.1, staged v2 restraint, opt-in GaMD. Only 
 PR #102 plans in docs/plans/: 2026-12-30-rbfe-grandfep-revision.md and 2026-12-30-rbfe-review-8217466921.md done.
 Default ABFE and RBFE matched d2fe912 in 30 synthetic checks of systems, windows, states, records and analysis v10. No Context or MD ran in these checks.
 2026-12-30-cupotential-lfmiddle.md and 2026-12-30-lfmiddle-review.md implemented. New pre-equilibrations default to cuPotential from warming. Stage 2 must distinguish completed 0b0cbec edges with stock warming and NPT.
-2026-12-30-rbfe-grandfep-water-bar5.md in progress. The ad9b6c4 runs are historical only. Water-Swap stationarity with two reversals remains open.
+2026-12-30-rbfe-accuracy-4e2ae5b.md replaces the water-bar5 plan. Stage 0 verified 61 archived pairs. Stage 1a limited to four water pilots and 18 other edges. Water-Swap stationarity with two reversals remains open.
 REST2 stays the default. PR #42 compared REST2 and GaMD on TYK2 (22 edges) and A2A (21).
 Full ABFE is paused. A saved GaMD calibration requires its original start configurations.
 PR #43 (docs/plans/2026-12-25-rbfe-initial-windows.md): 12 initial adaptive windows or 12 fixed windows per new RBFE leg.
@@ -109,6 +109,16 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-30 — [progress] Verify the 4e2ae5b RBFE protocol on eight GPUs
+- What: Fixed the image and analysis v10. Stage 0 ran alongside CI at the owner's request. Verified
+  61 edge pairs, 1,159 preparation files, 30 planned comparisons and six water sites. All eight
+  devices passed check-env. The owner then approved Stage 1a. Launched four water pilots and queued
+  18 non-water edges. No new accuracy results yet. Each water method needs approval to continue.
+- Why: The new preparation and switching rules supersede the earlier pilots. Reuse only completed
+  compatible estimates, keeping the initial MD history visible. Keep the holdout closed until selection.
+- Refs: PR #102 comment 8222165932, docs/plans/2026-12-30-rbfe-accuracy-4e2ae5b.md
+  and runs/pr102-4e2ae5b0c91c/stage0/stage0.md (untracked).
 
 ### 2026-12-30 — [amendment] Convert water velocities at each change of force
 - What: Convert and constrain velocities around all 79 propagation blocks. Identify the switching

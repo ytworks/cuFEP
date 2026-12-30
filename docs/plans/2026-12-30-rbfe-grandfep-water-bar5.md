@@ -1,6 +1,9 @@
 # PR #102　水サンプリングの原著準拠とBAR再配置上限5回でのLRC再評価
 
-Status: In progress — Stage 1a completed on the previous implementation. Further accuracy runs await the owner.
+Status: Dropped (PR #102, superseded after Stage 1a on ad9b6c4)
+
+[4e2ae5b の検証計画](2026-12-30-rbfe-accuracy-4e2ae5b.md)に移行した。
+以下の継続承認・BAR の流用規則は旧版の記録であり、現行版には適用しない。
 
 旧版 `ad9b6c4` の Stage 1a のみ実施した。この文書は当時の条件の記録として残す。
 [現行の実装仕様](2026-12-30-rbfe-grandfep-revision.md)では水移動の伝播、越境判定とBARの手順が異なる。
