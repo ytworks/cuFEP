@@ -217,6 +217,10 @@ input its files were made with; a run with another temperature, another input fi
 settings of the preparation stops and asks for a new `output.dir`
 ([protocol: Running again in the same output directory](docs/protocol.md#running-again-in-the-same-output-directory)).
 
+For supported ABFE and RBFE systems, cuPotential now runs the MD from the first warming step by default.
+If an older `equil.npz` lacks the initial MD backend record, use a new `output.dir`
+for a cuPotential run. `--reschedule` keeps that file. You can still analyse completed runs.
+
 ## Configuration
 
 The smallest configuration:

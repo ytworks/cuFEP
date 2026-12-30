@@ -574,12 +574,31 @@ def equil_lengths(eq, cfg: Config, leg: str, in_membrane: bool) -> tuple[float, 
     return float(asked), done, 0.5 * dt * 1.0e-6
 
 
+def check_missing_equilibration(cfg, leg_dir: Path, *, equil_file: Path | None = None) -> None:
+    """A new equilibration cannot establish the backend of retained starts or a checkpoint."""
+    from cufep.sampling.storage import stored_conditions
+
+    if cfg.backend.name != "cupotential":
+        return
+    starts = (leg_dir / "schedule.yaml").exists() and (leg_dir / "start_configs.npz").exists()
+    hrex = leg_dir / "hrex"
+    if starts or (hrex / "checkpoint.npz").exists() or stored_conditions(hrex)[0]:
+        raise WorkflowError(f"Missing {equil_file or leg_dir / 'equil.npz'}: the MD backend of the retained start "
+                            "cannot be verified. Restore the file or use --reschedule to start anew.")
+
+
 def check_equil_file(eq, equil_file: Path, cfg: Config, leg: str, in_membrane: bool, seed: int, log=print) -> bool:
     """Refuse a stored pre-equilibration this run cannot use (:func:`check_made_from` with its record
     or, for a file without one, :func:`equil_contradictions`), and one that holds less MD than it was
     made for, whatever its record says (:func:`equil_lengths`). Returns whether its origin is recorded."""
     stored = json.loads(str(eq["made_with"])) if "made_with" in eq.files else None
     current = equil_made_with(cfg, leg, in_membrane, seed)
+    # Until PR #102 even a file that says backend=cupotential began on stock.
+    # --reschedule keeps equil.npz, so it cannot change those first MD steps.
+    if "initial_md_backend" in current and (stored is None or "initial_md_backend" not in stored):
+        raise WorkflowError(f"The pre-equilibration in {equil_file} predates backend selection for warming, "
+                            "NVT and NPT. Nothing was changed. Use a new output.dir to equilibrate again "
+                            "(--reschedule keeps the pre-equilibration).")
     if stored is not None and "platform" not in stored:
         current.pop("platform")                  # a file of a version that did not record its platform
         log(f"the pre-equilibration in {equil_file} was written by a version that did not record its platform: "
@@ -1886,6 +1905,8 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
                                        float(cfg.restraints.interactions.discard_ns) * 1000)
     if reschedule:
         return                           # the windows and samples the leg has are set aside; it starts anew
+    if not equil_file.exists():
+        check_missing_equilibration(cfg, leg_dir)
     rest2_scale = cfg.sampling.rest2.scale if cfg.sampling.rest2.scale > 1.0 else 1.0
     sched_file = leg_dir / "schedule.yaml"
     # samples (or the checkpoint of their start) need the windows they are of: the leg's schedule, or the one it is
@@ -2098,6 +2119,8 @@ def equil_made_with(cfg: Config, leg: str, in_membrane: bool, seed: int) -> dict
            "pre_equilibration": pre.model_dump(mode="json"),
            "membrane_equilibration_ns": cfg.membrane.equilibration_ns if in_membrane else None,
            "backend": cfg.backend.name, "precision": cfg.backend.precision, "seed": int(seed)}
+    if cfg.backend.name != "openmm":
+        out["initial_md_backend"] = cfg.backend.name
     # every version before dynamics.barostat_frequency existed used 25 steps and recorded nothing:
     # a record without the key was made with 25, so only another value is recorded
     if int(cfg.dynamics.barostat_frequency) != BAROSTAT_FREQUENCY_BEFORE_THE_SETTING:
@@ -5249,7 +5272,8 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
                 frames=eq.frames[-n_keep:], frame_boxes=eq.frame_boxes[-n_keep:],
                 frame_atoms=np.array(eq.frame_atoms), timestep_fs=eq.timestep_fs, notes=json.dumps(eq.notes),
                 simulated_ns=eq.simulated_ns, simulated_ns_is_integrated=True,
-                backend=eq.backend,               # what ran the unrestrained MD (made_with: what was asked)
+                # All stages from warming through the final MD use this single backend.
+                backend=eq.backend,
                 backend_precision=precision_that_ran(cfg, eq.backend),
                 pocket_waters=eq.pocket_waters, area_nm2=eq.area_nm2,
                 made_with=json.dumps(equil_made_with(cfg, leg, in_membrane, seed)),
@@ -5257,7 +5281,9 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
                 # the mean cell of the second half of the MD: the cell a leg without a barostat is fixed in
                 # (alchemical_box)
                 **({} if eq.mean_box is None else {"mean_box": np.asarray(eq.mean_box, dtype=float)}))
-    log(f"{what} done in {time.perf_counter() - t0:.0f} s (time step {eq.timestep_fs:g} fs)")
+    log(f"{what} done in {time.perf_counter() - t0:.0f} s (time step {eq.timestep_fs:g} fs, "
+        f"warming, NVT, NPT and any subsequent MD on {eq.backend}/{settings.platform}, "
+        f"{precision_that_ran(cfg, eq.backend)} precision)")
     # the record of a lowered time step of this MD (of a process before, or kept in this one as it was lowered) has
     # done its work: the file made now says how it was made; a record of an MD of other settings is left as it is
     kept = _read_json(record) if record.exists() else None
@@ -8374,8 +8400,8 @@ def water_moves_of(conditions: dict | None) -> dict | None:
     if not isinstance(conditions, dict):
         return None
     settings = conditions.get("settings") if isinstance(conditions.get("settings"), dict) else {}
-    # The two 3160-step protocols have the same YAML but different velocity
-    # conventions. Keep older result records readable without relabelling them.
+    # Keep completed BAOAB runs readable but separate from LFMiddle results.
+    # The nv and stock LFMiddle implementations share the same velocity convention.
     clock = {"integrator": "baoab"} if conditions.get("integrator") == "baoab" else {}
     if isinstance(settings.get("water_swap"), dict):
         return {"enabled": False, "water_swap": {**settings["water_swap"], **clock}}

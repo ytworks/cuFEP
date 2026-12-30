@@ -507,6 +507,9 @@ def prepare_protein(pdb_path: str | Path, forcefield: app.ForceField | None = No
     if rebuilt:
         report.warnings.append("missing heavy atoms rebuilt: " + ", ".join(rebuilt[:20])
                                + (" ..." if len(rebuilt) > 20 else ""))
+    if rebuilt or fixer.missingTerminals or fixer.missingResidues:
+        report.notes.append("PDBFixer places missing atoms on stock OpenMM. Its temporary non-PME system "
+                            "may use internal MD to resolve clashes during preparation.")
     fixer.addMissingAtoms(seed=seed)
 
     # ---- 7. hydrogens: keep what is there, add what is missing ----------------------------------

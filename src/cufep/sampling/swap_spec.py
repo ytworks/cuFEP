@@ -56,30 +56,24 @@ def water_swap_spec(config, prep, *, ligand, core) -> WaterSwapSpec:
 class SwapAdapter:
     """Use the same per-replica scheduling and in/out count storage as relocation MC."""
 
-    engine = "stock OpenMM (NCMC Water-Swap)"
-
-    def __init__(self, spec, context, seed):
+    def __init__(self, spec, context, seed, *, backend=None, device=None):
         import openmm as mm
-        import openmm.unit as u
 
-        from cufep.backends.openmm_stock import StockBackend
         from cufep.sampling.water_swap import WaterSwapMover
+        from cufep.sampling.worker import backend_of
 
         swap = spec.relocation
-        # Both production backends supply their own endpoint energies, including tails.
-        source = mm.XmlSerializer.deserialize(spec.system_xml)
-        # LegSpec carries a barostat-free stock System. Match the live worker's
-        # pressure law even on cuPotential, using a dedicated seed in the trial.
         if not spec.has_barostat:
             raise ValueError("Water-Swap requires an NPT leg")
-        stock = StockBackend()
-        barostat = (stock.make_membrane_barostat if spec.barostat == "membrane"
-                    else stock.make_isotropic_barostat)
-        source.addForce(barostat(spec.pressure_bar * u.bar, spec.temperature_K * u.kelvin, spec.barostat_frequency))
-        self.engine = f"stock OpenMM NCMC with {spec.backend} endpoint energies"
+        if backend is None:
+            backend = backend_of(spec)
+        self.engine = f"{backend.name} NCMC Water-Swap"
+        source = mm.XmlSerializer.deserialize(spec.system_xml)
         self.mover = WaterSwapMover(context, swap.waters, swap.centre, spec.temperature_K, seed,
                                     radius_nm=swap.radius_nm, timestep_fs=spec.timestep_fs,
                                     friction_per_ps=spec.friction_per_ps, trial_source=source,
+                                    trial_backend=backend, device=device, barostat=spec.barostat,
+                                    pressure_bar=spec.pressure_bar, barostat_frequency=spec.barostat_frequency,
                                     reference_volume_nm3=swap.reference_volume_nm3)
 
     def attempt(self, state, *, equilibration=False):

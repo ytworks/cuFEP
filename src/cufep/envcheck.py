@@ -34,12 +34,14 @@ def check_environment(device: int = 0, echo=print) -> bool:
     ctx = stock.make_context(stock.prepare_system(system), integ, device)
     ctx.setPositions(mod.positions)
     mm.LocalEnergyMinimizer.minimize(ctx, 10.0, 300)
-    integ.step(1000)
+    if not ok_plugin:
+        integ.step(1000)
     st = ctx.getState(getPositions=True, getEnergy=True, getForces=True)
     pos, box = st.getPositions(asNumpy=True), st.getPeriodicBoxVectors()
     e_stock = st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
     f_stock = np.asarray(st.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer))
-    echo(f"stock OpenMM on GPU {device}: OK ({system.getNumParticles()} atoms, E = {e_stock:.1f} kJ/mol)")
+    task = "static reference" if ok_plugin else "1000 MD steps"
+    echo(f"stock OpenMM on GPU {device}: OK ({task}, {system.getNumParticles()} atoms, E = {e_stock:.1f} kJ/mol)")
     del ctx
     if not ok_plugin:
         echo("cuPotential test skipped; cuFEP will fall back to stock OpenMM.")

@@ -29,8 +29,11 @@ candidate grid does not constrain the values. The λ path and REST2 ladder
 are [independent choices](rbfe.md#independent-lambda-paths-and-rest2-schedules).
 
 Each round samples **all** windows anew in NPT, all waters active, without
-water trials, terminal flips or GaMD boosts. The initial placement starts
-from minimised and relaxed windows. Each subsequent round starts from the
+water trials, terminal flips or GaMD boosts. For the initial placement,
+cuFEP minimises each window on stock OpenMM with zero MD steps. The leg's
+backend runs the 10 ps relaxation in each window and every BAR round.
+`schedule.yaml` records the relaxation backend in `provenance.bar_start_backend`.
+Each subsequent round starts from the
 configurations assigned to the windows after the last exchange. The default
 is 1 ns per window per round with alternating even and odd neighbour
 exchanges every 0.8 ps. The exchange period must span whole MD steps and

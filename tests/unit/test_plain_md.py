@@ -15,17 +15,92 @@ def settings(**changes):
     return equilibrate.EquilibrationSettings(**values)
 
 
-def test_the_unrestrained_md_runs_on_the_backend_of_the_leg(other_backend):
-    """Minimisation, NVT and NPT run on stock OpenMM; the unrestrained MD, and only it, on the backend
-    that the configuration names."""
+@pytest.mark.parametrize("production", [0., .0004])
+def test_all_pre_equilibration_steps_run_on_the_backend_of_the_leg(other_backend, monkeypatch, production):
+    """A held complex can finish at NPT. The stock minimiser must advance neither kind of leg."""
+    from cufep.backends.openmm_stock import StockBackend
+
+    steps = []
+    make = StockBackend.make_integrator
+
+    def instrument(self, *args, **kwargs):
+        integrator = make(self, *args, **kwargs)
+        advance = integrator.step
+
+        def counted(n):
+            steps.append((self.name, n, integrator.getStepSize().value_in_unit(unit.femtosecond)))
+            advance(n)
+
+        integrator.step = counted
+        return integrator
+
+    monkeypatch.setattr(StockBackend, "make_integrator", instrument)
     system, positions, box = lj_particles()
     lines = []
-    result = equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(), None, lines.append)
-    assert other_backend.contexts == 1                       # the Context of the unrestrained MD
+    result = equilibrate.pre_equilibrate(system, positions, box, list(range(8)),
+                                         settings(production_ns=production), None, lines.append)
+    assert steps == [("cupotential", 5000, 1.)] + [("cupotential", 25, 4.)] * (6 if production else 2)
+    assert result.backend == "cupotential"
     assert set(other_backend.asked) == {"openmm", "cupotential"}
     assert result.notes == [] and result.timestep_fs == 4.0
-    assert result.frames.shape == (4, 8, 3) and result.simulated_ns == pytest.approx(0.0004)
+    assert result.frames.shape == (4 if production else 1, 8, 3) and result.simulated_ns == pytest.approx(production)
     assert not [line for line in lines if "stock OpenMM" in line]
+
+
+def test_missing_preparation_cannot_hide_an_old_abfe_equilibration(tmp_path):
+    from types import SimpleNamespace
+
+    from cufep.config.schema import Config
+    from cufep.run import check_before_writing
+    from cufep.workflow import WorkflowError
+
+    cfg = Config.model_validate({"system": {"protein": "protein.pdb", "ligand": "ligand.sdf"}})
+    path = tmp_path / "lig" / "repeat_0" / "solvent" / "equil.npz"
+    path.parent.mkdir(parents=True)
+    np.savez(path, backend="cupotential")
+    with pytest.raises(WorkflowError, match="prep/prep.json"):
+        check_before_writing(cfg, [SimpleNamespace(name="lig")], [("lig", 0, "solvent")], tmp_path, True, print)
+    assert not (tmp_path / "resolved_config.yaml").exists()
+
+
+def test_old_stock_nvt_cannot_seed_a_new_plugin_run(tmp_path):
+    import json
+
+    from cufep.config.schema import Config
+    from cufep.workflow import WorkflowError, check_equil_file, equil_made_with
+
+    cfg = Config.model_validate({"system": {"protein": "protein.pdb", "ligand": "ligand.sdf"}})
+    original = equil_made_with(cfg, "solvent", False, 7)
+    original.pop("initial_md_backend", None)
+    path = tmp_path / "equil.npz"
+    # Older versions only identified the backend of the MD *after* NPT.
+    np.savez(path, made_with=json.dumps(original), backend="cupotential")
+    before = path.read_bytes()
+    with np.load(path) as eq, pytest.raises(WorkflowError, match="new output.dir"):
+        check_equil_file(eq, path, cfg, "solvent", False, 7)
+    assert path.read_bytes() == before
+
+
+def test_removing_old_equilibration_cannot_admit_its_stock_window_starts(tmp_path):
+    from cufep.alchemy.schedule import fixed_schedule
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.leg import STAGES, hybrid_settings
+    from cufep.rbfe.run import check_pre_equilibrations
+    from cufep.workflow import WorkflowError, publish_windows
+
+    cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"}})
+    leg = tmp_path / "edges" / "a~b" / "repeat_0" / "solvent"
+    leg.mkdir(parents=True)
+    schedule = fixed_schedule(STAGES, {"morph": 2}, rest2_scale=cfg.sampling.rest2.scale)
+    xyz = np.zeros((1, 3))
+    record = {"settings": hybrid_settings(cfg, "solvent"), "start_backend": "openmm"}
+    publish_windows(leg, schedule, [(xyz, 3 * np.eye(3), xyz)] * len(schedule.states), record, leg="solvent")
+    args = (cfg, tmp_path, [("a", "b")], {"a~b": {}}, ["solvent"])
+    before = {p.name: p.read_bytes() for p in leg.iterdir()}
+    with pytest.raises(WorkflowError, match=r"equil.npz.*--reschedule"):
+        check_pre_equilibrations(*args)
+    check_pre_equilibrations(*args, reschedule=True)
+    assert {p.name: p.read_bytes() for p in leg.iterdir()} == before
 
 
 def test_a_backend_that_cannot_run_the_system_leaves_the_md_to_stock_openmm(other_backend):
@@ -243,7 +318,7 @@ def test_a_pre_equilibration_can_hold_the_solute_where_it_was_given(monkeypatch)
     ends = equilibrate.pre_equilibrate(system, positions, box, list(range(8)),
                                        settings(md_backend="openmm", production_ns=0.0, hold_solute=True,
                                                 restrained_atoms=held_atoms), None, lambda line: None)
-    assert made == [(False, True, True), (True, True, True)]                  # NVT and NPT, both with the solute held
+    assert made == [(False, True, True), (False, True, True), (True, True, True)]  # minimisation, NVT, NPT
     assert ends.simulated_ns == 0.0 and ends.frames.shape == (1, 8, 3) and ends.backend == "openmm"
     assert np.allclose(ends.frames[0], ends.positions[list(range(8))], atol=1e-6) and ends.notes == []
     moved = np.linalg.norm(ends.positions - np.asarray(positions), axis=1)
@@ -565,7 +640,7 @@ def test_the_pre_equilibration_releases_the_cuda_runtime_after_every_context_it_
     system, positions, box = lj_particles()
     equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(md_backend="openmm"), None,
                                 lambda line: None)
-    assert alive == [0, 0, 0]
+    assert alive == [0, 0, 0, 0]  # after minimisation, NVT, NPT and final MD
 
 
 def test_only_what_a_process_of_cufep_made_is_released(monkeypatch, tmp_path):

@@ -31,6 +31,7 @@ from cufep.workflow import (
     check_given_schedule,
     check_interaction_inputs,
     check_leg_reuse,
+    check_missing_equilibration,
     check_partner_legs,
     check_prepared,
     check_solvent_start_of_the_representative_frame,
@@ -266,6 +267,13 @@ def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, res
                 if info is not None:
                     check_leg_reuse(resolved, lig_dirs[lig.name], leg, r, info, resolved.sampling.production(leg),
                                     reschedule, log)
+                elif resolved.backend.name == "cupotential":
+                    leg_dir = lig_dirs[lig.name] / f"repeat_{r}" / leg
+                    if (leg_dir / "equil.npz").exists():
+                        raise WorkflowError(f"Cannot verify the pre-equilibration of {leg_dir}. Restore "
+                                            f"{lig_dirs[lig.name]}/prep/prep.json or use a new output.dir.")
+                    if not reschedule:
+                        check_missing_equilibration(resolved, leg_dir)
     except Exception as exc:
         dump_config(resolved, out_dir / "resolved_config.refused.yaml")
         log(f"refused: {exc}")

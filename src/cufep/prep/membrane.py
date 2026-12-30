@@ -544,6 +544,8 @@ def add_membrane(modeller, forcefield, cfg, log=print, forcefield_with_water=Non
     if more_sites:
         build = forcefield_with_water(BILAYER_BUILD_WATER)
     # Ions are added afterwards: the bilayer is trimmed first, which would unbalance them.
+    info["membrane_build_md"] = "stock OpenMM (Modeller.addMembrane, CutoffPeriodic)"
+    log(f"membrane: internal lipid relaxation during preparation uses {info['membrane_build_md']}")
     modeller.addMembrane(build, lipidType=cfg.membrane.lipid, membraneCenterZ=0.0 * unit.nanometer,
                          minimumPadding=cfg.membrane.padding_nm * unit.nanometer,
                          ionicStrength=0.0 * unit.molar, neutralize=False)

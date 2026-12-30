@@ -242,14 +242,31 @@ def check_before_a_run(cfg, ligand, lig_dir: Path, repeats, membrane: bool, box_
     two legs that confine the receptor have, must be usable by it (WorkflowError otherwise). With
     ``reschedule`` the windows and samples are set aside and are not asked about."""
     from cufep.sampling.storage import stored_conditions
-    from cufep.workflow import WorkflowError, settings_differences, stored_windows
+    from cufep.workflow import (
+        WorkflowError,
+        check_equil_file,
+        check_missing_equilibration,
+        leg_seed,
+        settings_differences,
+        stored_windows,
+    )
 
     if cfg.receptor_reorganization.mode == "off":
         return
     quiet = lambda message: None                                    # noqa: E731
-    check_apo(cfg, ligand, lig_dir, membrane, box_shape, quiet)
+    apo = check_apo(cfg, ligand, lig_dir, membrane, box_shape, quiet)
     for repeat in repeats:
         complex_dir = Path(lig_dir) / f"repeat_{repeat}" / "complex"
+        apo_dir = complex_dir.parent / APO
+        equil = apo_dir / "equil.npz"
+        if equil.exists():
+            in_membrane = apo["barostat"] == "membrane" if apo is not None else membrane
+            with np.load(equil) as eq:
+                check_equil_file(eq, equil, cfg, "complex", in_membrane, leg_seed(cfg, repeat, APO), quiet)
+        elif not reschedule:
+            check_missing_equilibration(cfg, apo_dir)
+        if not reschedule and not (complex_dir / "equil.npz").exists():
+            check_missing_equilibration(cfg, complex_dir.parent / HOLO, equil_file=complex_dir / "equil.npz")
         if reschedule or not (complex_dir / RESTRAINT_FILE).exists():
             continue                    # (the restraint itself is held to the run by cufep.workflow.check_leg_reuse)
         settings = leg_settings(cfg, stored_restraint(complex_dir)[1])
@@ -292,6 +309,7 @@ def run_receptor_leg(job: ReceptorLegJob) -> dict:
         _precision,
         _schedule_of_this_leg,
         check_equil_file,
+        check_missing_equilibration,
         load_prepared,
         planned_iterations,
         publish_windows,
@@ -325,6 +343,7 @@ def run_receptor_leg(job: ReceptorLegJob) -> dict:
         restraint = restraint.in_system(receptor_atom_map(complex_prep, prep))
         equil_file = leg_dir / "equil.npz"
         if not equil_file.exists():
+            check_missing_equilibration(cfg, leg_dir)
             t0 = time.perf_counter()
             run_pre_equilibration(cfg, "complex", prep, None, barostat, apo_info.get("membrane_info") or {}, seed,
                                   equil_file, run.device0, log,

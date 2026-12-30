@@ -79,11 +79,12 @@ def pre_equilibrated(run: LegRun, prep: dict, system, barostat: str, membrane_in
                      timestep_fs: float | None = None, recovery_record: Path | None = None):
     """The pre-equilibration of the leg (``equil.npz``), made if the leg has none, checked against the settings of
     this run: ``(its arrays, whether its file records what it was made with)``."""
-    from cufep.workflow import check_equil_file, kept_time_step, run_pre_equilibration
+    from cufep.workflow import check_equil_file, check_missing_equilibration, kept_time_step, run_pre_equilibration
 
     equil_file = run.leg_dir / "equil.npz"
     leg = run.job.leg
     if not equil_file.exists():
+        check_missing_equilibration(run.cfg, run.leg_dir)
         t0 = time.perf_counter()
         # (a leg that goes on from samples made at the lowered time step is pre-equilibrated at it)
         if timestep_fs is None:
@@ -330,11 +331,11 @@ def starts_as_a_precalculation(run: LegRun, pool_spec, ctx, integ, schedule, als
                                      als, decoupled_end=made, **workers)
 
 
-def starts_from(run: LegRun, start_spec, schedule, start: tuple, system, n_atoms: int, minimize_steps: int,
+def starts_from(run: LegRun, start_spec, schedule, start: tuple | list, system, n_atoms: int, minimize_steps: int,
                 md_ps: float) -> list:
-    """The start configurations of windows that a leg does not choose itself, from one configuration ``start``
-    (positions, box, velocities): each minimised in the state of its window (``minimize_steps``) and ``md_ps`` of
-    MD in it, all windows at the same time on the GPUs the leg is granted (in this process one after another
+    """Start each window from a common tuple (positions, box, velocities) or a list in window order.
+    Each window may be minimised (``minimize_steps``) or run MD (``md_ps``) or both. Zero ps means no MD.
+    Run all windows at the same time on the GPUs the leg is granted (in this process one after another
     where it has no workers), on the backend of ``start_spec``. The water moves of the leg are made in that MD
     either way (:func:`cufep.sampling.worker.window_mover_on`), and a configuration of a leg with grand canonical
     moves of water comes with the waters that interact in it."""
@@ -345,9 +346,12 @@ def starts_from(run: LegRun, start_spec, schedule, start: tuple, system, n_atoms
     from cufep.workflow import md_work
 
     job = run.job
-    tasks = [{"state": state.to_dict(), "protocol": state.protocol, "config": start, "stages": [], "candidates": 2,
-              "temperature_K": start_spec.temperature_K, "equilibration_steps": md_steps(md_ps, start_spec.timestep_fs),
-              "n_samples": 0, "steps_per_sample": 1, "minimize_steps": minimize_steps} for state in schedule.states]
+    configs = start if isinstance(start, list) else [start] * len(schedule.states)
+    steps = md_steps(md_ps, start_spec.timestep_fs, least=0 if md_ps == 0 else 1)
+    tasks = [{"state": state.to_dict(), "protocol": state.protocol, "config": config, "stages": [], "candidates": 2,
+              "temperature_K": start_spec.temperature_K, "equilibration_steps": steps,
+              "n_samples": 0, "steps_per_sample": 1, "minimize_steps": minimize_steps}
+             for state, config in zip(schedule.states, configs, strict=True)]
     devices = granted_devices(job, len(tasks), md_work(md_ps, n_atoms, run.cfg.sampling.time_per_iteration_ps),
                               f"the start of {len(tasks)} lambda windows")
     if not job.inline and len(devices) >= 2:
@@ -355,7 +359,8 @@ def starts_from(run: LegRun, start_spec, schedule, start: tuple, system, n_atoms
                         start=start_of_the_process(job), failures_dir=run.leg_dir / FAILURES_DIR) as pool:
             done = pool.run(tasks)
     else:
-        ctx, integ = leg_context(start_spec, system, start[1], start[0], start[2], run.device0, run.seed,
+        positions, box, velocities = configs[0][:3]
+        ctx, integ = leg_context(start_spec, system, box, positions, velocities, run.device0, run.seed,
                                  start=start_of_the_process(job), log=run.log)
         mover, interval_steps = window_mover_on(start_spec, ctx, start=start_of_the_process(job))
         done = [run_window(ctx, integ, task, mover, interval_steps) for task in tasks]

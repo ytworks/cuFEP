@@ -1,7 +1,7 @@
 """`cufep validate`: do the two backends give the same alchemical energies for *this* system?
 
 Prepares the first ligand of the configuration (or the one named with ``--ligand``; or reuses a
-finished preparation), relaxes each leg briefly on stock OpenMM, and evaluates every state of a
+finished preparation), relaxes each leg briefly on the selected backend, and evaluates every state of a
 test schedule on stock OpenMM (mixed and double precision) and on cuPotential for the same
 configurations. What matters for the free energy are differences between states, so those are
 compared.
@@ -146,6 +146,7 @@ def _compare(resolved, ligand, protein, lig_dir, device: int, echo) -> bool:
     import openmm.unit as u
 
     from cufep.backends import get_backend
+    from cufep.backends.base import backend_precision
     from cufep.backends.cupotential import CuPotentialBackend
     from cufep.sampling.states import StateEnergyEvaluator
     from cufep.workflow import leg_system, load_prepared, prepare_ligand
@@ -165,16 +166,31 @@ def _compare(resolved, ligand, protein, lig_dir, device: int, echo) -> bool:
         system, _moves = leg_system(resolved, prep, leg)
         stock = get_backend("openmm")
         barostat = info["complex_barostat"] if leg == "complex" else "isotropic"
-        # brief relaxation on stock OpenMM, then a few frames at three states
-        prepared = stock.prepare_system(system)
+        try:
+            CuPotentialBackend.check_system(system, device_index=device)
+        except Exception as exc:  # noqa: BLE001
+            not_compared[leg] = f"cuPotential cannot relax this system ({exc})"
+            echo(f"{leg}: NOT COMPARED: {not_compared[leg]}")
+            continue
+        # Only minimisation needs stock OpenMM. Keep the two stock references static on a cuPotential run.
         # the time step of the run is the upper limit of every MD of the validation (review of PR 1:
         # with constraints none and 1 fs the fixed 4 fs gave NaN)
         dt_run = float(resolved.dynamics.timestep_fs)
-        integ = stock.make_integrator(T * u.kelvin, 1 / u.picosecond, min(2.0, dt_run) * u.femtoseconds, seed=1)
-        ctx = stock.make_context(prepared, integ, device)
+        dt = min(2.0, dt_run) * u.femtoseconds
+        integ = stock.make_integrator(T * u.kelvin, 1 / u.picosecond, dt, seed=1)
+        ctx = stock.make_context(stock.prepare_system(system), integ, device)
         ctx.setPeriodicBoxVectors(*[mm.Vec3(*row) for row in prep["box"]])
         ctx.setPositions(prep["positions"])
         mm.LocalEnergyMinimizer.minimize(ctx, 10.0, 2000)
+        minimised = ctx.getState(getPositions=True)
+        del ctx, integ
+        name = resolved.backend.name
+        md = get_backend(name, precision=backend_precision(name, resolved.backend.precision))
+        echo(f"{leg}: validation MD on {name}")
+        integ = md.make_integrator(T * u.kelvin, 1 / u.picosecond, dt, seed=1)
+        ctx = md.make_context(md.prepare_system(system, device), integ, device)
+        ctx.setPeriodicBoxVectors(*minimised.getPeriodicBoxVectors())
+        ctx.setPositions(minimised.getPositions(asNumpy=True))
         ctx.setVelocitiesToTemperature(T * u.kelvin, 1)
         integ.step(5000)
         st = ctx.getState(getPositions=True)
@@ -202,7 +218,7 @@ def _compare(resolved, ligand, protein, lig_dir, device: int, echo) -> bool:
                 echo(f"{leg}: GaMD backend probe at the relaxed structure (no production calibration)")
             contexts[name] = (c, integ, StateEnergyEvaluator(c, states, T, None))
         frames = []
-        c, integ, _ = contexts["stock mixed"]
+        c, integ, _ = contexts["cuPotential" if resolved.backend.name == "cupotential" else "stock mixed"]
         c.setPeriodicBoxVectors(*box0)
         c.setPositions(pos0)
         c.setVelocitiesToTemperature(T * u.kelvin, 3)

@@ -1,6 +1,7 @@
-"""Replica workers: processes with one OpenMM Context each, one or several per GPU.
+"""Replica workers: one or several processes per GPU.
 
-A worker time-slices the replicas assigned to it through its single Context. Replica
+A worker time-slices the replicas assigned to it through its live Context.
+For NCMC water moves it also holds a trial Context on the same device. Replica
 coordinates, velocities and boxes live in shared memory owned by the controller and are
 double-buffered: a worker reads buffer ``cur`` and writes buffer ``1 - cur``, and the
 controller flips ``cur`` only when every worker has reported. A crashed worker therefore
@@ -36,7 +37,7 @@ class LegSpec:
     backend: str = "cupotential"
     precision: str = "mixed"
     platform: str = "CUDA"
-    integrator: str = "nv"               # nv | stock (LFMiddle), or baoab on either backend
+    integrator: str = "nv"               # nv | stock (LangevinMiddleIntegrator)
     temperature_K: float = 298.15
     pressure_bar: float | None = 1.0     # None -> constant volume
     barostat: str = "isotropic"          # isotropic | membrane | none
@@ -97,6 +98,8 @@ class LegSpec:
     grandfep_equilibration_steps: int | None = None
     #: One GrandFEP BAR placement round. NPT, adjacent exchanges, potential energies without pV.
     bar_precalculation: bool = False
+    #: Restrained NPT omits the System's CMMotionRemover and also disables the plugin's internal one.
+    remove_com: bool = True
 
     def __post_init__(self) -> None:
         self.check_segment(self.steps_per_iteration, "the MD of one replica in one iteration")
@@ -107,7 +110,6 @@ class LegSpec:
             raise ValueError("BAR placement requires hybrid NPT replica exchange without MC moves")
         if self.grandfep_equilibration_steps is not None:
             check_clock(self)
-            self.integrator = "baoab"
         for name, ids in (("state_ids", self.state_ids), ("parent_state_ids", self.parent_state_ids)):
             if ids is not None and len(ids) != len(self.states):
                 raise ValueError(f"{name}: {len(ids)} for {len(self.states)} states")
@@ -353,7 +355,7 @@ def tail_summary(lrc: dict) -> dict:
 INTEGRATOR_STREAM, BAROSTAT_STREAM, RELOCATION_STREAM, GCMC_STREAM, FLIP_STREAM, BAR_STREAM = 0, 1, 2, 3, 4, 5
 
 
-def water_movers(spec, context, start: int = 0, worker_id: int = 0) -> tuple:
+def water_movers(spec, context, start: int = 0, worker_id: int = 0, *, backend=None, device=None) -> tuple:
     """The water moves of a leg on one Context: ``(mover of the water relocation moves, MD steps of a replica for
     which one move is attempted, mover of the grand canonical moves of water, its MD steps)``, None and 0 for moves
     the leg does not make. Each mover has a random stream of its own (``start`` and ``worker_id`` as for
@@ -369,7 +371,7 @@ def water_movers(spec, context, start: int = 0, worker_id: int = 0) -> tuple:
 
         seed = stream_seed(spec.seed, start, worker_id, RELOCATION_STREAM)
         if isinstance(spec.relocation, WaterSwapSpec):
-            mover = SwapAdapter(spec, context, seed)
+            mover = SwapAdapter(spec, context, seed, backend=backend, device=device)
         else:
             mover = RelocationMover(spec.relocation, context, seed)
         relocation_steps = md_steps(spec.relocation.interval_ps, spec.timestep_fs)
@@ -381,7 +383,8 @@ def water_movers(spec, context, start: int = 0, worker_id: int = 0) -> tuple:
             from cufep.sampling.gcncmc import GrandCanonicalMover
 
             gcmc = GrandCanonicalMover(spec.gcmc, context, seed, spec.system_xml, spec.timestep_fs,
-                                       friction_per_ps=spec.friction_per_ps)
+                                       friction_per_ps=spec.friction_per_ps,
+                                       backend=backend_of(spec) if backend is None else backend, device=device)
         else:
             gcmc = GcmcMover(spec.gcmc, context, seed)
         gcmc_steps = md_steps(spec.gcmc.interval_ps, spec.timestep_fs)
@@ -459,11 +462,8 @@ def backend_of(spec: LegSpec):
     from cufep.backends import get_backend
 
     kwargs = dict(precision=spec.precision, platform=spec.platform, cpu_threads=spec.cpu_threads)
-    if spec.backend in ("cupotential", "cupo"):
-        # cuPotential still supplies the forces. Only its own LFMiddle removes
-        # COM motion internally, so retain the System's policy with BAOAB.
-        kwargs.update(integrator="stock" if spec.integrator == "baoab" else spec.integrator,
-                      box_safety=spec.box_safety)
+    if spec.backend in ("cupotential", "cupo", "nv"):
+        kwargs.update(integrator=spec.integrator, box_safety=spec.box_safety)
     return get_backend(spec.backend, **kwargs)
 
 
@@ -471,18 +471,17 @@ def integrator_of(spec: LegSpec, backend, seed):
     """Use the same velocity convention in pool workers and inline windows."""
     import openmm.unit as u
 
-    if spec.integrator == "baoab":
-        from cufep.sampling.grandfep import switching_integrator
+    integrator = backend.make_integrator(spec.temperature_K * u.kelvin, spec.friction_per_ps / u.picosecond,
+                                         spec.timestep_fs * u.femtosecond, seed=seed)
+    if not spec.remove_com:
+        from cufep.sampling.grandfep import disable_com_removal
 
-        if spec.timestep_fs != 4:
-            raise ValueError("GrandFEP BAOAB requires 4 fs")
-        return switching_integrator(spec.temperature_K, spec.friction_per_ps, seed)
-    return backend.make_integrator(spec.temperature_K * u.kelvin, spec.friction_per_ps / u.picosecond,
-                                   spec.timestep_fs * u.femtosecond, seed=seed)
+        disable_com_removal(integrator)
+    return integrator
 
 
 class ReplicaWorker:
-    """Owns one Context and advances replicas on request."""
+    """Advances replicas and their water trials on the worker's backend."""
 
     def __init__(self, spec: LegSpec, device: int | None, arrays: SharedArrays, worker_id: int = 0,
                  start: int = 0) -> None:
@@ -522,8 +521,8 @@ class ReplicaWorker:
             from cufep.alchemy.lrc import TailEnergy
             self.lrc = TailEnergy.from_dict(spec.lrc)
         # the water moves of the leg on this Context (water_movers)
-        self.mover, self.relocation_steps, self.gcmc, self.gcmc_steps = water_movers(spec, self.context, start,
-                                                                                     worker_id)
+        self.mover, self.relocation_steps, self.gcmc, self.gcmc_steps = water_movers(
+            spec, self.context, start, worker_id, backend=self.backend, device=device)
         # and its terminal flip moves (flip_mover)
         self.flip, self.flip_steps = flip_mover(spec, self.context, start, worker_id)
         # the restraint between groups whose six coordinates are recorded for every configuration

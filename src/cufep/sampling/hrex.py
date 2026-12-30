@@ -765,9 +765,10 @@ class ReplicaExchangeSampler:
             factories = [lambda w=w: _Process(ctx, self.spec, self.devices[w], self.arrays.names, w, self.start_number)
                          for w in range(n)]
         self.workers, ready = start_workers(factories, log=lambda text: self.log(f"[{self.spec.name}] {text}"))
-        described = ready[-1]
+        # Keep the trial engine reported after the device index, once per distinct device description.
+        described = "; ".join(dict.fromkeys(ready))
         self._next_worker_id = n
-        self.log(f"[{self.spec.name}] {n} worker(s) on {self._device_summary()}: {described.split(' (index')[0]}")
+        self.log(f"[{self.spec.name}] {n} worker(s) on {self._device_summary()}: {described}")
         self.device_history.append((self.iteration, list(self.devices)))
         if not self.arrays.location.startswith("/dev/shm"):
             self.log(f"[{self.spec.name}] note: replica arrays are on disk ({self.arrays.location}) because "

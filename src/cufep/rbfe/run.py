@@ -224,6 +224,7 @@ def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict
     from cufep.rbfe.leg import check_equil_terms, check_switching_step
     from cufep.workflow import (
         check_equil_file,
+        check_missing_equilibration,
         equil_made_with,
         fatal_gpu_error_record,
         gcmc_in,
@@ -255,6 +256,8 @@ def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict
                 seed = leg_seed(rcfg, r, leg)
                 step = rcfg.dynamics.timestep_fs
                 if not has_equil:
+                    if not reschedule:
+                        check_missing_equilibration(rcfg, path)
                     # A process can leave a reduced step before it writes any coordinates or windows.
                     if bar and not reschedule:
                         step = kept_time_step(rcfg, path)

@@ -392,6 +392,19 @@ def test_what_the_receptor_cycle_has_is_held_to_a_run_before_the_run_writes(tmp_
         (lig_dir / "repeat_0" / name).mkdir()
     publish_windows(lig_dir / "repeat_0" / HOLO, schedule, [start] * 8, record, leg=HOLO)
     ligand = type("Ligand", (), {"name": "lig", "digest": lambda self: "d"})()
+    with pytest.raises(WorkflowError, match="complex/equil.npz"):
+        check_before_a_run(more, ligand, lig_dir, [0], False, "cube", False)
+    from cufep.workflow import equil_made_with, leg_seed
+
+    for name in ("complex", APO):
+        equil = lig_dir / "repeat_0" / name / "equil.npz"
+        made = equil_made_with(cfg, "complex", False, leg_seed(cfg, 0, name))
+        if name == APO:
+            old = {k: v for k, v in made.items() if k != "initial_md_backend"}
+            np.savez(equil, made_with=json.dumps(old))
+            with pytest.raises(WorkflowError, match="new output.dir"):
+                check_before_a_run(cfg, ligand, lig_dir, [0], False, "cube", True)
+        np.savez(equil, made_with=json.dumps(made))
     check_before_a_run(more, ligand, lig_dir, [0], False, "cube", False)
     # windows of another restraint are refused before the run writes, and not asked about with --reschedule
     other = dict(stored, restraint=dict(stored["restraint"], k=1.0))

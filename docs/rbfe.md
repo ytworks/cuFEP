@@ -238,11 +238,11 @@ The fixed grid reaches about 1.4545 at λ = 5/11 and 6/11. On resume, cuFEP chec
 scales of the saved windows, including windows taken from the solvent leg. It reuses valid
 windows. Use `--reschedule` to replace a schedule and start the leg again.
 
-Windows that a leg does not choose itself all start from the end of its pre-equilibration, minimised
-in their own state (OpenFE minimises every replica, 5000 steps) and 10 ps of MD in it, all at the same time on
-the GPUs of the leg; the equilibration of the replica exchange then relaxes them further. (At lambda 0 the atoms
-unique to B do not interact, so water can move where they are; a window in which they interact must not start
-from that without a minimisation: cuFEP's first version did, and those windows went to NaN.)
+By default, windows that a leg does not choose itself start from the end of its pre-equilibration.
+At λ = 0 the atoms unique to B do not interact, so water can occupy their positions. To remove
+clashes, cuFEP minimises each window in its own state on stock OpenMM (up to 5,000 iterations,
+as in OpenFE). Each window then runs 10 ps of MD on the backend of the leg. The start record
+names this backend in `start_backend`. Replica exchange equilibration relaxes the windows further.
 
 With `lambda_schedule.start_configurations: precalculation` such windows start as a precalculation of adaptive
 lambda scheduling starts the windows of its first iteration instead: a walk through the windows in order from the
@@ -264,13 +264,19 @@ fixes a common box. BAR placement always uses NPT.
 
 ### Sampling
 
-The pre-equilibration of the hybrid System at lambda 0 (ligand A, the unique atoms of B dummies): in the
-solvent leg NVT, NPT and 0.5 ns of MD; in the complex leg the solute held in its pose through NVT and NPT (and
-through `membrane.equilibration_ns` of a new bilayer), without free MD, as OpenFE starts its relative legs from
-the minimised input pose (the settings of `sampling.pre_equilibration` of the ABFE). Then
-Hamiltonian replica exchange with REST2 on the atoms of the hybrid ligand that the transformation changes (the
-scale is that of `sampling.rest2` of the ABFE): 1 ns of equilibration and 5 ns of production per window, the
-defaults of OpenFE's relative protocol. One calculation per edge (`sampling.repeats: 1`).
+The hybrid system starts at λ = 0 with ligand A and the atoms unique to B as dummies.
+After minimisation, [pre-equilibration](protocol.md#steps-of-one-leg) uses the selected
+backend from the first warming step through NVT and NPT. The solvent leg has a further
+0.5 ns of MD. The complex leg holds the solute in its pose throughout, including
+`membrane.equilibration_ns` for a new bilayer, as OpenFE starts its relative legs
+from the minimised input pose. Both legs use the ABFE `sampling.pre_equilibration` settings.
+For cuPotential, use a fresh `output.dir` if an older `equil.npz` lacks the initial MD
+backend record. `--reschedule` retains that file.
+
+Hamiltonian replica exchange applies REST2 to the atoms of the hybrid ligand that the
+transformation changes, using the scale from the ABFE `sampling.rest2` settings. Each
+window runs 1 ns of equilibration and 5 ns of production, the defaults of OpenFE's
+relative protocol. Each edge gets one calculation (`sampling.repeats: 1`).
 
 REST2 on the atoms that a transformation changes (`sampling.rest2.region: perturbed`, the default since 2026-11-30
 by the owner's decision; item 4 of the plan of 2026-11-28, issue #27; until then the default was `pocket`, that of

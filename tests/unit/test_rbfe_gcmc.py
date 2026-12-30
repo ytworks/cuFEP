@@ -160,8 +160,8 @@ def test_water_result_reports_a_damaged_start_record(tmp_path, monkeypatch):
         hybrid_leg_result(tmp_path, {}, {})
 
 
-@pytest.mark.parametrize("missing", [True, False])
-def test_ncmc_saved_samples_require_the_original_window_starts(tmp_path, missing):
+@pytest.mark.parametrize("damage", ["missing", "cell", "baoab", "no clock"])
+def test_ncmc_saved_samples_require_the_original_window_starts(tmp_path, damage):
     from cufep.alchemy.schedule import fixed_schedule
     from cufep.rbfe import water_start as ws
     from cufep.rbfe.config import RbfeConfig
@@ -179,21 +179,25 @@ def test_ncmc_saved_samples_require_the_original_window_starts(tmp_path, missing
     cfgs = [(xyz, box, xyz, np.array([True, False]))] * 3
     digest = ws._digest(np.stack(c) for c in zip(*cfgs, strict=True))
     record = {"settings": hybrid_settings(cfg, "complex"), "states": [s.to_dict() for s in schedule.states],
-              "grandfep_npt": dict(integrator="baoab", ps_per_window=ws.NPT_PS, spring_kj_mol_nm2=ws.SPRING_K,
+              "grandfep_npt": dict(integrator="lfmiddle", ps_per_window=ws.NPT_PS, spring_kj_mol_nm2=ws.SPRING_K,
                                    box_scale=ws.BOX_SCALE, starts_sha256=digest)}
+    if damage == "baoab":
+        record["grandfep_npt"]["integrator"] = "baoab"
+    elif damage == "no clock":
+        del record["grandfep_npt"]["integrator"]
     publish_windows(leg, schedule, cfgs, record, leg="complex")
     store = LegStorage(leg / "hrex", 3, 3)
     store.check_conditions(record)
     store.close()
     np.savez(leg / "equil.npz", box=box * 1.05, timestep_fs=4.)
-    if missing:
+    if damage == "missing":
         (leg / "start_configs.npz").unlink()
-    else:
+    elif damage == "cell":
         np.savez(store.ckpt_path, boxes=[box] * 3)
         check_leg_reuse(cfg, tmp_path, "complex", 0)
         np.savez(store.ckpt_path, boxes=[box, box * 1.05, box])
     before = {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
-    with pytest.raises(WorkflowError, match="start_configs.npz"):
+    with pytest.raises(WorkflowError, match="reschedule" if damage in ("baoab", "no clock") else "start_configs.npz"):
         check_leg_reuse(cfg, tmp_path, "complex", 0)
     assert before == {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
 

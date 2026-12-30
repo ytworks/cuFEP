@@ -9,9 +9,9 @@ For equally probable directions the log Metropolis ratio is
     log(N_S(start) V_T(start) / (N_T(end) V_S(end))) - work / kT.
 
 The sphere follows a shared ligand atom and its radius scales with the cube root of the
-volume ratio. Check both switching waters at the end. A separate stock OpenMM Context
-contains the auxiliary molecule and its own barostat. Evaluate the endpoint corrections
-with the physical backend and commit positions, velocities and cell only on acceptance.
+volume ratio. Check both switching waters at the end. A separate Context on the live
+backend contains the auxiliary molecule and its own barostat. Evaluate endpoint
+corrections in the live Context and commit positions, velocities and cell only on acceptance.
 """
 from __future__ import annotations
 
@@ -26,7 +26,8 @@ import openmm.unit as u
 
 from cufep.alchemy.factory import REST2_DS, SOFTCORE_FORCE_NAME, SOFTCORE_POWERS, softcore_energy
 from cufep.alchemy.lrc import nearest_image
-from cufep.sampling.grandfep import SWAP_PATH, switching_integrator
+from cufep.backends.base import needs_a_new_process, raised_by_a_backend
+from cufep.sampling.grandfep import SWAP_PATH, disable_com_removal, switching_integrator
 from cufep.sampling.relocation_mc import (
     KB_KJ_PER_MOL_K,
     RelocationError,
@@ -183,14 +184,14 @@ def _ligand_lj(force, waters, old, new):
     force.setEnergyFunction(softened + ";" + _WEIGHT)
 
 
-def _trial_system(live, waters, centre, *, grand, seed):
+def _trial_system(live, waters, centre, *, grand, seed, replace_barostat=False):
     system = mm.XmlSerializer.clone(live)
     for i in reversed(range(system.getNumForces())):
         force = system.getForce(i)
         if isinstance(force, mm.CMMotionRemover):
             system.removeForce(i)
         elif isinstance(force, (mm.MonteCarloBarostat, mm.MonteCarloMembraneBarostat)):
-            if grand:
+            if grand or replace_barostat:
                 system.removeForce(i)
             else:
                 force.setRandomNumberSeed(int(seed))
@@ -250,15 +251,28 @@ def _trial_system(live, waters, centre, *, grand, seed):
 
 
 def _leapfrog(context):
-    return isinstance(context.getIntegrator(), (mm.LangevinMiddleIntegrator, mm.VerletIntegrator))
+    integrator = context.getIntegrator()
+    # The plugin class derives directly from Integrator. No plugin import on stock OpenMM.
+    return (isinstance(integrator, (mm.LangevinMiddleIntegrator, mm.VerletIntegrator))
+            or type(integrator).__name__ == "LangevinMiddleIntegrator")
 
 
-def on_step_velocities(context, velocities, *, timestep_fs=None):
+def _constraint_tolerance(integrator):
+    get = getattr(integrator, "getConstraintTolerance", None)
+    return get() if get is not None else 1e-6
+
+
+def _half_kick(velocities, forces, mass, timestep_fs):
+    """Shift velocities in nm/ps by half a signed time step."""
+    acceleration = np.divide(forces, mass, out=np.zeros_like(forces), where=mass > 0)
+    return velocities + 0.0005 * timestep_fs * acceleration
+
+
+def on_step_velocities(context, velocities, *, timestep_fs=None, mass=None):
     """Advance leapfrog velocities (nm/ps) by half a kick at the live positions.
 
-    An explicit signed step converts from another integrator's clock, e.g. when
-    loading a leapfrog start into BAOAB. Project the result after setting it in
-    the destination Context. In a BAOAB chain both clocks already agree.
+    A negative step converts on-step velocities back to the live clock after
+    acceptance. Project the result after setting it in the destination Context.
     """
     integrator = context.getIntegrator()
     if timestep_fs is None:
@@ -267,24 +281,28 @@ def on_step_velocities(context, velocities, *, timestep_fs=None):
         timestep_fs = integrator.getStepSize().value_in_unit(u.femtosecond)
     state = context.getState(getForces=True, groups=integrator.getIntegrationForceGroups())
     force = state.getForces(asNumpy=True).value_in_unit(_ENERGY / u.nanometer)
-    system = context.getSystem()
-    mass = np.array([system.getParticleMass(i).value_in_unit(u.dalton) for i in range(len(force))])[:, None]
-    acceleration = np.divide(force, mass, out=np.zeros_like(force), where=mass > 0)
-    return velocities + 0.0005 * timestep_fs * acceleration
+    if mass is None:
+        system = context.getSystem()
+        mass = np.array([system.getParticleMass(i).value_in_unit(u.dalton) for i in range(len(force))])[:, None]
+    return _half_kick(velocities, force, mass, timestep_fs)
 
 
 class WaterSwapMover:
-    """An NPT water transfer kernel for a stock OpenMM Context. Units are nm, ps and kelvin.
+    """An NPT water transfer kernel. Units are nm, ps and kelvin.
 
     Supply oxygen-first triples of all interchangeable waters, with constraints already
     satisfied. Keep the physical System fixed after construction. The state parameters and
     current box are read from the live Context for each attempt. When continuing an NPT
     run, pass the original prepared box volume in ``reference_volume_nm3``.
+    Workers supply the unconverted System as ``trial_source`` so that trial
+    forces are built before the backend prepares them for the chosen device.
     """
 
     def __init__(self, context, waters, centre_atom: int, temperature_K: float, seed: int, *,
                  radius_nm: float = 0.85, timestep_fs: float = 4.0, friction_per_ps: float = 1.0,
-                 reference_volume_nm3: float | None = None, trial_source=None, grand=False):
+                 reference_volume_nm3: float | None = None, trial_source=None, grand=False,
+                 trial_backend=None, device=None, barostat: str | None = None,
+                 pressure_bar: float | None = None, barostat_frequency: int = 25):
         if timestep_fs != 4:
             raise ValueError("GrandFEP water switching requires 4 fs")
         if not (0 < temperature_K < math.inf and 0 < radius_nm < math.inf):
@@ -309,20 +327,39 @@ class WaterSwapMover:
             (isinstance(f, mm.NonbondedForce) and f.getUseDispersionCorrection())
             or (isinstance(f, mm.CustomNonbondedForce) and f.getUseLongRangeCorrection())
             for f in source.getForces())
-        self._system = _trial_system(source, self.waters, self.centre, grand=grand,
-                                     seed=self.rng.integers(1, 2**31))
+        barostat_seed = int(self.rng.integers(1, 2**31))
+        add_barostat = trial_backend is not None and not grand and barostat not in (None, "none")
+        self._system = _trial_system(source, self.waters, self.centre, grand=grand, seed=barostat_seed,
+                                     replace_barostat=add_barostat)
         if any(name.startswith("ws_") for name in context.getParameters()):
             raise ValueError("a water-swap parameter is already in use")
         self.mass = np.array([self._system.getParticleMass(i).value_in_unit(u.dalton)
                               for i in range(self._system.getNumParticles())])[:, None]
         if np.any(self.mass <= 0):
             raise ValueError("water swap requires positive masses")
-        self.md = switching_integrator(temperature_K, friction_per_ps, self.rng.integers(1, 2**31))
+        # Only the trial may have an extra molecule, appended after the physical atoms.
+        self.live_mass = self.mass[:source.getNumParticles()]
+        md_seed = int(self.rng.integers(1, 2**31))
         platform = context.getPlatform()
-        inherit = {"DeviceIndex", "Precision", "Threads", "DeterministicForces", "OpenCLPlatformIndex"}
-        props = {name: platform.getPropertyValue(context, name)
-                 for name in platform.getPropertyNames() if name in inherit}
-        self.trial = mm.Context(self._system, self.md, platform, props)
+        if trial_backend is None:
+            self.md = switching_integrator(temperature_K, friction_per_ps, md_seed)
+            inherit = {"DeviceIndex", "Precision", "Threads", "DeterministicForces", "OpenCLPlatformIndex"}
+            props = {name: platform.getPropertyValue(context, name)
+                     for name in platform.getPropertyNames() if name in inherit}
+            self.trial = mm.Context(self._system, self.md, platform, props)
+        else:
+            if device is None and "DeviceIndex" in platform.getPropertyNames():
+                device = int(platform.getPropertyValue(context, "DeviceIndex").split(",")[0])
+            prepared = trial_backend.prepare_system(self._system, device)
+            temperature = temperature_K * u.kelvin
+            if add_barostat:
+                make = (trial_backend.make_membrane_barostat if barostat == "membrane"
+                        else trial_backend.make_isotropic_barostat)
+                prepared.addForce(make(pressure_bar * u.bar, temperature, barostat_frequency, seed=barostat_seed))
+            self.md = trial_backend.make_integrator(temperature, friction_per_ps / u.picosecond,
+                                                    timestep_fs * u.femtosecond, seed=md_seed)
+            disable_com_removal(self.md)
+            self.trial = trial_backend.make_context(prepared, self.md, device)
 
     def _switch(self, stage):
         for side, index in (("old", 80 - stage), ("new", stage)):
@@ -345,35 +382,41 @@ class WaterSwapMover:
                 self.trial.setParameter(name, value)
         self._switch(0)
         self.trial.setPositions(positions)
-        reversed_v = -velocities
-        self.trial.setVelocities(reversed_v)
-        if _leapfrog(self.context):
-            # A direct caller may supply leapfrog velocities. The half kick
-            # uses live forces before the trial relabels and rotates waters.
-            self.trial.applyVelocityConstraints(self.md.getConstraintTolerance())
-        elif into_site or not self.grand:
-            # Incoming BAOAB velocities are on step. Project only the new water.
-            new = self.waters[0] if self.grand else slice(-3, None)
-            self.trial.applyVelocityConstraints(self.md.getConstraintTolerance())
-            projected = self.trial.getState(getVelocities=True).getVelocities(asNumpy=True).value_in_unit(_VELOCITY)
-            reversed_v[new] = projected[new]
-            self.trial.setVelocities(reversed_v)
+        # The live half kick precedes water relabelling. The trial's first
+        # half kick needs the new mask and the forces of perturbation 1.
+        self.trial.setVelocities(-velocities)
+        self.trial.applyVelocityConstraints(_constraint_tolerance(self.md))
+
+    def _shift_trial_velocities(self, sign: float) -> bool:
+        """Convert the trial's velocities between on-step and leapfrog at its two boundaries."""
+        state = self.trial.getState(getVelocities=True, getForces=True, groups=self.md.getIntegrationForceGroups())
+        velocities = state.getVelocities(asNumpy=True).value_in_unit(_VELOCITY)
+        forces = state.getForces(asNumpy=True).value_in_unit(_ENERGY / u.nanometer)
+        dt_fs = self.md.getStepSize().value_in_unit(u.femtosecond)
+        shifted = _half_kick(velocities, forces, self.mass, sign * dt_fs)
+        if not np.isfinite(shifted).all():
+            return False
+        self.trial.setVelocities(shifted)
+        self.trial.applyVelocityConstraints(_constraint_tolerance(self.md))
+        return True
 
     def commit_velocities(self, velocities):
         """The proposed box, positions and water mask are already in the live Context."""
         if _leapfrog(self.context):
-            dt = self.context.getIntegrator().getStepSize().value_in_unit(u.femtosecond)
-            self.context.setVelocities(on_step_velocities(self.context, velocities, timestep_fs=-dt))
-            self.context.applyVelocityConstraints(self.md.getConstraintTolerance())
+            integrator = self.context.getIntegrator()
+            dt = integrator.getStepSize().value_in_unit(u.femtosecond)
+            self.context.setVelocities(on_step_velocities(self.context, velocities, timestep_fs=-dt,
+                                                          mass=self.live_mass))
+            self.context.applyVelocityConstraints(_constraint_tolerance(integrator))
         else:
             self.context.setVelocities(velocities)
 
     def _protocol_work(self):
         """Accumulate fixed-coordinate potential changes. Only interior knots propagate.
 
-        With a separate production backend the first and last trial energies account
-        for the change of Hamiltonian. The caller adds the difference of the live
-        energies at the two endpoint configurations, including their actual boxes.
+        The first and last trial energies account for the change of Hamiltonian.
+        The caller adds the difference of the live energies at the two endpoint
+        configurations, including their actual boxes.
         """
         def energy():
             return self.trial.getState(getEnergy=True).getPotentialEnergy().value_in_unit(_ENERGY)
@@ -389,14 +432,19 @@ class WaterSwapMover:
                 work += after - before
                 if self.live_endpoints and k == 1:
                     work += before
+                if k == 1 and not self._shift_trial_velocities(-1.):
+                    return steps, math.nan
                 if k < 80:
                     self.md.step(40)
                     steps += 40
+                if k == 79 and not self._shift_trial_velocities(1.):
+                    return steps, math.nan
             if self.live_endpoints:
                 work -= after
             return steps, work
-        except mm.OpenMMException as exc:
-            if "coordinate is NaN" in str(exc):
+        except Exception as exc:  # noqa: BLE001  The plugin may raise a plain Exception.
+            if ("coordinate is NaN" in str(exc) and "CUDA_ERROR_" not in str(exc)
+                    and not needs_a_new_process(exc) and raised_by_a_backend(exc)):
                 return steps, math.nan
             raise
 
@@ -436,7 +484,8 @@ class WaterSwapMover:
         new = anchor + relative @ rotation
         coords = x[order]
         coords[slot] = x[chosen[0]] + relative
-        velocities = on_step_velocities(self.context, state.getVelocities(asNumpy=True).value_in_unit(_VELOCITY))
+        velocities = on_step_velocities(self.context, state.getVelocities(asNumpy=True).value_in_unit(_VELOCITY),
+                                        mass=self.live_mass)
         self._start(box, np.vstack((coords, new)), np.vstack((velocities[order], self._water_velocity(rotation))),
                     into_site)
         steps, work = self._protocol_work()

@@ -11,7 +11,7 @@ import pytest
 from conftest import build_hybrid_edge, reference_context
 from test_relocation_mc import ideal_waters, nonbonded
 
-from cufep.sampling.grandfep import SWAP_PATH, switching_integrator
+from cufep.sampling.grandfep import SWAP_PATH
 from cufep.sampling.relocation_mc import KB_KJ_PER_MOL_K, ONE_4PI_EPS0, RelocationError
 from cufep.sampling.water_swap import WaterSwapMover
 
@@ -58,8 +58,11 @@ def test_membrane_protocol_follows_the_shared_ligand_atom_in_the_periodic_comple
     assert solvent.relocation is None
 
 
-def _on_step_context(system, x, box):
-    ctx = mm.Context(system, switching_integrator(300, 1., 808), mm.Platform.getPlatformByName("Reference"))
+def _lf_context(system, x, box):
+    md = mm.LangevinMiddleIntegrator(300., 1., 4 * u.femtosecond)
+    md.setConstraintTolerance(1e-6)
+    md.setRandomNumberSeed(808)
+    ctx = mm.Context(system, md, mm.Platform.getPlatformByName("Reference"))
     ctx.setPeriodicBoxVectors(*box)
     ctx.setPositions(x)
     return ctx
@@ -81,8 +84,9 @@ def _small(n=4, interactions=False, seed=3, **options):
             if interactions:
                 nb.setParticleParameters(i, (-0.834, 0.417, 0.417)[k], 0.315, 0.63 if k == 0 else 0)
     system.addForce(mm.MonteCarloBarostat(1.0, 300, 200))
-    ctx = _on_step_context(system, x, box)
+    ctx = _lf_context(system, x, box)
     ctx.setVelocitiesToTemperature(300, 123)
+    ctx.applyVelocityConstraints(1e-6)
     return WaterSwapMover(ctx, waters, 0, 300, seed, radius_nm=0.75, **options), x, box
 
 
@@ -134,7 +138,7 @@ def _forces(ctx):
 def test_nan_in_the_trial_energy_rejects_only_the_proposal(monkeypatch):
     mover, _, _ = _small()
     read = mover.trial.getState
-    errors = iter(["Particle coordinate is NaN", "different error"])
+    errors = iter(["Particle coordinate is NaN", "different error", "CUDA_ERROR_LAUNCH_FAILED: coordinate is NaN"])
 
     def delayed_error(*args, **kwargs):
         if kwargs.get("getEnergy"):
@@ -150,9 +154,10 @@ def test_nan_in_the_trial_energy_rejects_only_the_proposal(monkeypatch):
     assert not result.accepted and result.reason == "nonfinite work"
     for initial, final in zip(before[:3], _snapshot(mover.context)[:3]):
         np.testing.assert_array_equal(initial, final)
-    with pytest.raises(mm.OpenMMException, match="different error"):
-        for _ in range(10):
-            mover.attempt()
+    for message in ("different error", "CUDA_ERROR_LAUNCH_FAILED"):
+        with pytest.raises(mm.OpenMMException, match=message):
+            for _ in range(10):
+                mover.attempt()
 
 
 def test_fixed_particle_number_and_unchanged_live_state_on_rejection(monkeypatch):
@@ -185,7 +190,7 @@ def test_npt_switch_propagates_only_between_the_eighty_jumps(monkeypatch):
     start = np.vstack((x, x[1:] - x[1] + [1.49, 1.09, 1.0]))
     v = np.vstack((_snapshot(mover.context)[1], np.zeros((3, 3))))
     mover._start(box, start, v, True)
-    np.testing.assert_array_equal(_snapshot(mover.trial)[1][:-3], -v[:-3])
+    np.testing.assert_allclose(_snapshot(mover.trial)[1][:-3], -v[:-3], atol=1e-12)
     step_numbers = []
     switch = mover._switch
 
@@ -270,7 +275,7 @@ def test_swap_barostat_retains_bulk_dispersion_and_corrects_only_the_endpoint_di
     control = (bar(1., 0., 300., bar.XYIsotropic, bar.ZFree, 200) if membrane
                else mm.MonteCarloBarostat(1., 300., 200))
     system.addForce(control)
-    ctx = _on_step_context(system, x, box)
+    ctx = _lf_context(system, x, box)
     mover = WaterSwapMover(ctx, template.waters, 0, 300, 5, radius_nm=0.75)
     mover.rng = _Direction(True)
     monkeypatch.setattr(mover, "_anchor", lambda b, c, r, into: c + [0.2, 0, 0])
@@ -316,7 +321,7 @@ def test_direct_swap_includes_volume_change_of_the_ligand_tail_alone(monkeypatch
         lj.addParticle([0.315, epsilon])
     lj.addInteractionGroup({0}, {1, 2, 3})
     system.addForce(lj)
-    ctx = _on_step_context(system, x, box)
+    ctx = _lf_context(system, x, box)
     path = WaterSwapMover(ctx, old.waters, 0, 300., 12, radius_nm=0.75)
     start = _forces(ctx)[0]
     assert start < 0.
@@ -379,7 +384,10 @@ def test_ideal_rigid_waters_obey_binomial_detailed_balance(monkeypatch):
     p = (4 * math.pi / 3 * mover.radius**3) / np.linalg.det(box)
     mass = [math.comb(4, n) * p**n * (1-p)**(4-n) for n in range(5)]
     monkeypatch.setattr(mover, "_protocol_work", lambda: (3160, 0.))
-    monkeypatch.setattr(mover, "_anchor", lambda b, c, r, into: c + [0.2 if into else 0.9, 0, 0])
+    # Coincident oxygens have undefined forces even at zero coupling. Give
+    # each proposal a distinct site, keeping its membership deterministic.
+    offsets = iter(np.linspace(-.55, .55, 12))
+    monkeypatch.setattr(mover, "_anchor", lambda b, c, r, into: c + [0.2 if into else 0.9, next(offsets), 0])
 
     def move(into):
         mover.rng = _Direction(into)
@@ -460,12 +468,14 @@ def test_swap_checks_both_waters_only_at_the_endpoint_and_commits_the_npt_state(
     monkeypatch.setattr(mover, "_anchor", lambda b, c, r, into: c + [0.2, 0, 0])
     end_box = 1.02 * box
     propagated = np.arange((len(x)+3)*3, dtype=float).reshape(-1, 3) / 10.
+    propagated[1:] = np.repeat(propagated[1::3], 3, axis=0)  # a different rigid translation per water
 
     def propagate():
         y, velocities, *_ = _snapshot(mover.trial)
-        # The last water was moved into the first slot. Preserve all incoming MD velocities.
-        np.testing.assert_array_equal(velocities[1:4], -before[1][-3:])
-        np.testing.assert_array_equal(velocities[-6:-3], -before[1][1:4])
+        # Reprojecting the two relabelled waters changes the velocity components
+        # by at most 1.19e-12 nm/ps on Reference.
+        np.testing.assert_allclose(velocities[1:4], -before[1][-3:], rtol=0, atol=2e-12)
+        np.testing.assert_allclose(velocities[-6:-3], -before[1][1:4], rtol=0, atol=2e-12)
         np.testing.assert_array_equal(velocities[0], -before[1][0])
         y[-3:] += y[0] + [0.9, 0., 0.] - y[-3]
         mover.trial.setPositions(y)  # transient crossing

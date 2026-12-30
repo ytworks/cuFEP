@@ -9,15 +9,15 @@ import numpy as np
 
 from cufep.alchemy.bar_placement import optimize_bar_schedule
 from cufep.alchemy.schedule import Schedule
-from cufep.engine.leg import LegRun, pre_equilibrated, start_of_the_process, starts_from
+from cufep.engine.leg import LegRun, pre_equilibrated, start_of_the_process
 from cufep.rbfe.states import hybrid_states_from_lambdas
 from cufep.sampling.hrex import FAILURES_DIR
 from cufep.sampling.worker import BAR_STREAM, LEG_PROCESS_WORKER, LegSpec, stream_seed
 from cufep.steps import md_steps
 from cufep.workflow import (
     WorkflowError,
-    _precision,
     equil_made_with,
+    equil_notes,
     fatal_gpu_error_record,
     recovery_time_step,
     sample_leg,
@@ -91,13 +91,15 @@ def _all_water_start(run, built, start, timestep_fs, has_ghosts):
         with eq:
             start = tuple(np.asarray(eq[name]) for name in ("positions", "box", "velocities"))
             timestep_fs = min(timestep_fs, float(eq["timestep_fs"]))
+            # Keep fallback and recovery notes after the temporary equil.npz goes away.
+            run.notes.extend(f"BAR wet preparation: {note}" for note in equil_notes(eq))
     return cfg, wet, start, timestep_fs
 
 
 def bar_windows(run, built, backend, start, timestep_fs, *, has_ghosts):
     """Optimize windows. Only their schedule is transferred to production."""
     from cufep.mps import thread_percentage
-    from cufep.rbfe.leg import MINIMIZE_STEPS, START_MD_PS, hybrid_leg_spec
+    from cufep.rbfe.leg import START_MD_PS, hybrid_leg_spec, relaxed_starts
 
     job = run.job
     p = bar_settings(run.cfg, job.leg)
@@ -113,12 +115,9 @@ def bar_windows(run, built, backend, start, timestep_fs, *, has_ghosts):
                            backend, dt, steps, preparing_windows=True,
                            mps_thread_percentage=thread_percentage(job.oversubscription))
     spec = replace(spec, exchange="hrex", flip=None, relocation=None)
-    # Minimise and relax at every initial lambda on the standard OpenMM backend, in a
-    # stream separate from both the BAR rounds and the later production starts.
+    # Keep the initial relaxation stream separate from BAR rounds and production starts.
     seed = stream_seed(run.seed, start_of_the_process(job), LEG_PROCESS_WORKER, BAR_STREAM)
-    start_spec = replace(spec, backend="openmm", precision=_precision(cfg, "openmm"), seed=seed)
-    configs = starts_from(replace(run, seed=seed), start_spec, initial, start, wet.hybrid.system,
-                          spec.n_atoms, MINIMIZE_STEPS, START_MD_PS)
+    configs = relaxed_starts(replace(run, seed=seed), replace(spec, seed=seed), initial, start, wet.hybrid.system)
 
     def sample(iteration, windows, current):
         schedule = _schedule(windows, scale, p)
@@ -134,7 +133,7 @@ def bar_windows(run, built, backend, start, timestep_fs, *, has_ghosts):
     p.update(status=status, bar_history=history, initial_windows={"morph": len(first)},
              windows_simulated=len(first) * len(history), window_ps_integrated=samples * steps * dt / 1000.,
              equilibration_ps_integrated=0., bar_start_ps=md_steps(START_MD_PS, dt) * dt / 1000.,
-             bar_timestep_fs=dt)
+             bar_start_backend=spec.backend, bar_timestep_fs=dt)
     return _schedule(final, scale, p)
 
 

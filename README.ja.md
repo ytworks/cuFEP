@@ -212,6 +212,10 @@ cufep analyze runs/my_ligand/ejm_31/repeat_0/complex
 求めます
 ([protocol: Running again in the same output directory](docs/protocol.md#running-again-in-the-same-output-directory))。
 
+ABFE と RBFE の両方で、対応する系では既定で昇温の最初の 1 歩から cuPotential で MD を行います。
+初期 MD のバックエンドの記録がない旧版の `equil.npz` がある場合、cuPotential での計算には新しい
+`output.dir` を指定してください。`--reschedule` ではこのファイルは残ります。完走済みの結果は引き続き解析できます。
+
 ## 設定
 
 最小の設定ファイル:

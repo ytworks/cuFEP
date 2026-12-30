@@ -10,7 +10,7 @@ import pytest
 from conftest import reference_context
 from pydantic import ValidationError
 from test_gcmc import ideal_spec, spec_of
-from test_water_swap import _on_step_context, _small, _snapshot
+from test_water_swap import _lf_context, _small, _snapshot
 
 from cufep.rbfe.config import RbfeConfig
 from cufep.sampling.gcmc import GcmcError, ghosts_off
@@ -25,15 +25,18 @@ def _ideal_mover():
     system.removeForce(system.getNumForces() - 1)
     moves = ideal_spec(system, 16, 3, 0.75, 1.5, attempts=1, batch_size=1,
                        centre=0, interval_ps=25.6, ncmc={})
-    ctx = _on_step_context(system, x, box)
+    ctx = _lf_context(system, x, box)
     ctx.setVelocitiesToTemperature(300.0, 15)
     spec = LegSpec("complex", mm.XmlSerializer.serialize(system), [], len(x), gcmc=moves,
-                   backend="openmm", timestep_fs=4., barostat="none", pressure_bar=None)
+                   backend="openmm", platform="Reference", timestep_fs=4., barostat="none", pressure_bar=None)
     return water_movers(spec, ctx)[2]
 
 
 @pytest.mark.parametrize("barostat", ["isotropic", "membrane", "none"])
 def test_trial_context_follows_the_worker_ensemble_and_friction(barostat):
+    from unittest.mock import Mock
+
+    from cufep.backends import get_backend
     from cufep.sampling.swap_spec import WaterSwapSpec
 
     old, x, box = _small()
@@ -47,13 +50,21 @@ def test_trial_context_follows_the_worker_ensemble_and_friction(barostat):
                                     centre=0, interval_ps=25.6, ncmc={})
     else:
         kwargs["relocation"] = WaterSwapSpec(old.waters, 0, 0.75, 25.6, np.linalg.det(box))
-    spec = LegSpec("complex", mm.XmlSerializer.serialize(system), [], len(x), backend="openmm",
+    spec = LegSpec("complex", mm.XmlSerializer.serialize(system), [], len(x), backend="openmm", platform="Reference",
                    pressure_bar=None if grand else 1.4, barostat=barostat, barostat_frequency=30,
                    timestep_fs=4., friction_per_ps=2.1, **kwargs)
-    swap, w_steps, gc, c_steps = water_movers(spec, reference_context(system, x, box))
+    backend = Mock(wraps=get_backend("openmm", platform="Reference"))
+    backend.name = "openmm"
+    swap, w_steps, gc, c_steps = water_movers(spec, reference_context(system, x, box), backend=backend, device=2)
     path, period = (gc.path, c_steps) if grand else (swap.mover, w_steps)
-    assert isinstance(path.md, mm.CustomIntegrator)
-    assert path.md.getGlobalVariableByName("baoab_decay") == pytest.approx(np.exp(-2.1 * .004))
+    backend.prepare_system.assert_called_once_with(path._system, 2)
+    backend.make_integrator.assert_called_once()
+    backend.make_context.assert_called_once()
+    assert backend.make_context.call_args.args[1:] == (path.md, 2)
+    assert backend.make_isotropic_barostat.call_count == int(barostat == "isotropic")
+    assert backend.make_membrane_barostat.call_count == int(barostat == "membrane")
+    assert isinstance(path.md, mm.LangevinMiddleIntegrator)
+    assert path.md.getFriction().value_in_unit(u.picosecond**-1) == pytest.approx(2.1)
     assert path.md.getStepSize().value_in_unit(u.femtosecond) == pytest.approx(4.)
     assert path.md.getConstraintTolerance() == pytest.approx(1e-6)
     assert path.md.getRandomNumberSeed() != 0
@@ -184,7 +195,9 @@ class _Draws:
 def test_gc_detailed_balance_and_transferred_velocities(monkeypatch, whole):
     mover = _ideal_mover()
     x, _, box, *_ = _snapshot(mover.context)
+    # Rigid translations survive projection even when the inserted molecule is rotated.
     velocity = np.arange(len(x) * 3, dtype=float).reshape(-1, 3) / 100.
+    velocity[mover.waters] = velocity[mover.waters[:, :1]]
     mover.context.setVelocities(velocity)
     propagated = velocity + 1.
     v_trial = []
@@ -326,13 +339,14 @@ def test_switching_protocol_is_specific_to_compatible_complex_starts(tmp_path, s
                                                  {"sampling": sampling}))
     assert new == RbfeConfig.model_validate(new.model_dump(mode="json"))
     assert hybrid_settings(new, "solvent") == hybrid_settings(ordinary, "solvent")
-    # Same 3160 steps and same input YAML, but different dynamics. Never
-    # silently average an old LFMiddle estimate with a new BAOAB estimate.
+    # Both current backends use the same velocity convention. Historical
+    # BAOAB runs keep their own protocol even with identical input YAML.
     settings = hybrid_settings(new, "complex")
-    old = water_moves_of({"settings": settings, "integrator": "nv"})
-    current = water_moves_of({"settings": settings, "integrator": "baoab"})
+    old = water_moves_of({"settings": settings, "integrator": "baoab"})
+    current = water_moves_of({"settings": settings, "integrator": "nv"})
     assert water_moves_differ(old, current)
-    assert old == water_moves_of({"settings": settings})
+    assert current == water_moves_of({"settings": settings, "integrator": "stock"})
+    assert current == water_moves_of({"settings": settings})
     for a, b in ((new, ordinary), (ordinary, new)):
         one, two = ({"settings": hybrid_settings(cfg, "complex")} for cfg in (a, b))
         assert water_moves_differ(water_moves_of(one), water_moves_of(two))
@@ -394,7 +408,8 @@ def test_trial_records_follow_each_hybrid_state_through_a_restart(tmp_path, gran
                    trajectory=TrajectorySpec.from_topology(2, top, moves))
     masks = None
     for restore in (False, True):
-        with ReplicaExchangeSampler(spec, tmp_path / "hrex", inline=True, log=lambda _: None) as sampler:
+        log = []
+        with ReplicaExchangeSampler(spec, tmp_path / "hrex", inline=True, log=log.append) as sampler:
             if restore:
                 assert sampler.restore()
                 assert sampler.iteration == 2
@@ -406,6 +421,8 @@ def test_trial_records_follow_each_hybrid_state_through_a_restart(tmp_path, gran
             sampler.run(2, record_stride=1, checkpoint_stride=2)
             if grand and not restore:
                 masks = sampler.arrays.won[sampler.cur].copy()
+        engine = "openmm NCMC GCNCMC" if grand else "openmm NCMC Water-Swap"
+        assert any("openmm/Reference" in line and engine in line for line in log)
     samples = read_samples(tmp_path / "hrex")
     out = tmp_path / "windows"
     assert export_trajectory(tmp_path, out) == (2, 2)

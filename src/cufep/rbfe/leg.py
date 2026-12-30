@@ -27,7 +27,7 @@ from __future__ import annotations
 import time
 import zlib
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar
 from zipfile import BadZipFile
@@ -856,6 +856,22 @@ def _schedule_from_solvent(rcfg, edge_dir: Path, repeat: int, log, control=None)
         time.sleep(WAIT_SECONDS)
 
 
+def relaxed_starts(run, spec, schedule, start, system):
+    """Minimise each window before running its short MD on the backend of the leg.
+
+    A very large force can make LocalEnergyMinimizer use the CPU platform, where
+    the plugin has no kernels. Only this zero-MD pass requires stock OpenMM.
+    Carry each window's own positions, cell, velocities and any water mask
+    into the second pass, for both BAR placement and production starts.
+    """
+    from cufep.engine.leg import starts_from
+    from cufep.workflow import _precision
+
+    stock = replace(spec, backend="openmm", precision=_precision(run.cfg, "openmm"))
+    run.log(f"{len(schedule.states)} windows: minimisation on openmm (0 MD steps), "
+            f"then {START_MD_PS:g} ps per window on {spec.backend}")
+    minimized = starts_from(run, stock, schedule, start, system, spec.n_atoms, MINIMIZE_STEPS, 0.)
+    return starts_from(run, spec, schedule, minimized, system, spec.n_atoms, 0, START_MD_PS)
 
 
 def run_hybrid_leg(job: EdgeLegJob) -> dict:
@@ -876,7 +892,6 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         refuse_samples_without_windows,
         start_of_the_process,
         starts_as_a_precalculation,
-        starts_from,
     )
     from cufep.mps import thread_percentage
     from cufep.rbfe.config import RbfeConfig
@@ -953,23 +968,6 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         return spec_of([st.to_dict() for st in schedule.states], backend, production=True, seed=seed + 17,
                        frame_atoms=frame_atoms, frame_ligand=frame_ligand, frame_ca=frame_ca, trajectory=trajectory)
 
-    #: how windows that the leg does not choose itself start by default (lambda_schedule.start_configurations)
-    starting = {"start_configurations": PRE_EQUILIBRATION_START, "start_md_ps": START_MD_PS,
-                "minimize_steps": MINIMIZE_STEPS, "start_backend": "openmm"}
-
-    def from_pre_equilibration(schedule) -> list:
-        """The start of every window that the leg does not choose itself: the end of the pre-equilibration,
-        minimised in the state of the window (OpenFE's minimisation, ``MINIMIZE_STEPS``) and ``START_MD_PS`` of MD
-        in it (:func:`cufep.engine.leg.starts_from`). The atoms unique to the other ligand do not interact at lambda
-        0, so water can sit where they are: a window in which they interact starts from that only after its
-        minimisation. The minimisation and this MD run on stock OpenMM, as the minimisation, NVT and NPT of every
-        pre-equilibration do (cufep.sampling.equilibrate): OpenMM's minimiser moves to a Context of the CPU platform
-        where the forces are very large, and the cuPotential plugin has no kernels there (the ejm_31 -> ejm_49
-        complex leg of the second run of the TYK2 example failed so). Only the start configurations come from it;
-        the samples are of the backend of the leg."""
-        return starts_from(run, spec_of(ends, "openmm", seed=seed + 29), schedule, start, hybrid.system, n_atoms,
-                           MINIMIZE_STEPS, START_MD_PS)
-
     def als_of_leg() -> AlsSettings:
         """The settings of a precalculation of this leg (``lambda_schedule.adaptive``)."""
         a = rcfg.lambda_schedule.adaptive
@@ -983,12 +981,16 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
     def starts_of_given_windows(schedule, backend: str) -> tuple[list, dict]:
         """The start configurations of windows that the leg does not choose itself, and how they were made
         (``lambda_schedule.start_configurations``): from the end of the pre-equilibration
-        (:func:`from_pre_equilibration`), or as a precalculation of adaptive lambda scheduling starts the windows
+        (:func:`relaxed_starts`), or as a precalculation of adaptive lambda scheduling starts the windows
         of its first iteration (:func:`cufep.engine.leg.starts_as_a_precalculation`: on the backend of the leg,
         without a minimisation, as the precalculation), so that such windows and windows the precalculation chose
         differ in their lambda values alone."""
         if rcfg.lambda_schedule.start_configurations == "pre_equilibration":
-            return from_pre_equilibration(schedule), dict(starting)
+            # Water can overlap atoms unique to B, which do not interact at lambda 0.
+            spec = spec_of(ends, backend, seed=seed + 29)
+            cfgs = relaxed_starts(run, spec, schedule, start, hybrid.system)
+            return cfgs, {"start_configurations": PRE_EQUILIBRATION_START, "start_md_ps": START_MD_PS,
+                          "minimize_steps": MINIMIZE_STEPS, "start_backend": spec.backend}
         als = als_of_leg()
         pool_spec = spec_of(ends, backend, seed=seed + 23)
         ctx, integ = leg_context(pool_spec, hybrid.system, start[1], start[0], start[2], run.device0, seed,

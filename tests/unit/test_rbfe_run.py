@@ -157,16 +157,18 @@ def test_an_edge_runs_from_its_preparation_to_its_ddg_and_again_to_the_same(tmp_
 
     # the grand canonical moves that are made while the windows a leg does not choose are started (review of PR #21)
     moves = {"all": 0, "in_the_start_of_windows": 0}
+    start_phases = []
     attempt, starts_from = GcmcMover.attempt, engine_leg.starts_from
 
     def counted(self, state):
         moves["all"] += 1
         return attempt(self, state)
 
-    def start_with_count(*args, **kwargs):
+    def start_with_count(run, spec, schedule, start, system, n_atoms, minimize_steps, md_ps):
+        start_phases.append((run.job.leg, spec.backend, minimize_steps, md_ps))
         before = moves["all"]
         try:
-            return starts_from(*args, **kwargs)
+            return starts_from(run, spec, schedule, start, system, n_atoms, minimize_steps, md_ps)
         finally:
             moves["in_the_start_of_windows"] += moves["all"] - before
 
@@ -211,6 +213,9 @@ def test_an_edge_runs_from_its_preparation_to_its_ddg_and_again_to_the_same(tmp_
         n_windows = len(complex_["lambda_windows"]["morph"])
         assert start["water_on"].shape[0] == n_windows                      # the waters of every start
     if mode == "fixed" or legs == "solvent":
+        assert made["start_backend"] == complex_["backend"]
+        assert start_phases == [(r["leg"], backend, minimize, md) for r in (results if mode == "fixed" else [complex_])
+                                for backend, minimize, md in (("openmm", 100, 0.), (r["backend"], 0, 0.2))]
         # review of PR #21 (P2): the windows a leg does not choose start with 0.2 ps of MD each (here), in which a
         # move is due every 0.1 ps: two per window, also where the process of the leg runs them itself (a leg
         # with workers made them, this one made none)

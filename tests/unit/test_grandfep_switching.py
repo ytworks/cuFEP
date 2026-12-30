@@ -5,11 +5,52 @@ import openmm as mm
 import pytest
 from conftest import reference_context
 from test_gcmc import ideal_spec
-from test_water_swap import _compare_physical_endpoints, _forces, _on_step_context, _small, _snapshot
+from test_water_swap import _compare_physical_endpoints, _forces, _lf_context, _small, _snapshot
 
 from cufep.sampling.gcncmc import GrandCanonicalMover
 from cufep.sampling.grandfep import GC_PATH, SWAP_PATH
 from cufep.sampling.water_swap import REASONS, WaterSwapMover
+
+
+def test_plugin_integrator_uses_the_leapfrog_clock():
+    from types import SimpleNamespace
+
+    from cufep.sampling.water_swap import _constraint_tolerance, _leapfrog
+
+    class LangevinMiddleIntegrator:  # independent plugin class
+        pass
+
+    assert _leapfrog(SimpleNamespace(getIntegrator=LangevinMiddleIntegrator))
+    assert _constraint_tolerance(LangevinMiddleIntegrator()) == 1e-6
+
+
+@pytest.mark.parametrize("bad_knot,expected_steps", [(1, 0), (79, 3160)])
+def test_nonfinite_half_kick_rejects_at_the_trial_boundary(monkeypatch, bad_knot, expected_steps):
+    path, x, box = _small(n=1)
+    start = np.vstack((x, x[1:] - x[1] + [1.49, 1.09, 1.0]))
+    path._start(box, start, np.zeros_like(start), True)
+    switch = path._switch
+    last = []
+
+    def record(k):
+        switch(k)
+        last.append(k)
+
+    shift = path._shift_trial_velocities
+    seen = []
+
+    def inject(sign):
+        seen.append((last[-1], path.trial.getStepCount(), sign))
+        if last[-1] == bad_knot:
+            path.trial.setVelocities(np.full_like(start, np.nan))
+        return shift(sign)
+
+    monkeypatch.setattr(path, "_switch", record)
+    monkeypatch.setattr(path, "_shift_trial_velocities", inject)
+    steps, work = path._protocol_work()
+    assert steps == expected_steps and np.isnan(work)
+    assert last[-1] == bad_knot
+    assert seen == ([(1, 0, -1.)] if bad_knot == 1 else [(1, 0, -1.), (79, 3160, 1.)])
 
 
 @pytest.mark.parametrize("grand", [False, True])
@@ -264,7 +305,7 @@ def test_single_water_binomial_ratio_in_a_changing_cell(monkeypatch, into, seed)
     assert np.exp(result.log_ratio) == pytest.approx(odds * np.linalg.det(box) / np.linalg.det(trial_box))
     _, live_v, live_box, *_ = _snapshot(mover.context)
     np.testing.assert_array_equal(live_box, trial_box)
-    np.testing.assert_array_equal(live_v[1:], -trial_v[-3:])
+    np.testing.assert_allclose(live_v[1:], -trial_v[-3:], atol=1e-12)
 
 
 def test_ideal_whole_cell_poisson_balance_after_full_switches():
@@ -291,7 +332,7 @@ def test_ideal_site_occupancy_with_interleaved_md_and_full_water_moves(grand):
     old, x, box = _small(n=n)
     system = mm.XmlSerializer.clone(old.context.getSystem())
     system.removeForce(system.getNumForces() - 1)
-    ctx = _on_step_context(system, x, box)
+    ctx = _lf_context(system, x, box)
     ctx.setVelocitiesToTemperature(300., 715)
     radius = 0.75
     p = 4*np.pi*radius**3 / (3*np.linalg.det(box))

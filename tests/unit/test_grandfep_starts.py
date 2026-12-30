@@ -38,7 +38,7 @@ def test_movers_first_apply_at_exchange_and_only_in_the_complex(gc):
     assert wet.barostat == "membrane" and wet.has_barostat
     assert wet.grandfep_equilibration_steps is wet.gcmc is wet.relocation is None
     actual = hybrid_leg_spec(*args)
-    assert actual.conditions()["integrator"] == "baoab"
+    assert actual.conditions()["integrator"] == "nv"
     assert wet.integrator == "nv"  # unrelated placement and starts precede the restrained NPT
     assert actual.grandfep_equilibration_steps == 250000
     assert actual.has_barostat == (not gc)
@@ -54,18 +54,24 @@ def test_worker_restraints_use_the_reference_of_each_window():
     system = mm.System()
     system.addParticle(12.)
     system.addParticle(1.)
+    force = mm.CustomExternalForce("x")
+    force.addParticle(0, [])
+    system.addForce(force)
     ws.add_restraints(system, [0])
     integ = mm.VerletIntegrator(0.004)
     ctx = mm.Context(system, integ, mm.Platform.getPlatformByName("Reference"))
     for first in (0.7, 0.5):
         pos = np.array([[first, 0., 0.], [0., 0., 0.]])
         state = HybridState(0.)
-        run_window(ctx, integ, {"state": state.to_dict(), "protocol": state.protocol, "grandfep_reference": True,
-                                "stages": [], "candidates": 2, "config": (pos, np.eye(3) * 2, np.zeros_like(pos)),
-                                "equilibration_steps": 0, "n_samples": 0})
+        vel = np.full_like(pos, 0.25)
+        result = run_window(ctx, integ, {"state": state.to_dict(), "protocol": state.protocol,
+                                         "grandfep_reference": True, "stages": [], "candidates": 2,
+                                         "config": (pos, np.eye(3) * 2, vel), "equilibration_steps": 0,
+                                         "n_samples": 0})
+        np.testing.assert_array_equal(result["config"][2], vel)  # no half kick between two leapfrog runs
         ctx.setPositions(pos + 0.1 * np.array([[1., 0., 0.], [0., 7., 0.]]))
         energy = ctx.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
-        assert energy == pytest.approx(0.5 * 1000 * 0.1**2)
+        assert energy == pytest.approx(first + 0.1 + 0.5 * 1000 * 0.1**2)
 
 
 def test_common_cell_retains_xy_and_z_and_removes_the_volume_difference():
@@ -109,7 +115,7 @@ def test_each_final_window_gets_200_ps_on_a_disposable_npt_system(monkeypatch):
     tasks = []
 
     def capture(ctx, integ, task):
-        assert isinstance(integ, mm.CustomIntegrator)
+        assert isinstance(integ, mm.LangevinMiddleIntegrator)
         forces = ctx.getSystem().getForces()
         assert any(isinstance(f, mm.MonteCarloBarostat) for f in forces)
         assert not any(isinstance(f, mm.CMMotionRemover) for f in forces)
@@ -150,6 +156,7 @@ def test_swap_keeps_npt_starts_gc_relaxes_and_restarts_with_its_own_masks(tmp_pa
         assert not boxes
         gcmc.radius_nm = .85
     out, meta = ws.prepare_starts(run, built, wet, schedule, configs, gcmc if gc else None)
+    assert (meta["integrator"], meta["backend"]) == ("lfmiddle", wet.backend)
     assert meta["restraints_released"] and meta["npt_active_waters"] == 12
     if gc:
         assert len(out[0]) == 4
@@ -169,8 +176,9 @@ def test_swap_keeps_npt_starts_gc_relaxes_and_restarts_with_its_own_masks(tmp_pa
     _, saved, made = stored_windows(tmp_path, "complex", STAGES, {})
     ws.check_starts(saved, made, gc)
     old = {k: v for k, v in meta.items() if k != "integrator"}
-    with pytest.raises(WorkflowError, match="reschedule"):
-        ws.check_starts(saved, {"grandfep_npt": old}, gc)
+    for previous in (old, dict(meta, integrator="baoab")):
+        with pytest.raises(WorkflowError, match="reschedule"):
+            ws.check_starts(saved, {"grandfep_npt": previous}, gc)
     with pytest.raises(WorkflowError, match="reschedule"):
         ws.check_starts(saved, {"grandfep_npt": ["bad record"]}, gc)
     if gc:
@@ -181,40 +189,43 @@ def test_swap_keeps_npt_starts_gc_relaxes_and_restarts_with_its_own_masks(tmp_pa
         ws.check_starts(saved, made, gc)
 
 
-def test_oscillator_velocities_are_on_step_and_the_map_reverses():
-    """With zero friction BAOAB is velocity Verlet. Propagate two basis vectors of
-    the harmonic oscillator with omega*dt=1.2, then reverse the same trajectory.
-    """
-    from cufep.sampling.grandfep import switching_integrator
+def test_trial_half_kicks_prevent_first_step_heating_and_reverse_the_oscillator():
+    """Two independent responses of a 12 Da oscillator with omega*dt=1.2 and no friction."""
+    from test_water_swap import _lf_context, _small, _snapshot
 
-    system = mm.System()
-    potential = mm.CustomExternalForce("0.5*90000*x*x")
-    for i in range(2):
-        system.addParticle(1.)
-        potential.addParticle(i, [])
+    from cufep.sampling.water_swap import WaterSwapMover
+
+    old, x, box = _small(n=1)
+    system = mm.XmlSerializer.clone(old.context.getSystem())
+    system.removeForce(system.getNumForces() - 1)  # no barostat
+    potential = mm.CustomExternalForce("0.5*12*90000*(x*x+y*y)")
+    potential.addParticle(0, [])
     system.addForce(potential)
-    md = switching_integrator(300., 0., 1)
-    ctx = mm.Context(system, md, mm.Platform.getPlatformByName("Reference"))
-    x, v = np.zeros((2, 3)), np.zeros((2, 3))
-    x[0, 0], v[1, 0] = 1. / 300., .8
-    ctx.setPositions(x)
-    ctx.setVelocities(v)
-    md.step(1)
-    state = ctx.getState(getPositions=True, getVelocities=True)
-    end = state.getVelocities(asNumpy=True).value_in_unit(u.nanometer / u.picosecond)
-    # The sum of squares over the two responses gives the variance in kT/m.
-    assert np.sum(end**2) == pytest.approx(1 - 1.2**2 / 4)
-    half = (state.getPositions(asNumpy=True).value_in_unit(u.nanometer) - x) / .004
-    assert np.sum(half**2) == pytest.approx(1.)
-    ctx.setVelocities(-end)
-    md.step(1)
-    state = ctx.getState(getPositions=True, getVelocities=True)
-    np.testing.assert_allclose(state.getPositions(asNumpy=True).value_in_unit(u.nanometer), x, atol=1e-12)
-    np.testing.assert_allclose(state.getVelocities(asNumpy=True).value_in_unit(u.nanometer/u.picosecond), -v,
-                               atol=1e-12)
+    x[0] = [1. / 300., 0., 0.]
+    path = WaterSwapMover(_lf_context(system, x, box), old.waters, 0, 300., 17, grand=True, friction_per_ps=0.)
+    assert isinstance(path.md, mm.LangevinMiddleIntegrator)
+    v = np.zeros_like(x)
+    v[0, 1] = .8
+    path._start(box, x, -v, True)
+
+    def step():
+        assert path._shift_trial_velocities(-1.)
+        path.md.step(1)
+        assert path._shift_trial_velocities(1.)
+        return _snapshot(path.trial)[:2]
+
+    y, end = step()
+    # Variance of the first half-step velocity, in kT/m. Omitting the
+    # initial half kick gives 1.2**2 + .8**2 = 2.08 instead of 1.
+    assert np.sum(((y[0] - x[0]) / .004)**2) == pytest.approx(1., abs=1e-12)
+    assert np.sum(end[0]**2) == pytest.approx(1 - 1.2**2 / 4, abs=1e-12)
+    path.trial.setVelocities(-end)
+    returned, reversed_v = step()
+    np.testing.assert_allclose(returned[0], x[0], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(reversed_v[0], -v[0], rtol=0, atol=1e-12)
 
 
-def test_baoab_thermal_kick_has_the_requested_temperature_and_mass_dependence():
+def test_switching_integrator_has_the_requested_temperature_and_mass_dependence():
     from cufep.sampling.grandfep import switching_integrator
 
     system = mm.System()
@@ -223,6 +234,10 @@ def test_baoab_thermal_kick_has_the_requested_temperature_and_mass_dependence():
     for i in range(len(xyz)):
         system.addParticle(float(masses[i % 2]))
     md = switching_integrator(310., 2.1, 72)
+    assert isinstance(md, mm.LangevinMiddleIntegrator)
+    assert md.getStepSize().value_in_unit(u.femtosecond) == pytest.approx(4.)
+    assert md.getConstraintTolerance() == pytest.approx(1e-6)
+    assert md.getRandomNumberSeed() == 72
     ctx = mm.Context(system, md, mm.Platform.getPlatformByName("Reference"))
     ctx.setPositions(xyz)
     ctx.setVelocities(xyz)

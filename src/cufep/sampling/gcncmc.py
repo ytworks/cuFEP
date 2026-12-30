@@ -32,20 +32,21 @@ class _WaterPath(WaterSwapMover):
 
 
 class GrandCanonicalMover(GcmcMover):
-    def __init__(self, spec, context, seed, system_xml, timestep_fs, *, friction_per_ps=1.0):
+    def __init__(self, spec, context, seed, system_xml, timestep_fs, *, friction_per_ps=1.0,
+                 backend=None, device=None):
         # No approximate screening potential is used in the nonequilibrium path.
         super().__init__(spec, None, seed)
         if spec.attempts != 1 or spec.batch_size != 1:
             raise GcmcError("sampling.gcmc.ncmc requires a single trial at each interval")
         self.context = context
         self.switch = WaterSwitch(context, spec)
-        self.engine = "NCMC with live endpoint energies"
+        self.engine = f"{backend.name if backend is not None else 'openmm'} NCMC GCNCMC"
         source = mm.XmlSerializer.deserialize(system_xml)
         every_water_on(source, spec)
         self.path = _WaterPath(context, spec.waters, spec.centre, spec.temperature_K,
                                int(self.rng.integers(1, 2**31)), radius_nm=spec.radius_nm,
                                timestep_fs=timestep_fs, trial_source=source, grand=True,
-                               friction_per_ps=friction_per_ps)
+                               friction_per_ps=friction_per_ps, trial_backend=backend, device=device)
         self.trial_switch = WaterSwitch(self.path.trial, spec, on=np.ones(len(spec.waters), dtype=bool))
 
     def _proposal(self, x, v, box, water, insert, *, full_box=False):
@@ -131,7 +132,7 @@ class GrandCanonicalMover(GcmcMover):
         try:
             result = None
             if len(choices):
-                result = self._proposal(x, on_step_velocities(self.context, v), box,
+                result = self._proposal(x, on_step_velocities(self.context, v, mass=self.path.live_mass), box,
                                         int(self.rng.choice(choices)), insert, full_box=full_box)
             if result is not None:
                 y, velocity, proposed, work, count = result

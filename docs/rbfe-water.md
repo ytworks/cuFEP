@@ -112,7 +112,8 @@ the output uses the atom numbering of the hybrid system.
    water and one ghost. cuFEP draws the ghosts uniformly **without replacement**
    so each selected water is removed once.
 
-For GCNCMC, [the five minimisations][compression] use cells interpolated from
+For GCNCMC, [the five minimisations][compression] run on stock OpenMM with
+zero MD steps. They use cells interpolated from
 the window cell to the common cell at fractions 0, ¼, ½, ¾ and 1. cuFEP
 translates whole molecules at each change, projects the positions onto the
 constraints after each minimisation and keeps the window's water mask.
@@ -120,10 +121,12 @@ It then draws new thermal velocities
 and applies velocity constraints. Each replica carries its own water mask
 throughout sampling in the common cell.
 
-The start record and sample conditions identify BAOAB. Completed estimates
-from earlier implementations remain readable. A 3,160-step LFMiddle start
-cannot be continued as BAOAB, and their results cannot share one network.
-The older 3,200-step records retain their original trial definitions.
+The start record identifies the integrator as `lfmiddle` and names the backend.
+Each sample file records its backend and integrator settings. Earlier starts
+without this velocity convention and BAOAB starts cannot be resumed. Completed
+estimates remain readable. BAOAB and LFMiddle results cannot share a network,
+even if both use 3,160 steps. Older 3,200-step records retain their original
+trial definitions.
 
 ## Switching and records
 
@@ -166,21 +169,31 @@ with 40 steps of 4 fs. A completed trial therefore adds **3,160 steps
 propagation block. Site membership is checked at the endpoints. A switching
 oxygen that crosses the boundary and returns during a trial remains eligible.
 
-The complex uses [BAOAB][integrators] for restrained NPT, HREX equilibration,
-production and switching. A constrained OpenMM CustomIntegrator implements
-the [V R O R V splitting][baoab] with `dynamics.friction_per_ps`, a 4 fs
-step and constraint tolerance 10⁻⁶. Positions and velocities share the same
-time. Initial window preparation supplies [half-step velocities][lfmiddle].
-At entry to restrained NPT cuFEP advances them by half a force kick and
-projects the velocities onto the constraints. It never repeats this conversion
-between BAOAB segments or on restart.
+cuFEP uses [LangevinMiddleIntegrator (LFMiddle)][lfmiddle] for restrained
+NPT, HREX equilibration, production and switching. This differs from
+[GrandFEP's choice of integrator][integrators]. The friction is
+`dynamics.friction_per_ps` and the constraint tolerance is 10⁻⁶. The trial
+has its own Context on the production backend and device. By default both
+Contexts use cuPotential for the nonbonded force, integration and isotropic
+pressure control. Membranes use OpenMM's semi-isotropic barostat in NPT.
+Restrained NPT and switching both omit centre-of-mass motion removal.
 
-Normal MD retains the configured force backend, including cuPotential.
-Switching uses a separate stock OpenMM Context on the production device.
-The trial starts by reversing the velocities.
-Only a newly placed water gets a random orientation and fresh projected
-thermal velocities. Rejection preserves the original positions, velocities,
-cell and water mask.
+LFMiddle stores velocities half a step behind positions. Between ordinary
+MD segments and on restart, cuFEP keeps that convention. A trial converts
+velocities only at the following boundaries, applying velocity constraints
+after each conversion.
+
+1. Advance the physical velocities by `F Δt / (2m)` using the live forces
+   before relabelling waters. Only a newly placed water gets a random
+   orientation and fresh thermal velocities. Reverse the trial velocities.
+2. After perturbation 1, subtract the half step using the **trial** forces
+   with the trial water mask, then begin propagation.
+3. After the last 40 steps at point 79, advance by half a step using the
+   forces at that point, before perturbation 80.
+4. On acceptance, restore physical atom order. Water-Swap reverses velocities
+   again and GCNCMC keeps the single reversal. Subtract the half step using
+   the **live** forces at the accepted coordinates, cell and water mask.
+   Rejection preserves the original positions, velocities, cell and mask.
 
 The work W sums the potential-energy jumps at the perturbations. cuFEP
 also accounts for the difference between the trial and production potentials
@@ -274,13 +287,15 @@ Keep `schedule.yaml`, `start_configs.npz` and the `hrex/` directory with the
 leg. The start file includes the restrained configurations and, for GCNCMC,
 the `water_on` masks. Restart checks their digest and protocol settings.
 If the starts for an existing sample or checkpoint are missing, restore
-the original file or use `--reschedule` to prepare new windows.
+the original file or use `--reschedule` to prepare new windows. This keeps
+`equil.npz`. For a cuPotential run whose pre-equilibration predates backend
+selection for warming, NVT and NPT, use a new `output.dir`.
 
 ### Reading the output
 
 | Complex leg record | Contents |
 | --- | --- |
-| `result.json` → `grandfep_npt` | Per-window final boxes, volumes, XY areas, heights, water counts and number densities. GCNCMC also records the common cell, active and ghost counts and the resulting densities. |
+| `result.json` → `grandfep_npt` | Integrator, backend, per-window final boxes, volumes, XY areas, heights, water counts and number densities. GCNCMC also records the common cell, active and ghost counts and the resulting densities. |
 | `water_swap_site` or `gcmc_site` | Hybrid centre atom and, respectively, prepared volume or fixed sphere radius. |
 | `water_swap` or `gcmc` | Attempts and acceptances by window and direction. |
 | `ncmc` | Per-window means of finite work, acceptance probability and occupancy, plus switching steps before and during the analysed interval. A missing mean is null. |
@@ -307,7 +322,6 @@ their per-frame ghost-water atom lists.
 
 [paper]: https://doi.org/10.1021/acs.jctc.6c00593
 [integrators]: https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/sampler/base.py#L189-L198
-[baoab]: https://openmmtools.readthedocs.io/en/stable/_modules/openmmtools/integrators.html#BAOABIntegrator
 [lfmiddle]: https://docs.openmm.org/latest/api-python/generated/openmm.openmm.LangevinMiddleIntegrator.html
 [bulk]: https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/sampler/NPT.py#L911
 [grandfep]: https://github.com/deGrootLab/GrandFEP/tree/5e94f82e10c657dbeccace07fe3febd077828524

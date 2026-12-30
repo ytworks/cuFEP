@@ -149,8 +149,10 @@ def test_water_trials_follow_md_and_replace_exchange_across_a_checkpoint(tmp_pat
     monkeypatch.setattr("cufep.engine.protocol.make_state_evaluator",
                         lambda *args: SimpleNamespace(reduced_potentials=lambda: (np.zeros(2), 8.)))
 
-    def mocks(s, context, *args):
+    def mocks(s, context, *args, backend, device):
         from cufep.sampling.gcmc import COUNTS
+
+        assert backend.name == s.backend and device is None
 
         def attempt(state, *, equilibration=False):
             events.append((context.getStepCount(), equilibration))

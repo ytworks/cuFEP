@@ -256,9 +256,9 @@ intermediate window with a scale above 1 in each leg. Optional
 With `region: ligand` it requires explicit protein residues. Both index-based
 ladders require `scale > 1`.
 
-[Water-Swap and GCNCMC](rbfe-water.md) require 4 fs throughout, HMR,
+[Water-Swap and GCNCMC](rbfe-water.md) require 4 fs after the initial 1 fs warm-up, HMR,
 `hbonds`, TIP3P, HREX and no GaMD. Their restrained NPT, ordinary complex MD
-and switching use BAOAB automatically. A 2 fs fallback stops the switching
+and switching use LFMiddle on the same backend. A 2 fs fallback stops the switching
 protocol. Automatic RBFE chemical potentials and standard volumes also
 require the calibrated salt concentration of 0.15 M. The optional RBFE
 [dispersion correction](rbfe.md#ligandenvironment-dispersion) acts during

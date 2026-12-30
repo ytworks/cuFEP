@@ -56,13 +56,14 @@ def test_actual_step_is_checked_before_bar_sampling():
 
 def _sample(tmp_path, monkeypatch, cfg, *, source="solvent", errors=None):
     """Observe the actual per-round windows, while avoiding long MD in the driver test."""
-    job = SimpleNamespace(leg=source, tag="edge", devices=[None], oversubscription=1)
+    job = SimpleNamespace(leg=source, tag="edge", devices=[None], oversubscription=1, control=None, inline=True)
     run = LegRun(job, cfg, tmp_path, lambda _: None, 73)
     system = SimpleNamespace(getNumParticles=lambda: 1)
     wet = SimpleNamespace(xml="wet", hybrid=SimpleNamespace(system=system), edge_dir=tmp_path, flip=None,
                           barostat="isotropic", membrane_info=None, prep={})
     start = (np.zeros((1, 3)), np.eye(3), np.ones((1, 3)))
-    starts, rounds, last = [], [], [start] * 3
+    starts, rounds, last = [], [], []
+    minimized = [tuple(x + i + 1 for x in start) for i in range(len(FIRST))]
     ghosts = source == "complex" and cfg.sampling.gcmc.enabled
     if ghosts:
         def build(config, edge, name, log):
@@ -80,19 +81,29 @@ def _sample(tmp_path, monkeypatch, cfg, *, source="solvent", errors=None):
         monkeypatch.setattr(leg, "build_leg", build)
         monkeypatch.setattr(bar_sampling, "pre_equilibrated", equilibrate)
 
-    def initialize(leg_run, spec, schedule, initial, sys, n_atoms, minimize, relax):
+    def context(spec, sys, box, positions, velocities, device, seed, **kwargs):
         assert sys is system and spec.system_xml == "wet"
-        assert spec.backend == "openmm" and spec.barostat == "isotropic"
+        assert spec.barostat == "isotropic" and spec.seed == seed
         assert spec.gcmc is spec.relocation is spec.flip is None
-        assert minimize == leg.MINIMIZE_STEPS > 0 and relax == leg.START_MD_PS > 0
-        for a, b in zip(start, initial, strict=True):
-            np.testing.assert_array_equal(a, b)
-        starts.append(schedule.windows()["morph"])
-        return last
+        starts.append((spec.backend, seed))
+        return spec, None
+
+    def window(spec, integ, task, *args):
+        i = FIRST.index(task["state"]["lambda_hybrid"])
+        if spec.backend == "openmm":
+            assert task["minimize_steps"] == leg.MINIMIZE_STEPS and task["equilibration_steps"] == 0
+            for a, b in zip(start, task["config"], strict=True):
+                np.testing.assert_array_equal(a, b)
+            return {"config": minimized[i]}
+        assert task["minimize_steps"] == 0 and task["equilibration_steps"] == 2500
+        assert task["config"] is minimized[i]
+        last.append(tuple(x + 10 for x in minimized[i]))
+        return {"config": last[-1]}
 
     def sample(leg_run, spec, current, iteration, n_samples, steps):
         nonlocal last
-        assert current is last and iteration == len(rounds)
+        assert spec.backend == "cupotential" and iteration == len(rounds)
+        assert len(current) == len(FIRST) and all(a is b for a, b in zip(current, last, strict=True))
         assert spec.bar_precalculation and (not ghosts or not leg_run.cfg.sampling.gcmc.enabled)
         assert spec.barostat == "isotropic" and spec.pressure_bar is not None
         assert spec.exchange == "hrex" and spec.gcmc is spec.relocation is spec.flip is None
@@ -104,12 +115,14 @@ def _sample(tmp_path, monkeypatch, cfg, *, source="solvent", errors=None):
     def measure(*_):
         return np.array([1., 9.] if errors is None else next(errors)), np.array([0.1, 0.2])
 
-    monkeypatch.setattr(bar_sampling, "starts_from", initialize)
+    monkeypatch.setattr("cufep.engine.leg.leg_context", context)
+    monkeypatch.setattr("cufep.alchemy.schedule.run_window", window)
     monkeypatch.setattr(bar_sampling, "sample_bar_round", sample)
     monkeypatch.setattr(bar_placement, "_measure", measure)
     built = SimpleNamespace(edge_dir=tmp_path) if ghosts else wet
-    result = bar_sampling.bar_windows(run, built, "openmm", None if ghosts else start, 4., has_ghosts=ghosts)
-    assert starts == [FIRST]
+    result = bar_sampling.bar_windows(run, built, "cupotential", None if ghosts else start, 4., has_ghosts=ghosts)
+    assert starts == [("openmm", starts[0][1]), ("cupotential", starts[0][1])]
+    assert result.provenance["bar_start_backend"] == "cupotential"
     return result, rounds
 
 
@@ -191,6 +204,8 @@ def test_bar_wet_npt_inherits_lowered_step_and_recovers_in_a_new_process(tmp_pat
     *_, dt = bar_sampling._all_water_start(run, built, None, initial, True)
     assert attempts == ([4., 2.] if initial == 4. else [2.])
     assert dt == 2. and run.timing["phases"] == {"pre_equilibration": 5.}
+    if initial == 4.:
+        assert any("BAR" in note and "bar_npt.fatal_gpu_error.json" in note for note in run.notes)
     assert list(tmp_path.iterdir()) == [equil] and equil.read_bytes() == b"production"
 
 
@@ -216,6 +231,10 @@ def test_bar_rejects_a_fractional_exchange_at_the_recovered_step_before_writing(
         (hrex / "checkpoint.npz").touch()
         (hrex / "manifest.json").write_text(json.dumps({"parts": [], "attrs": {"conditions": {"timestep_fs": 2.}}}))
     infos = {"a~b": {"legs": {"complex": {"barostat": "isotropic"}}}}
+    if source == "checkpoint":
+        with pytest.raises(WorkflowError, match="equil.npz"):
+            check_pre_equilibrations(cfg, tmp_path, [("a", "b")], infos, ["complex"])
+        cfg.backend.name = "openmm"  # permits the missing equilibration, still checks the retained step
     with pytest.raises(WorkflowError, match="bar_exchange_ps.*2 fs"):
         check_pre_equilibrations(cfg, tmp_path, [("a", "b")], infos, ["complex"])
     cfg.lambda_schedule.adaptive.legs = "solvent"
