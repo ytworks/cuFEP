@@ -2128,7 +2128,8 @@ def equil_made_with(cfg: Config, leg: str, in_membrane: bool, seed: int) -> dict
         out["pre_equilibration"] = {key: value for key, value in out["pre_equilibration"].items() if key != "md_ns"}
     # a leg with grand canonical moves of water is pre-equilibrated with its ghost waters switched off (they are
     # chosen from the prepared pose by these settings): a record without the key is of the system with every water
-    if gcmc_in(cfg, leg):
+    # GrandFEP introduces its ghosts only after restrained NPT in the individual windows.
+    if gcmc_in(cfg, leg) and not getattr(getattr(cfg.sampling.gcmc, "ncmc", None), "grandfep", False):
         moves = gcmc_record(cfg)
         out["gcmc"] = {key: moves[key] for key in ("ghost_waters", "radius_margin_nm", "standard_volume_nm3")}
     # a leg of a relative calculation is pre-equilibrated in its hybrid System at lambda 0, where the atoms unique

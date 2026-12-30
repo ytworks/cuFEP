@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from cufep.engine.protocol import ABFE, state_from_dict
+from cufep.sampling.grandfep_clock import Segment, check_clock
 
 
 @dataclass
@@ -92,9 +93,13 @@ class LegSpec:
     stage_state_ids: dict | None = None
     #: All-window recording specification, used by the controller only.
     trajectory: object | None = None
+    #: At this ordinary MD step a GrandFEP leg changes from equilibration to production water proposals.
+    grandfep_equilibration_steps: int | None = None
 
     def __post_init__(self) -> None:
         self.check_segment(self.steps_per_iteration, "the MD of one replica in one iteration")
+        if self.grandfep_equilibration_steps is not None:
+            check_clock(self)
         for name, ids in (("state_ids", self.state_ids), ("parent_state_ids", self.parent_state_ids)):
             if ids is not None and len(ids) != len(self.states):
                 raise ValueError(f"{name}: {len(ids)} for {len(self.states)} states")
@@ -148,6 +153,10 @@ class LegSpec:
         if isinstance(self.relocation, WaterSwapSpec):
             site["water_swap_site"] = {"center_atom_index": int(self.relocation.centre),
                                        "reference_volume_nm3": float(self.relocation.reference_volume_nm3)}
+        if getattr(self.gcmc, "centre", None) is not None:
+            site["gcmc_site"] = {"center_atom_index": int(self.gcmc.centre), "radius_nm": float(self.gcmc.radius_nm)}
+        if self.grandfep_equilibration_steps is not None:
+            site["grandfep_equilibration_steps"] = int(self.grandfep_equilibration_steps)
         return {"states": [dict(s) for s in self.states], "temperature_K": float(self.temperature_K),
                 "pressure_bar": None if self.pressure_bar is None else float(self.pressure_bar),
                 "barostat": self.barostat, "barostat_frequency": int(self.barostat_frequency),
@@ -514,16 +523,19 @@ class ReplicaWorker:
         return f"{self.spec.backend}/{platform.getName()} on {device} (index {index}){moves}"
 
     def run(self, cur: int, assignments: list[tuple[int, int]], iteration: int, record: bool,
-            steps: int | None = None) -> dict:
-        """Advance replicas ``[(replica, state_index), ...]`` by one iteration."""
+            steps: int | Segment | None = None) -> dict:
+        """Advance replicas by one iteration, or to the next exchange/sample in the GrandFEP protocol."""
         from cufep.sampling.relocation_mc import attempts_due
         from cufep.sampling.states import set_state
 
         u = self._u
         t_start = time.perf_counter()
         arrays, nxt = self.arrays, 1 - cur
-        n_steps = self.spec.steps_per_iteration if steps is None else int(steps)
+        segment = steps if isinstance(steps, Segment) else None
+        n_steps = self.spec.steps_per_iteration if steps is None else (segment.steps if segment else int(steps))
         self.spec.check_segment(n_steps)            # the sampler checks it first; this is the last line
+        before = segment.water_at if segment and segment.water_at is not None else n_steps
+        proposal = {"equilibration": segment.equilibration} if segment else {}
         out: dict = {"recorded": None}
         for replica, state_index in assignments:
             self.doing = f"replica {replica} (state {state_index}), loading it"
@@ -542,13 +554,15 @@ class ReplicaWorker:
                 self.gcmc.set_on(arrays.won[cur, replica] > 0.5)
             if n_steps > 0:
                 self.doing = f"replica {replica} (state {state_index}), the MD of the iteration"
-                self.integrator.step(n_steps)
+                self.integrator.step(before)
             self.doing = f"replica {replica} (state {state_index}), the moves after the MD"
             if self.mover is not None and n_steps > 0:
                 # the water relocation moves in the state the replica is simulated in, before the
                 # energies of this iteration are taken (cufep.sampling.relocation_mc)
-                for _ in range(attempts_due(iteration, n_steps, self.relocation_steps)):
-                    move = self.mover.attempt(state)
+                tries = int(segment.water_at is not None) if segment else attempts_due(
+                    iteration, n_steps, self.relocation_steps)
+                for _ in range(tries):
+                    move = self.mover.attempt(state, **proposal)
                     out.setdefault("relocation", []).append(
                         (int(state_index), move["direction"], bool(move["accepted"])))
                     if "trial" in move:
@@ -557,14 +571,20 @@ class ReplicaWorker:
                 # the grand canonical moves in the state the replica is simulated in (cufep.sampling.gcmc)
                 from cufep.sampling.gcmc import COUNTS
 
-                for _ in range(attempts_due(iteration, n_steps, self.gcmc_steps)):
-                    counts = self.gcmc.attempt(state)
+                tries = int(segment.water_at is not None) if segment else attempts_due(
+                    iteration, n_steps, self.gcmc_steps)
+                for _ in range(tries):
+                    counts = self.gcmc.attempt(state, **proposal)
                     out.setdefault("gcmc", []).append((int(state_index), [int(counts[key]) for key in COUNTS]))
                     if "trial" in counts:
                         out.setdefault("ncmc", []).append((int(state_index), counts["trial"]))
-            if self.flip is not None and n_steps > 0:
+            if before < n_steps:
+                self.doing = f"replica {replica} (state {state_index}), the MD after the water proposal"
+                self.integrator.step(n_steps - before)
+            if self.flip is not None and n_steps > 0 and (not segment or segment.sample):
                 # the terminal flip moves in the state the replica is simulated in (cufep.sampling.terminal_flip)
-                for _ in range(attempts_due(iteration, n_steps, self.flip_steps)):
+                flip_period = self.spec.steps_per_iteration if segment else n_steps
+                for _ in range(attempts_due(iteration, flip_period, self.flip_steps)):
                     move = self.flip.attempt(state)
                     out.setdefault("flip", []).append((int(state_index), int(move["group"]), bool(move["accepted"])))
             self.doing = f"replica {replica} (state {state_index}), its configuration and the energies of every state"
@@ -589,6 +609,8 @@ class ReplicaWorker:
                 on = self.gcmc.on
                 arrays.won[nxt, replica] = on
                 off = self.gcmc.waters[~on].reshape(-1)
+            if segment and not segment.sample:
+                continue
             if self.spec.site is not None:
                 # the numbers of the binding site of this configuration, by the state it was simulated in
                 from cufep.sampling.site import site_numbers

@@ -280,6 +280,18 @@ class NcmcConfig(_Section):
     stages: int = Field(default=80, ge=2, multiple_of=2, strict=True)
     steps_per_stage: int | None = Field(default=None, ge=2, multiple_of=2, strict=True)
     switching_timestep_fs: float | None = Field(default=None, strict=True, exclude_if=lambda v: v is None)
+    grandfep: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
+    ligand_atom: int | None = Field(default=None, ge=0, strict=True, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def _water_path(self):
+        if self.grandfep:
+            if (self.stages != 80 or self.steps_per_stage not in (None, 40)
+                    or self.switching_timestep_fs not in (None, 4)):
+                raise ValueError("grandfep requires 80 stages of 40 steps at 4 fs")
+        elif self.ligand_atom is not None:
+            raise ValueError("ligand_atom is an index in ligand A for grandfep only")
+        return self
 
     @field_validator("switching_timestep_fs")
     @classmethod
@@ -382,6 +394,13 @@ class RbfeSampling(SamplingConfig):
             self.gcmc.enabled = False
         if self.water_swap.enabled and self.gcmc.enabled:
             raise ValueError("sampling.water_swap requires sampling.gcmc.enabled: false")
+        if self.water_swap.grandfep and (not self.water_swap.enabled or self.water_swap.center_atom != "auto"
+                                       or self.water_swap.radius_nm != 0.85 or self.water_swap.interval_ps != 25.6):
+            raise ValueError("grandfep water_swap requires enabled, a ligand site (center_atom: auto), "
+                             "radius_nm: 0.85 and interval_ps: 25.6")
+        if self.gcmc.ncmc and self.gcmc.ncmc.grandfep and (
+                self.gcmc.interval_ps != 25.6 or self.gcmc.ghost_waters != "auto" or self.gcmc.radius_margin_nm != 0.3):
+            raise ValueError("grandfep gcmc requires interval_ps: 25.6, automatic ghosts and no radius margin override")
         if self.gcmc.ncmc is not None and (not self.gcmc.enabled or self.gcmc.attempts != 1
                                            or self.gcmc.batch_size != 1 or not math.isfinite(self.gcmc.interval_ps)):
             raise ValueError("sampling.gcmc.ncmc requires enabled, one attempt, batch_size: 1 and a finite interval")
@@ -395,6 +414,13 @@ class RbfeSampling(SamplingConfig):
                              "(it has sampling.gcmc)")
         if not isinstance(self.equilibration_ns, (int, float)):
             raise ValueError("sampling.equilibration_ns is one value for both legs")
+        if self.water_switch and self.water_switch.grandfep:
+            if self.exchange != "hrex":
+                raise ValueError("grandfep requires sampling.exchange: hrex")
+            for length in (self.equilibration("complex"), self.production("complex")):
+                rows = 1000 * length / self.time_per_iteration_ps
+                if not math.isfinite(rows) or not math.isclose(rows, round(rows), rel_tol=1e-12):
+                    raise ValueError("grandfep complex lengths must be multiples of sampling.time_per_iteration_ps")
         if self.record_every_window:
             raise ValueError("sampling.record_every_window is a record of the complex leg of the ABFE; a relative "
                              "calculation does not make it")
@@ -474,6 +500,8 @@ class RbfeConfig(CommonConfig):
                 problems.append("sampling.water_swap and sampling.gcmc.ncmc support amber14/tip3p.xml only")
             if self.dynamics.timestep_fs not in (2, 4) or self.sampling.gamd.enabled:
                 problems.append("sampling.water_swap and sampling.gcmc.ncmc require 2 or 4 fs without GaMD")
+            if switch.grandfep and self.dynamics.timestep_fs != 4:
+                problems.append("grandfep requires a 4 fs MD and switching step")
             try:
                 step = water_switch_step(self.dynamics.timestep_fs, switch.switching_timestep_fs)
             except ValueError as exc:

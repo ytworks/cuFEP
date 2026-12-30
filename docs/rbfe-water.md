@@ -147,6 +147,96 @@ These are diagnostics. The settings travel with window starts and samples.
 Use a separate output directory for each protocol. Repeats and edges
 using different switching protocols cannot be combined into one estimate.
 
+## GrandFEP water protocols
+
+To use the water protocols of [Hui and de Groot, §§2.1–2.2 and
+2.5](https://doi.org/10.1021/acs.jctc.6c00593), choose one of these
+fragments for the RBFE input. Omitting `grandfep` retains the behaviour
+above. Only the complex leg changes. Choose the window schedule, MD lengths
+and repeats separately.
+
+**Water-Swap**
+
+```yaml
+sampling:
+  exchange: hrex
+  gcmc: {enabled: false}
+  water_swap:
+    enabled: true
+    grandfep: true
+```
+
+**GCNCMC**
+
+```yaml
+sampling:
+  exchange: hrex
+  gcmc:
+    enabled: true
+    ghost_waters: auto
+    ncmc:
+      grandfep: true
+```
+
+Both require rigid TIP3P, hydrogen mass repartitioning, `hbonds`, GaMD off
+and 4 fs for ordinary MD and switching. A fallback to 2 fs stops the leg.
+The complex equilibration and production lengths must each span a whole
+number of stored iterations. For example, 614 ps of equilibration uses
+`sampling.equilibration_ns: 0.614` with `sampling.time_per_iteration_ps: 1.0`.
+The automatic TIP3P calibration uses −6.09 kcal/mol and 0.030345 nm³ per
+water at 298.15 K, 1 bar and a 0.9 nm real-space cutoff.
+
+### Site and window preparation
+
+Set `ligand_atom` next to `grandfep` to select a zero-based atom of ligand A.
+It must be a heavy atom mapped to B. By default cuFEP chooses the mapped
+heavy atom closest to the periodic heavy-atom centre of A, breaking ties by
+atom index. Leave `water_swap.center_atom` at `auto`.
+
+All waters interact through window selection. Each final window gets
+200 ps of NPT with protein and ligand heavy atoms restrained to its own
+starting coordinates at 1,000 kJ mol⁻¹ nm⁻². The restraints then come off.
+Water-Swap continues from each final configuration under NPT. Its 0.85 nm
+radius scales with the cube root of the volume ratio to the prepared box,
+including for semi-isotropic membranes.
+
+GCNCMC fixes a common cell at 0.996 times the mean final box vectors,
+averaging membrane XY and Z separately. Each window loses one active water
+per standard volume removed, rounded to the nearest integer. cuFEP selects
+ghosts uniformly without replacement, translates whole molecules and
+minimises with that mask. The local sphere has a fixed radius of 0.85 nm.
+
+### Trials and records
+
+Every 200 ordinary MD steps (0.8 ps), all windows attempt a water move
+when due. Other slots use alternating even and odd neighbour exchanges.
+The water clock restarts at production and runs independently of sample
+and checkpoint writes.
+
+| Phase | Water-Swap interval | GCNCMC interval | GCNCMC sphere / whole box |
+| --- | --- | --- | --- |
+| HREX equilibration | 1.6 ps | 3.2 ps | 50% / 50% |
+| Production | 25.6 ps | 25.6 ps | 20% / 80% |
+
+Whole-box GCNCMC includes the sphere. The GC equations above use the
+chosen region's volume and active water count. Local trials reject any
+crossing by a switching oxygen during propagation.
+
+The [GrandFEP coupling tables at 5e94f82](https://github.com/deGrootLab/GrandFEP/tree/5e94f82e10c657dbeccace07fe3febd077828524/test/hspw_tutorial/JOB/tip3p_REST2/protein)
+give 80 nonuniform perturbations. cuFEP adds 20 steps at each endpoint to the 79
+interior blocks of 40 constrained LangevinMiddle steps, giving the paper's
+12.8 ps per completed path. Work sums potential changes at fixed coordinates,
+with live endpoint corrections and no kinetic energy term.
+
+In `result.json`, `grandfep_npt` records the boxes, XY areas, heights,
+water counts and densities. `water_swap_site` or `gcmc_site` identifies
+the hybrid centre. Keep `start_configs.npz` for restart, including the GC
+`water_on` masks. The HREX `ncmc` rows append a whole-box flag and an index
+into `ncmc.reason_codes` to the six fields above. `ncmc.by_phase` groups
+attempts, completed paths, acceptances and outcomes by region and direction.
+For each saved replica, `active_waters / volume` gives the number of active
+waters per nm³ of the entire cell.
+
 ## Validation
 
 The CPU tests exercise the binomial occupancy of ideal fixed-number waters

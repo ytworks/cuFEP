@@ -125,7 +125,7 @@ COPY src /opt/cufep/src
 COPY benchmarks /opt/cufep/benchmarks
 COPY examples /opt/cufep/examples
 # Keep the selection and scoring code on the same revision as the engine for multi-stage runs.
-COPY spikes/rbfe_grand_*.py spikes/rbfe_water_membrane.py spikes/m0_04_membrane_barostat.py /opt/cufep/spikes/
+COPY spikes/rbfe_grand_*.py spikes/rbfe_water_membrane.py spikes/m0_04_membrane_barostat.py spikes/m35_bulk_water_gcmc.py /opt/cufep/spikes/
 RUN micromamba run -n cufep pip install --no-deps /opt/cufep \
  && cp /opt/cufep/LICENSE /licenses/cuFEP-LICENSE
 

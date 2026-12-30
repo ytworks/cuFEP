@@ -7,7 +7,7 @@ Reject if either changes region. For equally probable directions the log Metropo
 
     log(N_S(start) V_T(start) / (N_T(end) V_S(end))) - work / kT.
 
-The sphere follows a selected atom of the protein. Its radius scales with the cube root of the volume
+The sphere follows a selected atom. Its radius scales with the cube root of the volume
 relative to the prepared box. At fixed volume during a transfer, the pressure term and
 any constant dispersion energy cancel. Other waters can change region during the proposal.
 
@@ -16,11 +16,14 @@ cuFEP choices for this kernel:
 * A separate stock OpenMM Context has the auxiliary water. The live integrator, barostat,
   clock, parameters and molecule count never participate in switching. Only the final physical
   configuration of an accepted transfer is passed back. No intermediate frame is a sample.
-* A symmetric, deterministic constrained velocity Verlet path, with half relaxation blocks at
+* The original mode uses a deterministic constrained velocity Verlet path, with half relaxation blocks at
   both ends. With momenta drawn anew, the reverse path starts at the negated final momenta.
   The work is the change of the full extended Hamiltonian (protocol plus integrator error).
   All momenta are auxiliary, including those of the old water. Refresh the physical velocities
   independently on acceptance. Rejection leaves the entire live state unchanged.
+* The GrandFEP mode uses constrained LangevinMiddle propagation, the published nonuniform
+  protocol and the sum of fixed-coordinate perturbation energies. Its trial box is fixed as
+  well: ordinary MD provides the NPT volume moves.
 * Each water gains Beutler soft-core LJ in the first half of its coupling, then charge. Only
   rigid, interchangeable three-site waters and the stock forces checked below are supported.
   No additional interactions or atoms are added to the NPT System.
@@ -38,6 +41,7 @@ import openmm.unit as u
 
 from cufep.alchemy.factory import REST2_DS, SOFTCORE_FORCE_NAME, SOFTCORE_POWERS, softcore_energy
 from cufep.alchemy.lrc import nearest_image
+from cufep.sampling.grandfep import SWAP_PATH, monitored_middle
 from cufep.sampling.relocation_mc import (
     KB_KJ_PER_MOL_K,
     check_cell,
@@ -49,7 +53,19 @@ from cufep.steps import water_switch_step
 _ENERGY = u.kilojoule_per_mole
 _VELOCITY = u.nanometer / u.picosecond
 _WEIGHT = "ws=1-(1-ws_old_lj)*(wsOld1+wsOld2)-(1-ws_new_lj)*(wsNew1+wsNew2);"
+# GrandFEP 5e94f82, sampler/NPT.py and sampler/base.py. Both transferring waters
+# interact during a swap. Their LJ amplitude is the product of their individual
+# couplings and the soft-core shift uses the mean deficit over switching atoms.
+_WATER_PAIR = (
+    "ws=c1*c2;"
+    "shift=(2-c1-c2)/max(1,wsOld1+wsOld2+wsNew1+wsNew2);"
+    "c1=1-(1-ws_old_lj)*wsOld1-(1-ws_new_lj)*wsNew1;"
+    "c2=1-(1-ws_old_lj)*wsOld2-(1-ws_new_lj)*wsNew2;"
+)
 _MONITOR_GROUP = 30
+
+# Indices are stored in trial records. Do not reorder.
+REASONS = ("accepted", "Metropolis", "empty source", "region crossing", "nonfinite work", "no ghost")
 
 
 @dataclass(frozen=True)
@@ -139,7 +155,7 @@ def _add_weights(force, old, new):
         force.setParticleParameters(i, [*force.getParticleParameters(i), float(i in old), float(i in new)])
 
 
-def _ligand_lj(force, waters, old, new):
+def _ligand_lj(force, waters, old, new, grandfep):
     """Apply water softening outside the ligand's own LJ path, preserving its REST2 factor."""
     from cufep.rbfe.hybrid import HYBRID_LJ_ENERGY, HYBRID_LJ_ENERGY_REST2, HYBRID_LJ_FORCE_NAME
 
@@ -174,12 +190,18 @@ def _ligand_lj(force, waters, old, new):
     for i, j in combinations(new, 2):
         force.addExclusion(i, j)
     _add_weights(force, old, new)
-    force.setEnergyFunction("ws*" + re.sub(r"\br\b", "wsR", energy.rstrip(";"))
-                            + f";wsR=select(delta(1-ws),r,(r^6+0.5*(1-ws)^2*(0.5*({sigma}1+{sigma}2))^6)^(1/6));"
-                            + _WEIGHT)
+    softened = "ws*" + re.sub(r"\br\b", "wsR", energy.rstrip(";"))
+    if grandfep:
+        # Use the mixed sigma of the current ligand state and a linear water shift.
+        # The ligand's own LJ soft core is unchanged at either physical endpoint.
+        radius = "wsR=select(delta(1-ws),r,(r^6+0.5*(1-ws)*sigma^6)^(1/6))"
+        softened = re.sub(r";sigma\s*=", f";{radius};sigma=", softened)
+    else:
+        softened += f";wsR=select(delta(1-ws),r,(r^6+0.5*(1-ws)^2*(0.5*({sigma}1+{sigma}2))^6)^(1/6))"
+    force.setEnergyFunction(softened + ";" + _WEIGHT)
 
 
-def _trial_system(live, waters, centre, *, grand=False):
+def _trial_system(live, waters, centre, *, grand=False, grandfep=False):
     system = mm.XmlSerializer.clone(live)
     for i in reversed(range(system.getNumForces())):
         force = system.getForce(i)
@@ -199,7 +221,7 @@ def _trial_system(live, waters, centre, *, grand=False):
     new = [] if grand else [system.addParticle(system.getParticleMass(i)) for i in old]
     for force in system.getForces():
         if isinstance(force, mm.CustomNonbondedForce):
-            _ligand_lj(force, waters, old, new)
+            _ligand_lj(force, waters, old, new, grandfep)
     for i in old[:len(new)]:
         nb.addParticle(*nb.getParticleParameters(i))
     for (i, j), (a, b) in zip(combinations(old, 2), combinations(new, 2)):
@@ -208,8 +230,9 @@ def _trial_system(live, waters, centre, *, grand=False):
     # Constant for a swap. For insertion/deletion the live Context supplies both endpoint energies.
     nb.setUseDispersionCorrection(False)
     eps = f"(eps1+de1*{REST2_DS})*(eps2+de2*{REST2_DS})" if offsets.any() else "eps1*eps2"
+    weights = _WATER_PAIR if grandfep else "shift=(1-ws)^2;" + _WEIGHT
     lj = mm.CustomNonbondedForce(f"4*ws*sqrt({eps})*x*(x-1);"
-                                "x=s6/(r^6+0.5*(1-ws)^2*s6);s6=(0.5*(sig1+sig2))^6;" + _WEIGHT)
+                                "x=s6/(r^6+0.5*shift*s6);s6=(0.5*(sig1+sig2))^6;" + weights)
     lj.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic)
     lj.setCutoffDistance(nb.getCutoffDistance())
     lj.setUseSwitchingFunction(nb.getUseSwitchingFunction())
@@ -227,6 +250,8 @@ def _trial_system(live, waters, centre, *, grand=False):
     lj.setName("cufep_switching_water_lj")
     both = set(old + new)
     lj.addInteractionGroup(both, set(range(live.getNumParticles())) - both)
+    if grandfep and new:
+        lj.addInteractionGroup(set(old), set(new))
     for k in range(nb.getNumExceptions()):
         lj.addExclusion(*nb.getExceptionParameters(k)[:2])
     system.addForce(lj)
@@ -236,7 +261,7 @@ def _trial_system(live, waters, centre, *, grand=False):
             q, sig, _ = nb.getParticleParameters(i)
             nb.setParticleParameters(i, 0.0, sig, 0.0)
             nb.addParticleParameterOffset(name, i, q, 0.0, 0.0)
-    if grand:
+    if grand and not grandfep:
         return system
     # A zero-energy reporter. Its derivative counts switching waters on the wrong side
     # without copying the whole configuration from the device at every integration step.
@@ -247,7 +272,8 @@ def _trial_system(live, waters, centre, *, grand=False):
     region.addEnergyParameterDerivative("ws_monitor")
     region.addPerBondParameter("aux")
     region.addBond(centre, old[0], [0.0])
-    region.addBond(centre, new[0], [1.0])
+    if not grand:
+        region.addBond(centre, new[0], [1.0])
     region.setUsesPeriodicBoundaryConditions(True)
     region.setForceGroup(_MONITOR_GROUP)
     system.addForce(region)
@@ -266,11 +292,14 @@ class WaterSwapMover:
     def __init__(self, context, waters, centre_atom: int, temperature_K: float, seed: int, *,
                  radius_nm: float = 0.85, timestep_fs: float = 4.0, stages: int = 80,
                  steps_per_stage: int | None = None, reference_volume_nm3: float | None = None,
-                 trial_source=None, grand=False, switching_timestep_fs: float | None = None):
+                 trial_source=None, grand=False, switching_timestep_fs: float | None = None,
+                 grandfep: bool = False):
         # Only the private trial integrator changes. Scheduling is by live MD steps.
         timestep_fs = water_switch_step(timestep_fs, switching_timestep_fs)
         if steps_per_stage is None:
             steps_per_stage = 160 // int(timestep_fs)
+        if grandfep and (stages, steps_per_stage, timestep_fs) != (80, 40, 4):
+            raise ValueError("GrandFEP water switching requires 80 perturbations and 40 steps at 4 fs per stage")
         if (not isinstance(stages, int) or stages < 1 or not isinstance(steps_per_stage, int)
                 or steps_per_stage < 2 or steps_per_stage % 2):
             raise ValueError("water swap needs perturbations and even positive propagation blocks")
@@ -293,9 +322,10 @@ class WaterSwapMover:
             raise ValueError("water swap needs a positive finite reference volume")
         check_cell(box, self.radius * np.cbrt(volume / self.volume), 0.0)
         self.grand = grand
+        self.grandfep = grandfep
         self.live_endpoints = trial_source is not None
         source = context.getSystem() if trial_source is None else trial_source
-        self._system = _trial_system(source, self.waters, self.centre, grand=grand)
+        self._system = _trial_system(source, self.waters, self.centre, grand=grand, grandfep=grandfep)
         if any(name.startswith("ws_") for name in context.getParameters()):
             raise ValueError("a water-swap parameter is already in use")
         self.mass = np.array([self._system.getParticleMass(i).value_in_unit(u.dalton)
@@ -303,8 +333,11 @@ class WaterSwapMover:
         if np.any(self.mass <= 0):
             raise ValueError("water swap requires positive masses")
         self.dt = 0.001 * timestep_fs
-        self.md = mm.VerletIntegrator(self.dt)
-        self.md.setConstraintTolerance(1e-9)
+        if grandfep:
+            self.md = monitored_middle(self.dt, self.temperature, self.rng.integers(1, 2**31), _MONITOR_GROUP)
+        else:
+            self.md = mm.VerletIntegrator(self.dt)
+            self.md.setConstraintTolerance(1e-9)
         platform = context.getPlatform()
         inherit = {"DeviceIndex", "Precision", "Threads", "DeterministicForces", "OpenCLPlatformIndex"}
         props = {name: platform.getPropertyValue(context, name)
@@ -312,16 +345,27 @@ class WaterSwapMover:
         self.trial = mm.Context(self._system, self.md, platform, props)
 
     def _switch(self, stage):
+        if self.grandfep:
+            for side, index in (("old", self.stages - stage), ("new", stage)):
+                lj, q = SWAP_PATH[index]
+                self.trial.setParameter(f"ws_{side}_lj", lj)
+                self.trial.setParameter(f"ws_{side}_q", q)
+            return
         for side, fraction in (("old", (self.stages - stage) / self.stages), ("new", stage / self.stages)):
             self.trial.setParameter(f"ws_{side}_lj", min(1.0, 2 * fraction))
             self.trial.setParameter(f"ws_{side}_q", max(0.0, 2 * fraction - 1.0))
 
-    def _start(self, box, positions, radius, into_site):
+    def _start(self, box, positions, radius, into_site, *, full_box=False):
         self.trial.setPeriodicBoxVectors(*box)
         self.into_site = into_site
-        if not self.grand:
+        if self.grandfep:
+            self.md.setGlobalVariableByName("path_count", 0)
+            self.md.setGlobalVariableByName("path_crossed", 0)
+            self.md.setGlobalVariableByName("path_watch", float(not full_box))
+        if not self.grand or self.grandfep:
             self.trial.setParameter("ws_radius", radius)
-            self.trial.setParameter("ws_in", float(into_site))
+            # The GC reporter has a single bond and expects the oxygen inside in either direction.
+            self.trial.setParameter("ws_in", 0 if self.grand else float(into_site))
         params = self.trial.getParameters()
         for name, value in self.context.getParameters().items():
             if name in params:
@@ -350,7 +394,44 @@ class WaterSwapMover:
         self.trial.setVelocities(velocity)
         return True
 
+    def _protocol_work(self):
+        """Sum changes of U at fixed coordinates with half propagation blocks at the endpoints.
+
+        For a different live Hamiltonian the work also contains Utrial(0) - Ulive(0)
+        and Ulive(1) - Utrial(1). The caller adds the live difference once the physical
+        final positions and, for insertion/deletion, the proposed ghost mask are known.
+        """
+        def energy():
+            return self.trial.getState(getEnergy=True).getPotentialEnergy().value_in_unit(_ENERGY)
+
+        steps = 0
+        work = energy() if self.live_endpoints else 0.
+        if not math.isfinite(work):
+            raise ValueError("nonfinite initial NCMC Hamiltonian")
+        try:
+            for k in range(self.stages + 1):
+                if k:
+                    before = energy()
+                    self._switch(k)
+                    work += energy() - before
+                    if not math.isfinite(work):
+                        return steps, math.nan
+                block = self.steps_per_stage // 2 if k in (0, self.stages) else self.steps_per_stage
+                self.md.step(block)
+                if self.md.getGlobalVariableByName("path_crossed"):
+                    return int(self.md.getGlobalVariableByName("path_count")), None
+                steps += block
+            if self.live_endpoints:
+                work -= energy()
+            return steps, work
+        except mm.OpenMMException as exc:
+            if "coordinate is NaN" in str(exc):
+                return steps, math.nan
+            raise
+
     def _propagate(self):
+        if self.grandfep:
+            return self._protocol_work()
         before = self._energy()
         if not math.isfinite(before):
             raise ValueError("nonfinite initial water-swap Hamiltonian")

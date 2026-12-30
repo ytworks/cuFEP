@@ -746,6 +746,10 @@ def run_window(context, integrator, task: dict, mover=None, interval_steps: int 
                                              task["temperature_K"], None) for name in task["stages"]}
     _load(context, task["config"], mover)
     set_state(context, state)
+    if task.get("grandfep_reference"):
+        from cufep.rbfe.water_start import set_reference
+
+        set_reference(context, task["config"][0])
     if task.get("minimize_steps"):
         # a window that starts from a configuration of another state (cufep.rbfe.leg): minimised in its own
         # state first, as OpenFE minimises every replica before its equilibration

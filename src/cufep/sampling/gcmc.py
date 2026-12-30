@@ -135,6 +135,7 @@ class GcmcSpec:
     #: in A and in B and what it is (``kind``: 0 mapped, 1 unique to A, 2 unique to B); None otherwise
     hybrid: dict | None = None
     ncmc: dict | None = None
+    centre: int | None = None  # common ligand atom in a GrandFEP site
 
     @property
     def adams(self) -> float:
@@ -276,7 +277,7 @@ def hybrid_ligand_parameters(spec: GcmcSpec, x: float) -> tuple:
 def gcmc_spec(system, topology, positions: np.ndarray, box: np.ndarray, ligand, cutoff_nm: float,
               softcore_alpha: float, softcore_b: int, temperature_K: float, interval_ps: float, attempts: int,
               batch_size: int, radius_margin_nm: float, excess_chemical_potential_kcal_per_mol: float,
-              standard_volume_nm3: float, ghost_waters: int | None) -> GcmcSpec:
+              standard_volume_nm3: float, ghost_waters: int | None, *, grandfep: bool = False) -> GcmcSpec:
     """What a mover needs, from the ``system`` of a leg with every water interacting, its
     ``topology`` and the pose that was prepared. The waters and the sphere are found as for the
     water relocation moves (:func:`cufep.sampling.relocation_mc.relocation_spec`, with its
@@ -294,18 +295,22 @@ def gcmc_spec(system, topology, positions: np.ndarray, box: np.ndarray, ligand, 
         raise GcmcError("attempts and batch_size are at least 1")
     if not float(standard_volume_nm3) > 0.0:
         raise GcmcError("the standard volume is a positive number")
-    if ghost_waters is None:
-        ghost_waters = int(np.ceil(4.0 / 3.0 * np.pi * base.radius_nm ** 3 / float(standard_volume_nm3)))
-    if int(ghost_waters) < 1:
-        raise GcmcError("at least one ghost water is needed")
-    ghosts = farthest_waters(base.waters, positions, box, base.ligand_heavy, int(ghost_waters))
-    inside = np.linalg.norm(
-        nearest_image(np.asarray(positions, dtype=float)[base.waters[ghosts, 0]]
-                      - _centre(np.asarray(positions, dtype=float), np.asarray(box, dtype=float), base.ligand_heavy),
-                      np.asarray(box, dtype=float)), axis=1) < base.radius_nm
-    if inside.any():
-        raise GcmcError(f"{int(ghost_waters)} ghost waters would take waters of the sphere itself")
-    return GcmcSpec(waters=base.waters, ligand=base.ligand, ligand_heavy=base.ligand_heavy, radius_nm=base.radius_nm,
+    if grandfep:
+        # All waters are real in restrained NPT. Each window supplies a mask after box reduction.
+        ghosts = np.empty(0, dtype=np.int64)
+    else:
+        if ghost_waters is None:
+            ghost_waters = int(np.ceil(4.0 / 3.0 * np.pi * base.radius_nm ** 3 / float(standard_volume_nm3)))
+        if int(ghost_waters) < 1:
+            raise GcmcError("at least one ghost water is needed")
+        ghosts = farthest_waters(base.waters, positions, box, base.ligand_heavy, int(ghost_waters))
+        x, cell = np.asarray(positions, dtype=float), np.asarray(box, dtype=float)
+        inside = np.linalg.norm(nearest_image(x[base.waters[ghosts, 0]] - _centre(x, cell, base.ligand_heavy),
+                                              cell), axis=1) < base.radius_nm
+        if inside.any():
+            raise GcmcError(f"{int(ghost_waters)} ghost waters would take waters of the sphere itself")
+    return GcmcSpec(waters=base.waters, ligand=base.ligand, ligand_heavy=base.ligand_heavy,
+                    radius_nm=0.85 if grandfep else base.radius_nm,
                     charge=base.charge, sigma=base.sigma, epsilon=base.epsilon, mass=base.mass,
                     cutoff_nm=base.cutoff_nm, softcore_alpha=base.softcore_alpha, softcore_b=base.softcore_b,
                     temperature_K=base.temperature_K, interval_ps=float(interval_ps), attempts=int(attempts),
@@ -448,6 +453,8 @@ class GcmcMover:
 
     # -- the configuration -------------------------------------------------------------------------
     def centre(self, x: np.ndarray, box: np.ndarray) -> np.ndarray:
+        if self.spec.centre is not None:
+            return x[self.spec.centre]
         return _centre(x, box, self.spec.ligand_heavy)
 
     def in_sphere(self, x: np.ndarray, box: np.ndarray, on: np.ndarray | None = None) -> np.ndarray:

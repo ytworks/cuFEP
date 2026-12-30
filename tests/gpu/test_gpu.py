@@ -1612,6 +1612,53 @@ def test_hybrid_switching_trials_on_gpu(tmp_path, hybrid_gcmc_leg, backend, gran
         np.testing.assert_allclose(samples["volume"], abs(np.linalg.det(box)), rtol=1e-6)
 
 
+@needs_plugin
+@pytest.mark.parametrize("gc", [False, True])
+def test_grandfep_hybrid_water_clock(tmp_path, hybrid_gcmc_leg, gc):
+    """Full 4 fs switches on CUDA with a cuPotential hybrid and exchanges inside each 2.5 ps sample."""
+    from dataclasses import replace
+
+    from cufep.prep.water import bulk_water_values
+    from cufep.sampling.swap_spec import WaterSwapSpec
+
+    hybrid, every, schedule, box, moves = hybrid_gcmc_leg
+    centre = min(set(moves.ligand_heavy) & set(hybrid.core))
+    states = [s.to_dict() for s in schedule.states]
+    on = None
+    if gc:
+        mu, volume = bulk_water_values("amber14/tip3p.xml")
+        grand = replace(moves, attempts=1, batch_size=1, interval_ps=25.6, centre=int(centre), radius_nm=0.85,
+                        temperature_K=298.15, excess_chemical_potential_kj_per_mol=4.184 * mu,
+                        standard_volume_nm3=volume, ncmc={"grandfep": True}, ghosts=np.empty(0, dtype=int))
+        # A fully wet System, with different ghosts per replica supplied separately by window preparation.
+        on = np.array([np.roll(moves.initial_on(), i) for i in range(len(states))])
+        settings = dict(gcmc=grand, pressure_bar=None, barostat="none")
+    else:
+        swap = WaterSwapSpec(moves.waters, int(centre), 0.85, 25.6, float(np.linalg.det(box)), grandfep=True)
+        settings = dict(relocation=swap, barostat="membrane")
+    spec = LegSpec("grandfep", mm.XmlSerializer.serialize(every), states, every.getNumParticles(),
+                   protocol="hybrid", backend="cupotential", timestep_fs=4., steps_per_iteration=625,
+                   grandfep_equilibration_steps=1250, seed=3, **settings)
+    devices = [0, 1] if _gpu_count() >= 2 else [0]
+    # As for a production edge, relax the newly solvated coordinates before 4 fs MD.
+    relaxed = minimised_on_stock_openmm(every, hybrid.positions, box, schedule.states[len(states) // 2])
+    with ReplicaExchangeSampler(spec, tmp_path, devices=devices) as sampler:
+        sampler.initialize(relaxed, box, water_on=on)
+        sampler.run(2, checkpoint_stride=1)
+        assert sampler.restarts == 0
+    data = read_samples(tmp_path)
+    trials = data["ncmc"]
+    valid = np.isfinite(trials[..., 0])
+    assert (valid.sum(axis=(0, 2)) == (1 if gc else 3)).all()
+    assert np.isfinite(trials[valid][:, 3:]).all() and (trials[valid][:, 5] > 0).any()
+    assert np.isfinite(data["u"][np.arange(2)[:, None], np.arange(len(states)), data["states"]]).all()
+    if gc:
+        np.testing.assert_allclose(data["volume"], np.linalg.det(box), rtol=1e-6)
+        np.testing.assert_array_equal(data["active_waters"][0], on.sum(axis=1))
+    else:
+        assert (data["active_waters"] == len(moves.waters)).all()
+
+
 # ------------------------------------------------------------------------- the restraint on the receptor
 @needs_cuda
 @pytest.mark.parametrize("backend", ["openmm", pytest.param("cupotential", marks=needs_plugin)])

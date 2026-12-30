@@ -19,7 +19,8 @@ Grand canonical moves of water (``sampling.gcmc``, on by default in the complex 
     As in the ABFE (:mod:`cufep.sampling.gcmc`): the waters farthest from the ligand are ghosts from the start, the
     pre-equilibration with its barostat settles the cell without them, and the windows and the replica exchange keep
     the cell of its last configuration, without a barostat, with the moves in a sphere around the heavy atoms of the
-    hybrid ligand (those of A and of B).
+    hybrid ligand (those of A and of B). The optional GrandFEP protocol instead starts fully wet. Its
+    restrained NPT windows determine one common cell and a water mask per window before exchange.
 """
 from __future__ import annotations
 
@@ -331,12 +332,16 @@ def hybrid_settings(rcfg, leg: str | None = None, edge_dir: Path | None = None) 
     return settings
 
 
+def _grandfep(rcfg, leg: str) -> bool:
+    switch = getattr(rcfg.sampling, "water_switch", None)
+    return leg == "complex" and bool(getattr(switch, "grandfep", False))
+
+
 def hybrid_gcmc(rcfg, built: HybridLeg, leg: str, log=print):
     """The grand canonical moves of water of a leg (:class:`cufep.sampling.gcmc.GcmcSpec`), or None for a leg
-    without them. With them the waters that are ghosts at the start are switched off in the hybrid System of
-    ``built`` (changed in place, with its XML and its prepared system), so that every MD of the leg has them: as
-    :func:`cufep.workflow.leg_system` makes the System of a leg of the ABFE. The soft-core of the stand-in energy is
-    that of the ABFE (cuFEP's own: the stand-in decides only which trials are tested with the full potential)."""
+    without them. By default switch off the initial ghosts in the System of ``built``, its XML and its prepared
+    system, before pre-equilibration. GrandFEP leaves every water active here. Its masks are determined from
+    the volume change of each lambda window in :mod:`cufep.rbfe.water_start`."""
     import openmm as mm
 
     from cufep.config.schema import AlchemyConfig
@@ -346,16 +351,26 @@ def hybrid_gcmc(rcfg, built: HybridLeg, leg: str, log=print):
     if not gcmc_in(rcfg, leg):
         return None
     g, prep, stand_in = rcfg.sampling.gcmc, built.prep, AlchemyConfig()
+    grand = _grandfep(rcfg, leg)
     mu, volume = gcmc_water_values(rcfg)
     try:
         spec = gcmc_spec(built.hybrid.system, prep["topology"], prep["positions"], np.asarray(prep["box"], dtype=float),
                          prep["ligand"], rcfg.dynamics.cutoff_nm, stand_in.softcore_alpha, stand_in.softcore_b,
                          rcfg.thermodynamics.temperature_K, g.interval_ps, g.attempts, g.batch_size,
-                         g.radius_margin_nm, mu, volume, None if g.ghost_waters == "auto" else int(g.ghost_waters))
+                         g.radius_margin_nm, mu, volume, None if g.ghost_waters == "auto" else int(g.ghost_waters),
+                         grandfep=grand)
     except GcmcError as exc:
         raise WorkflowError(f"sampling.gcmc cannot be used with this system: {exc}") from exc
     spec.hybrid = hybrid_parameters(built.hybrid, spec.ligand)
     spec.ncmc = g.ncmc.model_dump() if g.ncmc is not None else None
+    if grand:
+        from cufep.sampling.swap_spec import grandfep_centre
+
+        spec.centre = grandfep_centre(prep, built.ligand_a, core=built.hybrid.core,
+                                      ligand_atom=g.ncmc.ligand_atom)
+        log(f"GrandFEP GC: 0.85 nm sphere about atom {spec.centre} and the full cell. All {len(spec.waters)} "
+            "waters remain active through the restrained NPT of the lambda windows.")
+        return spec
     ghosts_off(built.hybrid.system, spec.waters[spec.ghosts].reshape(-1))
     built.xml = mm.XmlSerializer.serialize(built.hybrid.system)
     built.prep = {**prep, "system_xml": built.xml}
@@ -401,9 +416,10 @@ def _trajectory_spec(rcfg, built: HybridLeg, gcmc):
 
 
 def hybrid_leg_spec(rcfg, built: HybridLeg, gcmc, leg: str, name: str, states: list[dict], backend: str,
-                    timestep_fs: float, steps_per_iteration: int, **more):
+                    timestep_fs: float, steps_per_iteration: int, *, preparing_windows=False, **more):
     """What the workers of a relative leg are given (:class:`cufep.sampling.worker.LegSpec`), from the configuration
-    and the hybrid System of the leg (``built``, with its ghosts off where ``gcmc`` gives the moves). Its
+    and the hybrid System of the leg (``built``). GrandFEP prepares windows with every water active
+    under NPT. Its water moves and any fixed cell first apply in replica exchange. Its
     ``conditions()`` are what the samples record, so the run of a leg and the check before a run
     (:func:`check_leg_reuse`) make it here, in one place. ``timestep_fs`` is the time step of the pre-equilibration,
     ``more`` what only a run needs (seed, frame atoms, the share of the GPU)."""
@@ -411,12 +427,23 @@ def hybrid_leg_spec(rcfg, built: HybridLeg, gcmc, leg: str, name: str, states: l
     from cufep.sampling.worker import LegSpec
     from cufep.workflow import _precision
 
+    grand = _grandfep(rcfg, leg)
+    wet = grand and preparing_windows
+    if wet:
+        gcmc = None
     barostat = built.barostat
     swap = None
-    if leg == "complex" and rcfg.sampling.water_swap.enabled:
+    if leg == "complex" and rcfg.sampling.water_swap.enabled and not wet:
         from cufep.sampling.swap_spec import water_swap_spec
 
-        swap = water_swap_spec(rcfg.sampling.water_swap, built.prep, ligand=built.ligand_a)
+        swap = water_swap_spec(rcfg.sampling.water_swap, built.prep, ligand=built.ligand_a,
+                               core=built.hybrid.core if grand else ())
+    if grand and not wet:
+        from cufep.workflow import planned_iterations
+
+        s = rcfg.sampling
+        plan = planned_iterations(s.time_per_iteration_ps, timestep_fs, s.equilibration(leg), s.production(leg))
+        more["grandfep_equilibration_steps"] = plan.n_equilibration * plan.steps_per_iteration
     return LegSpec(name=name, system_xml=built.xml, states=states, n_atoms=built.hybrid.system.getNumParticles(),
                    protocol=HYBRID, backend=backend, precision=_precision(rcfg, backend), lrc=built.tail,
                    platform=rcfg.backend.platform, temperature_K=rcfg.thermodynamics.temperature_K,
@@ -479,6 +506,8 @@ def check_switching_step(rcfg, leg: str, timestep_fs: float) -> None:
 
     switch = rcfg.sampling.water_switch
     if leg == "complex" and switch is not None:
+        if _grandfep(rcfg, leg) and timestep_fs != 4:
+            raise WorkflowError("GrandFEP requires a 4 fs step after pre-equilibration")
         try:
             water_switch_step(timestep_fs, switch.switching_timestep_fs)
         except ValueError as exc:
@@ -536,6 +565,17 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
                             "start the leg anew with --reschedule.")
     check_rest2_windows(schedule, sched_file)
     check_bar_placement(rcfg, schedule, sched_file, leg)
+    grand = _grandfep(rcfg, leg)
+    if grand:
+        from cufep.rbfe.water_start import check_starts
+        from cufep.workflow import stored_windows
+
+        stored = stored_windows(leg_dir, leg, STAGES, hybrid_settings(rcfg, leg), quiet)
+        if stored is not None:
+            check_starts(stored[1], stored[2], gcmc_in(rcfg, leg))
+        elif (hrex / "checkpoint.npz").exists():
+            raise WorkflowError(f"Missing restrained GrandFEP window starts for {hrex}. "
+                                "Restore start_configs.npz or use --reschedule")
     if "gamd" in schedule.provenance:
         has_starts_of(leg_dir, schedule)
     if start_file.exists():
@@ -553,7 +593,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
             check_switching_step(rcfg, leg, kept_time_step(rcfg, leg_dir))
         # Window starts alone already fix the volume used by the dispersion correction.
         # A new NPT pre-equilibration would not reconstruct a missing one at that volume.
-        if rcfg.alchemy.ligand_lj_lrc and gcmc_in(rcfg, leg):
+        if rcfg.alchemy.ligand_lj_lrc and gcmc_in(rcfg, leg) and not grand:
             box = None
             if equil_file.exists():
                 with np.load(equil_file) as eq:
@@ -588,9 +628,12 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
         timestep_fs = kept_time_step(rcfg, leg_dir)
     built = build_leg(rcfg, Path(edge_dir), leg)
     gcmc = hybrid_gcmc(rcfg, built, leg, quiet)
-    if gcmc is not None and rcfg.alchemy.ligand_lj_lrc and equil_file.exists():
-        with np.load(equil_file) as eq:
-            fixed_box_system(rcfg, built, gcmc, eq["box"], leg_dir)
+    if gcmc is not None and rcfg.alchemy.ligand_lj_lrc:
+        if grand and stored is not None:
+            fixed_box_system(rcfg, built, gcmc, stored[1][1][0], leg_dir)
+        elif equil_file.exists():
+            with np.load(equil_file) as eq:
+                fixed_box_system(rcfg, built, gcmc, eq["box"], leg_dir)
     plan = planned_iterations(rcfg.sampling.time_per_iteration_ps, timestep_fs, rcfg.sampling.equilibration(leg),
                               rcfg.sampling.production(leg))
     # the samples of a leg stay on the backend they were made with; a leg without samples runs on the one this
@@ -762,7 +805,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
     edge_dir = Path(job.edge_dir)
     built = build_leg(rcfg, edge_dir, job.leg, log)
     run.gamd = built.gamd
-    gcmc = hybrid_gcmc(rcfg, built, job.leg, log)          # with the moves: the ghosts of the start switched off
+    gcmc = hybrid_gcmc(rcfg, built, job.leg, log)
     hybrid, prep, barostat = built.hybrid, built.prep, built.barostat
     n_atoms = hybrid.system.getNumParticles()
     is_complex = job.leg == "complex"
@@ -781,9 +824,10 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
     timestep_fs = float(eq["timestep_fs"])
     check_switching_step(rcfg, job.leg, timestep_fs)
     start = (np.asarray(eq["positions"]), np.asarray(eq["box"]), np.asarray(eq["velocities"]))
-    fixed_box_system(rcfg, built, gcmc, start[1], leg_dir)
-    # (with grand canonical moves of water the windows and the replica exchange have no barostat: they keep the cell
-    # of this last configuration, cufep.workflow.alchemical_box)
+    grand = _grandfep(rcfg, job.leg)
+    if not grand:
+        # Conventional GC fixes the cell here. GrandFEP GC fixes it after restrained NPT in every window.
+        fixed_box_system(rcfg, built, gcmc, start[1], leg_dir)
 
     # ---- 2. backend -------------------------------------------------------------------------------
     backend_name = chosen_backend(run, hybrid.system)
@@ -803,17 +847,17 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
     ends = [stage_state(STAGES[0], 0.0).to_dict(), stage_state(STAGES[-1], 1.0).to_dict()]
     trajectory = None
 
-    def spec_of(states: list[dict], backend: str, **more):
+    def spec_of(states: list[dict], backend: str, *, production=False, **more):
         return hybrid_leg_spec(rcfg, built, gcmc, job.leg, job.tag, states, backend, timestep_fs,
-                               plan.steps_per_iteration, mps_thread_percentage=thread_percentage(job.oversubscription),
-                               **more)
+                               plan.steps_per_iteration, preparing_windows=not production,
+                               mps_thread_percentage=thread_percentage(job.oversubscription), **more)
 
     def production_spec(schedule, backend):
         nonlocal trajectory
         if trajectory is None:
             trajectory = _trajectory_spec(rcfg, built, gcmc)
-        return spec_of([st.to_dict() for st in schedule.states], backend, seed=seed + 17, frame_atoms=frame_atoms,
-                       frame_ligand=frame_ligand, frame_ca=frame_ca, trajectory=trajectory)
+        return spec_of([st.to_dict() for st in schedule.states], backend, production=True, seed=seed + 17,
+                       frame_atoms=frame_atoms, frame_ligand=frame_ligand, frame_ca=frame_ca, trajectory=trajectory)
 
     #: how windows that the leg does not choose itself start by default (lambda_schedule.start_configurations)
     starting = {"start_configurations": PRE_EQUILIBRATION_START, "start_md_ps": START_MD_PS,
@@ -881,8 +925,15 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
             schedule, configs, _made = stored
             check_scale(schedule)
             check_reuse(run, schedule, timestep_fs)
+            if grand:
+                from cufep.rbfe.water_start import check_starts
+
+                check_starts(configs, _made, gcmc is not None)
             log(f"lambda schedule ({schedule.mode}): the {len(schedule.states)} windows this leg already has")
         else:
+            if grand and (leg_dir / "hrex" / "checkpoint.npz").exists():
+                raise WorkflowError(f"Missing restrained GrandFEP window starts for {leg_dir}. "
+                                    "Restore start_configs.npz or use --reschedule")
             t0 = time.perf_counter()
             a = ls.adaptive
             if (leg_dir / "schedule.yaml").exists():
@@ -937,6 +988,11 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
             if rcfg.sampling.gamd.enabled and "gamd" not in schedule.provenance:
                 pool_spec = spec_of(ends, backend, seed=seed + 31)
                 cfgs = calibrate_given(run, pool_spec, hybrid.system, schedule, cfgs)
+            if grand:
+                from cufep.rbfe.water_start import prepare_starts
+
+                wet = spec_of([st.to_dict() for st in schedule.states], backend, seed=seed + 41)
+                cfgs, how["grandfep_npt"] = prepare_starts(run, built, wet, schedule, cfgs, gcmc)
             record = {**how, "settings": settings, "states": [s.to_dict() for s in schedule.states]}
             configs = publish_windows(leg_dir, schedule, cfgs, record, leg=job.leg, edge=job.edge,
                                       repeat=job.repeat, seed=seed, backend=backend)
@@ -944,6 +1000,8 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
             log(f"lambda schedule ({schedule.mode}): {len(schedule.states)} windows in {time.perf_counter() - t0:.0f} s"
                 f" ({how['windows']})")
         # ---- 4. replica exchange ----------------------------------------------------------------
+        if grand:
+            fixed_box_system(rcfg, built, gcmc, configs[1][0], leg_dir)
         spec = production_spec(schedule, backend)
         return sample_leg(spec, leg_dir / "hrex", job, configs, n_equil, n_equil + n_prod, rcfg, log, run.timing,
                           run.timed, ckpt_stride), schedule
@@ -1157,6 +1215,8 @@ def md_of_leg(leg_dir: Path, schedule, samples: dict) -> dict:
         if made.get("windows") == "those this leg had" or "start_configurations_made_again" in made:
             return None
         ps = 0.0
+        if "grandfep_npt" in made:
+            ps += n * made["grandfep_npt"]["ps_per_window"]
         if "gamd" in schedule.provenance:
             boost = schedule.provenance["gamd"]
             ps += boost["n_calibrated"] * boost["calibration_ps"]
@@ -1205,6 +1265,15 @@ def hybrid_leg_result(leg_dir: Path, analysis, run_record: dict, built: HybridLe
         result["lrc_method"] = "hamiltonian"
     # the grand canonical moves of water of the production that is analysed, by lambda window (None: none)
     result["gcmc"] = gcmc_numbers(of["samples"], of["first"])
+    if "gcmc_site" in (of["conditions"] or {}):
+        result["gcmc_site"] = of["conditions"]["gcmc_site"]
+    if any((of["conditions"] or {}).get(k) for k in ("gcmc_site", "water_swap_site")):
+        from cufep.workflow import start_record_of
+
+        start_file = Path(leg_dir) / "start_configs.npz"
+        metadata = start_record_of(start_file).get("grandfep_npt") if start_file.exists() else None
+        if metadata is not None:
+            result["grandfep_npt"] = metadata
     if "water_swap" in (of["conditions"] or {}).get("settings", {}):
         from cufep.workflow import relocation_numbers
 

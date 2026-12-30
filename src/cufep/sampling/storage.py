@@ -90,8 +90,8 @@ ROW_DATASETS = ("u", "states", "volume")
 #: of a leg that records the numbers of its binding site (``site``, ``sampling.record_every_window``): states x
 #: the columns of :func:`cufep.sampling.site.site_spec`, of the configuration sampled in each state
 #:
-#: Of a leg whose replicas record what they sample (``site``; ``restraint``), the rows that say which structure a
-#: record is of, with the dtype of each and the value that says "not recorded" (:data:`RECORD_ROWS`). By replica,
+#: Rows linking site, restraint or GrandFEP records to structures, with the dtype of each and
+#: the value that says "not recorded" (:data:`RECORD_ROWS`). By replica,
 #: as ``states`` is: the replica is what follows a structure, since an exchange swaps the states of two replicas
 #: and never their coordinates.
 #:   ``box``           replicas x 3 x 3: the cell of the configuration of every replica at the end of the
@@ -101,16 +101,21 @@ ROW_DATASETS = ("u", "states", "volume")
 #:                     (:func:`cufep.sampling.worker.stream_seed`). A replica whose pair differs between two rows
 #:                     was given to another worker (the workers changed, one was restarted, the leg was resumed)
 #:   ``states_after``  replicas: the state of every replica after the exchange of the iteration (``states`` is the
-#:                     one before it, in which the replica was simulated)
+#:                     one before it, in which the configuration was sampled). GrandFEP can exchange again
+#:                     between samples, so the next row can have different states.
+#:   ``active_waters`` replicas: number of interacting waters at the sample (GrandFEP). Divide by ``volume``
+#:                     for the number per nm^3 of the entire cell, including solute and membrane.
 #: and by state, as ``site`` is:
 #:   ``restraint``     states x 6: the six coordinates of the restraint between the centres of groups
 #:                     (``restraints.type: lddm``) in the configuration sampled in each state, in the order and the
 #:                     units of the attribute ``restraint_coordinates``
 #:   ``gamd_boost``    states x regions (ligand, then pocket if present), boost applied in kJ/mol
 #:   ``ncmc``          states x trials x [inward, accepted, work (kJ/mol), probability, waters in sphere, steps]
+#:                   GrandFEP adds two fields: full-box trial flag and index into water_swap.REASONS.
 #: The rows of a part of the samples that lacks one of these (a part written before it was recorded) are read
 #: with the value that says so; samples of which no part has it are read without it.
 RECORD_ROWS = {"box": ("f4", np.nan), "workers": ("i4", -1), "states_after": ("i4", -1),
+               "active_waters": ("i4", -1),
                "restraint": ("f8", np.nan), "gamd_boost": ("f8", np.nan), "ncmc": ("f8", np.nan)}
 OPTIONAL_ROW_DATASETS = ("swaps", "relocations", "gcmc", "flips", "site", *RECORD_ROWS)
 TAIL_DATASETS = ("lrc_iter", "lrc_du", "lrc_du_b")
@@ -510,8 +515,8 @@ def read_samples(directory: str | Path) -> dict:
 
 
 #: the rows whose second axis is the state (one entry per lambda window), and the one whose second axis is the pair
-#: of neighbouring states. (The rows that say what every replica did, ``box``, ``workers`` and ``states_after``,
-#: are by the replicas of the whole exchange and are given as they are stored, as ``replica_states`` is.)
+#: of neighbouring states. The other records (``box``, ``workers``, ``states_after``, ``active_waters``) are by the
+#: replicas of the whole exchange and are given as they are stored, as ``replica_states`` is.
 STATE_ROWS = ("relocations", "gcmc", "flips", "site", "restraint", "gamd_boost", "ncmc")
 
 
@@ -646,8 +651,7 @@ class LegStorage:
         lrc_iter, lrc_du                         coupled-state tail energies (kJ/mol), by row
         frame_iter, frames, frame_box            coupled-state coordinates of selected atoms, by row
         swaps, relocations, gcmc, flips, site    rows of legs that have them (:data:`OPTIONAL_ROW_DATASETS`)
-        box, workers, states_after, restraint, gamd_boost    rows of legs whose replicas record what they sample
-                                                 (:data:`RECORD_ROWS`)
+        box, workers, states_after, active_waters, restraint, gamd_boost, ncmc   (:data:`RECORD_ROWS`)
     ``manifest.json``
         the parts that are stored, in order, each with its numbers of iterations, tail records and
         frame records, and the attributes of the samples (conditions, states, plan ...)
@@ -851,11 +855,11 @@ class LegStorage:
                flips: np.ndarray | None = None, site: np.ndarray | None = None, box: np.ndarray | None = None,
                workers: np.ndarray | None = None, states_after: np.ndarray | None = None,
                restraint: np.ndarray | None = None, gamd_boost: np.ndarray | None = None,
-               ncmc: np.ndarray | None = None, trajectory: tuple | None = None) -> int:
-        """Add the row of one iteration; returns its number. ``box``, ``workers``, ``states_after`` and
-        ``restraint``, ``gamd_boost``: the rows of :data:`RECORD_ROWS`, of a leg that records them."""
+               ncmc: np.ndarray | None = None, trajectory: tuple | None = None,
+               active_waters: np.ndarray | None = None) -> int:
+        """Add the row of one iteration, including optional :data:`RECORD_ROWS`, and return its number."""
         records = {"box": box, "workers": workers, "states_after": states_after, "restraint": restraint,
-                   "gamd_boost": gamd_boost, "ncmc": ncmc}
+                   "gamd_boost": gamd_boost, "ncmc": ncmc, "active_waters": active_waters}
         n = self.n_iterations
         self._mem.rows.append((np.array(u, dtype="f8"), np.array(states, dtype="i4"), np.array(volume, dtype="f8"),
                                None if swaps is None else np.array(swaps, dtype="i8"),
