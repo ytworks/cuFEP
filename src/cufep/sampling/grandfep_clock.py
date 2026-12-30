@@ -22,6 +22,8 @@ def check_clock(spec) -> None:
     steps = spec.steps_per_iteration
     if steps <= 0 or spec.grandfep_equilibration_steps < 0 or spec.grandfep_equilibration_steps % steps:
         raise ValueError("The GrandFEP equilibration boundary must fall on a full sample")
+    if spec.grandfep_equilibration_steps % SLOT_STEPS:
+        raise ValueError("The GrandFEP equilibration boundary must fall on a full 200-step water slot")
     spec.check_segment(gcd(steps, SLOT_STEPS), "the shortest MD segment between exchanges and samples")
 
 
@@ -47,14 +49,14 @@ def segments(iteration: int, steps_per_iteration: int, equilibration_steps: int,
     else:
         # Each phase starts its own water clock. Keep the even/odd RE sweeps alternating.
         slots = equilibration_steps // SLOT_STEPS
-        origin, period, previous = equilibration_steps, 32, slots - slots // eq_period
+        origin, period, previous = equilibration_steps, 32, slots - (slots + eq_period - 1) // eq_period
     water_at = None
     for slot in range((start - origin) // SLOT_STEPS + 1, (end - origin) // SLOT_STEPS + 1):
         stop = origin + slot * SLOT_STEPS
-        if slot % period == 0:
+        if (slot - 1) % period == 0:
             water_at = stop - start
         else:
-            sweep = previous + slot - slot // period - 1
+            sweep = previous + slot - (slot + period - 1) // period - 1
             yield Segment(stop - start, equilibration, water_at, sweep, stop == end)
             start = stop
             water_at = None

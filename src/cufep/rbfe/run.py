@@ -659,17 +659,6 @@ def run_rbfe(rcfg: RbfeConfig, reschedule: bool = False, log=None, only_edges=No
         lock.close()
 
 
-def check_water_swap_center(rcfg: RbfeConfig, protein) -> None:
-    """Check a named site before preparing edges. Auto needs the pose in each prepared complex."""
-    swap = rcfg.sampling.water_swap
-    if swap.enabled and swap.center_atom != "auto":
-        from cufep.prep.protein import AMINO_ACIDS, CAPS
-        from cufep.sampling.swap_spec import explicit_center
-
-        atoms = (a for a in protein.topology.atoms() if a.residue.name in AMINO_ACIDS or a.residue.name in CAPS)
-        explicit_center(swap.center_atom, atoms, protein.input_chains)
-
-
 def check_before_writing(rcfg: RbfeConfig, out_dir: Path, ligands, edges, selected, only_legs, reschedule: bool,
                          log, left_out: dict[str, str] | None = None, left_legs: dict | None = None) -> None:
     """Before a run writes anything, for every edge of the network (``edges``) and those it runs (``selected``): what
@@ -784,8 +773,6 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
     if unknown:
         raise WorkflowError(f"--edge: {', '.join(unknown)} is not an edge of the run (edges: {', '.join(names)})")
     check_windows_of_the_solvent_leg(rcfg, out_dir, selected, only_legs)
-    if not only_legs or "complex" in only_legs:
-        check_water_swap_center(rcfg, protein)
     by_name = {lig.name: lig for lig in ligands}
     box_shape = rcfg.solvation.box_shape
     check_before_writing(rcfg, out_dir, ligands, edges, selected, only_legs, reschedule, log, left_out=left_out,

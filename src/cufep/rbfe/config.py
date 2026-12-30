@@ -279,46 +279,15 @@ def initial_window_problems(schedule: HybridLambdaSchedule, gamd: bool = False, 
     return []
 
 
-class NcmcConfig(_Section):
-    """A symmetric switch. With no override, 160 fs per stage at the production timestep."""
+class GcmcNcmcConfig(_Section):
+    """GrandFEP GCNCMC. Presence of this section enables the protocol."""
 
-    stages: int = Field(default=80, ge=2, multiple_of=2, strict=True)
-    steps_per_stage: int | None = Field(default=None, ge=2, multiple_of=2, strict=True)
-    switching_timestep_fs: float | None = Field(default=None, strict=True, exclude_if=lambda v: v is None)
-    grandfep: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     ligand_atom: int | None = Field(default=None, ge=0, strict=True, exclude_if=lambda v: v is None)
-
-    @model_validator(mode="after")
-    def _water_path(self):
-        if self.grandfep:
-            if (self.stages != 80 or self.steps_per_stage not in (None, 40)
-                    or self.switching_timestep_fs not in (None, 4)):
-                raise ValueError("grandfep requires 80 stages of 40 steps at 4 fs")
-        elif self.ligand_atom is not None:
-            raise ValueError("ligand_atom is an index in ligand A for grandfep only")
-        return self
-
-    @field_validator("switching_timestep_fs")
-    @classmethod
-    def _switching_step(cls, value):
-        if value not in (None, 1, 2, 4):
-            raise ValueError("switching_timestep_fs must be 1, 2 or 4 fs, or null for the production step")
-        return value
-
-
-class WaterSwapConfig(NcmcConfig):
-    enabled: bool = False
     radius_nm: float = Field(default=0.85, gt=0.0, allow_inf_nan=False)
-    interval_ps: float = Field(default=25.6, gt=0.0, allow_inf_nan=False)
-    center_atom: str = Field(default="auto", min_length=1)
 
-    @field_validator("center_atom")
-    @classmethod
-    def _selector(cls, value):
-        fields = value.split(":")
-        if value != "auto" and (len(fields) != 3 or not all(f.strip() for f in fields[1:])):
-            raise ValueError("water_swap.center_atom must be auto or chain:residue:atom")
-        return value
+
+class WaterSwapConfig(GcmcNcmcConfig):
+    enabled: bool = False
 
 
 class RbfeGcmcConfig(GcmcConfig):
@@ -327,12 +296,15 @@ class RbfeGcmcConfig(GcmcConfig):
     are those of the ABFE (docs/configuration.md), where they are off by default."""
 
     enabled: bool = True
-    ncmc: NcmcConfig | None = Field(default=None, exclude_if=lambda v: v is None)
+    ncmc: GcmcNcmcConfig | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="before")
     @classmethod
     def _single_trial(cls, data):
         if isinstance(data, dict) and data.get("ncmc") is not None:
+            settings = data["ncmc"]
+            if isinstance(settings, dict) and settings.get("enabled") is True:
+                data = {**data, "ncmc": {k: v for k, v in settings.items() if k != "enabled"}}
             return {"attempts": 1, "batch_size": 1, "interval_ps": 25.6, **data}
         return data
 
@@ -388,7 +360,7 @@ class RbfeSampling(SamplingConfig):
     terminal_flip: TerminalFlipConfig = Field(default_factory=TerminalFlipConfig)
 
     @property
-    def water_switch(self) -> NcmcConfig | None:
+    def water_switch(self) -> GcmcNcmcConfig | None:
         """The one active switching protocol of the complex leg, if any."""
         return self.water_swap if self.water_swap.enabled else self.gcmc.ncmc
 
@@ -398,11 +370,7 @@ class RbfeSampling(SamplingConfig):
             self.gcmc.enabled = False
         if self.water_swap.enabled and self.gcmc.enabled:
             raise ValueError("sampling.water_swap requires sampling.gcmc.enabled: false")
-        if self.water_swap.grandfep and (not self.water_swap.enabled or self.water_swap.center_atom != "auto"
-                                       or self.water_swap.radius_nm != 0.85 or self.water_swap.interval_ps != 25.6):
-            raise ValueError("grandfep water_swap requires enabled, a ligand site (center_atom: auto), "
-                             "radius_nm: 0.85 and interval_ps: 25.6")
-        if self.gcmc.ncmc and self.gcmc.ncmc.grandfep and (
+        if self.gcmc.ncmc is not None and (
                 self.gcmc.interval_ps != 25.6 or self.gcmc.ghost_waters != "auto" or self.gcmc.radius_margin_nm != 0.3):
             raise ValueError("grandfep gcmc requires interval_ps: 25.6, automatic ghosts and no radius margin override")
         if self.gcmc.ncmc is not None and (not self.gcmc.enabled or self.gcmc.attempts != 1
@@ -418,7 +386,16 @@ class RbfeSampling(SamplingConfig):
                              "(it has sampling.gcmc)")
         if not isinstance(self.equilibration_ns, (int, float)):
             raise ValueError("sampling.equilibration_ns is one value for both legs")
-        if self.water_switch and self.water_switch.grandfep:
+        if self.water_switch is not None:
+            from cufep.sampling.grandfep_clock import SLOT_STEPS
+
+            eq_steps = 1e6 * self.equilibration("complex") / 4
+            if not math.isfinite(eq_steps) or not math.isclose(eq_steps, round(eq_steps), rel_tol=1e-12) or (
+                    round(eq_steps) % SLOT_STEPS):
+                raise ValueError("GrandFEP equilibration must end on a 200-step (0.8 ps) slot boundary")
+            step_count = self.time_per_iteration_ps * 1000 / 4
+            if not math.isfinite(step_count) or not math.isclose(step_count, round(step_count), rel_tol=1e-12):
+                raise ValueError("GrandFEP sampling.time_per_iteration_ps must be an integer number of MD steps")
             if self.exchange != "hrex":
                 raise ValueError("grandfep requires sampling.exchange: hrex")
             for length in (self.equilibration("complex"), self.production("complex")):
@@ -502,23 +479,23 @@ class RbfeConfig(CommonConfig):
         problems += gcmc_problems(self)
         switch = self.sampling.water_switch
         if switch is not None:
-            from cufep.steps import HMR_THRESHOLD_AMU, water_switch_step
+            from cufep.sampling.grandfep_clock import SLOT_STEPS
+            from cufep.steps import HMR_THRESHOLD_AMU, barostat_segment_problem
+
+            if self.sampling.water_swap.enabled:
+                steps = round(self.sampling.time_per_iteration_ps * 1000 / 4)
+                problem = barostat_segment_problem(math.gcd(steps, SLOT_STEPS), self.dynamics.barostat_frequency,
+                                                   "the shortest MD segment between exchanges and samples")
+                if problem:
+                    problems.append(problem)
 
             if self.forcefield.water != "amber14/tip3p.xml":
                 problems.append("sampling.water_swap and sampling.gcmc.ncmc support amber14/tip3p.xml only")
-            if self.dynamics.timestep_fs not in (2, 4) or self.sampling.gamd.enabled:
-                problems.append("sampling.water_swap and sampling.gcmc.ncmc require 2 or 4 fs without GaMD")
-            if switch.grandfep and self.dynamics.timestep_fs != 4:
-                problems.append("grandfep requires a 4 fs MD and switching step")
-            try:
-                step = water_switch_step(self.dynamics.timestep_fs, switch.switching_timestep_fs)
-            except ValueError as exc:
-                problems.append(str(exc))
-            else:
-                if step == 4 and (self.dynamics.constraints != "hbonds"
-                                  or not self.dynamics.hmr_mass_amu > HMR_THRESHOLD_AMU):
-                    problems.append("4 fs water switching requires dynamics.constraints: hbonds and hydrogen "
-                                    f"mass repartitioning (dynamics.hmr_mass_amu > {HMR_THRESHOLD_AMU:g})")
+            if self.dynamics.timestep_fs != 4 or self.sampling.gamd.enabled:
+                problems.append("sampling.water_swap and sampling.gcmc.ncmc require 4 fs without GaMD")
+            if self.dynamics.constraints != "hbonds" or not self.dynamics.hmr_mass_amu > HMR_THRESHOLD_AMU:
+                problems.append("4 fs water switching requires dynamics.constraints: hbonds and hydrogen "
+                                f"mass repartitioning (dynamics.hmr_mass_amu > {HMR_THRESHOLD_AMU:g})")
         if rest2.region == "perturbed" and rest2.residues:
             problems.append("sampling.rest2.region: perturbed heats atoms of the ligand only, and "
                             f"sampling.rest2.residues names {len(rest2.residues)} residue(s) of the protein; "

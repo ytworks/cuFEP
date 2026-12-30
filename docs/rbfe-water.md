@@ -1,248 +1,283 @@
 # Water-Swap and GCNCMC in a relative calculation
 
-The [RBFE configuration](rbfe.md) uses instantaneous grand canonical moves
-in the complex by default. Choose one of the following alternatives in the
-same YAML. The solvent leg continues to run ordinary NPT dynamics.
+Choose the water protocol for the **complex leg** in the [RBFE configuration](rbfe.md).
+The solvent leg uses ordinary NPT dynamics in all four cases. The choice of water
+protocol is independent of [window placement](rbfe-windows.md), the ligand λ path
+and the REST2 schedule.
 
-| Complex protocol | YAML | Cell during window sampling |
+| Complex leg | Minimal YAML | Cell during replica exchange |
 | --- | --- | --- |
-| Instantaneous GCMC | omit both settings | Fixed |
+| Instantaneous GCMC (default) | Omit both water settings | Fixed at the end of pre-equilibration |
 | Ordinary MD | `sampling: {gcmc: {enabled: false}}` | NPT |
-| Water-Swap | `sampling: {water_swap: {enabled: true}}` | NPT |
-| GCNCMC | `sampling: {gcmc: {ncmc: {}}}` | Fixed |
+| Water-Swap | `sampling: {water_swap: {enabled: true}}` | NPT, including during each trial |
+| GCNCMC | `sampling: {gcmc: {ncmc: {}}}` | Fixed after restrained NPT in every window |
 
-With a membrane, NPT uses the existing semi-isotropic barostat. The two
-in-plane lengths scale together and the perpendicular length varies
-independently. With GCMC or GCNCMC, the last box of the NPT
-pre-equilibration is held fixed. Both switching methods require rigid TIP3P
-(`amber14/tip3p.xml`), 2 or 4 fs steps and GaMD off. They work with REST2.
-An explicit request for Water-Swap and GCMC together is refused.
+Water-Swap transfers an existing water between the binding site and the rest
+of the cell. GCNCMC changes the number of interacting waters by insertion or
+deletion at fixed chemical potential and volume. Both use nonequilibrium
+candidate Monte Carlo (NCMC) to switch the interactions of the selected water.
 
-## Water-Swap
+The methods follow [Hui and de Groot, §§2.1, 2.2 and 2.5][paper]. For the
+propagation length and the test for crossing the site boundary, cuFEP follows
+the [public GrandFEP code at 5e94f82][grandfep].
+
+## Configuration
+
+Use one of these fragments in an RBFE input. Both examples set the same
+sampling times so that an HREX iteration lasts one exchange or water slot.
+The timing values illustrate a valid equilibration boundary.
+
+### Water-Swap
 
 ```yaml
 sampling:
+  exchange: hrex
+  time_per_iteration_ps: 0.8
+  equilibration_ns: 0.6144
+  production_ns: 5.0
   gcmc: {enabled: false}
   water_swap:
     enabled: true
-    interval_ps: 25.6
-    center_atom: auto
     radius_nm: 0.85
-    stages: 80
-    switching_timestep_fs: null
-    steps_per_stage: null
+    ligand_atom: null
 ```
 
-The number of physical waters stays constant. The site follows one protein
-atom. With `auto`, cuFEP chooses the Cα nearest the heavy-atom centre of
-ligand A in the prepared complex, using periodic distances. A selector such
-as `"B:123A:CA"` names the input chain, residue number with optional insertion
-code, and atom name. For runs that include the complex, cuFEP checks that
-an explicit selector identifies exactly one protein atom before recording
-the network or preparing any edge. The radius scales
-with the cube root of the ratio of current to prepared box volumes. This
-keeps the site at a constant fraction of the cell volume, including in
-semi-isotropic runs. The choice of centre and volume scaling are cuFEP
-conventions. The leg records the resolved zero-based hybrid atom index and
-the prepared volume in `water_swap_site`.
+Enabling Water-Swap disables the default GCMC when the input omits
+`sampling.gcmc`. Explicitly enabling both is an error.
 
-Choose the direction with equal probabilities. Pick a water uniformly from
-the source region S, either the sphere or its complement. In a private
-trial system, place an auxiliary water uniformly in the target T with
-random orientation. Couple the auxiliary water while decoupling the
-selected water. Reject an empty source or a crossing of the moving sphere
-boundary by either switching oxygen at any integration step. Other waters
-can diffuse across the boundary. With work W and β = 1/(kT), the acceptance
-probability is the smaller of one and
-
-```text
-exp(−βW) × N_S(start) × V_T / (N_T(end) × V_S).
-```
-
-The reverse count includes the water just transferred. On acceptance, the
-physical water takes the auxiliary water's position. The trial box stays
-fixed, so the pressure term cancels. See [Hui and de Groot, equations 12 and
-13](https://doi.org/10.1021/acs.jctc.6c00593) and the
-[GrandFEP implementation](https://github.com/deGrootLab/GrandFEP/blob/5e94f82e10c657dbeccace07fe3febd077828524/grandfep/sampler/NPT.py#L1371-L1748).
-
-## GCNCMC
+### GCNCMC
 
 ```yaml
 sampling:
+  exchange: hrex
+  time_per_iteration_ps: 0.8
+  equilibration_ns: 0.6144
+  production_ns: 5.0
   gcmc:
     enabled: true
-    interval_ps: 25.6
-    attempts: 1
-    batch_size: 1
     ncmc:
-      stages: 80
-      switching_timestep_fs: null
-      steps_per_stage: null
+      radius_nm: 0.85
+      ligand_atom: null
 ```
 
-The GCMC site, ghost reservoir and excess chemical potential use the
-[existing water settings](configuration.md). One insertion or deletion
-is proposed per interval with equal probability and no preliminary energy
-screen. The switching oxygen must lie inside the moving site at both ends.
-With Adams parameter B = βμ_ex + ln(V_site/V_standard), accept with the
-smaller of one and
+An empty `ncmc: {}` or `ncmc: {enabled: true}` selects these same site defaults.
+GCNCMC uses one trial per scheduled move with no preliminary energy screen.
+Omit the instantaneous GCMC batch settings. The resolved values are
+`attempts: 1`, `batch_size: 1`, `interval_ps: 25.6` and `ghost_waters: auto`.
+The sphere radius belongs under `ncmc`. Leave `radius_margin_nm` at its default.
 
-```text
-insertion   exp(B − βW) / N_site(end)
-deletion    N_site(start) × exp(−B − βW).
-```
+For TIP3P, the [automatic bulk water values](configuration.md) are
+−6.09 kcal/mol for the excess chemical potential and 0.030345 nm³ for the
+standard volume per molecule. Both instantaneous GCMC and GCNCMC in RBFE
+require 298.15 K, 1 bar, a 0.9 nm real-space cutoff and 0.15 M ionic strength
+when either value is automatic. For other conditions, supply both
+`sampling.gcmc.excess_chemical_potential_kcal_per_mol` and
+`sampling.gcmc.standard_volume_nm3` for those conditions.
 
-An empty sphere rejects a proposed deletion. Running out of ghosts for
-insertion stops the run. See [Melling et al.](https://doi.org/10.1021/acs.jctc.2c00823)
-and the [GrandFEP implementation](https://github.com/deGrootLab/GrandFEP/blob/5e94f82e10c657dbeccace07fe3febd077828524/grandfep/sampler/NoneqSampler.py#L645-L853).
+### Requirements and site selection
+
+Both switching protocols require rigid TIP3P (`forcefield.water: amber14/tip3p.xml`),
+`dynamics.timestep_fs: 4`, `dynamics.constraints: hbonds`, hydrogen mass
+repartitioning (`dynamics.hmr_mass_amu > 1.01`), HREX and GaMD off. A fallback
+to 2 fs during complex pre-equilibration stops the leg before window preparation.
+REST2 is supported.
+
+The site follows one ligand heavy atom present at both endpoints. Set
+`ligand_atom` to its zero-based index in ligand A. With `null`, cuFEP uses
+the mapped heavy atom nearest the geometric centre of A's heavy atoms in
+the prepared pose, accounting for periodic images and breaking ties by atom
+index. This automatic choice is specific to cuFEP. GrandFEP accepts a
+[reference atom supplied by the user][reference]. The resolved centre in
+the output uses the atom numbering of the hybrid system.
+
+## Window preparation
+
+1. All waters interact during pre-equilibration and window placement.
+   Each final λ window then runs **200 ps of restrained NPT**. The protein
+   and ligand heavy atoms have harmonic restraints of 1,000 kJ mol⁻¹ nm⁻²
+   to that window's own starting coordinates. As in [GrandFEP][reference],
+   this temporary system omits the centre-of-mass motion remover. cuFEP
+   limits the restraints to protein and ligand heavy atoms, leaving lipids
+   and ions free. The restraints come off before HREX.
+2. For **Water-Swap**, each replica retains its window's coordinates, velocities and
+   cell and continues under NPT. An isotropic barostat is used in solution. In a membrane
+   the two in-plane lengths scale together and the height varies independently.
+3. For **GCNCMC**, cuFEP uses a single cell equal to 0.996 times the mean final box
+   vectors across windows. This preserves separate in-plane and perpendicular
+   dimensions in a membrane. Window *i* starts with
+   `round((V_i − V_common) / V_standard)` ghosts, waters whose nonbonded
+   interactions are switched off. Each window must have at least one active
+   water and one ghost. cuFEP draws the ghosts uniformly **without replacement**
+   so each selected water is removed once.
+
+For GCNCMC, [the five minimisations][compression] use cells interpolated from
+the window cell to the common cell at fractions 0, ¼, ½, ¾ and 1. cuFEP
+translates whole molecules at each change, carries forward the previous
+minimum and keeps the window's water mask. It then draws new thermal velocities
+and applies velocity constraints. Each replica carries its own water mask
+throughout sampling in the common cell.
 
 ## Switching and records
 
-By default each replica attempts one move per 25.6 ps of ordinary MD.
-Attempts due during an HREX iteration run at its end, before the energy
-evaluation and exchange. The iteration number determines how many attempts
-are due, also on restart. A complete trial consists of 80 perturbations
-and 12.8 ps of propagation. By default (`switching_timestep_fs: null`),
-the trial follows the production time step, including a fallback to 2 fs.
-An explicit `switching_timestep_fs` in `sampling.water_swap` or
-`sampling.gcmc.ncmc` can be 1, 2 or 4 fs, up to the actual MD step.
-A 4 fs trial requires constraints on bonds to hydrogen (`hbonds`) and
-hydrogen mass repartitioning (`dynamics.hmr_mass_amu > 1.01`).
-If pre-equilibration lowers the MD step to 2 fs, an explicit 4 fs trial
-stops the run before window preparation. Choose `null` to follow the MD
-step or specify a smaller step. The trial setting leaves production dynamics
-and the attempt interval unchanged. With `steps_per_stage: null`, a full block is
-160 fs (160 steps at 1 fs, 80 at 2 fs, 40 at 4 fs). An explicit step
-count sets the block length to that count times the switching time step.
-The first and last propagation
-blocks each have half that length. Both `stages` and a specified
-`steps_per_stage` must be positive even integers.
+### Ordinary MD and water attempts
 
-cuFEP uses a separate stock OpenMM Context on the production device.
-The proposal uses constrained velocity Verlet with freshly drawn momenta.
-A water gains soft-core Lennard-Jones interactions in the first half of
-coupling, then charge. Decoupling follows the reverse path. Work is the
-change in kinetic energy of the trial plus the change in potential energy
-of the physical system on the production backend. This includes integrator
-error and any enabled live dispersion correction. Accepted moves refresh
-the physical velocities. Rejection preserves positions, velocities and the
-ghost mask. No switching step advances the production clock or enters MBAR.
+A slot lasts 200 ordinary MD steps (0.8 ps). At the end of the **first slot**
+of each phase, every replica attempts a water move. Later attempts follow the
+intervals below. All other slots use alternating even and odd exchanges of
+neighbouring λ states. The water clock restarts at production. The exchange
+parity continues across the boundary.
 
-The HREX sample dataset `ncmc` has axes iteration, lambda state before
-exchange, trial within the iteration, and field. Its six fields are
-inward transfer or insertion (1, opposite direction 0), acceptance (1 or 0),
-work in kJ/mol, acceptance probability, site occupancy after the attempt,
-and completed trial MD steps.
-An unused slot has all NaNs. A trial stopped before its work could be
-evaluated has NaN work and probability zero.
-
-In the complex leg's `result.json`, `water_swap` or `gcmc` gives counts
-by direction and window. The `ncmc` entry gives each window's mean work
-over completed paths, mean acceptance probability and mean occupancy over
-attempts in the analysed production interval. A missing mean is null.
-`switching_steps` and `switching_steps_before_production` count extra
-propagation per window during and before the analysed interval of the
-stored HREX iterations. These exclude the adaptive precalculation.
-These are diagnostics. The settings travel with window starts and samples.
-Use a separate output directory for each protocol. Repeats and edges
-using different switching protocols cannot be combined into one estimate.
-
-## GrandFEP water protocols
-
-To use the water protocols of [Hui and de Groot, §§2.1–2.2 and
-2.5](https://doi.org/10.1021/acs.jctc.6c00593), choose one of these
-fragments for the RBFE input. Omitting `grandfep` retains the behaviour
-above. Only the complex leg changes. Choose the window schedule, MD lengths
-and repeats separately.
-
-**Water-Swap**
-
-```yaml
-sampling:
-  exchange: hrex
-  gcmc: {enabled: false}
-  water_swap:
-    enabled: true
-    grandfep: true
-```
-
-**GCNCMC**
-
-```yaml
-sampling:
-  exchange: hrex
-  gcmc:
-    enabled: true
-    ghost_waters: auto
-    ncmc:
-      grandfep: true
-```
-
-Both require rigid TIP3P, hydrogen mass repartitioning, `hbonds`, GaMD off
-and 4 fs for ordinary MD and switching. A fallback to 2 fs stops the leg.
-The complex equilibration and production lengths must each span a whole
-number of stored iterations. For example, 614 ps of equilibration uses
-`sampling.equilibration_ns: 0.614` with `sampling.time_per_iteration_ps: 1.0`.
-The automatic TIP3P calibration uses −6.09 kcal/mol and 0.030345 nm³ per
-water at 298.15 K, 1 bar and a 0.9 nm real-space cutoff.
-
-### Site and window preparation
-
-Set `ligand_atom` next to `grandfep` to select a zero-based atom of ligand A.
-It must be a heavy atom mapped to B. By default cuFEP chooses the mapped
-heavy atom closest to the periodic heavy-atom centre of A, breaking ties by
-atom index. Leave `water_swap.center_atom` at `auto`.
-
-All waters interact through window selection. Each final window gets
-200 ps of NPT with protein and ligand heavy atoms restrained to its own
-starting coordinates at 1,000 kJ mol⁻¹ nm⁻². The restraints then come off.
-Water-Swap continues from each final configuration under NPT. Its 0.85 nm
-radius scales with the cube root of the volume ratio to the prepared box,
-including for semi-isotropic membranes.
-
-GCNCMC fixes a common cell at 0.996 times the mean final box vectors,
-averaging membrane XY and Z separately. Each window loses one active water
-per standard volume removed, rounded to the nearest integer. cuFEP selects
-ghosts uniformly without replacement, translates whole molecules and
-minimises with that mask. The local sphere has a fixed radius of 0.85 nm.
-
-### Trials and records
-
-Every 200 ordinary MD steps (0.8 ps), all windows attempt a water move
-when due. Other slots use alternating even and odd neighbour exchanges.
-The water clock restarts at production and runs independently of sample
-and checkpoint writes.
-
-| Phase | Water-Swap interval | GCNCMC interval | GCNCMC sphere / whole box |
+| Phase | Water-Swap | GCNCMC | GCNCMC sphere / whole-cell probability |
 | --- | --- | --- | --- |
-| HREX equilibration | 1.6 ps | 3.2 ps | 50% / 50% |
-| Production | 25.6 ps | 25.6 ps | 20% / 80% |
+| HREX equilibration | Every 2 slots (1.6 ps) | Every 4 slots (3.2 ps) | 50% / 50% |
+| Production | Every 32 slots (25.6 ps) | Every 32 slots (25.6 ps) | 20% / 80% |
 
-Whole-box GCNCMC includes the sphere. The GC equations above use the
-chosen region's volume and active water count. Local trials reject any
-crossing by a switching oxygen during propagation.
+The sample interval must be a whole number of MD steps. Complex equilibration
+and production must each span whole samples, and equilibration must also end
+on a slot boundary. With `time_per_iteration_ps: 0.8`, **0.6144 ns** is
+768 slots and 768 samples per window. This gives 384 Water-Swap or 192 GCNCMC
+attempts per window before production. A length of 0.614 ns ends halfway
+through a slot. For Water-Swap, the shortest MD segment between samples and
+exchanges must allow at least one move of the barostat.
 
-The [GrandFEP coupling tables at 5e94f82](https://github.com/deGrootLab/GrandFEP/tree/5e94f82e10c657dbeccace07fe3febd077828524/test/hspw_tutorial/JOB/tip3p_REST2/protein)
-give 80 nonuniform perturbations. cuFEP adds 20 steps at each endpoint to the 79
-interior blocks of 40 constrained LangevinMiddle steps, giving the paper's
-12.8 ps per completed path. Work sums potential changes at fixed coordinates,
-with live endpoint corrections and no kinetic energy term.
+### One switching path
 
-In `result.json`, `grandfep_npt` records the boxes, XY areas, heights,
-water counts and densities. `water_swap_site` or `gcmc_site` identifies
-the hybrid centre. Keep `start_configs.npz` for restart, including the GC
-`water_on` masks. The HREX `ncmc` rows append a whole-box flag and an index
-into `ncmc.reason_codes` to the six fields above. `ncmc.by_phase` groups
-attempts, completed paths, acceptances and outcomes by region and direction.
-For each saved replica, `active_waters / volume` gives the number of active
-waters per nm³ of the entire cell.
+The [GrandFEP coupling tables][tables] have 81 nonuniform points. An insertion
+turns on soft-core Lennard-Jones interactions before charging the water.
+A deletion traverses the reverse path. In a swap the two switching waters
+interact with each other. cuFEP uses the linear water soft-core shift with
+the interpolated ligand σ and retains the ligand's own soft-core potential.
 
-## Validation
+The [Water-Swap][swap-work] and [GCNCMC][gc-work] loops apply 80 perturbations
+at fixed coordinates. Only the 79 interior points have propagation, each
+with 40 steps of 4 fs. A completed trial therefore adds **3,160 steps
+(12.64 ps)**. The paper gives a nominal 12.8 ps. Neither endpoint has a
+propagation block. Site membership is checked at the endpoints. A switching
+oxygen that crosses the boundary and returns during a trial remains eligible.
 
-The CPU tests check fixed-number and grand canonical water proposals. Use the product
-workflow for any measurement on a protein or membrane, including an individual edge.
+cuFEP uses a separate stock OpenMM Context on the production device with
+`LangevinMiddleIntegrator`, the configured `dynamics.friction_per_ps` and
+constraint tolerance 10⁻⁶. The trial starts by reversing the velocities.
+Only a newly placed water gets a random orientation and fresh projected
+thermal velocities. Rejection preserves the original positions, velocities,
+cell and water mask.
+
+The work W sums the potential-energy jumps at the perturbations. cuFEP
+also accounts for the difference between the trial and production potentials
+at both endpoints, including any live dispersion correction, using each
+endpoint's own box. The production backend can be cuPotential or stock
+OpenMM. There is no kinetic-energy increment in W. Switching steps do
+not advance the ordinary MD clock or supply samples to MBAR.
+
+### Water-Swap acceptance
+
+Choose either direction with probability ½. Pick a water uniformly from the
+source S, the sphere or its complement. Place an auxiliary water uniformly
+in the target T. An empty source rejects the move. Keep the production
+barostat type and frequency during the trial. At the end the outgoing oxygen
+must still be in S and the incoming oxygen in T, measured relative to the
+current ligand atom in the final box.
+
+cuFEP scales the radius as `r = radius_nm × (V / V_prepared)^(1/3)`.
+This keeps the sphere's volume fraction constant for a rhombic dodecahedron
+and for semi-isotropic membrane moves. It agrees with GrandFEP's length
+scaling for an isotropically scaled cube.
+
+With β = 1/(kT), the [acceptance probability][swap] from [equations 12–13][paper] is
+
+```text
+min(1, exp(−βW) × N_S(start) × V_T(start) / (N_T(end) × V_S(end))).
+```
+
+The reverse selection count includes the incoming water. On acceptance,
+cuFEP replaces the outgoing water with the incoming one, restores the
+physical atom order, reverses the propagated velocities again and commits
+the final cell.
+
+### GCNCMC acceptance
+
+Choose the region with the probabilities above. The whole cell includes
+the sphere. Choose insertion or deletion with equal probability. For an
+insertion cuFEP selects a ghost uniformly and places it in the region.
+For a deletion it selects an active water uniformly from the region.
+An empty region rejects a deletion. Exhausting the ghost reservoir stops
+the run. Inspect the per-window water inventory and volumes after restrained
+NPT and common-cell preparation.
+
+Let `B = βμ_ex + ln(V_region / V_standard)` for the chosen region. The sphere
+has a fixed radius in the common cell. For a local move the switching
+oxygen must be inside the sphere at the end, even for a deletion. Other
+waters can diffuse across the boundary. The [acceptance probabilities][gc]
+use active water counts in the chosen region.
+
+```text
+insertion    min(1, exp(B − βW) / N_region(end))
+deletion     min(1, N_region(start) × exp(−B − βW))
+```
+
+On acceptance cuFEP commits the updated water mask and coordinates and
+keeps the propagated velocities with the initial reversal still in effect.
+
+## Run, resume and analyse
+
+Use a separate output directory for each protocol. Run the same command
+again to resume. Replace `A~B` with the edge name in the output.
 
 ```bash
-scripts/in_docker.sh python -m pytest -q tests/unit/test_water_swap.py tests/unit/test_gcncmc.py
-scripts/in_docker.sh cufep rbfe run config.yaml --edge 'A~B'
+scripts/in_docker.sh cufep rbfe plan config.yaml
+scripts/in_docker.sh --gpus all cufep rbfe run config.yaml -o runs/water
+scripts/in_docker.sh cufep analyze runs/water/edges/A~B/repeat_0/complex
+scripts/in_docker.sh cufep rbfe analyze runs/water
 ```
+
+`cufep analyze` reads the committed samples of one leg and prints the
+analysis without changing its files. It also reads earlier GrandFEP
+results from `ad9b6c4` using their recorded 3,200-step completion rule.
+`cufep rbfe analyze` assembles the edge ΔΔG and ligand ΔG values from
+existing leg results. Repeats or edges with incompatible water protocols
+cannot be combined into a single estimate.
+
+Keep `schedule.yaml`, `start_configs.npz` and the `hrex/` directory with the
+leg. The start file includes the restrained configurations and, for GCNCMC,
+the `water_on` masks. Restart checks their digest and protocol settings.
+If the starts for an existing sample or checkpoint are missing, restore
+the original file or use `--reschedule` to prepare new windows.
+
+### Reading the output
+
+| Complex leg record | Contents |
+| --- | --- |
+| `result.json` → `grandfep_npt` | Per-window final boxes, volumes, XY areas, heights, water counts and number densities. GCNCMC also records the common cell, active and ghost counts and the resulting densities. |
+| `water_swap_site` or `gcmc_site` | Hybrid centre atom and, respectively, prepared volume or fixed sphere radius. |
+| `water_swap` or `gcmc` | Attempts and acceptances by window and direction. |
+| `ncmc` | Per-window means of finite work, acceptance probability and occupancy, plus switching steps before and during the analysed interval. A missing mean is null. |
+| `ncmc.by_phase` | Attempts, completed paths, acceptances and outcomes by direction and region in each phase. A completed path can be rejected. |
+
+The HREX dataset `ncmc` has axes **stored iteration, λ state at the attempt,
+trial within that state and iteration, field**. Several exchanges can occur
+before a sample. The eight fields in order are
+
+1. inward transfer or insertion (1) versus outward transfer or deletion (0),
+2. acceptance (1 or 0),
+3. work in kJ/mol,
+4. acceptance probability,
+5. active waters in the sphere after the attempt,
+6. completed switching steps,
+7. whole-cell flag (1 for whole-cell GCNCMC, 0 otherwise),
+8. index in `ncmc.reason_codes`.
+
+Unused slots contain NaNs. Trials with no usable work have NaN work and
+zero probability. At each sample, `active_waters / volume` gives the active
+water number density in nm⁻³ by replica. With `sampling.trajectory_interval_ps`
+set, [export the trajectories](rbfe-windows.md) to inspect the λ windows and
+their per-frame ghost-water atom lists.
+
+[paper]: https://doi.org/10.1021/acs.jctc.6c00593
+[grandfep]: https://github.com/deGrootLab/GrandFEP/tree/5e94f82e10c657dbeccace07fe3febd077828524
+[reference]: https://github.com/deGrootLab/GrandFEP/blob/5e94f82e10c657dbeccace07fe3febd077828524/grandfep/mdrun/mdrun_re.py#L169-L211
+[compression]: https://github.com/deGrootLab/GrandFEP/blob/5e94f82e10c657dbeccace07fe3febd077828524/Script/run_GC_prep_box.py#L162-L195
+[tables]: https://github.com/deGrootLab/GrandFEP/tree/5e94f82e10c657dbeccace07fe3febd077828524/test/hspw_tutorial/JOB/tip3p_REST2/protein
+[swap-work]: https://github.com/deGrootLab/GrandFEP/blob/5e94f82e10c657dbeccace07fe3febd077828524/grandfep/sampler/NPT.py#L1413-L1459
+[gc-work]: https://github.com/deGrootLab/GrandFEP/blob/5e94f82e10c657dbeccace07fe3febd077828524/grandfep/sampler/NoneqSampler.py#L373-L414
+[swap]: https://github.com/deGrootLab/GrandFEP/blob/5e94f82e10c657dbeccace07fe3febd077828524/grandfep/sampler/NPT.py#L1496-L1602
+[gc]: https://github.com/deGrootLab/GrandFEP/blob/5e94f82e10c657dbeccace07fe3febd077828524/grandfep/sampler/NoneqSampler.py#L679-L845

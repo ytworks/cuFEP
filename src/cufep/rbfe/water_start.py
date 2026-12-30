@@ -22,6 +22,9 @@ def add_restraints(system, heavy):
     """Called only on a disposable copy of the fully interacting system."""
     import openmm as mm
 
+    for index in reversed(range(system.getNumForces())):
+        if isinstance(system.getForce(index), mm.CMMotionRemover):
+            system.removeForce(index)
     force = mm.CustomExternalForce(f"{SPRING_K/2}*periodicdistance(x,y,z,x0,y0,z0)^2")
     force.setName(RESTRAINT)
     for name in ("x0", "y0", "z0"):
@@ -133,12 +136,22 @@ def _relax_common_cell(run, spec, states, configs, cell, masks, gcmc):
     switch = WaterSwitch(ctx, gcmc)
     molecules = ctx.getMolecules()
     out = []
-    for state, (positions, box, vel), mask in zip(states, configs, masks, strict=True):
-        ctx.setPositions(positions_in_cell(positions, box, cell, molecules))
+    rng = np.random.default_rng(spec.seed)
+    for state, (positions, box, _), mask in zip(states, configs, masks, strict=True):
+        ctx.setPeriodicBoxVectors(*box)
+        ctx.setPositions(positions)
         set_state(ctx, state)
         switch.apply(mask)
-        mm.LocalEnergyMinimizer.minimize(ctx, 10.0, MINIMIZE_STEPS)
-        ctx.setVelocities(vel)
+        # Keep each molecule whole, and carry forward the minimum from the previous cell.
+        last_box = np.asarray(box)
+        for fraction in np.linspace(0., 1., 5):
+            next_box = (1. - fraction) * box + fraction * cell
+            ctx.setPeriodicBoxVectors(*next_box)
+            ctx.setPositions(positions_in_cell(positions, last_box, next_box, molecules))
+            mm.LocalEnergyMinimizer.minimize(ctx, 10.0, MINIMIZE_STEPS)
+            positions = ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.nanometer)
+            last_box = next_box
+        ctx.setVelocitiesToTemperature(spec.temperature_K, int(rng.integers(1, 2**31)))
         ctx.applyVelocityConstraints(integ.getConstraintTolerance())
         final = ctx.getState(getPositions=True, getVelocities=True, getEnergy=True)
         x = final.getPositions(asNumpy=True).value_in_unit(u.nanometer)
@@ -188,7 +201,13 @@ def prepare_starts(run, built, wet, schedule, configs, gcmc):
     if gcmc is not None:
         if count != len(gcmc.waters):
             raise WorkflowError("Restrained NPT and GCNCMC differ in the number of waters")
+        from cufep.sampling.relocation_mc import RelocationError, check_cell
+
         cell, masks = common_cell(boxes, count, gcmc.standard_volume_nm3, wet.seed)
+        try:
+            check_cell(cell, gcmc.radius_nm, gcmc.cutoff_nm)
+        except RelocationError as exc:
+            raise WorkflowError(f"GrandFEP common cell: {exc}") from exc
         volume = float(np.linalg.det(cell))
         active = masks.sum(axis=1)
         metadata.update(box_scale=BOX_SCALE, common_cell_nm=cell.tolist(), volume_nm3=volume,

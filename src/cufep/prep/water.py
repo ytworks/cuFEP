@@ -77,11 +77,12 @@ BULK_WATER: dict[str, tuple[float, float]] = {
 
 
 #: the conditions the values of :data:`BULK_WATER` were determined at (and checked at: ``spikes/m34``, ``m35``).
-#: The excess chemical potential and the standard volume of a water depend on the temperature, the pressure and
+#: The excess chemical potential and the standard volume of a water depend on temperature, pressure, ionic strength and
 #: how its interactions are cut, and enter the acceptance of every insertion and deletion; with ``auto`` cuFEP
 #: gives them only to a run under these conditions, and a run under others gives its own numbers
 #: (:func:`cufep.config.schema.gcmc_problems`; review of PR #21: TIP3P at 310 K got the values of 298.15 K)
-BULK_WATER_CONDITIONS = {"temperature_K": 298.15, "pressure_bar": 1.0, "cutoff_nm": 0.9}
+BULK_WATER_CONDITIONS = {"temperature_K": 298.15, "pressure_bar": 1.0, "cutoff_nm": 0.9,
+                         "ionic_strength_M": 0.15}
 
 
 def bulk_water_values(water_file: str) -> tuple[float, float] | None:

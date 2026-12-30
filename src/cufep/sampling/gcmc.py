@@ -277,7 +277,8 @@ def hybrid_ligand_parameters(spec: GcmcSpec, x: float, *, three_stage: bool = Fa
 def gcmc_spec(system, topology, positions: np.ndarray, box: np.ndarray, ligand, cutoff_nm: float,
               softcore_alpha: float, softcore_b: int, temperature_K: float, interval_ps: float, attempts: int,
               batch_size: int, radius_margin_nm: float, excess_chemical_potential_kcal_per_mol: float,
-              standard_volume_nm3: float, ghost_waters: int | None, *, grandfep: bool = False) -> GcmcSpec:
+              standard_volume_nm3: float, ghost_waters: int | None, *,
+              ncmc_radius_nm: float | None = None) -> GcmcSpec:
     """What a mover needs, from the ``system`` of a leg with every water interacting, its
     ``topology`` and the pose that was prepared. The waters and the sphere are found as for the
     water relocation moves (:func:`cufep.sampling.relocation_mc.relocation_spec`, with its
@@ -286,7 +287,7 @@ def gcmc_spec(system, topology, positions: np.ndarray, box: np.ndarray, ligand, 
     50 and no rule). Raises GcmcError where the moves cannot be made."""
     try:
         base = relocation_spec(system, topology, positions, box, ligand, cutoff_nm, softcore_alpha, softcore_b,
-                               temperature_K, 1, None, interval_ps, radius_margin_nm)
+                               temperature_K, 1, None, interval_ps, radius_margin_nm, fixed_radius_nm=ncmc_radius_nm)
     except GcmcError:
         raise
     except RelocationError as exc:
@@ -295,7 +296,7 @@ def gcmc_spec(system, topology, positions: np.ndarray, box: np.ndarray, ligand, 
         raise GcmcError("attempts and batch_size are at least 1")
     if not float(standard_volume_nm3) > 0.0:
         raise GcmcError("the standard volume is a positive number")
-    if grandfep:
+    if ncmc_radius_nm is not None:
         # All waters are real in restrained NPT. Each window supplies a mask after box reduction.
         ghosts = np.empty(0, dtype=np.int64)
     else:
@@ -310,7 +311,7 @@ def gcmc_spec(system, topology, positions: np.ndarray, box: np.ndarray, ligand, 
         if inside.any():
             raise GcmcError(f"{int(ghost_waters)} ghost waters would take waters of the sphere itself")
     return GcmcSpec(waters=base.waters, ligand=base.ligand, ligand_heavy=base.ligand_heavy,
-                    radius_nm=0.85 if grandfep else base.radius_nm,
+                    radius_nm=base.radius_nm,
                     charge=base.charge, sigma=base.sigma, epsilon=base.epsilon, mass=base.mass,
                     cutoff_nm=base.cutoff_nm, softcore_alpha=base.softcore_alpha, softcore_b=base.softcore_b,
                     temperature_K=base.temperature_K, interval_ps=float(interval_ps), attempts=int(attempts),

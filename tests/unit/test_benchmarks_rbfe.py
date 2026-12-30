@@ -164,53 +164,6 @@ def test_the_smoke_tier_runs_the_first_edge_of_the_example_and_never_lengthens_a
         benchmark_rbfe_config("tyk2", "subset")
 
 
-@pytest.mark.parametrize("runner", ["direct", "serial", "parallel"])
-def test_water_swap_centre_is_checked_before_the_network_is_written(tmp_path, monkeypatch, runner):
-    from types import SimpleNamespace
-
-    import openmm.app as app
-
-    from cufep import run
-    from cufep.benchmarks import configs
-    from cufep.config.auto import AutoReport
-    from cufep.rbfe import run as network
-    from cufep.workflow import WorkflowError
-
-    target = "brd41_ash106"
-    settings = {"sampling": {"gcmc": {"enabled": False},
-                             "water_swap": {"enabled": True, "center_atom": "Z:2A:CA"}}}
-    configs.write_files(target, "rbfe", "smoke", tmp_path, settings=settings)
-    cfg, _, _ = configs.load_files(tmp_path, configs.read_index(tmp_path))
-    top = app.Topology()
-    protein = SimpleNamespace(topology=top, input_chains={"X": "Z", "Y": "Z"})
-    monkeypatch.setattr(run, "prepare_protein_and_settings", lambda c, pdb, log: (c, AutoReport(), protein))
-
-    def stop(*args, **kwargs):
-        raise RuntimeError("writing the network")
-
-    monkeypatch.setattr(network, "write_run_files", stop)
-
-    def invoke():
-        if runner == "direct":
-            network.run_rbfe(cfg, log=lambda line: None)
-        else:
-            configs.run_benchmark(target, "rbfe", "smoke", tmp_path, parallel_edges=runner == "parallel",
-                                  log=lambda line: None)
-
-    with pytest.raises(WorkflowError, match="Z:2A:CA.*0 atoms"):
-        invoke()
-    if runner == "direct":
-        with pytest.raises(RuntimeError, match="writing the network"):
-            network.run_rbfe(cfg, only_legs=["solvent"], log=lambda line: None)
-    # Lookup uses the input chain and insertion code. Two segments can map to the same input chain.
-    top.addAtom("CA", app.element.carbon, top.addResidue("GLY", top.addChain("X"), "2", "A"))
-    with pytest.raises(RuntimeError, match="writing the network"):
-        invoke()
-    top.addAtom("CA", app.element.carbon, top.addResidue("GLY", top.addChain("Y"), "2", "A"))
-    with pytest.raises(WorkflowError, match="Z:2A:CA.*2 atoms"):
-        invoke()
-
-
 def test_parallel_edges_use_one_locked_network_and_leave_the_saved_gpu_settings_alone(tmp_path, monkeypatch):
     from cufep import cli
     from cufep.benchmarks import configs

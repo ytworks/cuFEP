@@ -1178,7 +1178,8 @@ def gcmc_record(cfg: Config) -> dict:
             # the pressure at which the cell the leg is fixed in was equilibrated
             "cell_pressure_bar": float(cfg.thermodynamics.pressure_bar),
             "standard_volume_nm3": volume,
-            WATER_RULE: ("thermal refresh after NCMC" if getattr(cfg.sampling.gcmc, "ncmc", None)
+            WATER_RULE: ("reverse before NCMC, propagate momenta"
+                         if getattr(cfg.sampling.gcmc, "ncmc", None) is not None
                          else INSERTED_WATER_VELOCITIES)}
 
 
@@ -2129,7 +2130,7 @@ def equil_made_with(cfg: Config, leg: str, in_membrane: bool, seed: int) -> dict
     # a leg with grand canonical moves of water is pre-equilibrated with its ghost waters switched off (they are
     # chosen from the prepared pose by these settings): a record without the key is of the system with every water
     # GrandFEP introduces its ghosts only after restrained NPT in the individual windows.
-    if gcmc_in(cfg, leg) and not getattr(getattr(cfg.sampling.gcmc, "ncmc", None), "grandfep", False):
+    if gcmc_in(cfg, leg) and getattr(cfg.sampling.gcmc, "ncmc", None) is None:
         moves = gcmc_record(cfg)
         out["gcmc"] = {key: moves[key] for key in ("ghost_waters", "radius_margin_nm", "standard_volume_nm3")}
     # a leg of a relative calculation is pre-equilibrated in its hybrid System at lambda 0, where the atoms unique

@@ -319,7 +319,7 @@ def hybrid_settings(rcfg, leg: str | None = None, edge_dir: Path | None = None) 
 
 def _grandfep(rcfg, leg: str) -> bool:
     switch = getattr(rcfg.sampling, "water_switch", None)
-    return leg == "complex" and bool(getattr(switch, "grandfep", False))
+    return leg == "complex" and switch is not None
 
 
 def hybrid_gcmc(rcfg, built: HybridLeg, leg: str, log=print):
@@ -343,7 +343,7 @@ def hybrid_gcmc(rcfg, built: HybridLeg, leg: str, log=print):
                          prep["ligand"], rcfg.dynamics.cutoff_nm, stand_in.softcore_alpha, stand_in.softcore_b,
                          rcfg.thermodynamics.temperature_K, g.interval_ps, g.attempts, g.batch_size,
                          g.radius_margin_nm, mu, volume, None if g.ghost_waters == "auto" else int(g.ghost_waters),
-                         grandfep=grand)
+                         ncmc_radius_nm=g.ncmc.radius_nm if grand else None)
     except GcmcError as exc:
         raise WorkflowError(f"sampling.gcmc cannot be used with this system: {exc}") from exc
     spec.hybrid = hybrid_parameters(built.hybrid, spec.ligand)
@@ -353,8 +353,8 @@ def hybrid_gcmc(rcfg, built: HybridLeg, leg: str, log=print):
 
         spec.centre = grandfep_centre(prep, built.ligand_a, core=built.hybrid.core,
                                       ligand_atom=g.ncmc.ligand_atom)
-        log(f"GrandFEP GC: 0.85 nm sphere about atom {spec.centre} and the full cell. All {len(spec.waters)} "
-            "waters remain active through the restrained NPT of the lambda windows.")
+        log(f"GrandFEP GC: {spec.radius_nm:g} nm sphere about atom {spec.centre} and the full cell. "
+            f"All {len(spec.waters)} waters remain active through the restrained NPT of the lambda windows.")
         return spec
     ghosts_off(built.hybrid.system, spec.waters[spec.ghosts].reshape(-1))
     built.xml = mm.XmlSerializer.serialize(built.hybrid.system)
@@ -422,7 +422,7 @@ def hybrid_leg_spec(rcfg, built: HybridLeg, gcmc, leg: str, name: str, states: l
         from cufep.sampling.swap_spec import water_swap_spec
 
         swap = water_swap_spec(rcfg.sampling.water_swap, built.prep, ligand=built.ligand_a,
-                               core=built.hybrid.core if grand else ())
+                               core=built.hybrid.core)
     if grand and not wet:
         from cufep.workflow import planned_iterations
 
@@ -513,17 +513,9 @@ def check_bar_placement(rcfg, schedule, source, leg: str) -> None:
 
 
 def check_switching_step(rcfg, leg: str, timestep_fs: float) -> None:
-    """An explicit trial step must also fit the step the pre-equilibration actually reached."""
-    from cufep.steps import water_switch_step
-
-    switch = rcfg.sampling.water_switch
-    if leg == "complex" and switch is not None:
-        if _grandfep(rcfg, leg) and timestep_fs != 4:
-            raise WorkflowError("GrandFEP requires a 4 fs step after pre-equilibration")
-        try:
-            water_switch_step(timestep_fs, switch.switching_timestep_fs)
-        except ValueError as exc:
-            raise WorkflowError(str(exc)) from exc
+    """Check the effective step after pre-equilibration and recovery, including saved starts."""
+    if _grandfep(rcfg, leg) and timestep_fs != 4:
+        raise WorkflowError("GrandFEP requires a 4 fs step after pre-equilibration")
 
 
 def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:

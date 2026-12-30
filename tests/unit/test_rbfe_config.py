@@ -202,8 +202,8 @@ def test_a_relative_run_makes_grand_canonical_moves_of_water_in_the_complex_leg_
     assert not gcmc_in(off, "complex")
     # the values of the water that auto gives are those of 298.15 K, 1 bar and a cutoff of 0.9 nm (review of PR #21):
     # a relative run under other conditions, whose moves are on by default, is told what it can do
-    with pytest.raises(ValueError, match="were determined at 298.15 K, 1 bar and a cutoff of 0.9 nm; this run has "
-                                         "thermodynamics.temperature_K = 310") as refused:
+    with pytest.raises(ValueError, match="were determined at 298.15 K, 1 bar, 0.15 M and a cutoff of 0.9 nm; "
+                                         "this run has thermodynamics.temperature_K = 310") as refused:
         RbfeConfig.model_validate(_minimal(thermodynamics={"temperature_K": 310.0}))
     assert "give the numbers of these conditions" in str(refused.value)
     assert "sampling.gcmc.enabled: false" in str(refused.value)

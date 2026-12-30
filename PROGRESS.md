@@ -112,6 +112,11 @@ Open items:
 
 ## Change Log
 
+### 2026-12-30 — [amendment] Align water moves and starts with GrandFEP
+- What: Use 79 interior propagation intervals, endpoint checks, NPT Swap and fixed-cell GCNCMC.
+- Why: Both switching methods need the specified velocities, volumes, water clock and restart conditions.
+- Refs: PR #102 comment 8215859773, docs/rbfe-water.md, tests/unit/test_grandfep_switching.py.
+
 ### 2026-12-30 — [amendment] Separate the RBFE path from the temperature ladder
 - What: Add independent three-stage couplings and index-based REST2. Keep the original defaults.
 - Why: An inserted window changes the index ladder, including states at unchanged lambda.

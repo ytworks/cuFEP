@@ -14,6 +14,7 @@ results.
 from __future__ import annotations
 
 import copy
+import math
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -1118,16 +1119,21 @@ def gcmc_problems(cfg) -> list[str]:
         here = {"temperature_K": ("thermodynamics.temperature_K", cfg.thermodynamics.temperature_K),
                 "pressure_bar": ("thermodynamics.pressure_bar", cfg.thermodynamics.pressure_bar),
                 "cutoff_nm": ("dynamics.cutoff_nm", cfg.dynamics.cutoff_nm)}
+        # The RBFE calibration is for 0.15 M. Preserve the existing ABFE protocol.
+        if hasattr(gcmc, "ncmc"):
+            here["ionic_strength_M"] = ("thermodynamics.ionic_strength_M", cfg.thermodynamics.ionic_strength_M)
         other = [f"{setting} = {value:g}" for key, (setting, value) in here.items()
-                 if abs(float(value) - BULK_WATER_CONDITIONS[key]) > 1e-9]
+                 if abs(float(value) - BULK_WATER_CONDITIONS[key]) > 1e-9
+                 or ("ionic_strength_M" in here and not math.isfinite(value))]
         if other:
             at = BULK_WATER_CONDITIONS
+            salt = f", {at['ionic_strength_M']:g} M" if "ionic_strength_M" in here else ""
             problems.append(
                 f"sampling.gcmc.{' and sampling.gcmc.'.join(auto)} {'is' if len(auto) == 1 else 'are'} auto, and the "
                 f"values cuFEP has for forcefield.water = {cfg.forcefield.water!r} were determined at "
-                f"{at['temperature_K']:g} K, {at['pressure_bar']:g} bar and a cutoff of {at['cutoff_nm']:g} nm; this "
-                f"run has {', '.join(other)}: give the numbers of these conditions (docs/configuration.md says how "
-                "they are determined), or switch the moves off (sampling.gcmc.enabled: false)")
+                f"{at['temperature_K']:g} K, {at['pressure_bar']:g} bar{salt} and a cutoff of {at['cutoff_nm']:g} nm; "
+                f"this run has {', '.join(other)}: give the numbers of these conditions (docs/configuration.md says "
+                "how they are determined), or switch the moves off (sampling.gcmc.enabled: false)")
     return problems
 
 

@@ -18,8 +18,8 @@ from cufep.workflow import WorkflowError, publish_windows, stored_windows
 
 @pytest.mark.parametrize("gc", [False, True])
 def test_movers_first_apply_at_exchange_and_only_in_the_complex(gc):
-    sampling = ({"gcmc": {"ncmc": {"grandfep": True}}} if gc else
-                {"water_swap": {"enabled": True, "grandfep": True}})
+    sampling = ({"gcmc": {"ncmc": {}}} if gc else
+                {"water_swap": {"enabled": True}})
     sampling.update(terminal_flip={"enabled": False}, equilibration_ns=1., production_ns=5.)
     cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"}, "sampling": sampling})
     top = app.Topology()
@@ -87,6 +87,7 @@ def _toy():
         system.addParticle(12)
         nb.addParticle(0., 0.3, 0.)
     system.addForce(nb)
+    system.addForce(mm.CMMotionRemover())
     atoms = [SimpleNamespace(index=i, element=SimpleNamespace(atomic_number=z)) for i, z in enumerate([6, 1, 7])]
     top = SimpleNamespace(atoms=lambda: iter(atoms), residues=lambda: iter([SimpleNamespace(name="HOH")] * 12))
     built = SimpleNamespace(prep={"topology": top, "protein": [0, 1], "ligand": [2]})
@@ -107,6 +108,7 @@ def test_each_final_window_gets_200_ps_on_a_disposable_npt_system(monkeypatch):
     def capture(ctx, integ, task):
         forces = ctx.getSystem().getForces()
         assert any(isinstance(f, mm.MonteCarloBarostat) for f in forces)
+        assert not any(isinstance(f, mm.CMMotionRemover) for f in forces)
         force = next(f for f in forces if f.getName() == ws.RESTRAINT)
         assert [force.getParticleParameters(i)[0] for i in range(force.getNumParticles())] == [0, 2]
         tasks.append(task)
@@ -127,17 +129,36 @@ def test_swap_keeps_npt_starts_gc_relaxes_and_restarts_with_its_own_masks(tmp_pa
     run, built, wet, schedule, configs = _toy()
     monkeypatch.setattr(ws, "_restrained_npt", lambda *args: (configs, 2))
     gcmc = SimpleNamespace(centre=0, radius_nm=0.85, waters=np.arange(3, 15)[:, None], standard_volume_nm3=0.030345,
-                           charge=np.zeros(15), sigma=np.full(15, 0.3), epsilon=np.zeros(15),
+                           cutoff_nm=0.8, charge=np.zeros(15), sigma=np.full(15, 0.3), epsilon=np.zeros(15),
                            initial_on=lambda: np.ones(12, dtype=bool))
+    boxes = []
+    minimise = mm.LocalEnergyMinimizer.minimize
+
+    def capture(ctx, *args):
+        boxes.append(ctx.getState().getPeriodicBoxVectors(asNumpy=True).value_in_unit(u.nanometer))
+        minimise(ctx, *args)
+
+    monkeypatch.setattr(mm.LocalEnergyMinimizer, "minimize", capture)
+    if gc:
+        gcmc.radius_nm = .999  # fits both NPT cells, but not the compressed cell
+        with pytest.raises(WorkflowError, match="smallest height"):
+            ws.prepare_starts(run, built, wet, schedule, configs, gcmc)
+        assert not boxes
+        gcmc.radius_nm = .85
     out, meta = ws.prepare_starts(run, built, wet, schedule, configs, gcmc if gc else None)
     assert meta["restraints_released"] and meta["npt_active_waters"] == 12
     if gc:
         assert len(out[0]) == 4
+        assert len(boxes) == 5 * len(out)
+        for i, (_, final_cell, v, _) in enumerate(out):
+            np.testing.assert_allclose(boxes[i*5:i*5+5], np.linspace(configs[i][1], final_cell, 5))
+            assert np.isfinite(v).all() and np.any(v)
+        assert not np.array_equal(out[0][2], out[1][2])
         np.testing.assert_allclose(out[0][1], out[1][1])
         assert meta["ghost_waters"][0] < meta["ghost_waters"][1]
         assert [int(c[3].sum()) for c in out] == meta["active_waters"]
     else:
-        assert out is configs
+        assert not boxes and out is configs
         assert meta["ghost_waters"] == [0, 0]
     record = {"grandfep_npt": meta, "settings": {}, "states": [s.to_dict() for s in schedule.states]}
     publish_windows(tmp_path, schedule, out, record, leg="complex")

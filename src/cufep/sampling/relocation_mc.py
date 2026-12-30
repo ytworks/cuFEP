@@ -851,7 +851,8 @@ def check_cell(box: np.ndarray, radius_nm: float, cutoff_nm: float) -> None:
 
 def relocation_spec(system, topology, positions: np.ndarray, box: np.ndarray, ligand, cutoff_nm: float,
                     softcore_alpha: float, softcore_b: int, temperature_K: float, trial_poses: int,
-                    inner_fraction: float | None, interval_ps: float, radius_margin_nm: float) -> RelocationSpec:
+                    inner_fraction: float | None, interval_ps: float, radius_margin_nm: float,
+                    *, fixed_radius_nm: float | None = None) -> RelocationSpec:
     """What a mover needs, from the fully interacting ``system`` of a leg (the one the alchemical
     System is made from), its ``topology`` and the pose that was prepared (``positions``, ``box``).
 
@@ -904,7 +905,7 @@ def relocation_spec(system, topology, positions: np.ndarray, box: np.ndarray, li
     box = np.asarray(box, dtype=float)
     pose = np.asarray(positions, dtype=float)[heavy]
     pose = pose[0] + nearest_image(pose - pose[0], box)
-    radius = sphere_radius(pose, radius_margin_nm)
+    radius = sphere_radius(pose, radius_margin_nm) if fixed_radius_nm is None else fixed_radius_nm
     check_cell(box, radius, float(cutoff_nm))
     if float(cutoff_nm) < SCORE_RADIUS_NM:
         raise RelocationError(f"the cutoff ({float(cutoff_nm):g} nm) is shorter than the radius of the scores "

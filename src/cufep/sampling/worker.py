@@ -361,10 +361,11 @@ def water_movers(spec, context, start: int = 0, worker_id: int = 0) -> tuple:
         from cufep.sampling.gcmc import GcmcMover
 
         seed = stream_seed(spec.seed, start, worker_id, GCMC_STREAM)
-        if spec.gcmc.ncmc:
+        if spec.gcmc.ncmc is not None:
             from cufep.sampling.gcncmc import GrandCanonicalMover
 
-            gcmc = GrandCanonicalMover(spec.gcmc, context, seed, spec.system_xml, spec.timestep_fs)
+            gcmc = GrandCanonicalMover(spec.gcmc, context, seed, spec.system_xml, spec.timestep_fs,
+                                       friction_per_ps=spec.friction_per_ps)
         else:
             gcmc = GcmcMover(spec.gcmc, context, seed)
         gcmc_steps = md_steps(spec.gcmc.interval_ps, spec.timestep_fs)

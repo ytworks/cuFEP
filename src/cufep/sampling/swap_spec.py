@@ -12,10 +12,6 @@ class WaterSwapSpec:
     radius_nm: float
     interval_ps: float
     reference_volume_nm3: float
-    stages: int = 80
-    steps_per_stage: int | None = None
-    switching_timestep_fs: float | None = None
-    grandfep: bool = False
 
 
 def grandfep_centre(prep, ligand, *, core, ligand_atom=None) -> int:
@@ -38,46 +34,12 @@ def grandfep_centre(prep, ligand, *, core, ligand_atom=None) -> int:
     return int(shared[np.argmin(np.linalg.norm(nearest_image(x[shared] - centre, box), axis=1))])
 
 
-def explicit_center(selector: str, protein, input_chains: dict[str, str]) -> int:
-    """Resolve an input-PDB selector in either the prepared protein or the final hybrid."""
-    from cufep.workflow import WorkflowError
-
-    chain, number, name = selector.split(":")
-    matches = [a.index for a in protein if a.name == name and a.residue.chain.id in input_chains
-               and (input_chains[a.residue.chain.id] or "").strip() == chain
-               and str(a.residue.id).strip() + (a.residue.insertionCode or "").strip() == number]
-    if len(matches) != 1:
-        raise WorkflowError(f"sampling.water_swap.center_atom: {selector!r} matches "
-                            f"{len(matches)} atoms in the input protein")
-    return matches[0]
-
-
-def water_swap_spec(config, prep, *, ligand=None, core=()) -> WaterSwapSpec:
+def water_swap_spec(config, prep, *, ligand, core) -> WaterSwapSpec:
     """Use the pose of A for the hybrid, excluding dummy atoms of B."""
-    from cufep.alchemy.lrc import nearest_image
     from cufep.workflow import WorkflowError
 
     topology = prep["topology"]
-    atoms = list(topology.atoms())
-    protein = [atoms[i] for i in prep["protein"]]
-    grandfep = getattr(config, "grandfep", False)
-    if grandfep:
-        centre = grandfep_centre(prep, prep["ligand"] if ligand is None else ligand,
-                                 core=core, ligand_atom=config.ligand_atom)
-    elif config.center_atom == "auto":
-        positions = np.asarray(prep["positions"])
-        heavy = [i for i in (prep["ligand"] if ligand is None else ligand)
-                 if atoms[i].element is not None and atoms[i].element.atomic_number > 1]
-        alpha = [a.index for a in protein if a.name == "CA" and a.element and a.element.symbol == "C"]
-        if not heavy or not alpha:
-            raise WorkflowError("sampling.water_swap.center_atom: auto needs a ligand heavy atom and a protein CA")
-        first = positions[heavy[0]]
-        box = np.asarray(prep["box"])
-        mean = first + nearest_image(positions[heavy] - first, box).mean(axis=0)
-        distances = np.linalg.norm(nearest_image(positions[alpha] - mean, box), axis=1)
-        centre = alpha[int(np.argmin(distances))]
-    else:
-        centre = explicit_center(config.center_atom, protein, prep.get("input_chains") or {})
+    centre = grandfep_centre(prep, ligand, core=core, ligand_atom=config.ligand_atom)
     waters = []
     for r in topology.residues():
         if r.name == "HOH":
@@ -88,8 +50,7 @@ def water_swap_spec(config, prep, *, ligand=None, core=()) -> WaterSwapSpec:
     if not waters:
         raise WorkflowError("sampling.water_swap needs waters in the complex")
     volume = float(np.linalg.det(prep["box"]))
-    return WaterSwapSpec(np.array(waters, dtype=int), centre, config.radius_nm, config.interval_ps, volume,
-                         config.stages, config.steps_per_stage, config.switching_timestep_fs, grandfep)
+    return WaterSwapSpec(np.array(waters, dtype=int), centre, config.radius_nm, 25.6, volume)
 
 
 class SwapAdapter:
@@ -99,20 +60,27 @@ class SwapAdapter:
 
     def __init__(self, spec, context, seed):
         import openmm as mm
+        import openmm.unit as u
 
+        from cufep.backends.openmm_stock import StockBackend
         from cufep.sampling.water_swap import WaterSwapMover
 
         swap = spec.relocation
-        self.grandfep = swap.grandfep
         # Both production backends supply their own endpoint energies, including tails.
         source = mm.XmlSerializer.deserialize(spec.system_xml)
+        # LegSpec carries a barostat-free stock System. Match the live worker's
+        # pressure law even on cuPotential, using a dedicated seed in the trial.
+        if not spec.has_barostat:
+            raise ValueError("Water-Swap requires an NPT leg")
+        stock = StockBackend()
+        barostat = (stock.make_membrane_barostat if spec.barostat == "membrane"
+                    else stock.make_isotropic_barostat)
+        source.addForce(barostat(spec.pressure_bar * u.bar, spec.temperature_K * u.kelvin, spec.barostat_frequency))
         self.engine = f"stock OpenMM NCMC with {spec.backend} endpoint energies"
         self.mover = WaterSwapMover(context, swap.waters, swap.centre, spec.temperature_K, seed,
                                     radius_nm=swap.radius_nm, timestep_fs=spec.timestep_fs,
-                                    switching_timestep_fs=swap.switching_timestep_fs,
-                                    stages=swap.stages, steps_per_stage=swap.steps_per_stage,
-                                    reference_volume_nm3=swap.reference_volume_nm3, trial_source=source,
-                                    grandfep=swap.grandfep)
+                                    friction_per_ps=spec.friction_per_ps, trial_source=source,
+                                    reference_volume_nm3=swap.reference_volume_nm3)
 
     def attempt(self, state, *, equilibration=False):
         import math
@@ -127,10 +95,9 @@ class SwapAdapter:
         count = int(self.mover._inside(x, box, radius).sum())
         p = math.exp(min(0.0, result.log_ratio)) if result.log_ratio is not None else 0.0
         trial = (int(result.into_site), int(result.accepted), result.work_kj_mol, p, count, result.steps)
-        if self.grandfep:
-            from cufep.sampling.water_swap import REASONS
+        from cufep.sampling.water_swap import REASONS
 
-            trial += (0, REASONS.index(result.reason))
+        trial += (0, REASONS.index(result.reason))
         return {"direction": "in" if result.into_site else "out", "accepted": result.accepted,
                 "trial": trial}
 
@@ -140,16 +107,14 @@ def trial_row(spec, results):
     from cufep.steps import md_steps
 
     if isinstance(spec.relocation, WaterSwapSpec):
-        grandfep = spec.relocation.grandfep
-        interval = 1.6 if grandfep else spec.relocation.interval_ps
-    elif spec.gcmc is not None and spec.gcmc.ncmc:
-        grandfep = spec.gcmc.ncmc.get("grandfep", False)
-        interval = 3.2 if grandfep else spec.gcmc.interval_ps
+        interval = 1.6
+    elif spec.gcmc is not None and spec.gcmc.ncmc is not None:
+        interval = 3.2
     else:
         return None
     period = md_steps(interval, spec.timestep_fs)
     slots = (spec.steps_per_iteration + period - 1) // period
-    row = np.full((spec.n_states, slots, 8 if grandfep else 6), np.nan)
+    row = np.full((spec.n_states, slots, 8), np.nan)
     index = [0] * spec.n_states
     for result in results:
         for state, trial in (result or {}).get("ncmc", ()):
@@ -167,7 +132,15 @@ def trial_summary(samples, start):
     if trials.shape[-1] == 8:
         from cufep.sampling.water_swap import REASONS
 
-        out["reason_codes"] = list(REASONS)
+        # ad9b6c4 recorded two half-blocks and one extra reason index. Retain
+        # the historical definitions when reading its saved samples only.
+        conditions = (samples.get("attrs") or {}).get("conditions") or {}
+        settings = conditions.get("settings") or {}
+        switch = settings.get("water_swap") or (settings.get("gcmc") or {}).get("ncmc") or {}
+        legacy = switch.get("grandfep") is True
+        complete_steps = 3200 if legacy else 3160
+        reasons = (*REASONS, "no ghost") if legacy else REASONS
+        out["reason_codes"] = list(reasons)
         out["by_phase"] = {}
         for phase, data in (("equilibration", samples["ncmc"][:start]), ("production", trials)):
             rows = data[np.isfinite(data[..., 0])]
@@ -177,10 +150,11 @@ def trial_summary(samples, start):
                     selected = rows[(rows[:, 6] == full_box) & (rows[:, 0] == direction)]
                     if not len(selected):
                         continue
-                    outcomes = np.bincount(selected[:, 7].astype(int), minlength=len(REASONS))
+                    outcomes = np.bincount(selected[:, 7].astype(int), minlength=len(reasons))
                     counts.append(dict(region=region, inward=bool(direction), attempts=len(selected),
-                                       accepted=int(selected[:, 1].sum()), complete=int((selected[:, 5] == 3200).sum()),
-                                       outcomes=dict(zip(REASONS, outcomes.tolist(), strict=True))))
+                                       accepted=int(selected[:, 1].sum()),
+                                       complete=int((selected[:, 5] == complete_steps).sum()),
+                                       outcomes=dict(zip(reasons, outcomes.tolist(), strict=True))))
             out["by_phase"][phase] = counts
     for k, column in enumerate(("work_kj_mol", "acceptance_probability", "waters_in_the_sphere"), start=2):
         values = []

@@ -701,8 +701,10 @@ class ReplicaExchangeSampler:
             spec = replace(spec, exchange="hrex" if exchange else "none")
         if spec.exchange not in ("hrex", "none"):
             raise ValueError(f"exchange {spec.exchange!r} of the leg: 'hrex' or 'none'")
-        swap = getattr(spec.relocation, "grandfep", False)
-        gc = (getattr(spec.gcmc, "ncmc", None) or {}).get("grandfep", False)
+        from cufep.sampling.swap_spec import WaterSwapSpec
+
+        swap = isinstance(spec.relocation, WaterSwapSpec)
+        gc = getattr(spec.gcmc, "ncmc", None) is not None
         if swap or gc or spec.grandfep_equilibration_steps is not None:
             if (swap == gc or spec.grandfep_equilibration_steps is None or spec.exchange != "hrex"
                     or (spec.gcmc is not None and spec.relocation is not None)):

@@ -500,12 +500,10 @@ def _check_and_record(index: dict, resolved, report, protein, ligands, out_dir: 
         return
     from cufep.benchmarks.relative import experiment
     from cufep.rbfe.prep import edge_name
-    from cufep.rbfe.run import check_before_writing, check_water_swap_center, write_run_files
+    from cufep.rbfe.run import check_before_writing, write_run_files
 
     edges = [tuple(e) for e in resolved.network.edges]
     selected = [e for e in edges if edge_name(*e) in chosen]
-    if selected:
-        check_water_swap_center(resolved, protein)
     left_out = {**units_not_run(out_dir), **{name: "its file could not be read" for name in unreadable}}
     check_before_writing(resolved, out_dir, ligands, edges, selected, None, False, log, left_out=left_out)
     write_run_files(out_dir, resolved, [lig.name for lig in ligands], edges, index["compounds_from"],

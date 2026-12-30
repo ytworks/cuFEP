@@ -14,12 +14,12 @@ from cufep.sampling.worker import LegSpec
 
 
 @pytest.mark.parametrize("gc", [False, True])
-@pytest.mark.parametrize("row_ps,eq_ns,production_ns", [(2.5, 1., 5.), (2., 0.614, 15.)])
+@pytest.mark.parametrize("row_ps,eq_ns,production_ns", [(2.5, 1., 5.), (0.8, 0.6144, 15.)])
 def test_full_schedule_with_pr_and_paper_durations(row_ps, eq_ns, production_ns, gc):
     from cufep.workflow import planned_iterations
 
     plan = planned_iterations(row_ps, 4., eq_ns, production_ns)
-    eq, prod = int(eq_ns * 250000), int(production_ns * 250000)
+    eq, prod = round(eq_ns * 250000), int(production_ns * 250000)
     assert plan.n_equilibration * plan.steps_per_iteration == eq
     assert plan.n_production * plan.steps_per_iteration == prod
     step = sweep = 0
@@ -37,10 +37,9 @@ def test_full_schedule_with_pr_and_paper_durations(row_ps, eq_ns, production_ns,
                 sweep += 1
                 events.append((step, "exchange"))
     assert step == eq + prod
-    # The paper's 614 ps ends halfway through an MD block. Production starts at 614 ps.
     expected = []
     for origin, length, stride in [(0, eq, 800 if gc else 400), (eq, prod, 6400)]:
-        expected.extend((origin + t, "water" if t % stride == 0 else "exchange") for t in range(200, length + 1, 200))
+        expected.extend((origin + t, "water" if t % stride == 200 else "exchange") for t in range(200, length + 1, 200))
     assert events == expected
 
 
@@ -89,22 +88,22 @@ def test_spawned_workers_record_trials_by_state_and_preserve_masks(tmp_path, gc)
     on = None
     if gc:
         grand = ideal_spec(system, len(waters), 3, 0.85, 1.5, attempts=1, batch_size=1, centre=0,
-                           interval_ps=25.6, ghosts=np.array([], dtype=int), ncmc={"grandfep": True})
+                           interval_ps=25.6, ghosts=np.array([], dtype=int), ncmc={})
         on = np.array([np.arange(len(waters)) % 2 == r for r in range(2)])
         settings = dict(gcmc=grand, pressure_bar=None, barostat="none")
     else:
-        swap = WaterSwapSpec(waters, 0, 0.85, 25.6, float(np.linalg.det(box)), grandfep=True)
-        settings = dict(relocation=swap, barostat="membrane")
+        swap = WaterSwapSpec(waters, 0, 0.85, 25.6, float(np.linalg.det(box)))
+        settings = dict(relocation=swap, barostat="membrane", barostat_frequency=200)
     spec = LegSpec("complex", mm.XmlSerializer.serialize(system), [HybridState(lam).to_dict() for lam in (0., 1.)],
                    len(x), protocol=HYBRID, backend="openmm", platform="Reference", seed=11,
-                   grandfep_equilibration_steps=1250, steps_per_iteration=625, **settings)
+                   grandfep_equilibration_steps=1200, steps_per_iteration=600, **settings)
     with ReplicaExchangeSampler(spec, tmp_path, devices=[None, None]) as sampler:
         sampler.initialize(x, box, water_on=on)
         sampler.run(2, record_stride=1)
         assert len(sampler.workers) == 2
         if gc:
             masks = sampler.arrays.won[sampler.cur].copy()
-            assert (np.count_nonzero(masks != on, axis=1) <= 1).all()
+            assert (np.count_nonzero(masks != on, axis=1) <= 2).all()
     data = read_samples(tmp_path)
     trials = data["ncmc"]
     assert trials.shape == (2, 2, 1 if gc else 2, 8)
@@ -113,7 +112,7 @@ def test_spawned_workers_record_trials_by_state_and_preserve_masks(tmp_path, gc)
     np.testing.assert_allclose(np.linalg.det(data["box"].astype(float)), data["volume"], rtol=1e-5)
     assert data["workers"][:, :, 1].tolist() == [[0, 1], [0, 1]]
     if gc:
-        np.testing.assert_array_equal(data["active_waters"][0], on.sum(axis=1))
+        assert (np.abs(data["active_waters"][0] - on.sum(axis=1)) <= 1).all()
         np.testing.assert_array_equal(data["active_waters"][1], masks.sum(axis=1))
     else:
         assert (data["active_waters"] == len(waters)).all()
@@ -121,7 +120,7 @@ def test_spawned_workers_record_trials_by_state_and_preserve_masks(tmp_path, gc)
         valid = trials[..., 0] == flag
         np.testing.assert_array_equal(counts[..., 2*k], valid.sum(axis=2))
         np.testing.assert_array_equal(counts[..., 2*k+1], (valid & (trials[..., 1] == 1)).sum(axis=2))
-    assert sum(row["attempts"] for row in trial_summary(data, 2)["by_phase"]["equilibration"]) == (2 if gc else 6)
+    assert sum(row["attempts"] for row in trial_summary(data, 2)["by_phase"]["equilibration"]) == (4 if gc else 6)
     if gc:
         np.testing.assert_array_equal(counts[1, :, 4], trials[1, :, 0, 4])
         with ReplicaExchangeSampler(spec, tmp_path, inline=True) as sampler:
@@ -132,18 +131,17 @@ def test_spawned_workers_record_trials_by_state_and_preserve_masks(tmp_path, gc)
 @pytest.mark.parametrize("gc", [False, True])
 def test_water_trials_follow_md_and_replace_exchange_across_a_checkpoint(tmp_path, monkeypatch, gc):
     # The live integrator advances free particles. Probe its step counter at each proposal.
-    # Two replicas share the Context. The two 2.5 ps sample rows of equilibration end
-    # part-way through the 0.8 ps cycle, so production needs a new clock.
+    # Two replicas share one Context. Water attempts start again in the first production slot.
     system = mm.System()
     system.addParticle(12.)
     waters = np.array([[0]])
-    swap = WaterSwapSpec(waters, 0, 0.85, 25.6, 1., grandfep=True)
-    grand = SimpleNamespace(waters=waters, ncmc={"grandfep": True}, centre=0, radius_nm=0.85,
+    swap = WaterSwapSpec(waters, 0, 0.85, 25.6, 1.)
+    grand = SimpleNamespace(waters=waters, ncmc={}, centre=0, radius_nm=0.85,
                             initial_on=lambda: np.ones(1, dtype=bool))
     spec = LegSpec("clock", mm.XmlSerializer.serialize(system), [{}, {}], 1,
                    platform="Reference", backend="openmm", barostat="none", pressure_bar=None,
                    relocation=None if gc else swap, gcmc=grand if gc else None,
-                   grandfep_equilibration_steps=1250, steps_per_iteration=625, timestep_fs=4., seed=1)
+                   grandfep_equilibration_steps=1200, steps_per_iteration=600, timestep_fs=4., seed=1)
     events = []
     flips = []
     monkeypatch.setattr(LegSpec, "lambda_states", lambda s: [0, 1])
@@ -156,7 +154,7 @@ def test_water_trials_follow_md_and_replace_exchange_across_a_checkpoint(tmp_pat
 
         def attempt(state, *, equilibration=False):
             events.append((context.getStepCount(), equilibration))
-            return dict.fromkeys(COUNTS, 0) | {"trial": (1, 0, 0., 0., 1, 12800, 0, 0),
+            return dict.fromkeys(COUNTS, 0) | {"trial": (1, 0, 0., 0., 1, 3160, 0, 0),
                                                "accepted": False, "direction": "in"}
 
         mover = SimpleNamespace(attempt=attempt, engine="probe", set_on=lambda on: None,
@@ -168,17 +166,16 @@ def test_water_trials_follow_md_and_replace_exchange_across_a_checkpoint(tmp_pat
             flips.append(context.getStepCount())
             return {"group": 0, "accepted": True}
 
-        return SimpleNamespace(attempt=attempt), 625
+        return SimpleNamespace(attempt=attempt), 600
 
     monkeypatch.setattr("cufep.sampling.worker.water_movers", mocks)
     monkeypatch.setattr("cufep.sampling.worker.flip_mover", flip)
     with ReplicaExchangeSampler(spec, tmp_path, inline=True) as sampler:
         sampler.initialize(np.zeros((1, 3)), 2. * np.eye(3))
         sampler.run(1)
-    # First move at step 400 occurs after both replicas ran 200 MD steps and
-    # the first ran another 200. At step 625 the first replica flips at 1225.
-    assert events[:1] == ([] if gc else [(600, True)])
-    assert flips == [1225, 1250]
+    # Before the first exchange each replica runs two 200-step slots with a water move in between.
+    assert events[:2] == [(200, True), (600, True)]
+    assert flips == [1000, 1200]
     with ReplicaExchangeSampler(spec, tmp_path, inline=True) as sampler:
         assert sampler.restore()
         sampler.run(12)
@@ -199,18 +196,18 @@ def test_water_trials_follow_md_and_replace_exchange_across_a_checkpoint(tmp_pat
         assert sampler.restore() and sampler.iteration == 13
         for saved, restored in zip(previous, sampler.current_configurations(), strict=True):
             np.testing.assert_allclose(saved, restored)
-    assert [eq for _, eq in events] == [True] * (2 if gc else 6) + [False, False]
+    assert [eq for _, eq in events] == [True] * (4 if gc else 6) + [False] * 4
     assert len(flips) == 26
     data = read_samples(tmp_path)
     assert data["u"].shape == (13, 2, 2)
     trials = np.isfinite(data["ncmc"][..., 0]).sum(axis=(1, 2))
-    assert trials.tolist() == ([0, 2] if gc else [2, 4]) + [0] * 10 + [2]
-    # 6 equilibration slots and 34 production slots, of which 1/3 and 1
+    assert trials.tolist() == ([2, 2] if gc else [4, 2]) + [2] + [0] * 9 + [2]
+    # 6 equilibration slots and 33 production slots, of which 2/3 and 2
     # respectively were water attempts. With two replicas, only alternate
     # even/odd sweeps have a pair. Equal energies make every swap succeed.
-    exchanges = 6 - (1 if gc else 3) + 34 - 1
-    assert data["swaps"].sum(axis=(0, 1)).tolist() == [exchanges // 2] * 2
+    exchanges = 6 - (2 if gc else 3) + 33 - 2
+    assert data["swaps"].sum(axis=(0, 1)).tolist() == [(exchanges + 1) // 2] * 2
     with pytest.raises(ConditionsError):
-        ReplicaExchangeSampler(replace(spec, grandfep_equilibration_steps=625), tmp_path, inline=True)
+        ReplicaExchangeSampler(replace(spec, grandfep_equilibration_steps=600), tmp_path, inline=True)
     with pytest.raises(ValueError, match="GrandFEP"):
         ReplicaExchangeSampler(replace(spec, grandfep_equilibration_steps=None), tmp_path, inline=True)

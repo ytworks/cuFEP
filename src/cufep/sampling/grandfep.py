@@ -5,11 +5,8 @@ WaterMC_80l_40MD and GC_80l_40MD_31RE_200MD (prot.yml, prot_eq.yml). Index 37 di
 the two protocols. Time reversal reverses the ordered pairs of couplings, including that knot.
 """
 
-import math
-
 import openmm as mm
-
-from cufep.sampling.relocation_mc import KB_KJ_PER_MOL_K
+import openmm.unit as u
 
 # All the Coulomb weights below the junction are zero. All LJ weights above it are one.
 _LJ = (
@@ -35,34 +32,10 @@ SWAP_PATH = tuple((x, 0.) for x in (*_LJ, 0.99)) + tuple((1., q) for q in _CHARG
 GC_PATH = tuple((x, 0.) for x in (*_LJ, 0.999)) + tuple((1., q) for q in _CHARGE)
 
 
-def monitored_middle(dt, temperature, seed, monitor_group):
-    """LangevinMiddle at 1/ps with a periodic bond reporter after every constrained drift.
-
-    Use the LFMiddle splitting described in OpenMM's CustomIntegrator documentation. The
-    zero-energy reporter counts crossings through a parameter derivative. A block is issued
-    as a single integrator call. After a violation the remaining steps of the block are inert,
-    so an excursion and immediate return still reject the move at the exact crossing step.
-    """
-    md = mm.CustomIntegrator(dt)
-    md.setRandomNumberSeed(int(seed))
-    decay = math.exp(-dt)
-    sigma = math.sqrt((1 - decay**2) * KB_KJ_PER_MOL_K * temperature)
-    md.addGlobalVariable("path_count", 0)
-    md.addGlobalVariable("path_watch", 1)
-    md.addGlobalVariable("path_crossed", 0)
-    md.addPerDofVariable("unconstrained", 0)
-    md.beginIfBlock("path_crossed = 0")
-    md.addComputePerDof("v", "v + dt*f/m")
-    md.addConstrainVelocities()
-    md.addComputePerDof("x", "x + 0.5*dt*v")
-    md.addComputePerDof("v", f"{decay}*v + {sigma}*gaussian/sqrt(m)")
-    md.addComputePerDof("x", "x + 0.5*dt*v")
-    md.addComputePerDof("unconstrained", "x")
-    md.addConstrainPositions()
-    md.addComputePerDof("v", "v + (x-unconstrained)/dt")
-    md.addComputeGlobal("path_count", "path_count+1")
-    md.beginIfBlock("path_watch = 1")
-    md.addComputeGlobal("path_crossed", f"deriv(energy{monitor_group},ws_monitor)")
-    md.endBlock()
-    md.endBlock()
-    return md
+def switching_integrator(temperature_K, friction_per_ps, seed):
+    """Both water protocols propagate the 79 interior knots at the ordinary 4 fs step."""
+    integrator = mm.LangevinMiddleIntegrator(temperature_K * u.kelvin, friction_per_ps / u.picosecond,
+                                             4 * u.femtosecond)
+    integrator.setConstraintTolerance(1e-6)
+    integrator.setRandomNumberSeed(int(seed))
+    return integrator

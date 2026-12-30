@@ -12,9 +12,8 @@ from pydantic import ValidationError
 from test_gcmc import ideal_spec, spec_of
 from test_water_swap import _small, _snapshot
 
-from cufep.alchemy.factory import make_alchemical_system
 from cufep.rbfe.config import RbfeConfig
-from cufep.sampling.gcmc import ghosts_off
+from cufep.sampling.gcmc import GcmcError, ghosts_off
 from cufep.sampling.gcncmc import GrandCanonicalMover
 from cufep.sampling.worker import LegSpec, water_movers
 from cufep.workflow import WorkflowError, gcmc_record, water_moves_of
@@ -25,54 +24,63 @@ def _ideal_mover():
     system = mm.XmlSerializer.clone(old.context.getSystem())
     system.removeForce(system.getNumForces() - 1)
     moves = ideal_spec(system, 16, 3, 0.75, 1.5, attempts=1, batch_size=1,
-                       ncmc={"stages": 2, "steps_per_stage": 2})
+                       centre=0, interval_ps=25.6, ncmc={})
     ctx = reference_context(system, x, box)
     ctx.setVelocitiesToTemperature(300.0, 15)
     spec = LegSpec("complex", mm.XmlSerializer.serialize(system), [], len(x), gcmc=moves,
-                   backend="openmm", timestep_fs=2.0)
+                   backend="openmm", timestep_fs=4., barostat="none", pressure_bar=None)
     return water_movers(spec, ctx)[2]
 
 
-@pytest.mark.parametrize("grand", [False, True])
-@pytest.mark.parametrize("live", [2, 4])
-@pytest.mark.parametrize("step", [None, 1, 2, 4])
-def test_private_step_preserves_trial_duration_and_production_interval(grand, live, step):
-    from cufep.rbfe.config import NcmcConfig
+@pytest.mark.parametrize("barostat", ["isotropic", "membrane", "none"])
+def test_trial_context_follows_the_worker_ensemble_and_friction(barostat):
     from cufep.sampling.swap_spec import WaterSwapSpec
 
     old, x, box = _small()
     system = mm.XmlSerializer.clone(old.context.getSystem())
     system.removeForce(system.getNumForces() - 1)
-    settings = NcmcConfig(switching_timestep_fs=step).model_dump()
+    system.addForce(mm.CMMotionRemover())
     kwargs = {}
+    grand = barostat == "none"
     if grand:
         kwargs["gcmc"] = ideal_spec(system, 4, 3, 0.75, 1.5, attempts=1, batch_size=1,
-                                     interval_ps=25.6, ncmc=settings)
+                                    centre=0, interval_ps=25.6, ncmc={})
     else:
-        kwargs["relocation"] = WaterSwapSpec(old.waters, 0, 0.75, 25.6, np.linalg.det(box), **settings)
+        kwargs["relocation"] = WaterSwapSpec(old.waters, 0, 0.75, 25.6, np.linalg.det(box))
     spec = LegSpec("complex", mm.XmlSerializer.serialize(system), [], len(x), backend="openmm",
-                   timestep_fs=live, **kwargs)
-    if step is not None and step > live:
-        with pytest.raises(ValueError, match="switching_timestep_fs"):
-            water_movers(spec, reference_context(system, x, box))
-        return
+                   pressure_bar=None if grand else 1.4, barostat=barostat, barostat_frequency=30,
+                   timestep_fs=4., friction_per_ps=2.1, **kwargs)
     swap, w_steps, gc, c_steps = water_movers(spec, reference_context(system, x, box))
     path, period = (gc.path, c_steps) if grand else (swap.mover, w_steps)
-    dt = path.md.getStepSize().value_in_unit(u.femtosecond)
-    assert dt == pytest.approx(step or live)
-    assert dt * path.steps_per_stage * path.stages == pytest.approx(12800.)
+    assert isinstance(path.md, mm.LangevinMiddleIntegrator)
+    assert path.md.getFriction().value_in_unit(u.picosecond**-1) == pytest.approx(2.1)
+    assert path.md.getStepSize().value_in_unit(u.femtosecond) == pytest.approx(4.)
+    assert path.md.getConstraintTolerance() == pytest.approx(1e-6)
+    assert path.md.getRandomNumberSeed() != 0
     assert period * spec.timestep_fs == 25600.
+    forces = path.trial.getSystem().getForces()
+    assert not any(isinstance(f, mm.CMMotionRemover) for f in forces)
+    controls = [f for f in forces if isinstance(f, (mm.MonteCarloBarostat, mm.MonteCarloMembraneBarostat))]
+    if grand:
+        assert not controls
+    else:
+        assert len(controls) == 1
+        control = controls[0]
+        cls = mm.MonteCarloBarostat if barostat == "isotropic" else mm.MonteCarloMembraneBarostat
+        assert isinstance(control, cls)
+        assert control.getRandomNumberSeed() != 0
+        assert control.getDefaultPressure().value_in_unit(u.bar) == pytest.approx(1.4)
+        assert control.getFrequency() == spec.barostat_frequency
 
 
 @pytest.mark.parametrize("grand", [False, True])
-@pytest.mark.parametrize("step,dynamics,reason", [
-    (4, {"timestep_fs": 2, "hmr_mass_amu": 1}, "switching_timestep_fs"),
-    (4, {"hmr_mass_amu": 1}, "hmr_mass_amu"),
-    (None, {"constraints": "none"}, "constraints"),
+@pytest.mark.parametrize("dynamics,reason", [
+    ({"timestep_fs": 2, "hmr_mass_amu": 1}, "4 fs"),
+    ({"hmr_mass_amu": 1}, "hmr_mass_amu"),
+    ({"constraints": "none"}, "constraints"),
 ])
-def test_switching_rejects_unsupported_four_fs_trials(grand, step, dynamics, reason):
-    trial = {"switching_timestep_fs": step}
-    sampling = {"gcmc": {"ncmc": trial}} if grand else {"water_swap": {"enabled": True, **trial}}
+def test_switching_rejects_unsupported_four_fs_trials(grand, dynamics, reason):
+    sampling = {"gcmc": {"ncmc": {}}} if grand else {"water_swap": {"enabled": True}}
     with pytest.raises(ValidationError, match=reason):
         RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"}, "dynamics": dynamics,
                                    "sampling": sampling})
@@ -86,14 +94,14 @@ def test_explicit_switch_cannot_override_lowered_step_on_restart(tmp_path):
 
     cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"},
                                      "sampling": {"terminal_flip": {"enabled": False},
-                                                  "gcmc": {"ncmc": {"switching_timestep_fs": 4}}}})
+                                                  "gcmc": {"ncmc": {}}}})
     edge = tmp_path / "edges" / "a~b"
     leg = edge / "repeat_0" / "complex"
     leg.mkdir(parents=True)
     made = equil_made_with(cfg, "complex", False, leg_seed(cfg, 0, "complex"))
     np.savez(leg / "equil.npz", timestep_fs=2., made_with=json.dumps(made))
     infos = {"a~b": {"legs": {"complex": {"barostat": "isotropic"}}}}
-    with pytest.raises(WorkflowError, match="switching_timestep_fs"):
+    with pytest.raises(WorkflowError, match="4 fs"):
         check_pre_equilibrations(cfg, tmp_path, [("a", "b")], infos, ["complex"])
 
     (leg / "equil.npz").unlink()
@@ -102,7 +110,7 @@ def test_explicit_switch_cannot_override_lowered_step_on_restart(tmp_path):
     record = fatal_gpu_error_record(leg / "equil.npz")
     record.write_text(json.dumps({"made_with": made, "asked_fs": 4., "timestep_fs": 2.}))
     for prepared in (infos, {"a~b": None}):
-        with pytest.raises(WorkflowError, match="switching_timestep_fs"):
+        with pytest.raises(WorkflowError, match="4 fs"):
             check_pre_equilibrations(cfg, tmp_path, [("a", "b")], prepared, ["complex"])
     record.write_text(json.dumps({"made_with": {}, "asked_fs": 4., "timestep_fs": 2.}))
     check_pre_equilibrations(cfg, tmp_path, [("a", "b")], infos, ["complex"])
@@ -113,7 +121,7 @@ def test_explicit_switch_cannot_override_lowered_step_on_restart(tmp_path):
     hrex.mkdir()
     (hrex / "checkpoint.npz").touch()
     (hrex / "manifest.json").write_text(json.dumps({"parts": [], "attrs": {"conditions": {"timestep_fs": 2.}}}))
-    with pytest.raises(WorkflowError, match="switching_timestep_fs"):
+    with pytest.raises(WorkflowError, match="Missing restrained GrandFEP window starts"):
         check_leg_reuse(cfg, edge, "complex", 0)
 
 
@@ -133,8 +141,8 @@ def test_gcncmc_replaces_failed_trial_positions_before_updating_ghosts(monkeypat
         return 1, np.nan
 
     with monkeypatch.context() as patch:
-        patch.setattr(mover.path, "_propagate", failed_step)
-        assert mover._proposal(x, box, water, True) is None
+        patch.setattr(mover.path, "_protocol_work", failed_step)
+        assert mover._proposal(x, np.zeros_like(x), box, water, True, full_box=True) is None
 
     apply = mover.trial_switch.apply
 
@@ -146,55 +154,81 @@ def test_gcncmc_replaces_failed_trial_positions_before_updating_ghosts(monkeypat
         return changed
 
     monkeypatch.setattr(mover.trial_switch, "apply", check_and_apply)
-    assert mover._proposal(x, box, water + 1, True) is not None
+    assert mover._proposal(x, np.zeros_like(x), box, water + 1, True, full_box=True) is not None
     np.testing.assert_array_equal(mover.on, before)
     np.testing.assert_array_equal(_snapshot(mover.context)[0], x)
 
 
-def test_gcncmc_ideal_gas_has_the_adams_occupancy():
-    """The switched path must sample the same Poisson law as an instantaneous move."""
+class _Draws:
+    """Force the selected direction. Keep insertion orientations and positions stochastic."""
+
+    def __init__(self, insert, whole, seed=42):
+        self.draws = iter([0.9 if whole else 0., 0.2, 0.] if insert and not whole else [0.9 if whole else 0., 0.])
+        self.insert = insert
+        self.rng = np.random.default_rng(seed)
+
+    def random(self, size=None):
+        return next(self.draws) if size is None else self.rng.random(size)
+
+    def integers(self, high):
+        return int(self.insert)
+
+    def choice(self, values):
+        return values[-1]
+
+    def normal(self, size):
+        return self.rng.normal(size=size)
+
+
+@pytest.mark.parametrize("whole", [True, False])
+def test_gc_detailed_balance_and_transferred_velocities(monkeypatch, whole):
     mover = _ideal_mover()
-    counts = [mover.attempt(None)["waters_in_the_sphere"] for _ in range(4200)][200:]
-    expected = np.exp(mover.spec.adams)
-    # Six streams of 4,000 observations on Reference gave SDs of 0.09 and
-    # 0.13 for mean and variance. Allow about three times the measured scatter.
-    assert np.mean(counts) == pytest.approx(expected, abs=0.27)
-    assert np.var(counts) == pytest.approx(expected, abs=0.40)
+    x, _, box, *_ = _snapshot(mover.context)
+    velocity = np.arange(len(x) * 3, dtype=float).reshape(-1, 3) / 100.
+    mover.context.setVelocities(velocity)
+    propagated = velocity + 1.
+    v_trial = []
+
+    def propagate():
+        v_trial.append(_snapshot(mover.path.trial)[1])
+        mover.path.trial.setVelocities(propagated)
+        return 3160, 0.
+
+    monkeypatch.setattr(mover.path, "_protocol_work", propagate)
+    mean = (np.linalg.det(box) / mover.spec.standard_volume_nm3 if whole else np.exp(mover.spec.adams))
+
+    def move(insert):
+        mover.rng = _Draws(insert, whole, 42 + len(v_trial))
+        trial = mover.attempt(None)["trial"]
+        assert trial[1] == 1 and trial[6] == int(whole)
+        return trial[3]
+
+    for n in range(9):
+        v0 = _snapshot(mover.context)[1]
+        forward = move(True)
+        chosen = mover.waters[-1 - n]
+        np.testing.assert_array_equal(v_trial[-1][0], -v0[0])
+        np.testing.assert_array_equal(v_trial[-1][chosen], -v0[mover.waters[0]])
+        live = _snapshot(mover.context)[1]
+        np.testing.assert_array_equal(live[chosen], propagated[mover.waters[0]])
+        np.testing.assert_array_equal(live[0], propagated[0])
+        reverse = move(False)
+        assert forward / reverse == pytest.approx(mean / (n+1))
+        move(True)
 
 
-def test_insertion_and_reverse_deletion_have_opposite_work():
-    from cufep.sampling.water_swap import endpoint_difference
-
-    old, x, box = _small(n=1, interactions=True)
-    system = mm.XmlSerializer.clone(old.context.getSystem())
-    system.removeForce(system.getNumForces() - 1)
-    spec = ideal_spec(system, 1, 3, 0.75, 1.5, attempts=1, batch_size=1,
-                      ncmc={"stages": 8, "steps_per_stage": 4})
-    ghosts_off(system, spec.waters.ravel())
-    x[1:] += np.array([1.45, 1.0, 1.0]) - x[1]
-    ctx = reference_context(system, x, box)
-    mover = GrandCanonicalMover(spec, ctx, 1, mm.XmlSerializer.serialize(system), 2.0)
-    path = mover.path
-
-    def trial(start, velocity, insert):
-        path._start(box, start, spec.radius_nm, insert)
-        path.trial.setVelocities(velocity)
-        _, kinetic = path._propagate()
-        end, v = _snapshot(path.trial)[:2]
-        work = kinetic + endpoint_difference(ctx, start, end, switch=mover.switch, proposed=np.array([insert]))
-        mover.set_on(np.array([insert]))
-        ctx.setPositions(end)
-        return end, v, work
-
-    y, velocity, forward = trial(x, np.zeros_like(x), True)
-    z, _, reverse = trial(y, -velocity, False)
-    assert abs(forward) > 1e-4
-    assert reverse == pytest.approx(-forward, abs=2e-7)
-    np.testing.assert_allclose(z, x, atol=1e-6)
-
-
-def test_ideal_gc_trials_rejected_moves_and_ghost_masks():
+def test_no_ghost_message_describes_the_common_cell():
     mover = _ideal_mover()
+    mover.set_on(np.ones(len(mover.waters), dtype=bool))
+    mover.rng = _Draws(True, True)
+    with pytest.raises(GcmcError, match="common-cell") as error:
+        mover.attempt(None)
+    assert "ghost_waters" not in str(error.value)
+
+
+def test_ideal_gc_trials_rejected_moves_and_ghost_masks(monkeypatch):
+    mover = _ideal_mover()
+    monkeypatch.setattr(mover.path, "_protocol_work", lambda: (3160, 0.))
     assert isinstance(mover, GrandCanonicalMover)
     accepted = set()
     for _ in range(60):
@@ -214,38 +248,26 @@ def test_ideal_gc_trials_rejected_moves_and_ghost_masks():
     assert accepted == {-1, 0, 1}
 
 
-def test_real_water_endpoints_include_the_live_dispersion_correction(dipeptides_in_water):
-    source, top, x, box, ligand, _ = dipeptides_in_water
-    system = mm.XmlSerializer.clone(source)
-    spec = spec_of(system, top, x, box, ligand, 3)
-    spec.batch_size = spec.attempts = 1
-    spec.ncmc = {"stages": 4, "steps_per_stage": 2}
-    ghosts_off(system, spec.waters[spec.ghosts].ravel())
-    live = make_alchemical_system(system, ligand, rest2=True).system
-    ctx = reference_context(live, x, box)
-    mover = GrandCanonicalMover(spec, ctx, 2, mm.XmlSerializer.serialize(live), 2.0)
-    old = mover.on
-    selected = mover.in_sphere(x, box)[-1]
-    before = ctx.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
-    kin = []
-    energy = mover.path._energy
+def test_gc_uses_the_fixed_sphere_for_the_cell_check():
+    import openmm.app as app
 
-    def kinetic():
-        kin.append(energy())
-        return kin[-1]
-
-    mover.path._energy = kinetic
-    y, proposed, work, _ = mover._proposal(x, box, selected, False)
-    np.testing.assert_array_equal(_snapshot(ctx)[0], x)
-    np.testing.assert_array_equal(mover.switch.on, old)
-    mover.set_on(proposed)
-    ctx.setPositions(y)
-    after = ctx.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
-    assert work == pytest.approx(after - before + kin[1] - kin[0], abs=1e-7)
+    mover, x, box = _small()
+    top = app.Topology()
+    chain = top.addChain()
+    top.addAtom("C", app.element.carbon, top.addResidue("LIG", chain))
+    for _ in mover.waters:
+        residue = top.addResidue("HOH", chain)
+        for name, element in (("O", app.element.oxygen), ("H1", app.element.hydrogen), ("H2", app.element.hydrogen)):
+            top.addAtom(name, element, residue)
+    args = mover.context.getSystem(), top, x, box, [0], None
+    spec = spec_of(*args, radius_margin_nm=1.5, ncmc_radius_nm=0.85)
+    assert spec.radius_nm == 0.85 and not len(spec.ghosts)
+    with pytest.raises(GcmcError, match="radius 1.01"):
+        spec_of(*args, radius_margin_nm=0.3, ncmc_radius_nm=1.01)
 
 
 @pytest.mark.needs("openff.toolkit", "rdkit", "openmmforcefields")
-def test_relative_switching_trial_obeys_the_current_hybrid_state():
+def test_relative_switching_trial_obeys_the_current_hybrid_state(monkeypatch):
     from conftest import build_hybrid_edge
     from test_rbfe_gcmc import _hybrid, _spec
 
@@ -256,15 +278,17 @@ def test_relative_switching_trial_obeys_the_current_hybrid_state():
     hybrid, top = _hybrid(edge, rest2=True)
     spec = _spec(edge, hybrid, top)
     spec.batch_size = spec.attempts = 1
-    spec.ncmc = {"stages": 4, "steps_per_stage": 2}
+    spec.ncmc = {}
+    spec.centre = int(spec.ligand_heavy[0])
     ghosts_off(hybrid.system, spec.waters[spec.ghosts].ravel())
     x, box = hybrid.positions, edge[-2]
     ctx = reference_context(hybrid.system, x, box)
-    mover = GrandCanonicalMover(spec, ctx, 14, mm.XmlSerializer.serialize(hybrid.system), 2.0)
+    mover = GrandCanonicalMover(spec, ctx, 14, mm.XmlSerializer.serialize(hybrid.system), 4.)
+    monkeypatch.setattr(mover.path, "_protocol_work", lambda: (3160, 0.))
     for lam in (0.0, 0.51, 1.0):
         set_state(ctx, HybridState(lam, rest2_scale=1.3))
-        selected = mover.in_sphere(x, box)[0]
-        y, proposed, work, _ = mover._proposal(x, box, selected, False)
+        selected = np.flatnonzero(mover.on)[0]
+        y, _, proposed, work, _ = mover._proposal(x, np.zeros_like(x), box, selected, False, full_box=True)
         assert not proposed[selected] and np.isfinite(work) and mover.on[selected]
         for key, val in ctx.getParameters().items():
             assert mover.path.trial.getParameter(key) == val
@@ -315,7 +339,7 @@ def test_switching_protocol_is_specific_to_compatible_complex_starts(tmp_path, s
     with pytest.raises(ValidationError, match="gcmc"):
         RbfeConfig.model_validate({**base, "sampling": {**sampling, "gcmc": invalid}})
     switch = sampling["water_swap"] if swap else sampling["gcmc"]["ncmc"]
-    switch["switching_timestep_fs"] = 1
+    switch["radius_nm"] = 0.7
     shorter = RbfeConfig.model_validate({**base, "sampling": sampling})
     with pytest.raises(WorkflowError, match="reschedule"):
         check_windows_settings({"settings": hybrid_settings(new, "complex")},
@@ -325,42 +349,42 @@ def test_switching_protocol_is_specific_to_compatible_complex_starts(tmp_path, s
         RbfeConfig.model_validate({**base, "sampling": sampling})
 
 
-@pytest.mark.needs("openff.toolkit", "rdkit", "openmmforcefields")
 @pytest.mark.parametrize("grand", [False, True])
 def test_trial_records_follow_each_hybrid_state_through_a_restart(tmp_path, grand):
     import openmm.app as app
-    from conftest import build_hybrid_edge
-    from test_rbfe_gcmc import _hybrid, _spec
 
     from cufep.engine.protocol import HYBRID
     from cufep.rbfe.states import HybridState
-    from cufep.sampling.gcmc import hybrid_lj_force
     from cufep.sampling.hrex import ReplicaExchangeSampler
     from cufep.sampling.storage import read_samples
     from cufep.sampling.swap_spec import WaterSwapSpec, trial_summary
     from cufep.sampling.trajectory import TrajectorySpec, export_trajectory
 
-    edge = build_hybrid_edge(with_topologies=True)
-    hybrid, top = _hybrid(edge, rest2=True)
-    x, box = hybrid.positions, edge[-2]
-    hybrid_lj_force(hybrid.system)[0].setUseLongRangeCorrection(True)
-    moves = _spec(edge, hybrid, top)
-    moves.interval_ps = 0.016
-    switch = {"stages": 2, "steps_per_stage": 2}
-    swap = None
+    old, x, box = _small(n=8)
+    system = mm.XmlSerializer.clone(old.context.getSystem())
+    system.removeForce(system.getNumForces() - 1)
+    for name, value in HybridState(0.).as_parameters().items():
+        system.getForce(0).addGlobalParameter(name, value)
+    top = app.Topology()
+    chain = top.addChain()
+    top.addAtom("C", app.element.carbon, top.addResidue("LIG", chain))
+    for _ in old.waters:
+        residue = top.addResidue("HOH", chain)
+        for name, element in (("O", app.element.oxygen), ("H1", app.element.hydrogen), ("H2", app.element.hydrogen)):
+            top.addAtom(name, element, residue)
+    moves = swap = None
     if grand:
-        moves.attempts = moves.batch_size = 1
-        moves.ncmc = switch
-        ghosts_off(hybrid.system, moves.waters[moves.ghosts].ravel())
+        moves = ideal_spec(system, len(old.waters), 3, 0.85, 1.5, attempts=1, batch_size=1, interval_ps=25.6,
+                           centre=0, ncmc={}, ghosts=np.arange(4))
     else:
-        swap = WaterSwapSpec(moves.waters, int(moves.ligand_heavy[0]), moves.radius_nm,
-                              moves.interval_ps, float(np.linalg.det(box)), **switch)
+        swap = WaterSwapSpec(old.waters, 0, 0.85, 25.6, float(np.linalg.det(box)))
+    del old
     states = [HybridState(lam).to_dict() for lam in (0., 1.)]
-    spec = LegSpec("complex", mm.XmlSerializer.serialize(hybrid.system), states, len(x), protocol=HYBRID,
+    spec = LegSpec("complex", mm.XmlSerializer.serialize(system), states, len(x), protocol=HYBRID,
                    backend="openmm", platform="Reference", pressure_bar=None if grand else 1.,
-                   barostat="none" if grand else "membrane", barostat_frequency=2, timestep_fs=2.,
-                   steps_per_iteration=4, seed=51, gcmc=moves if grand else None, relocation=swap,
-                   trajectory=TrajectorySpec.from_topology(2, top, moves if grand else None, hybrid.bonds))
+                   barostat="none" if grand else "membrane", barostat_frequency=200, timestep_fs=4.,
+                   steps_per_iteration=200, seed=51, gcmc=moves, relocation=swap, grandfep_equilibration_steps=400,
+                   trajectory=TrajectorySpec.from_topology(2, top, moves))
     masks = None
     for restore in (False, True):
         with ReplicaExchangeSampler(spec, tmp_path / "hrex", inline=True, log=lambda _: None) as sampler:
@@ -387,11 +411,11 @@ def test_trial_records_follow_each_hybrid_state_through_a_restart(tmp_path, gran
         expected = moves.waters[masks[replica] < 0.5].tolist() if grand else []
         assert frame["ghost_water_atoms"] == expected
     trials = samples["ncmc"]
-    assert trials.shape == (4, 2, 1, 6) and np.isnan(trials[::2]).all()
-    used = trials[1::2, :, 0]
+    assert trials.shape == (4, 2, 1, 8) and np.isnan(trials[1::2]).all()
+    used = trials[::2, :, 0]
     assert np.isin(used[..., :2], (0, 1)).all()
     assert ((used[..., 3] >= 0) & (used[..., 3] <= 1)).all()
-    counts = samples["gcmc" if grand else "relocations"][1::2]
+    counts = samples["gcmc" if grand else "relocations"][::2]
     np.testing.assert_array_equal(used[..., 0], counts[..., 0])
     np.testing.assert_array_equal(used[..., 1], counts[..., 1] + counts[..., 3])
     np.testing.assert_array_equal(used[1, :, 4], trial_summary(samples, 2)["waters_in_the_sphere"])

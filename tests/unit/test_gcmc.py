@@ -856,7 +856,8 @@ def test_auto_gives_the_values_of_the_water_only_under_the_conditions_they_were_
     from cufep.prep.water import BULK_WATER_CONDITIONS
     from cufep.workflow import gcmc_water_values
 
-    assert BULK_WATER_CONDITIONS == {"temperature_K": 298.15, "pressure_bar": 1.0, "cutoff_nm": 0.9}
+    assert BULK_WATER_CONDITIONS == {"temperature_K": 298.15, "pressure_bar": 1.0, "cutoff_nm": 0.9,
+                                     "ionic_strength_M": 0.15}
     auto = {"gcmc": {"enabled": True}}
     assert gcmc_water_values(Config.model_validate(dict(BASE, sampling=auto))) == (-6.09, 0.030345)
     for section, key, value in (("thermodynamics", "temperature_K", 310.0), ("thermodynamics", "pressure_bar", 2.0),
