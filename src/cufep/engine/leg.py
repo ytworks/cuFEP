@@ -144,7 +144,7 @@ def leg_context(spec, system, box, positions, velocities, device, seed: int, sta
     import openmm.unit as u
 
     from cufep.sampling.hrex import context_taken
-    from cufep.sampling.worker import backend_of
+    from cufep.sampling.worker import backend_of, integrator_of
 
     backend = backend_of(spec)
     integrator_seed, barostat_seed = leg_seeds(seed, start)
@@ -158,8 +158,7 @@ def leg_context(spec, system, box, positions, velocities, device, seed: int, sta
                                                           seed=barostat_seed))
     def made() -> tuple:
         # an integrator of its own for every attempt: one given to a Context that failed may be bound to it
-        integ = backend.make_integrator(T, spec.friction_per_ps / u.picosecond, spec.timestep_fs * u.femtoseconds,
-                                        seed=integrator_seed)
+        integ = integrator_of(spec, backend, integrator_seed)
         return backend.make_context(prepared, integ, device), integ
 
     ctx, integ = context_taken(made, "the Context of the leg", log)

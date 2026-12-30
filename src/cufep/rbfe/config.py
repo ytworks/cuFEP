@@ -344,6 +344,11 @@ class WaterSwapConfig(GcmcNcmcConfig):
     enabled: bool = False
 
 
+def disabled_ncmc(settings) -> bool:
+    """The explicit off switch is equivalent to null, with no ignored protocol options."""
+    return isinstance(settings, dict) and len(settings) == 1 and settings.get("enabled") is False
+
+
 class RbfeGcmcConfig(GcmcConfig):
     """Grand canonical moves of water in the complex leg, on by default in a relative calculation (the owner's
     decision of 2026-11-28), also where the YAML gives only some of their settings; the settings and their basis
@@ -357,6 +362,8 @@ class RbfeGcmcConfig(GcmcConfig):
     def _single_trial(cls, data):
         if isinstance(data, dict) and data.get("ncmc") is not None:
             settings = data["ncmc"]
+            if disabled_ncmc(settings):
+                return {**data, "ncmc": None}
             if isinstance(settings, dict) and settings.get("enabled") is True:
                 data = {**data, "ncmc": {k: v for k, v in settings.items() if k != "enabled"}}
             return {"attempts": 1, "batch_size": 1, "interval_ps": 25.6, **data}

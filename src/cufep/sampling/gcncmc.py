@@ -18,7 +18,7 @@ from cufep.alchemy.lrc import nearest_image
 from cufep.sampling.gcmc import COUNTS, GcmcError, GcmcMover, WaterSwitch, every_water_on
 from cufep.sampling.grandfep import GC_PATH
 from cufep.sampling.relocation_mc import check_cell, random_rotations
-from cufep.sampling.water_swap import REASONS, WaterSwapMover, endpoint_difference
+from cufep.sampling.water_swap import REASONS, WaterSwapMover, endpoint_difference, on_step_velocities
 
 
 class _WaterPath(WaterSwapMover):
@@ -131,7 +131,8 @@ class GrandCanonicalMover(GcmcMover):
         try:
             result = None
             if len(choices):
-                result = self._proposal(x, v, box, int(self.rng.choice(choices)), insert, full_box=full_box)
+                result = self._proposal(x, on_step_velocities(self.context, v), box,
+                                        int(self.rng.choice(choices)), insert, full_box=full_box)
             if result is not None:
                 y, velocity, proposed, work, count = result
                 log_p = (b - math.log(count) if insert else math.log(len(choices)) - b)
@@ -140,7 +141,7 @@ class GrandCanonicalMover(GcmcMover):
                 if self.rng.random() < probability:
                     self.set_on(proposed)
                     self.context.setPositions(y)
-                    self.context.setVelocities(velocity)
+                    self.path.commit_velocities(velocity)
                     x = y
                     counts[direction + "_accepted"] += 1
                     self.reason = "accepted"

@@ -25,9 +25,12 @@ Grand canonical moves of water (``sampling.gcmc``, on by default in the complex 
 from __future__ import annotations
 
 import time
+import zlib
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar
+from zipfile import BadZipFile
 
 import numpy as np
 
@@ -374,25 +377,45 @@ def _require_water_starts(hrex: Path) -> None:
                             "Restore start_configs.npz or use --reschedule")
 
 
+@contextmanager
+def _reading_window_file(path):
+    """Keep archive and NumPy read errors inside the workflow's refusal-before-writing path."""
+    try:
+        yield
+    except (OSError, EOFError, BadZipFile, zlib.error, ValueError, TypeError, KeyError, IndexError) as exc:
+        raise WorkflowError(f"{path}: cannot read the saved window data ({exc}). "
+                            "Restore the original file or use --reschedule") from exc
+
+
 def _check_fixed_cell(leg_dir: Path, box: np.ndarray | None, *, common_cell=False) -> None:
     """The live correction must use the cell of the checkpoint or the retained window starts."""
-    from cufep.workflow import fixed_cell_of
+    from cufep.alchemy.schedule import Schedule
+    from cufep.workflow import has_starts_of
 
+    path = leg_dir / "hrex" / "checkpoint.npz"
+    schedule_file = leg_dir / "schedule.yaml"
+    schedule = Schedule.load(schedule_file) if schedule_file.exists() else None
+    if not path.exists():
+        # GCNCMC starts, including all boxes and masks, were already verified by check_starts.
+        if common_cell or schedule is None:
+            return
+        path = leg_dir / "start_configs.npz"
+        with _reading_window_file(path):
+            if not has_starts_of(leg_dir, schedule):
+                return
+    with _reading_window_file(path), np.load(path, allow_pickle=False) as data:
+        cells = data["boxes"]
+        if (cells.ndim == 3 and cells.shape[1:] == (3, 3) and len(cells)
+                and (schedule is None or len(cells) == len(schedule.states))
+                and box is not None and np.shape(box) == (3, 3) and np.isfinite(cells).all()
+                and np.allclose(cells, box, atol=1e-6, rtol=0)):
+            return
     if common_cell:
-        checkpoint = leg_dir / "hrex" / "checkpoint.npz"
-        if checkpoint.exists():
-            with np.load(checkpoint, allow_pickle=False) as data:
-                cells = data.get("boxes")
-                if (cells is None or cells.ndim != 3 or cells.shape[1:] != (3, 3) or not len(cells)
-                        or box is None or not np.allclose(cells, box, atol=1e-6, rtol=0)):
-                    raise WorkflowError(f"{leg_dir}: saved fixed cell differs from the GCNCMC common cell. "
-                                        "Restore matching start_configs.npz and checkpoint.npz or use --reschedule")
-        return
-    kept = fixed_cell_of(leg_dir)
-    if kept is not None and (box is None or not np.allclose(kept, box, atol=1e-6, rtol=0)):
-        reason = "has no matching pre-equilibration" if box is None else "differs from the pre-equilibration"
-        raise WorkflowError(f"{leg_dir}: saved fixed cell {reason} for the dispersion correction. "
-                            "Restore the matching equil.npz or use --reschedule")
+        raise WorkflowError(f"{path}: saved fixed cell differs from the GCNCMC common cell. "
+                            "Restore matching start_configs.npz and checkpoint.npz or use --reschedule")
+    reason = "has no matching pre-equilibration" if box is None else "differs from the pre-equilibration"
+    raise WorkflowError(f"{path}: saved fixed cell {reason} for the dispersion correction. "
+                        "Restore the matching equil.npz or use --reschedule")
 
 
 def fixed_box_system(rcfg, built, gcmc, box, leg_dir=None):
@@ -634,7 +657,8 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
         from cufep.rbfe.water_start import check_starts
         from cufep.workflow import stored_windows
 
-        stored = stored_windows(leg_dir, leg, STAGES, hybrid_settings(rcfg, leg), quiet)
+        with _reading_window_file(start_file):
+            stored = stored_windows(leg_dir, leg, STAGES, hybrid_settings(rcfg, leg), quiet)
         if stored is not None:
             check_starts(stored[1], stored[2], gcmc_in(rcfg, leg))
             if rcfg.alchemy.ligand_lj_lrc and gcmc_in(rcfg, leg):
@@ -642,9 +666,11 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
         else:
             _require_water_starts(hrex)
     if "gamd" in schedule.provenance:
-        has_starts_of(leg_dir, schedule)
+        with _reading_window_file(start_file):
+            has_starts_of(leg_dir, schedule)
     if start_file.exists():
-        made = start_record_of(start_file)
+        with _reading_window_file(start_file):
+            made = start_record_of(start_file)
         if starts_are_of(made, schedule):                  # start configurations of other windows are made again
             # (the windows and their start configurations are made without terminal flip moves: their record
             # holds the settings without them)
@@ -670,8 +696,9 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
         # (third review of PR #21: such a leg of a System this version builds otherwise was refused after the run
         # had replaced resolved_config.yaml). With its start configurations the replica exchange takes the
         # conditions of this run for a leg without samples (LegStorage.check_conditions)
-        if not (hrex / "checkpoint.npz").exists() or has_starts_of(leg_dir, schedule):
-            return
+        with _reading_window_file(start_file):
+            if not (hrex / "checkpoint.npz").exists() or has_starts_of(leg_dir, schedule):
+                return
         conditions = start_conditions(leg_dir)
     if conditions is None:
         raise WorkflowError(f"the samples in {hrex} do not record their conditions; nothing was changed")
@@ -987,7 +1014,8 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
 
         ls = rcfg.lambda_schedule
         # ---- 3. lambda windows ---------------------------------------------------------------
-        stored = stored_windows(leg_dir, job.leg, STAGES, settings, log)
+        with _reading_window_file(leg_dir / "start_configs.npz"):
+            stored = stored_windows(leg_dir, job.leg, STAGES, settings, log)
         if stored is not None:
             schedule, configs, _made = stored
             check_scale(schedule)
@@ -1278,7 +1306,7 @@ def md_of_leg(leg_dir: Path, schedule, samples: dict) -> dict:
     def recorded(read):
         try:
             return read()
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        except (OSError, EOFError, BadZipFile, zlib.error, ValueError, KeyError, TypeError, AttributeError):
             return None
 
     def windows():
@@ -1350,8 +1378,11 @@ def hybrid_leg_result(leg_dir: Path, analysis, run_record: dict, built: HybridLe
         from cufep.workflow import start_record_of
 
         start_file = Path(leg_dir) / "start_configs.npz"
-        metadata = start_record_of(start_file).get("grandfep_npt") if start_file.exists() else None
+        with _reading_window_file(start_file):
+            metadata = start_record_of(start_file).get("grandfep_npt") if start_file.exists() else None
         if metadata is not None:
+            if not isinstance(metadata, dict):
+                raise WorkflowError(f"{start_file}: invalid grandfep_npt record")
             result["grandfep_npt"] = metadata
     if "water_swap" in (of["conditions"] or {}).get("settings", {}):
         from cufep.workflow import relocation_numbers

@@ -63,6 +63,16 @@ def test_settings_a_relative_run_cannot_take_are_refused_when_read(more, message
         RbfeConfig.model_validate(_minimal(**more))
 
 
+def test_disabled_ncmc_keeps_instantaneous_settings():
+    def sampling(**gcmc):
+        return RbfeConfig.model_validate(_minimal(sampling={"gcmc": gcmc})).sampling
+
+    assert sampling(ncmc={"enabled": False}) == sampling()
+    assert sampling(attempts=12, batch_size=6, ncmc={"enabled": False}) == sampling(attempts=12, batch_size=6)
+    with pytest.raises(ValueError, match="ncmc"):
+        sampling(ncmc={"enabled": False, "radius_nm": 0.5})
+
+
 @pytest.mark.parametrize("settings, start", [
     ({}, 12), ({"candidates": 11}, 11), ({"max_windows": 10}, 10),
     ({"candidates": 9, "max_windows": 11}, 9), ({"candidates": 11, "max_windows": 8}, 8),

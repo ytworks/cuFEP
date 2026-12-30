@@ -114,6 +114,52 @@ def test_fixed_cell_is_checked_before_resuming_windows_without_samples(tmp_path,
     assert before == {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
 
 
+@pytest.mark.parametrize("checkpoint", [True, False])
+def test_instantaneous_gcmc_checks_every_retained_cell_and_reports_damaged_files(tmp_path, checkpoint):
+    from cufep.alchemy.schedule import fixed_schedule
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.leg import STAGES, hybrid_settings, leg_reuse_problem
+    from cufep.workflow import publish_windows
+
+    cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"},
+                                     "alchemy": {"ligand_lj_lrc": True},
+                                     "sampling": {"terminal_flip": {"enabled": False}}})
+    leg = tmp_path / "repeat_0" / "complex"
+    (leg / "hrex").mkdir(parents=True)
+    schedule = fixed_schedule(STAGES, {"morph": 2}, rest2_scale=cfg.sampling.rest2.scale)
+    xyz, box = np.zeros((1, 3)), np.eye(3) * 3.
+    boxes = [box, box * 1.1, box]
+    record = {"settings": hybrid_settings(cfg, "complex")}
+    publish_windows(leg, schedule, [(xyz, box if checkpoint else b, xyz) for b in boxes], record, leg="complex")
+    np.savez(leg / "equil.npz", box=box, timestep_fs=4.)
+    file = leg / "start_configs.npz"
+    if checkpoint:
+        file = leg / "hrex" / "checkpoint.npz"
+        np.savez(file, boxes=boxes)
+    for damaged in (False, True):
+        if damaged:
+            file.write_bytes(b"PK\x03\x04truncated")
+        before = {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
+        problem = leg_reuse_problem(cfg.model_dump(mode="json"), str(tmp_path), "complex", 0)
+        assert problem and file.name in problem
+        assert before == {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
+
+
+def test_water_result_reports_a_damaged_start_record(tmp_path, monkeypatch):
+    from cufep.engine import leg
+    from cufep.rbfe.leg import hybrid_leg_result
+    from cufep.workflow import WorkflowError
+
+    (tmp_path / "start_configs.npz").write_bytes(b"broken")
+    data = {"conditions": {"gcmc_site": {"centre": 0}}, "samples": {}, "first": 0}
+    monkeypatch.setattr(leg, "path_result", lambda *a, **k: ({"analysis": {}}, data))
+    with pytest.raises(WorkflowError, match="start_configs.npz"):
+        hybrid_leg_result(tmp_path, {}, {})
+    np.savez(tmp_path / "start_configs.npz", made_with='{"grandfep_npt": ["bad record"]}')
+    with pytest.raises(WorkflowError, match="start_configs.npz"):
+        hybrid_leg_result(tmp_path, {}, {})
+
+
 @pytest.mark.parametrize("missing", [True, False])
 def test_ncmc_saved_samples_require_the_original_window_starts(tmp_path, missing):
     from cufep.alchemy.schedule import fixed_schedule
@@ -133,7 +179,7 @@ def test_ncmc_saved_samples_require_the_original_window_starts(tmp_path, missing
     cfgs = [(xyz, box, xyz, np.array([True, False]))] * 3
     digest = ws._digest(np.stack(c) for c in zip(*cfgs, strict=True))
     record = {"settings": hybrid_settings(cfg, "complex"), "states": [s.to_dict() for s in schedule.states],
-              "grandfep_npt": dict(ps_per_window=ws.NPT_PS, spring_kj_mol_nm2=ws.SPRING_K,
+              "grandfep_npt": dict(integrator="baoab", ps_per_window=ws.NPT_PS, spring_kj_mol_nm2=ws.SPRING_K,
                                    box_scale=ws.BOX_SCALE, starts_sha256=digest)}
     publish_windows(leg, schedule, cfgs, record, leg="complex")
     store = LegStorage(leg / "hrex", 3, 3)

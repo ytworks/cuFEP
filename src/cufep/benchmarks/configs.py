@@ -102,9 +102,14 @@ def merged(base: dict, top: dict, *, _path=()) -> dict:
     out = copy.deepcopy(base)
     # Dumped examples carry instantaneous GCMC defaults. A switch of mover gets
     # the same defaults as a direct RBFE YAML, retaining explicit overrides.
-    if _path == ("sampling", "gcmc") and top.get("ncmc") is not None and base.get("ncmc") is None:
-        for key in ("attempts", "batch_size", "interval_ps"):
-            out.pop(key, None)
+    if _path == ("sampling", "gcmc") and top.get("ncmc") is not None:
+        from cufep.rbfe.config import disabled_ncmc
+
+        if disabled_ncmc(top["ncmc"]):
+            top = {**top, "ncmc": None}
+        elif base.get("ncmc") is None:
+            for key in ("attempts", "batch_size", "interval_ps"):
+                out.pop(key, None)
     if (_path == ("sampling",) and isinstance(top.get("water_swap"), dict)
             and top["water_swap"].get("enabled") and "gcmc" not in top):
         out.pop("gcmc", None)

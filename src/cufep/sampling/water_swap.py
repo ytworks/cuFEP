@@ -29,6 +29,7 @@ from cufep.alchemy.lrc import nearest_image
 from cufep.sampling.grandfep import SWAP_PATH, switching_integrator
 from cufep.sampling.relocation_mc import (
     KB_KJ_PER_MOL_K,
+    RelocationError,
     check_cell,
     image_within_half_a_cell,
     random_rotations,
@@ -117,6 +118,11 @@ def _check_waters(system, nb, waters, centre):
             count, get, width = force.getNumAngles(), force.getAngleParameters, 3
         elif isinstance(force, (mm.PeriodicTorsionForce, mm.CustomTorsionForce)):
             count, get, width = force.getNumTorsions(), force.getTorsionParameters, 4
+        elif isinstance(force, mm.CMAPTorsionForce):
+            # The map index precedes two complete torsions, not necessarily consecutive.
+            if any(sites.intersection(force.getTorsionParameters(k)[1:]) for k in range(force.getNumTorsions())):
+                raise ValueError(f"{force.getName()} acts on a water")
+            continue
         elif isinstance(force, mm.CustomExternalForce):
             count, get, width = force.getNumParticles(), force.getParticleParameters, 1
         elif isinstance(force, mm.CustomCompoundBondForce) and force.getName() == "cufep_boresch_restraint":
@@ -206,8 +212,9 @@ def _trial_system(live, waters, centre, *, grand, seed):
     for (i, j), (a, b) in zip(combinations(old, 2), combinations(new, 2)):
         system.addConstraint(a, b, constraints[tuple(sorted((i, j)))])
         nb.addException(a, b, 0.0, 1.0, 0.0)
-    # The live Context supplies the dispersion correction for both endpoint cells.
-    nb.setUseDispersionCorrection(False)
+    # Retain the bulk dispersion term during pressure moves (GrandFEP NPT.py:911).
+    # Its small change from moving the switched LJ sites into a separate force
+    # is included in the live/trial differences at the two actual volumes.
     eps = f"(eps1+de1*{REST2_DS})*(eps2+de2*{REST2_DS})" if offsets.any() else "eps1*eps2"
     lj = mm.CustomNonbondedForce(f"4*ws*sqrt({eps})*x*(x-1);"
                                 "x=s6/(r^6+0.5*shift*s6);s6=(0.5*(sig1+sig2))^6;" + _WATER_PAIR)
@@ -242,6 +249,30 @@ def _trial_system(live, waters, centre, *, grand, seed):
     return system
 
 
+def _leapfrog(context):
+    return isinstance(context.getIntegrator(), (mm.LangevinMiddleIntegrator, mm.VerletIntegrator))
+
+
+def on_step_velocities(context, velocities, *, timestep_fs=None):
+    """Advance leapfrog velocities (nm/ps) by half a kick at the live positions.
+
+    An explicit signed step converts from another integrator's clock, e.g. when
+    loading a leapfrog start into BAOAB. Project the result after setting it in
+    the destination Context. In a BAOAB chain both clocks already agree.
+    """
+    integrator = context.getIntegrator()
+    if timestep_fs is None:
+        if not _leapfrog(context):
+            return velocities
+        timestep_fs = integrator.getStepSize().value_in_unit(u.femtosecond)
+    state = context.getState(getForces=True, groups=integrator.getIntegrationForceGroups())
+    force = state.getForces(asNumpy=True).value_in_unit(_ENERGY / u.nanometer)
+    system = context.getSystem()
+    mass = np.array([system.getParticleMass(i).value_in_unit(u.dalton) for i in range(len(force))])[:, None]
+    acceleration = np.divide(force, mass, out=np.zeros_like(force), where=mass > 0)
+    return velocities + 0.0005 * timestep_fs * acceleration
+
+
 class WaterSwapMover:
     """An NPT water transfer kernel for a stock OpenMM Context. Units are nm, ps and kelvin.
 
@@ -273,8 +304,11 @@ class WaterSwapMover:
             raise ValueError("water swap needs a positive finite reference volume")
         check_cell(box, self.radius * np.cbrt(volume / self.volume), 0.0)
         self.grand = grand
-        self.live_endpoints = trial_source is not None
         source = context.getSystem() if trial_source is None else trial_source
+        self.live_endpoints = trial_source is not None or any(
+            (isinstance(f, mm.NonbondedForce) and f.getUseDispersionCorrection())
+            or (isinstance(f, mm.CustomNonbondedForce) and f.getUseLongRangeCorrection())
+            for f in source.getForces())
         self._system = _trial_system(source, self.waters, self.centre, grand=grand,
                                      seed=self.rng.integers(1, 2**31))
         if any(name.startswith("ws_") for name in context.getParameters()):
@@ -313,14 +347,26 @@ class WaterSwapMover:
         self.trial.setPositions(positions)
         reversed_v = -velocities
         self.trial.setVelocities(reversed_v)
-        if into_site or not self.grand:
-            # A leapfrog velocity of the production system is at a half step.
-            # Only project the newly sampled water, preserving every MD velocity.
+        if _leapfrog(self.context):
+            # A direct caller may supply leapfrog velocities. The half kick
+            # uses live forces before the trial relabels and rotates waters.
+            self.trial.applyVelocityConstraints(self.md.getConstraintTolerance())
+        elif into_site or not self.grand:
+            # Incoming BAOAB velocities are on step. Project only the new water.
             new = self.waters[0] if self.grand else slice(-3, None)
             self.trial.applyVelocityConstraints(self.md.getConstraintTolerance())
             projected = self.trial.getState(getVelocities=True).getVelocities(asNumpy=True).value_in_unit(_VELOCITY)
             reversed_v[new] = projected[new]
             self.trial.setVelocities(reversed_v)
+
+    def commit_velocities(self, velocities):
+        """The proposed box, positions and water mask are already in the live Context."""
+        if _leapfrog(self.context):
+            dt = self.context.getIntegrator().getStepSize().value_in_unit(u.femtosecond)
+            self.context.setVelocities(on_step_velocities(self.context, velocities, timestep_fs=-dt))
+            self.context.applyVelocityConstraints(self.md.getConstraintTolerance())
+        else:
+            self.context.setVelocities(velocities)
 
     def _protocol_work(self):
         """Accumulate fixed-coordinate potential changes. Only interior knots propagate.
@@ -390,7 +436,7 @@ class WaterSwapMover:
         new = anchor + relative @ rotation
         coords = x[order]
         coords[slot] = x[chosen[0]] + relative
-        velocities = state.getVelocities(asNumpy=True).value_in_unit(_VELOCITY)
+        velocities = on_step_velocities(self.context, state.getVelocities(asNumpy=True).value_in_unit(_VELOCITY))
         self._start(box, np.vstack((coords, new)), np.vstack((velocities[order], self._water_velocity(rotation))),
                     into_site)
         steps, work = self._protocol_work()
@@ -404,7 +450,12 @@ class WaterSwapMover:
         if not (np.isfinite(y).all() and np.isfinite(v).all() and 0 < volume_t < math.inf):
             return WaterSwapResult(into_site, False, steps, "nonfinite work")
         radius_t = self.radius * np.cbrt(volume_t / self.volume)
-        check_cell(box_t, radius_t, 0.0)
+        try:
+            check_cell(box_t, radius_t, 0.0)
+        except RelocationError:
+            # A trial contraction can make the final region ambiguous even
+            # when the live cell is valid. No reverse proposal is defined.
+            return WaterSwapResult(into_site, False, steps, "region crossing")
         d = image_within_half_a_cell(y[[slot[0], -3]] - y[self.centre], box_t)
         old_inside, new_inside = np.linalg.norm(d, axis=1) < radius_t
         if old_inside == into_site or new_inside != into_site:
@@ -427,7 +478,8 @@ class WaterSwapMover:
         try:
             self.context.setPeriodicBoxVectors(*box_t)
             self.context.setPositions(y)
-            self.context.setVelocities(-v[order])
+            # GrandFEP NPT.py:1599,1740 reverses again on acceptance.
+            self.commit_velocities(-v[order])
         except Exception:
             self.context.setPeriodicBoxVectors(*box)
             self.context.setPositions(state.getPositions())

@@ -61,6 +61,8 @@ sampling:
 ```
 
 An empty `ncmc: {}` or `ncmc: {enabled: true}` selects these same site defaults.
+`ncmc: {enabled: false}` alone is equivalent to omitting `ncmc`. It leaves
+instantaneous GCMC and its attempt count, batch size and interval intact.
 GCNCMC uses one trial per scheduled move with no preliminary energy screen.
 Omit the instantaneous GCMC batch settings. The resolved values are
 `attempts: 1`, `batch_size: 1`, `interval_ps: 25.6` and `ghost_waters: auto`.
@@ -112,10 +114,16 @@ the output uses the atom numbering of the hybrid system.
 
 For GCNCMC, [the five minimisations][compression] use cells interpolated from
 the window cell to the common cell at fractions 0, ¼, ½, ¾ and 1. cuFEP
-translates whole molecules at each change, carries forward the previous
-minimum and keeps the window's water mask. It then draws new thermal velocities
+translates whole molecules at each change, projects the positions onto the
+constraints after each minimisation and keeps the window's water mask.
+It then draws new thermal velocities
 and applies velocity constraints. Each replica carries its own water mask
 throughout sampling in the common cell.
+
+The start record and sample conditions identify BAOAB. Completed estimates
+from earlier implementations remain readable. A 3,160-step LFMiddle start
+cannot be continued as BAOAB, and their results cannot share one network.
+The older 3,200-step records retain their original trial definitions.
 
 ## Switching and records
 
@@ -158,9 +166,18 @@ with 40 steps of 4 fs. A completed trial therefore adds **3,160 steps
 propagation block. Site membership is checked at the endpoints. A switching
 oxygen that crosses the boundary and returns during a trial remains eligible.
 
-cuFEP uses a separate stock OpenMM Context on the production device with
-`LangevinMiddleIntegrator`, the configured `dynamics.friction_per_ps` and
-constraint tolerance 10⁻⁶. The trial starts by reversing the velocities.
+The complex uses [BAOAB][integrators] for restrained NPT, HREX equilibration,
+production and switching. A constrained OpenMM CustomIntegrator implements
+the [V R O R V splitting][baoab] with `dynamics.friction_per_ps`, a 4 fs
+step and constraint tolerance 10⁻⁶. Positions and velocities share the same
+time. Initial window preparation supplies [half-step velocities][lfmiddle].
+At entry to restrained NPT cuFEP advances them by half a force kick and
+projects the velocities onto the constraints. It never repeats this conversion
+between BAOAB segments or on restart.
+
+Normal MD retains the configured force backend, including cuPotential.
+Switching uses a separate stock OpenMM Context on the production device.
+The trial starts by reversing the velocities.
 Only a newly placed water gets a random orientation and fresh projected
 thermal velocities. Rejection preserves the original positions, velocities,
 cell and water mask.
@@ -179,7 +196,16 @@ source S, the sphere or its complement. Place an auxiliary water uniformly
 in the target T. An empty source rejects the move. Keep the production
 barostat type and frequency during the trial. At the end the outgoing oxygen
 must still be in S and the incoming oxygen in T, measured relative to the
-current ligand atom in the final box.
+current ligand atom in the final box. If the final trial box cannot contain
+the sphere, the move is rejected as a region crossing. An invalid live box
+still stops the leg.
+
+The trial inherits the [bulk dispersion setting][bulk]. The physical endpoint
+energies include any residual difference from the trial, including the ligand
+tail if enabled. The barostat belongs to the persistent trial Context. Its
+counter and adaptive proposal width continue between attempts. With the
+default frequency of 25 steps, 3,160 steps span 126 or 127 pressure attempts
+depending on the starting phase. A new Context starts a new counter.
 
 cuFEP scales the radius as `r = radius_nm × (V / V_prepared)^(1/3)`.
 This keeps the sphere's volume fraction constant for a rhombic dodecahedron
@@ -195,7 +221,11 @@ min(1, exp(−βW) × N_S(start) × V_T(start) / (N_T(end) × V_S(end))).
 The reverse selection count includes the incoming water. On acceptance,
 cuFEP replaces the outgoing water with the incoming one, restores the
 physical atom order, reverses the propagated velocities again and commits
-the final cell.
+the final cell. This second reversal follows [GrandFEP WaterMC][swap].
+It differs from GCNCMC, which reverses once. Whether the two reversals
+preserve the stationary distribution of interleaved MD and Water-Swap
+remains an open question. An isolated acceptance-ratio check cannot
+establish that property.
 
 ### GCNCMC acceptance
 
@@ -276,6 +306,10 @@ set, [export the trajectories](rbfe-windows.md) to inspect the λ windows and
 their per-frame ghost-water atom lists.
 
 [paper]: https://doi.org/10.1021/acs.jctc.6c00593
+[integrators]: https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/sampler/base.py#L189-L198
+[baoab]: https://openmmtools.readthedocs.io/en/stable/_modules/openmmtools/integrators.html#BAOABIntegrator
+[lfmiddle]: https://docs.openmm.org/latest/api-python/generated/openmm.openmm.LangevinMiddleIntegrator.html
+[bulk]: https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/sampler/NPT.py#L911
 [grandfep]: https://github.com/deGrootLab/GrandFEP/tree/5e94f82e10c657dbeccace07fe3febd077828524
 [reference]: https://github.com/deGrootLab/GrandFEP/blob/5e94f82e10c657dbeccace07fe3febd077828524/grandfep/mdrun/mdrun_re.py#L169-L211
 [compression]: https://github.com/deGrootLab/GrandFEP/blob/5e94f82e10c657dbeccace07fe3febd077828524/Script/run_GC_prep_box.py#L162-L195

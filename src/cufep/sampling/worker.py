@@ -36,7 +36,7 @@ class LegSpec:
     backend: str = "cupotential"
     precision: str = "mixed"
     platform: str = "CUDA"
-    integrator: str = "nv"               # cuPotential backend only: nv | stock
+    integrator: str = "nv"               # nv | stock (LFMiddle), or baoab on either backend
     temperature_K: float = 298.15
     pressure_bar: float | None = 1.0     # None -> constant volume
     barostat: str = "isotropic"          # isotropic | membrane | none
@@ -107,6 +107,7 @@ class LegSpec:
             raise ValueError("BAR placement requires hybrid NPT replica exchange without MC moves")
         if self.grandfep_equilibration_steps is not None:
             check_clock(self)
+            self.integrator = "baoab"
         for name, ids in (("state_ids", self.state_ids), ("parent_state_ids", self.parent_state_ids)):
             if ids is not None and len(ids) != len(self.states):
                 raise ValueError(f"{name}: {len(ids)} for {len(self.states)} states")
@@ -459,8 +460,25 @@ def backend_of(spec: LegSpec):
 
     kwargs = dict(precision=spec.precision, platform=spec.platform, cpu_threads=spec.cpu_threads)
     if spec.backend in ("cupotential", "cupo"):
-        kwargs.update(integrator=spec.integrator, box_safety=spec.box_safety)
+        # cuPotential still supplies the forces. Only its own LFMiddle removes
+        # COM motion internally, so retain the System's policy with BAOAB.
+        kwargs.update(integrator="stock" if spec.integrator == "baoab" else spec.integrator,
+                      box_safety=spec.box_safety)
     return get_backend(spec.backend, **kwargs)
+
+
+def integrator_of(spec: LegSpec, backend, seed):
+    """Use the same velocity convention in pool workers and inline windows."""
+    import openmm.unit as u
+
+    if spec.integrator == "baoab":
+        from cufep.sampling.grandfep import switching_integrator
+
+        if spec.timestep_fs != 4:
+            raise ValueError("GrandFEP BAOAB requires 4 fs")
+        return switching_integrator(spec.temperature_K, spec.friction_per_ps, seed)
+    return backend.make_integrator(spec.temperature_K * u.kelvin, spec.friction_per_ps / u.picosecond,
+                                   spec.timestep_fs * u.femtosecond, seed=seed)
 
 
 class ReplicaWorker:
@@ -491,8 +509,7 @@ class ReplicaWorker:
             else:
                 system.addForce(self.backend.make_isotropic_barostat(pressure, temperature,
                                                                      spec.barostat_frequency, seed=barostat_seed))
-        self.integrator = self.backend.make_integrator(temperature, spec.friction_per_ps / u.picosecond,
-                                                       spec.timestep_fs * u.femtoseconds, seed=seed)
+        self.integrator = integrator_of(spec, self.backend, seed)
         self.context = self.backend.make_context(system, self.integrator, device)
         self.states = spec.lambda_states()
         # GrandFEP detects equilibration from U/kT in each window. The pV term cancels in

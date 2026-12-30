@@ -38,11 +38,14 @@ def test_movers_first_apply_at_exchange_and_only_in_the_complex(gc):
     assert wet.barostat == "membrane" and wet.has_barostat
     assert wet.grandfep_equilibration_steps is wet.gcmc is wet.relocation is None
     actual = hybrid_leg_spec(*args)
+    assert actual.conditions()["integrator"] == "baoab"
+    assert wet.integrator == "nv"  # unrelated placement and starts precede the restrained NPT
     assert actual.grandfep_equilibration_steps == 250000
     assert actual.has_barostat == (not gc)
     assert actual.conditions()["gcmc_site" if gc else "water_swap_site"]["center_atom_index"] == 0
     built.barostat = "isotropic"
     solvent = hybrid_leg_spec(cfg, built, None, "solvent", *args[4:])
+    assert solvent.integrator == "nv"
     assert solvent.has_barostat and solvent.barostat == "isotropic"
     assert solvent.grandfep_equilibration_steps is solvent.gcmc is solvent.relocation is None
 
@@ -106,6 +109,7 @@ def test_each_final_window_gets_200_ps_on_a_disposable_npt_system(monkeypatch):
     tasks = []
 
     def capture(ctx, integ, task):
+        assert isinstance(integ, mm.CustomIntegrator)
         forces = ctx.getSystem().getForces()
         assert any(isinstance(f, mm.MonteCarloBarostat) for f in forces)
         assert not any(isinstance(f, mm.CMMotionRemover) for f in forces)
@@ -164,9 +168,68 @@ def test_swap_keeps_npt_starts_gc_relaxes_and_restarts_with_its_own_masks(tmp_pa
     publish_windows(tmp_path, schedule, out, record, leg="complex")
     _, saved, made = stored_windows(tmp_path, "complex", STAGES, {})
     ws.check_starts(saved, made, gc)
+    old = {k: v for k, v in meta.items() if k != "integrator"}
+    with pytest.raises(WorkflowError, match="reschedule"):
+        ws.check_starts(saved, {"grandfep_npt": old}, gc)
+    with pytest.raises(WorkflowError, match="reschedule"):
+        ws.check_starts(saved, {"grandfep_npt": ["bad record"]}, gc)
     if gc:
         saved[3][1, 2] = not saved[3][1, 2]
     else:
         saved[1][0, 1, 1] *= 1.01
     with pytest.raises(WorkflowError, match="reschedule"):
         ws.check_starts(saved, made, gc)
+
+
+def test_oscillator_velocities_are_on_step_and_the_map_reverses():
+    """With zero friction BAOAB is velocity Verlet. Propagate two basis vectors of
+    the harmonic oscillator with omega*dt=1.2, then reverse the same trajectory.
+    """
+    from cufep.sampling.grandfep import switching_integrator
+
+    system = mm.System()
+    potential = mm.CustomExternalForce("0.5*90000*x*x")
+    for i in range(2):
+        system.addParticle(1.)
+        potential.addParticle(i, [])
+    system.addForce(potential)
+    md = switching_integrator(300., 0., 1)
+    ctx = mm.Context(system, md, mm.Platform.getPlatformByName("Reference"))
+    x, v = np.zeros((2, 3)), np.zeros((2, 3))
+    x[0, 0], v[1, 0] = 1. / 300., .8
+    ctx.setPositions(x)
+    ctx.setVelocities(v)
+    md.step(1)
+    state = ctx.getState(getPositions=True, getVelocities=True)
+    end = state.getVelocities(asNumpy=True).value_in_unit(u.nanometer / u.picosecond)
+    # The sum of squares over the two responses gives the variance in kT/m.
+    assert np.sum(end**2) == pytest.approx(1 - 1.2**2 / 4)
+    half = (state.getPositions(asNumpy=True).value_in_unit(u.nanometer) - x) / .004
+    assert np.sum(half**2) == pytest.approx(1.)
+    ctx.setVelocities(-end)
+    md.step(1)
+    state = ctx.getState(getPositions=True, getVelocities=True)
+    np.testing.assert_allclose(state.getPositions(asNumpy=True).value_in_unit(u.nanometer), x, atol=1e-12)
+    np.testing.assert_allclose(state.getVelocities(asNumpy=True).value_in_unit(u.nanometer/u.picosecond), -v,
+                               atol=1e-12)
+
+
+def test_baoab_thermal_kick_has_the_requested_temperature_and_mass_dependence():
+    from cufep.sampling.grandfep import switching_integrator
+
+    system = mm.System()
+    masses = np.array([1., 16.])
+    xyz = np.zeros((8192, 3))
+    for i in range(len(xyz)):
+        system.addParticle(float(masses[i % 2]))
+    md = switching_integrator(310., 2.1, 72)
+    ctx = mm.Context(system, md, mm.Platform.getPlatformByName("Reference"))
+    ctx.setPositions(xyz)
+    ctx.setVelocities(xyz)
+    md.step(1)
+    v = ctx.getState(getVelocities=True).getVelocities(asNumpy=True).value_in_unit(u.nanometer / u.picosecond)
+    expected = 8.31446261815324e-3 * 310. * (1. - np.exp(-2 * 2.1 * .004))
+    # For each mass the relative standard error of the variance of 12288
+    # independent normal components is sqrt(2/12287), about 1.28%.
+    measured = masses * np.var(v.reshape(-1, 2, 3), axis=(0, 2))
+    np.testing.assert_allclose(measured, expected, rtol=.06)

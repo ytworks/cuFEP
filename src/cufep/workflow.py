@@ -8374,15 +8374,18 @@ def water_moves_of(conditions: dict | None) -> dict | None:
     if not isinstance(conditions, dict):
         return None
     settings = conditions.get("settings") if isinstance(conditions.get("settings"), dict) else {}
+    # The two 3160-step protocols have the same YAML but different velocity
+    # conventions. Keep older result records readable without relabelling them.
+    clock = {"integrator": "baoab"} if conditions.get("integrator") == "baoab" else {}
     if isinstance(settings.get("water_swap"), dict):
-        return {"enabled": False, "water_swap": settings["water_swap"]}
+        return {"enabled": False, "water_swap": {**settings["water_swap"], **clock}}
     moves = settings.get("gcmc")
     if not isinstance(moves, dict):
         return {"enabled": False}
     return {"enabled": True,
             "excess_chemical_potential_kcal_per_mol": float(moves["excess_chemical_potential_kcal_per_mol"]),
             "standard_volume_nm3": float(moves["standard_volume_nm3"]),
-            **({"ncmc": {**moves["ncmc"], "interval_ps": moves["interval_ps"],
+            **({"ncmc": {**moves["ncmc"], **clock, "interval_ps": moves["interval_ps"],
                          "radius_margin_nm": moves["radius_margin_nm"]}} if moves.get("ncmc") else {}),
             WATER_RULE: moves.get(WATER_RULE)}
 

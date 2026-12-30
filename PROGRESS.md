@@ -112,6 +112,13 @@ Open items:
 
 ## Change Log
 
+### 2026-12-30 — [amendment] Use BAOAB throughout the RBFE water protocols
+- What: Use BAOAB for restrained NPT, ordinary sampling and switching in Water-Swap and GCNCMC.
+  Keep bulk dispersion in the trial and verify endpoints. Separate old velocities and results on restart and analysis.
+- Why: Leapfrog velocities are half a step behind. Pressure moves need the bulk correction at the trial volume.
+  The owner retained both Water-Swap reversals from the public code. Stationarity remains unverified.
+- Refs: PR #102 comment 8217466921, docs/rbfe-water.md, tests/unit/test_grandfep_switching.py.
+
 ### 2026-12-30 — [amendment] Preserve BAR recovery across NPT restarts
 - What: Keep the wet preparation record and worker diagnostics outside the temporary directories.
   Check the effective step against both exchange and barostat intervals. Use eligible pairs for the BAR median.

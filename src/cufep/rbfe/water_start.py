@@ -34,14 +34,20 @@ def add_restraints(system, heavy):
     system.addForce(force)
 
 
-def set_reference(context, positions):
+def set_reference(context, positions, velocities):
     """Each pool task uses its own heavy-atom positions, even after worker reuse."""
+    from cufep.sampling.water_swap import on_step_velocities
+
     system = context.getSystem()
     force = next(f for f in system.getForces() if f.getName() == RESTRAINT)
     for k in range(force.getNumParticles()):
         i, _ = force.getParticleParameters(k)
         force.setParticleParameters(k, i, positions[i])
     force.updateParametersInContext(context)
+    # Initial window preparation supplied leapfrog velocities. Convert once,
+    # after loading the window state, water interactions and restraint centres.
+    context.setVelocities(on_step_velocities(context, velocities, timestep_fs=4.))
+    context.applyVelocityConstraints(context.getIntegrator().getConstraintTolerance())
 
 
 def _restrained_npt(run, built, wet, schedule, configs):
@@ -60,7 +66,7 @@ def _restrained_npt(run, built, wet, schedule, configs):
         raise WorkflowError("Restrained window preparation requires a wet NPT system with solute heavy atoms")
     system = mm.XmlSerializer.deserialize(wet.system_xml)
     add_restraints(system, heavy)
-    spec = replace(wet, system_xml=mm.XmlSerializer.serialize(system))
+    spec = replace(wet, system_xml=mm.XmlSerializer.serialize(system), integrator="baoab")
     steps = md_steps(NPT_PS, spec.timestep_fs)
     spec.check_segment(steps, "the restrained NPT of a lambda window")
     tasks = [{"state": state.to_dict(), "protocol": state.protocol, "config": config, "stages": [],
@@ -130,7 +136,7 @@ def _relax_common_cell(run, spec, states, configs, cell, masks, gcmc):
     lj, _ = hybrid_lj_force(system)
     if lj is not None:
         lj.setUseLongRangeCorrection(False)
-    spec = replace(spec, backend="openmm", pressure_bar=None, barostat="none")
+    spec = replace(spec, backend="openmm", pressure_bar=None, barostat="none", integrator="baoab")
     ctx, integ = leg_context(spec, system, cell, configs[0][0], configs[0][2], run.device0, spec.seed,
                              start=start_of_the_process(run.job), log=run.log)
     switch = WaterSwitch(ctx, gcmc)
@@ -149,6 +155,7 @@ def _relax_common_cell(run, spec, states, configs, cell, masks, gcmc):
             ctx.setPeriodicBoxVectors(*next_box)
             ctx.setPositions(positions_in_cell(positions, last_box, next_box, molecules))
             mm.LocalEnergyMinimizer.minimize(ctx, 10.0, MINIMIZE_STEPS)
+            ctx.applyConstraints(integ.getConstraintTolerance())
             positions = ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.nanometer)
             last_box = next_box
         ctx.setVelocitiesToTemperature(spec.temperature_K, int(rng.integers(1, 2**31)))
@@ -175,7 +182,8 @@ def _digest(arrays):
 def check_starts(configs, record, gc):
     """A retained set of starts includes the masks derived from these NPT windows."""
     saved = record.get("grandfep_npt") or {}
-    if (len(configs) != (4 if gc else 3) or saved.get("starts_sha256") != _digest(configs)
+    if (not isinstance(saved, dict) or saved.get("integrator") != "baoab" or len(configs) != (4 if gc else 3)
+            or saved.get("starts_sha256") != _digest(configs)
             or saved.get("ps_per_window") != NPT_PS or saved.get("spring_kj_mol_nm2") != SPRING_K
             or (gc and saved.get("box_scale") != BOX_SCALE)):
         raise WorkflowError("GrandFEP restrained starts or water masks differ from the window record. "
@@ -191,7 +199,7 @@ def prepare_starts(run, built, wet, schedule, configs, gcmc):
         raise WorkflowError("Invalid cell after per-window NPT")
     count = sum(r.name == "HOH" for r in built.prep["topology"].residues())
     area = np.linalg.norm(np.cross(boxes[:, 0], boxes[:, 1]), axis=1)
-    metadata = dict(ps_per_window=NPT_PS, spring_kj_mol_nm2=SPRING_K, heavy_atoms=n_heavy,
+    metadata = dict(integrator="baoab", ps_per_window=NPT_PS, spring_kj_mol_nm2=SPRING_K, heavy_atoms=n_heavy,
                     restraints_released=True, barostat=wet.barostat, npt_boxes_nm=boxes.tolist(),
                     npt_volumes_nm3=volumes.tolist(), npt_xy_area_nm2=area.tolist(),
                     npt_z_nm=(volumes / area).tolist(), npt_active_waters=count,

@@ -294,6 +294,9 @@ complex and NPT in solvent. Its independent options include the
 [continuous BAR placement and all-window trajectories](rbfe-windows.md),
 proper torsion scaling at hot-region boundaries and [in-simulation ligand
 dispersion correction](rbfe.md#ligandenvironment-dispersion).
+With Water-Swap or GCNCMC the complex uses BAOAB from the start of
+window-specific restrained NPT through ordinary MD and switching. The
+initial pre-equilibration, BAR rounds and solvent leg retain their integrators.
 The [GrandFEP comparison](rbfe-grandfep-audit.md) records the reference
 implementation and the choices specific to cuFEP.
 

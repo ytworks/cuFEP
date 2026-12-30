@@ -5,6 +5,8 @@ WaterMC_80l_40MD and GC_80l_40MD_31RE_200MD (prot.yml, prot_eq.yml). Index 37 di
 the two protocols. Time reversal reverses the ordered pairs of couplings, including that knot.
 """
 
+import math
+
 import openmm as mm
 import openmm.unit as u
 
@@ -33,9 +35,33 @@ GC_PATH = tuple((x, 0.) for x in (*_LJ, 0.999)) + tuple((1., q) for q in _CHARGE
 
 
 def switching_integrator(temperature_K, friction_per_ps, seed):
-    """Both water protocols propagate the 79 interior knots at the ordinary 4 fs step."""
-    integrator = mm.LangevinMiddleIntegrator(temperature_K * u.kelvin, friction_per_ps / u.picosecond,
-                                             4 * u.femtosecond)
+    """On-step BAOAB for both MD and switching (GrandFEP 5e94f82, sampler/base.py).
+
+    Use the constrained V R O R V splitting of openmmtools.BAOABIntegrator.
+    A position projection also changes the velocity by the displacement divided
+    by the duration of that drift. The barostat, if present, advances once per step.
+    """
+    dt = 4 * u.femtosecond
+    decay = math.exp(-friction_per_ps * dt.value_in_unit(u.picosecond))
+    kt = u.MOLAR_GAS_CONSTANT_R * temperature_K * u.kelvin
+    integrator = mm.CustomIntegrator(dt)
     integrator.setConstraintTolerance(1e-6)
     integrator.setRandomNumberSeed(int(seed))
+    integrator.addGlobalVariable("baoab_decay", decay)
+    integrator.addGlobalVariable("baoab_noise", math.sqrt((1 - decay**2) * kt.value_in_unit(u.kilojoule_per_mole)))
+    integrator.addPerDofVariable("unconstrained", 0.)
+    integrator.addUpdateContextState()
+    integrator.addComputePerDof("v", "v+0.5*dt*f/m")
+    integrator.addConstrainVelocities()
+    for half in range(2):
+        integrator.addComputePerDof("x", "x+0.5*dt*v")
+        integrator.addComputePerDof("unconstrained", "x")
+        integrator.addConstrainPositions()
+        integrator.addComputePerDof("v", "v+2*(x-unconstrained)/dt")
+        integrator.addConstrainVelocities()
+        if half == 0:
+            integrator.addComputePerDof("v", "baoab_decay*v+baoab_noise*gaussian/sqrt(m)")
+            integrator.addConstrainVelocities()
+    integrator.addComputePerDof("v", "v+0.5*dt*f/m")
+    integrator.addConstrainVelocities()
     return integrator

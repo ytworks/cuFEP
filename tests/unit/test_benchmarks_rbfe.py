@@ -228,6 +228,9 @@ def test_water_overrides_do_not_drop_unrelated_nested_settings():
     from cufep.benchmarks.configs import merged
 
     assert merged({"other": {"attempts": 3}}, {"other": {"ncmc": {}}}) == {"other": {"attempts": 3, "ncmc": {}}}
+    base = {"sampling": {"gcmc": {"attempts": 12, "batch_size": 6}}}
+    off = merged(base, {"sampling": {"gcmc": {"ncmc": {"enabled": False}}}})
+    assert off["sampling"]["gcmc"]["attempts"] == 12
 
 
 @pytest.mark.parametrize("name", ["tyk2", "hsp90_kung"])

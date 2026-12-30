@@ -10,7 +10,7 @@ import pytest
 from conftest import reference_context
 from pydantic import ValidationError
 from test_gcmc import ideal_spec, spec_of
-from test_water_swap import _small, _snapshot
+from test_water_swap import _on_step_context, _small, _snapshot
 
 from cufep.rbfe.config import RbfeConfig
 from cufep.sampling.gcmc import GcmcError, ghosts_off
@@ -25,7 +25,7 @@ def _ideal_mover():
     system.removeForce(system.getNumForces() - 1)
     moves = ideal_spec(system, 16, 3, 0.75, 1.5, attempts=1, batch_size=1,
                        centre=0, interval_ps=25.6, ncmc={})
-    ctx = reference_context(system, x, box)
+    ctx = _on_step_context(system, x, box)
     ctx.setVelocitiesToTemperature(300.0, 15)
     spec = LegSpec("complex", mm.XmlSerializer.serialize(system), [], len(x), gcmc=moves,
                    backend="openmm", timestep_fs=4., barostat="none", pressure_bar=None)
@@ -52,8 +52,8 @@ def test_trial_context_follows_the_worker_ensemble_and_friction(barostat):
                    timestep_fs=4., friction_per_ps=2.1, **kwargs)
     swap, w_steps, gc, c_steps = water_movers(spec, reference_context(system, x, box))
     path, period = (gc.path, c_steps) if grand else (swap.mover, w_steps)
-    assert isinstance(path.md, mm.LangevinMiddleIntegrator)
-    assert path.md.getFriction().value_in_unit(u.picosecond**-1) == pytest.approx(2.1)
+    assert isinstance(path.md, mm.CustomIntegrator)
+    assert path.md.getGlobalVariableByName("baoab_decay") == pytest.approx(np.exp(-2.1 * .004))
     assert path.md.getStepSize().value_in_unit(u.femtosecond) == pytest.approx(4.)
     assert path.md.getConstraintTolerance() == pytest.approx(1e-6)
     assert path.md.getRandomNumberSeed() != 0
@@ -326,6 +326,13 @@ def test_switching_protocol_is_specific_to_compatible_complex_starts(tmp_path, s
                                                  {"sampling": sampling}))
     assert new == RbfeConfig.model_validate(new.model_dump(mode="json"))
     assert hybrid_settings(new, "solvent") == hybrid_settings(ordinary, "solvent")
+    # Same 3160 steps and same input YAML, but different dynamics. Never
+    # silently average an old LFMiddle estimate with a new BAOAB estimate.
+    settings = hybrid_settings(new, "complex")
+    old = water_moves_of({"settings": settings, "integrator": "nv"})
+    current = water_moves_of({"settings": settings, "integrator": "baoab"})
+    assert water_moves_differ(old, current)
+    assert old == water_moves_of({"settings": settings})
     for a, b in ((new, ordinary), (ordinary, new)):
         one, two = ({"settings": hybrid_settings(cfg, "complex")} for cfg in (a, b))
         assert water_moves_differ(water_moves_of(one), water_moves_of(two))

@@ -11,8 +11,8 @@ import pytest
 from conftest import build_hybrid_edge, reference_context
 from test_relocation_mc import ideal_waters, nonbonded
 
-from cufep.sampling.grandfep import SWAP_PATH
-from cufep.sampling.relocation_mc import KB_KJ_PER_MOL_K, ONE_4PI_EPS0
+from cufep.sampling.grandfep import SWAP_PATH, switching_integrator
+from cufep.sampling.relocation_mc import KB_KJ_PER_MOL_K, ONE_4PI_EPS0, RelocationError
 from cufep.sampling.water_swap import WaterSwapMover
 
 
@@ -58,6 +58,13 @@ def test_membrane_protocol_follows_the_shared_ligand_atom_in_the_periodic_comple
     assert solvent.relocation is None
 
 
+def _on_step_context(system, x, box):
+    ctx = mm.Context(system, switching_integrator(300, 1., 808), mm.Platform.getPlatformByName("Reference"))
+    ctx.setPeriodicBoxVectors(*box)
+    ctx.setPositions(x)
+    return ctx
+
+
 def _small(n=4, interactions=False, seed=3, **options):
     system, x, box = ideal_waters(n, 2.0, 0, 0.75, seed=13)
     waters = np.arange(1, 3 * n + 1).reshape(-1, 3)
@@ -74,7 +81,7 @@ def _small(n=4, interactions=False, seed=3, **options):
             if interactions:
                 nb.setParticleParameters(i, (-0.834, 0.417, 0.417)[k], 0.315, 0.63 if k == 0 else 0)
     system.addForce(mm.MonteCarloBarostat(1.0, 300, 200))
-    ctx = reference_context(system, x, box)
+    ctx = _on_step_context(system, x, box)
     ctx.setVelocitiesToTemperature(300, 123)
     return WaterSwapMover(ctx, waters, 0, 300, seed, radius_nm=0.75, **options), x, box
 
@@ -241,6 +248,130 @@ class _Direction:
 
     def choice(self, values):
         return values[-1]
+
+
+@pytest.mark.parametrize("membrane", [False, True])
+def test_swap_barostat_retains_bulk_dispersion_and_corrects_only_the_endpoint_difference(monkeypatch, membrane):
+    """Keep all pairs beyond the cutoff. The only energy change is the dispersion tail at each volume."""
+    template, x, _ = _small(n=2)
+    system = mm.XmlSerializer.clone(template.context.getSystem())
+    system.removeForce(system.getNumForces() - 1)
+    box = 3. * np.eye(3)
+    system.setDefaultPeriodicBoxVectors(*box)
+    nb = system.getForce(0)
+    nb.setUseDispersionCorrection(True)
+    # Isolate the barostat from diffusion relative to the molecule centres.
+    for i in range(len(x)):
+        system.setParticleMass(i, 1e10)
+    for sites, anchor in zip(template.waters, [[1., 2.35, 1.], [2.35, 1., 1.]]):
+        x[sites] += anchor - x[sites[0]]
+        nb.setParticleParameters(int(sites[0]), 0., 0.315, 0.63)
+    bar = mm.MonteCarloMembraneBarostat
+    control = (bar(1., 0., 300., bar.XYIsotropic, bar.ZFree, 200) if membrane
+               else mm.MonteCarloBarostat(1., 300., 200))
+    system.addForce(control)
+    ctx = _on_step_context(system, x, box)
+    mover = WaterSwapMover(ctx, template.waters, 0, 300, 5, radius_nm=0.75)
+    mover.rng = _Direction(True)
+    monkeypatch.setattr(mover, "_anchor", lambda b, c, r, into: c + [0.2, 0, 0])
+    start = _forces(ctx)[0]
+    assert start < 0.
+    trial = []
+    propagate = mover._protocol_work
+
+    def observed():
+        trial.append(_forces(mover.trial)[0])
+        result = propagate()
+        trial.append(_forces(mover.trial)[0])
+        return result
+
+    monkeypatch.setattr(mover, "_protocol_work", observed)
+    result = mover.attempt()
+    assert result.accepted and result.steps == 3160
+    volume_ratio = np.linalg.det(box) / np.linalg.det(_snapshot(ctx)[2])
+    assert abs(volume_ratio - 1.) > 1e-6
+    assert trial[0] < 0.  # the spectator still contributes during pressure moves
+    assert trial[1] == pytest.approx(trial[0] * volume_ratio, abs=1e-10)
+    assert _forces(ctx)[0] == pytest.approx(start * volume_ratio, abs=1e-10)
+    expected = (start - trial[0]) * (volume_ratio - 1.)
+    assert abs(expected) > 1e-10
+    assert result.work_kj_mol == pytest.approx(expected, abs=1e-10)
+
+
+def test_direct_swap_includes_volume_change_of_the_ligand_tail_alone(monkeypatch):
+    from cufep.alchemy.factory import SOFTCORE_FORCE_NAME, softcore_energy
+
+    old, x, box = _small(n=1)
+    system = mm.XmlSerializer.clone(old.context.getSystem())
+    lj = mm.CustomNonbondedForce(softcore_energy())
+    lj.setName(SOFTCORE_FORCE_NAME)
+    lj.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic)
+    lj.setCutoffDistance(0.6)
+    lj.setUseLongRangeCorrection(True)
+    lj.addGlobalParameter("lambda_sterics", 1.)
+    lj.addGlobalParameter("softcore_alpha", 0.5)
+    lj.addPerParticleParameter("sigma")
+    lj.addPerParticleParameter("epsilon")
+    for epsilon in (0.5, 0.63, 0., 0.):
+        lj.addParticle([0.315, epsilon])
+    lj.addInteractionGroup({0}, {1, 2, 3})
+    system.addForce(lj)
+    ctx = _on_step_context(system, x, box)
+    path = WaterSwapMover(ctx, old.waters, 0, 300., 12, radius_nm=0.75)
+    start = _forces(ctx)[0]
+    assert start < 0.
+
+    def change_volume():
+        path.trial.setPeriodicBoxVectors(*(box * 1.04))
+        path._switch(80)
+        return 3160, 0.
+
+    path.rng = _Direction(True)
+    monkeypatch.setattr(path, "_anchor", lambda b, c, r, into: c + [0.69, 0., 0.])
+    monkeypatch.setattr(path, "_protocol_work", change_volume)
+    result = path.attempt()
+    assert result.accepted
+    assert result.work_kj_mol == pytest.approx(start * (1.04**-3 - 1.), abs=1e-10)
+
+
+def test_invalid_trial_cell_rejects_only_the_proposal_but_invalid_live_cell_stops(monkeypatch):
+    mover, _, _ = _small()
+    before = _snapshot(mover.context)
+    mover.rng = _Direction(True)
+    # Still tall enough for a 0.9 nm cutoff, too short for the rescaled site.
+    contracted = np.diag([3., 3., 1.83])
+    monkeypatch.setattr(mover, "_anchor", lambda b, c, r, into: c + [0.2, 0, 0])
+
+    def shrink():
+        mover.trial.setPeriodicBoxVectors(*contracted)
+        return 3160, 0.
+
+    monkeypatch.setattr(mover, "_protocol_work", shrink)
+    assert mover.attempt().reason == "region crossing"
+    for old, live in zip(before[:3], _snapshot(mover.context)[:3]):
+        np.testing.assert_array_equal(live, old)
+    mover.context.setPeriodicBoxVectors(*contracted)
+    with pytest.raises(RelocationError, match="smallest height"):
+        mover.attempt()
+
+
+def test_cmap_checks_all_eight_torsion_sites():
+    template, x, box = _small(n=1)
+    system = mm.XmlSerializer.clone(template.context.getSystem())
+    # Two non-consecutive torsions with no protein atom in common.
+    for _ in range(7):
+        system.addParticle(12.)
+        system.getForce(0).addParticle(0., 0.3, 0.)
+    x = np.vstack((x, np.random.default_rng(47).random((7, 3))))
+    cmap = mm.CMAPTorsionForce()
+    cmap.addMap(2, [0.1, 0.2, 0.3, 0.4])
+    cmap.addTorsion(0, 0, 4, 5, 6, 7, 8, 9, 10)
+    system.addForce(cmap)
+    path = WaterSwapMover(reference_context(system, x, box), template.waters, 0, 300, 5)
+    _compare_physical_endpoints(path, x, box)
+    cmap.setTorsionParameters(0, 0, 0, 4, 5, 6, 7, 8, 9, 3)
+    with pytest.raises(ValueError, match="acts on a water"):
+        WaterSwapMover(reference_context(system, x, box), template.waters, 0, 300, 5)
 
 
 def test_ideal_rigid_waters_obey_binomial_detailed_balance(monkeypatch):
