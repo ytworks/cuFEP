@@ -220,12 +220,14 @@ def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict
     its legs one by one, after the run had replaced ``resolved_config.yaml`` and every leg had set its result
     aside, and the edges that had a ddG had none. The refusal of such a directory says how it is continued as it
     was made."""
+    from cufep.rbfe.bar_sampling import check_bar_step
     from cufep.rbfe.leg import check_equil_terms, check_switching_step
     from cufep.workflow import (
         check_equil_file,
         equil_made_with,
         fatal_gpu_error_record,
         gcmc_in,
+        kept_time_step,
         leg_seed,
         recovery_time_step,
     )
@@ -246,30 +248,41 @@ def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict
                     raise WorkflowError(f"{path} has no record of its prepared systems. "
                                         f"Restore {edge_dir}/prep/prep.json or run in a new output directory. "
                                         "Nothing was changed.")
+                schedule = rcfg.lambda_schedule
+                bar = (schedule.adaptive.placement == "bar" and leg in schedule.precalculated_legs()
+                       and (reschedule or not (path / "schedule.yaml").exists()))
+                in_membrane = leg == "complex" and rcfg.membrane.enabled
+                seed = leg_seed(rcfg, r, leg)
+                step = rcfg.dynamics.timestep_fs
                 if not has_equil:
                     # A process can leave a reduced step before it writes any coordinates or windows.
+                    if bar and not reschedule:
+                        step = kept_time_step(rcfg, path)
                     record = fatal_gpu_error_record(equil_file)
-                    if leg == "complex" and rcfg.sampling.water_switch is not None and record.exists():
-                        made = equil_made_with(rcfg, leg, rcfg.membrane.enabled, leg_seed(rcfg, r, leg))
-                        step = recovery_time_step(record, json.loads(json.dumps(made)), rcfg.dynamics.timestep_fs)
+                    if record.exists() and (bar or (leg == "complex" and rcfg.sampling.water_switch is not None)):
+                        made = equil_made_with(rcfg, leg, in_membrane, seed)
+                        step = recovery_time_step(record, json.loads(json.dumps(made)), step)
                         check_switching_step(rcfg, leg, step)
-                    continue
-                with np.load(equil_file) as eq:
-                    stored = json.loads(str(eq["made_with"])) if "made_with" in eq.files else None
+                else:
                     in_membrane = leg == "complex" and info["legs"][leg].get("barostat") == "membrane"
-                    try:
-                        check_equil_file(eq, equil_file, rcfg, leg, in_membrane, leg_seed(rcfg, r, leg),
-                                         lambda _message: None)
-                    except WorkflowError as exc:
-                        if stored is not None and "gcmc" not in stored and gcmc_in(rcfg, leg):
-                            raise WorkflowError(
-                                f"{exc} This leg was made without grand canonical moves of water, which a relative "
-                                "calculation makes in its complex leg by default: with sampling.gcmc.enabled: false "
-                                "the calculation is continued as it was made.") from exc
-                        raise
-                    if "timestep_fs" in eq.files:
-                        check_switching_step(rcfg, leg, float(eq["timestep_fs"]))
-                check_equil_terms(equil_file, rcfg)
+                    with np.load(equil_file) as eq:
+                        stored = json.loads(str(eq["made_with"])) if "made_with" in eq.files else None
+                        try:
+                            check_equil_file(eq, equil_file, rcfg, leg, in_membrane, seed, lambda _message: None)
+                        except WorkflowError as exc:
+                            if stored is not None and "gcmc" not in stored and gcmc_in(rcfg, leg):
+                                raise WorkflowError(
+                                    f"{exc} This leg was made without grand canonical moves of water, which a relative "
+                                    "calculation makes in its complex leg by default: with sampling.gcmc.enabled: "
+                                    "false the calculation is continued as it was made.") from exc
+                            raise
+                        if "timestep_fs" in eq.files:
+                            step = float(eq["timestep_fs"])
+                            check_switching_step(rcfg, leg, step)
+                    check_equil_terms(equil_file, rcfg)
+                if bar:
+                    check_bar_step(rcfg, leg, path, step, seed, in_membrane,
+                                   gcmc_in(rcfg, leg) and rcfg.sampling.water_switch is None)
 
 
 #: how many legs are checked at the same time before a run (:func:`check_legs_reuse`): the hybrid System of a leg

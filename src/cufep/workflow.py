@@ -5148,7 +5148,7 @@ def recovery_time_step(record: Path, made_with: dict, first: float) -> float:
 
 def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: str, membrane_info: dict, seed: int,
                           equil_file: Path, device, log=print, what: str = "pre-equilibration",
-                          timestep_fs: float | None = None) -> None:
+                          timestep_fs: float | None = None, *, recovery_record: Path | None = None) -> None:
     """Make the pre-equilibration of a prepared system (:func:`load_prepared`) and write it to
     ``equil_file``: plain MD of the fully interacting system, by the settings of ``leg``
     (:func:`pre_equilibration_parts`, :func:`equil_made_with`).
@@ -5197,7 +5197,9 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
     # the record holds for the same MD alone: the settings and seed it was made from (equil_made_with) and the time
     # step it began with, and it goes when that MD has been made (review of 8309f92: it changed the time step of an
     # MD of other settings)
-    record = fatal_gpu_error_record(equil_file)
+    # Temporary coordinates (the BAR preparation with no ghosts) need a
+    # recovery record outside the temporary directory to survive a restart.
+    record = fatal_gpu_error_record(equil_file) if recovery_record is None else recovery_record
     made_with = json.loads(json.dumps(equil_made_with(cfg, leg, in_membrane, seed)))
     asked_first = first
     first = recovery_time_step(record, made_with, asked_first)
@@ -5264,7 +5266,7 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
 
 
 def sample_leg(spec, hrex_dir: Path, job, configs, n_equil: int, total: int, cfg, log, timing: dict, timed,
-               ckpt_stride: int, unrecorded=None) -> dict:
+               ckpt_stride: int, unrecorded=None, *, failures_dir: Path | None = None) -> dict:
     """The replica exchange of a leg (step 5 of :func:`run_leg`, and of the legs of a relative calculation,
     :mod:`cufep.rbfe.leg`): continue the samples in ``hrex_dir`` or start them from ``configs``, until ``total``
     iterations of which the first ``n_equil`` are the equilibration, on the GPUs the scheduler grants; return
@@ -5276,7 +5278,11 @@ def sample_leg(spec, hrex_dir: Path, job, configs, n_equil: int, total: int, cfg
     n_windows = len(spec.states)
     control = job.control
     # seconds one replica needs per iteration: a guess until the first iterations were timed
-    replica_seconds = [md_work(cfg.sampling.time_per_iteration_ps, spec.n_atoms, cfg.sampling.time_per_iteration_ps)]
+    iteration_ps = cfg.sampling.time_per_iteration_ps
+    interval_ps = iteration_ps
+    if getattr(spec, "bar_precalculation", False):
+        interval_ps = spec.steps_per_iteration * spec.timestep_fs / 1000.
+    replica_seconds = [md_work(interval_ps, spec.n_atoms, iteration_ps)]
 
     def remaining_work(done: int) -> float:
         return n_windows * max(0, total - done) * replica_seconds[0] / max(1, job.oversubscription)
@@ -5288,7 +5294,8 @@ def sample_leg(spec, hrex_dir: Path, job, configs, n_equil: int, total: int, cfg
 
     release_runtime_contexts(log)
     # the method of exchange is the one of the spec (leg_spec: sampling.exchange)
-    with ReplicaExchangeSampler(spec, hrex_dir, devices=job.devices, inline=job.inline, log=log) as sampler:
+    with ReplicaExchangeSampler(spec, hrex_dir, devices=job.devices, inline=job.inline, log=log,
+                                failures_dir=failures_dir) as sampler:
         if sampler.unrecorded:
             if unrecorded is None:
                 raise WorkflowError(f"the samples in {hrex_dir} do not record their conditions")

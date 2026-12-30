@@ -168,7 +168,7 @@ class HybridAdaptiveConfig(_Section):
     def bar_window(self, leg: str) -> float:
         return float(_of_leg(self.bar_window_ps, leg))
 
-    def bar_steps(self, leg: str, timestep_fs: float) -> tuple[int, int]:
+    def bar_steps(self, leg: str, timestep_fs: float, *, barostat_frequency: int | None = None) -> tuple[int, int]:
         """Count complete exchanges and MD steps. Never shorten or extend a requested BAR round."""
         if not math.isfinite(timestep_fs) or timestep_fs <= 0:
             raise ValueError("BAR requires a positive finite timestep_fs")
@@ -181,6 +181,13 @@ class HybridAdaptiveConfig(_Section):
         if (not math.isfinite(steps) or round(steps) < 1
                 or not math.isclose(steps, round(steps), rel_tol=0., abs_tol=1e-9)):
             raise ValueError(f"bar_exchange_ps must span a whole number of MD steps at {timestep_fs:g} fs")
+        if barostat_frequency is not None:
+            from cufep.steps import barostat_segment_problem
+
+            problem = barostat_segment_problem(round(steps), barostat_frequency,
+                                               "lambda_schedule.adaptive.bar_exchange_ps")
+            if problem:
+                raise ValueError(problem)
         return round(exchanges), round(steps)
 
     def bar_initial_lambda(self) -> list[float]:
@@ -518,19 +525,13 @@ class RbfeConfig(CommonConfig):
                 problems += self.sampling.gamd.window_problems(leg, [windows])
         schedule = self.lambda_schedule
         if schedule.adaptive.placement == "bar":
-            from cufep.steps import barostat_segment_problem
-
             # BAR uses NPT even for a leg with fixed-volume grand canonical production.
             try:
                 for leg in ("complex", "solvent"):
-                    _, steps = schedule.adaptive.bar_steps(leg, self.dynamics.timestep_fs)
+                    schedule.adaptive.bar_steps(leg, self.dynamics.timestep_fs,
+                                                barostat_frequency=self.dynamics.barostat_frequency)
             except ValueError as exc:
                 problems.append(str(exc))
-            else:
-                problem = barostat_segment_problem(steps, self.dynamics.barostat_frequency,
-                                                   "lambda_schedule.adaptive.bar_exchange_ps")
-                if problem:
-                    problems.append(problem)
         if schedule.start_configurations == "precalculation" and schedule.adaptive.start_configurations != "walk":
             # (review of 3367749: such windows were started by the walk whatever the precalculation was set to)
             problems.append("lambda_schedule.start_configurations: precalculation starts the windows as a "

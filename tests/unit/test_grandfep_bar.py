@@ -83,6 +83,20 @@ def test_nan_uses_full_precision_overlap_then_maximum_including_the_estimate(mon
     json.dumps(record, allow_nan=False)
 
 
+@pytest.mark.parametrize("unavailable", [0., -0.1, np.inf, np.nan])
+def test_missing_bar_error_uses_only_positive_finite_pairs(monkeypatch, unavailable):
+    _, record = _place(monkeypatch, [0.5] * 4 + [np.nan], [unavailable] * 3 + [0.05, 0.01])
+    assert record["errors_kT"][-1] == pytest.approx(2.5)
+    assert record["max_over_mean"] == pytest.approx(25 / 9)
+    assert record["status"] == "redistributed"
+
+
+def test_no_available_overlap_uses_maximum_instead_of_inventing_zero_error(monkeypatch):
+    _, record = _place(monkeypatch, [0.5, 0.5, np.nan], [0., 0., 0.01])
+    assert record["errors_kT"][-1] == pytest.approx(0.65)
+    assert record["error_sources"][-1] == "fallback"
+
+
 @pytest.mark.parametrize("count", [10, 11, 12, 30])
 def test_nan_estimation_also_works_with_two_digit_windows(monkeypatch, count):
     _, record = _place(monkeypatch, [np.nan] + [1.] * (count - 2), [0.1] + [0.25] * (count - 2))

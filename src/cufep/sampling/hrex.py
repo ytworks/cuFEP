@@ -692,7 +692,7 @@ class ReplicaExchangeSampler:
     """Replica exchange over the states of ``spec`` (one replica per state)."""
 
     def __init__(self, spec: LegSpec, storage_dir, devices: list[int | None] | None = None,
-                 inline: bool = False, exchange: bool | None = None, log=print) -> None:
+                 inline: bool = False, exchange: bool | None = None, log=print, *, failures_dir=None) -> None:
         # the method of exchange is decided here, once: ``exchange`` (if given) replaces the one of
         # ``spec``, and the same value runs the leg, is stored with its samples and is compared when
         # the leg is continued (review of PR 1: exchange=False ran independent windows whose samples
@@ -749,7 +749,7 @@ class ReplicaExchangeSampler:
         self.accepted = self.attempted = 0
         self.restarts = 0
         #: where what a worker that failed was given is kept (:func:`keep_failure`): beside the samples, in the leg
-        self.failures_dir = Path(storage_dir).parent / FAILURES_DIR
+        self.failures_dir = Path(storage_dir).parent / FAILURES_DIR if failures_dir is None else Path(failures_dir)
 
     # -- life cycle -------------------------------------------------------------------
     def start(self) -> None:

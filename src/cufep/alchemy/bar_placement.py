@@ -52,10 +52,12 @@ def _fill_errors(errors, overlaps):
     missing = np.isnan(errors)
     if not missing.any():
         return sources
-    products = errors * overlaps
+    # An unavailable overlap is recorded as zero. Such pairs provide no
+    # measurement of error * overlap, even when the BAR error is finite.
+    valid = np.isfinite(errors) & (errors > 0) & np.isfinite(overlaps) & (overlaps > 0)
     usable = missing & np.isfinite(overlaps) & (overlaps > 0)
-    if usable.any() and not np.isnan(products).all():
-        errors[usable] = np.nanmedian(products) / overlaps[usable]
+    if usable.any() and valid.any():
+        errors[usable] = np.median(errors[valid] * overlaps[valid]) / overlaps[usable]
         for i in np.flatnonzero(usable):
             sources[i] = "overlap"
     remaining = np.isnan(errors)

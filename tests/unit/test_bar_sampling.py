@@ -10,8 +10,33 @@ from cufep.engine.protocol import HYBRID
 from cufep.rbfe.bar_sampling import sample_bar_round
 from cufep.rbfe.config import RbfeConfig
 from cufep.rbfe.states import hybrid_states_from_lambdas
+from cufep.sampling.hrex import ReplicaExchangeSampler, keep_failure
 from cufep.sampling.states import R_GAS
 from cufep.sampling.worker import LegSpec
+from cufep.workflow import md_work
+
+
+def test_bar_round_preserves_worker_failure_and_requests_its_own_md_length(tmp_path, monkeypatch):
+    requests = []
+    control = SimpleNamespace(request_devices=lambda n, work: requests.append(work))
+    job = SimpleNamespace(devices=[None], inline=True, control=control, oversubscription=1)
+    cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"}})
+    run = LegRun(job, cfg, tmp_path, lambda _: None, 73)
+    states = hybrid_states_from_lambdas([0., 1.], 1.)
+    spec = LegSpec("edge", "system", [s.to_dict() for s in states], 1, protocol=HYBRID)
+    configs = [(np.ones((1, 3)), 3. * np.eye(3), np.zeros((1, 3)))] * 2
+
+    def fail(sampler, *args, **kwargs):
+        keep_failure(sampler.failures_dir, "failed", {}, *configs[0])
+        raise RuntimeError("mock worker failure")
+
+    monkeypatch.setattr(ReplicaExchangeSampler, "run", fail)
+    with pytest.raises(RuntimeError, match="mock worker failure"):
+        sample_bar_round(run, spec, configs, iteration=1, n_samples=3, steps_per_sample=200)
+    with np.load(tmp_path / "failures" / "failed.npz") as record:
+        np.testing.assert_array_equal(record["positions"], configs[0][0])
+    assert list(tmp_path.iterdir()) == [tmp_path / "failures"]
+    assert requests == pytest.approx([2 * 3 * md_work(0.8, 1, cfg.sampling.time_per_iteration_ps)])
 
 
 @pytest.mark.parametrize("barostat", ["isotropic", "membrane"])

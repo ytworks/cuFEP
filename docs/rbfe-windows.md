@@ -37,11 +37,25 @@ exchanges every 0.8 ps. The exchange period must span whole MD steps and
 each round must include at least two complete periods. A mapping with
 `complex` and `solvent` may set different `bar_window_ps` values.
 
+The RBFE benchmark's `smoke` tier alone uses 12 exchanges of 0.8 ps
+(9.6 ps) by default when BAR is selected. A different interval uses
+the number of complete exchanges in 10 ps, with a minimum of two.
+Explicit lengths and the full benchmark keep the requested duration.
+
+If production uses instantaneous GCMC, the independent all-water
+preparation inherits any reduction in the MD time step. Its own GPU
+recovery record, `bar_npt.fatal_gpu_error.json`, stays in the leg
+directory across process restarts. The exchange interval and barostat
+frequency are checked again at the effective step. BAR worker diagnostics
+remain in the leg's `failures/` after the temporary samples are removed.
+
 For each window cuFEP records U/kT before exchange, detects equilibration
 from its own energy and subsamples the remaining series with PyMBAR.
 The two directions of each adjacent pair give a BAR standard error.
 A missing error is estimated from the median of error times overlap
-divided by that pair's positive overlap. Any remaining NaNs use 1.3 times
+over pairs where both numbers are finite and positive, divided by the
+missing pair's finite positive overlap. With no eligible reference pair
+cuFEP skips that estimate. Any remaining NaNs use 1.3 times
 the largest available error or 1 kcal/mol if all are missing. cuFEP uses
 full precision and all pairs, including windows 10 and above. It does not
 parse rounded text logs.

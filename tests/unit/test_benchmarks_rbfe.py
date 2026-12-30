@@ -209,6 +209,21 @@ def test_parallel_edges_use_one_locked_network_and_leave_the_saved_gpu_settings_
     assert len(calls) == 4 and calls[-1] == calls[2]
 
 
+def test_smoke_bar_round_uses_complete_exchanges_and_respects_explicit_lengths(tmp_path):
+    from cufep.benchmarks.configs import set_configuration
+    from cufep.rbfe.config import RbfeConfig
+
+    def bar(tier, **options):
+        settings = {"lambda_schedule": {"adaptive": {"placement": "bar", **options}}}
+        cfg = RbfeConfig.model_validate(set_configuration("tyk2", "rbfe", tier, tmp_path, settings))
+        return cfg.lambda_schedule.adaptive
+
+    assert bar("smoke").bar_steps("complex", 4.) == (12, 200)
+    assert bar("smoke", bar_exchange_ps=.4).bar_steps("solvent", 4.) == (25, 100)
+    assert bar("smoke", bar_window_ps=16.).bar_steps("complex", 4.) == (20, 200)
+    assert bar("full").bar_steps("solvent", 4.) == (1250, 200)
+
+
 def test_water_overrides_do_not_drop_unrelated_nested_settings():
     from cufep.benchmarks.configs import merged
 

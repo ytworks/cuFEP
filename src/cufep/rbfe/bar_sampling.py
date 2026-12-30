@@ -9,11 +9,19 @@ import numpy as np
 
 from cufep.alchemy.bar_placement import optimize_bar_schedule
 from cufep.alchemy.schedule import Schedule
-from cufep.engine.leg import pre_equilibrated, start_of_the_process, starts_from
+from cufep.engine.leg import LegRun, pre_equilibrated, start_of_the_process, starts_from
 from cufep.rbfe.states import hybrid_states_from_lambdas
+from cufep.sampling.hrex import FAILURES_DIR
 from cufep.sampling.worker import BAR_STREAM, LEG_PROCESS_WORKER, LegSpec, stream_seed
 from cufep.steps import md_steps
-from cufep.workflow import WorkflowError, _precision, sample_leg
+from cufep.workflow import (
+    WorkflowError,
+    _precision,
+    equil_made_with,
+    fatal_gpu_error_record,
+    recovery_time_step,
+    sample_leg,
+)
 
 
 def bar_settings(cfg, leg):
@@ -33,6 +41,33 @@ def _schedule(windows, scale, provenance):
                     mode="adaptive", rest2_scale=scale, provenance=provenance)
 
 
+def _all_water_config(cfg):
+    wet = cfg.model_copy(deep=True)
+    wet.sampling.gcmc.enabled = False
+    return wet
+
+
+def _wet_record(leg_dir):
+    return fatal_gpu_error_record(leg_dir / "bar_npt.npz")
+
+
+def _bar_steps(cfg, leg, timestep_fs):
+    try:
+        return cfg.lambda_schedule.adaptive.bar_steps(leg, timestep_fs,
+                                                      barostat_frequency=cfg.dynamics.barostat_frequency)
+    except ValueError as exc:
+        raise WorkflowError(f"BAR placement of the {leg} leg: {exc}") from exc
+
+
+def check_bar_step(cfg, leg, leg_dir, timestep_fs, seed, in_membrane, has_ghosts):
+    """Check both the step inherited from production and any independent recovery of wet NPT."""
+    _bar_steps(cfg, leg, timestep_fs)
+    record = _wet_record(leg_dir)
+    if has_ghosts and record.exists():
+        made = equil_made_with(_all_water_config(cfg), leg, in_membrane, seed)
+        _bar_steps(cfg, leg, recovery_time_step(record, made, timestep_fs))
+
+
 def _all_water_start(run, built, start, timestep_fs, has_ghosts):
     """Never re-enable overlapping ghosts in a fixed-cell production configuration.
 
@@ -44,13 +79,15 @@ def _all_water_start(run, built, start, timestep_fs, has_ghosts):
         return run.cfg, built, start, timestep_fs
     from cufep.rbfe.leg import build_leg
 
-    cfg = run.cfg.model_copy(deep=True)
-    cfg.sampling.gcmc.enabled = False
+    cfg = _all_water_config(run.cfg)
     wet = build_leg(cfg, built.edge_dir, run.job.leg, run.log)
     run.log("BAR: pre-equilibrating the NPT system with all water molecules active")
     with TemporaryDirectory(dir=run.leg_dir, prefix=".bar-npt-") as tmp:
-        wet_run = replace(run, cfg=cfg, leg_dir=Path(tmp))
-        eq, _ = pre_equilibrated(wet_run, wet.prep, wet.hybrid.system, wet.barostat, wet.membrane_info)
+        # Placement already times this entire preparation. The wet system has
+        # its own timings and recovery record but inherits the leg's MD step.
+        wet_run = LegRun(run.job, cfg, Path(tmp), run.log, run.seed)
+        eq, _ = pre_equilibrated(wet_run, wet.prep, wet.hybrid.system, wet.barostat, wet.membrane_info,
+                                 timestep_fs=timestep_fs, recovery_record=_wet_record(run.leg_dir))
         with eq:
             start = tuple(np.asarray(eq[name]) for name in ("positions", "box", "velocities"))
             timestep_fs = min(timestep_fs, float(eq["timestep_fs"]))
@@ -64,9 +101,11 @@ def bar_windows(run, built, backend, start, timestep_fs, *, has_ghosts):
 
     job = run.job
     p = bar_settings(run.cfg, job.leg)
+    check_bar_step(run.cfg, job.leg, run.leg_dir, timestep_fs, run.seed,
+                   job.leg == "complex" and run.cfg.membrane.enabled, has_ghosts)
     cfg, wet, start, dt = _all_water_start(run, built, start, timestep_fs, has_ghosts)
     run = replace(run, cfg=cfg)
-    samples, steps = cfg.lambda_schedule.adaptive.bar_steps(job.leg, dt)
+    samples, steps = _bar_steps(cfg, job.leg, dt)
     scale = max(1., cfg.sampling.rest2.scale)
     first = p["initial_lambda"]["morph"]
     initial = _schedule(first, scale, p)
@@ -120,7 +159,7 @@ def sample_bar_round(run, spec: LegSpec, configs: list, iteration: int, n_sample
     with TemporaryDirectory(dir=run.leg_dir, prefix=".bar-") as tmp:
         hrex = Path(tmp) / "hrex"
         samples = sample_leg(spec, hrex, run.job, starts, 0, n_samples, run.cfg, run.log, {},
-                             lambda *_: None, ckpt_stride=0)
+                             lambda *_: None, ckpt_stride=0, failures_dir=run.leg_dir / FAILURES_DIR)
         with np.load(hrex / "checkpoint.npz") as final:
             order = np.argsort(final["state_of_replica"])
             end = [final[name][order] for name in ("positions", "boxes", "velocities")]

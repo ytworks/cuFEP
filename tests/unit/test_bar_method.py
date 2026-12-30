@@ -1,7 +1,9 @@
 """Continuous BAR through the RBFE leg, including the settings required for safe restart."""
+import json
 from types import SimpleNamespace
 
 import numpy as np
+import openmm.app as app
 import pytest
 
 from cufep.alchemy import bar_placement
@@ -9,14 +11,17 @@ from cufep.alchemy.schedule import Schedule
 from cufep.engine.leg import LegRun
 from cufep.rbfe import bar_sampling, leg
 from cufep.rbfe.config import RbfeConfig
+from cufep.rbfe.run import check_pre_equilibrations
 from cufep.rbfe.states import hybrid_states_from_lambdas
-from cufep.workflow import WorkflowError
+from cufep.sampling import equilibrate
+from cufep.workflow import WorkflowError, equil_made_with, leg_seed
 
 FIRST = [0., 0.432123456789, 1.]
 
 
-def _config(**adaptive):
+def _config(*, timestep_fs=4., **adaptive):
     return RbfeConfig.model_validate({"system": {"protein": "p.pdb", "ligands": "l.sdf"},
+                                      "dynamics": {"timestep_fs": timestep_fs},
                                       "lambda_schedule": {"adaptive": {"placement": "bar", **adaptive}},
                                       "sampling": {"terminal_flip": {"enabled": False}}})
 
@@ -65,7 +70,7 @@ def _sample(tmp_path, monkeypatch, cfg, *, source="solvent", errors=None):
             assert not config.sampling.gcmc.enabled
             return wet
 
-        def equilibrate(wet_run, prep, sys, barostat, membrane):
+        def equilibrate(wet_run, prep, sys, barostat, membrane, **kwargs):
             assert wet_run.leg_dir != tmp_path and wet_run.leg_dir.parent == tmp_path
             assert sys is system and not wet_run.cfg.sampling.gcmc.enabled
             path = wet_run.leg_dir / "equil.npz"
@@ -152,6 +157,69 @@ def test_conventional_gcmc_uses_an_independent_all_water_start_and_leg_lengths(t
     assert schedule.provenance["bar_source_leg"] == "complex"
     assert len(rounds) == 1 and rounds[0][1:] == (15, 100)
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("initial", [4., 2.])
+def test_bar_wet_npt_inherits_lowered_step_and_recovers_in_a_new_process(tmp_path, monkeypatch, initial):
+    cfg = _config()
+    job = SimpleNamespace(leg="complex", devices=[None])
+    run = LegRun(job, cfg, tmp_path, lambda _: None, 73)
+    run.timing["phases"]["pre_equilibration"] = 5.
+    topology = app.Topology()
+    topology.addAtom("C", app.element.carbon, topology.addResidue("LIG", topology.addChain()))
+    prep = {"topology": topology, "positions": np.zeros((1, 3)), "box": np.eye(3), "solute": [0]}
+    built = SimpleNamespace(edge_dir=tmp_path, prep=prep, barostat="isotropic", membrane_info={},
+                            hybrid=SimpleNamespace(system=object()))
+    monkeypatch.setattr(leg, "build_leg", lambda *_: built)
+    attempts = []
+
+    def pre_equilibrate(system, positions, box, solute, settings, *args, **kwargs):
+        attempts.append(settings.timestep_fs)
+        if initial == 4. and len(attempts) == 1:
+            raise equilibrate.NewProcessNeeded("CUDA_ERROR_LAUNCH_FAILED", 2.)
+        return equilibrate.EquilibrationResult(
+            positions, np.zeros_like(positions), box, positions[None], box[None], solute,
+            settings.timestep_fs, [], pocket_waters=np.array([]), area_nm2=np.array([]))
+
+    monkeypatch.setattr(equilibrate, "pre_equilibrate", pre_equilibrate)
+    # The wet preparation must neither read nor overwrite production coordinates.
+    equil = tmp_path / "equil.npz"
+    equil.write_bytes(b"production")
+    if initial == 4.:
+        with pytest.raises(equilibrate.NewProcessNeeded):
+            bar_sampling._all_water_start(run, built, None, initial, True)
+    *_, dt = bar_sampling._all_water_start(run, built, None, initial, True)
+    assert attempts == ([4., 2.] if initial == 4. else [2.])
+    assert dt == 2. and run.timing["phases"] == {"pre_equilibration": 5.}
+    assert list(tmp_path.iterdir()) == [equil] and equil.read_bytes() == b"production"
+
+
+@pytest.mark.parametrize("source", ["equil", "fatal", "bar_npt", "checkpoint"])
+def test_bar_rejects_a_fractional_exchange_at_the_recovered_step_before_writing(tmp_path, source):
+    # 0.075 ps means 25 steps at 3 fs but 37.5 at 2 fs.
+    cfg = _config(timestep_fs=3., bar_exchange_ps=0.075, bar_window_ps=0.15)
+    path = tmp_path / "edges" / "a~b" / "repeat_0" / "complex"
+    path.mkdir(parents=True)
+    seed = leg_seed(cfg, 0, "complex")
+    made = equil_made_with(cfg, "complex", False, seed)
+    if source in ("equil", "bar_npt"):
+        np.savez(path / "equil.npz", timestep_fs=2. if source == "equil" else 3., made_with=json.dumps(made))
+    if source in ("fatal", "bar_npt"):
+        if source == "bar_npt":
+            made.pop("gcmc")
+        record = "equil" if source == "fatal" else source
+        (path / f"{record}.fatal_gpu_error.json").write_text(
+            json.dumps({"made_with": made, "asked_fs": 3., "timestep_fs": 2.}))
+    if source == "checkpoint":
+        hrex = path / "hrex"
+        hrex.mkdir()
+        (hrex / "checkpoint.npz").touch()
+        (hrex / "manifest.json").write_text(json.dumps({"parts": [], "attrs": {"conditions": {"timestep_fs": 2.}}}))
+    infos = {"a~b": {"legs": {"complex": {"barostat": "isotropic"}}}}
+    with pytest.raises(WorkflowError, match="bar_exchange_ps.*2 fs"):
+        check_pre_equilibrations(cfg, tmp_path, [("a", "b")], infos, ["complex"])
+    cfg.lambda_schedule.adaptive.legs = "solvent"
+    check_pre_equilibrations(cfg, tmp_path, [("a", "b")], infos, ["complex"])
 
 
 def test_bar_restart_checks_source_and_continuous_settings_before_writing(tmp_path, monkeypatch):

@@ -10,6 +10,7 @@ lengthening a setting of the example). The experimental values are those of the 
 from __future__ import annotations
 
 import csv
+import math
 from pathlib import Path
 
 from cufep.benchmarks.runner import _shorten, benchmark_entry, data_root, read_reference
@@ -35,9 +36,23 @@ def example_path(name: str) -> Path:
 
 def benchmark_rbfe_config(name: str, tier: str, out_dir: str | Path | None = None):
     """The configuration of a relative benchmark run (:class:`cufep.rbfe.config.RbfeConfig`)."""
-    from cufep.rbfe.config import RbfeConfig
+    return validate_benchmark_rbfe(benchmark_rbfe_data(name, tier, out_dir), tier)
 
-    return RbfeConfig.model_validate(benchmark_rbfe_data(name, tier, out_dir))
+
+def validate_benchmark_rbfe(data: dict, tier: str):
+    """Resolve the smoke BAR length after overrides, using only complete exchange intervals."""
+    from cufep.rbfe.config import HybridAdaptiveConfig, RbfeConfig
+
+    schedule = data.get("lambda_schedule")
+    adaptive = schedule.get("adaptive") if isinstance(schedule, dict) else None
+    if (tier == "smoke" and isinstance(adaptive, dict) and adaptive.get("placement") == "bar"
+            and "bar_window_ps" not in adaptive):
+        options = HybridAdaptiveConfig.model_validate(adaptive)
+        interval = options.bar_exchange_ps
+        exchanges = SMOKE["lambda_schedule"]["adaptive"]["window_ps"] / interval
+        if math.isfinite(exchanges) and 2 * interval <= options.bar_window("complex"):
+            adaptive["bar_window_ps"] = max(2, math.floor(exchanges + 1e-9)) * interval
+    return RbfeConfig.model_validate(data)
 
 
 def benchmark_rbfe_data(name: str, tier: str, out_dir: str | Path | None) -> dict:
@@ -58,6 +73,8 @@ def benchmark_rbfe_data(name: str, tier: str, out_dir: str | Path | None) -> dic
     data["output"]["dir"] = str(out_dir or Path("runs") / f"benchmark_rbfe_{name}_{tier}")
     edges = _fixed_edges(name) if entry.get("rbfe_edges") else None
     if tier == "smoke":
+        if "bar_window_ps" not in example.lambda_schedule.adaptive.model_fields_set:
+            del data["lambda_schedule"]["adaptive"]["bar_window_ps"]
         source = edges or example.network.edges
         first = [list(source[0])] if source else None
         if first is None:

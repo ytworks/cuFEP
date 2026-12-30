@@ -140,16 +140,16 @@ def set_configuration(name: str, protocol: str, tier: str, out_dir, settings: di
         data = absolute_input_paths(data, input_paths(protocol), Path.cwd())
         Config.model_validate(data)
         return data
-    from cufep.benchmarks.relative import benchmark_rbfe_data
-    from cufep.rbfe.config import RbfeConfig
+    from cufep.benchmarks.relative import benchmark_rbfe_data, validate_benchmark_rbfe
 
     base = benchmark_rbfe_data(name, tier, out_dir)
     data = merged(base, settings)
     data = absolute_input_paths(data, input_paths(protocol), Path.cwd())
-    config = RbfeConfig.model_validate(data)
+    config = validate_benchmark_rbfe(data, tier)
     if benchmark_entry(name, protocol).get("rbfe_edges") and data["network"]["edges"] != base["network"]["edges"]:
         raise BenchmarkFilesError(f"{name}: network.edges is fixed by the published benchmark map")
     data["lambda_schedule"]["adaptive"].setdefault("initial_windows", config.lambda_schedule.adaptive.initial_windows)
+    data["lambda_schedule"]["adaptive"].setdefault("bar_window_ps", config.lambda_schedule.adaptive.bar_window_ps)
     return data
 
 
