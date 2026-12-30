@@ -485,6 +485,46 @@ def test_switching_edges_from_earlier_velocity_conventions_stay_separate(tmp_pat
     assert summary["dg"] is None and summary["inconsistent_edges"]
 
 
+@pytest.mark.parametrize("swap", [False, True])
+def test_switching_trial_backends_stay_separate_in_edges_and_repeats(tmp_path, swap):
+    """4e2ae5b used the live backend for switching. Its YAML and live integrator still match."""
+    import json
+
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.leg import hybrid_settings
+    from cufep.rbfe.run import analyse_directory, combine_network
+    from cufep.workflow import water_moves_of
+
+    sampling = {"water_swap": {"enabled": True}} if swap else {"gcmc": {"ncmc": {}}}
+    cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"}, "sampling": sampling})
+    key = "water_swap" if swap else "ncmc"
+    settings = hybrid_settings(cfg, "complex")
+    current = water_moves_of({"settings": settings, "integrator": "nv"})
+    # Reconstruct the recorded v1 settings independently of the current switching record.
+    parent = settings if swap else settings["gcmc"]
+    parent[key] = dict(cfg.sampling.water_switch.model_dump(mode="json"), protocol="lfmiddle-blocks-v1")
+    previous = water_moves_of({"settings": settings, "integrator": "nv"})
+    assert water_moves_of({"settings": hybrid_settings(cfg, "solvent")}) == NO_MOVES
+
+    (tmp_path / "resolved_config.yaml").write_text("sampling: {repeats: 2}\n")
+    network = {"ligands": ["a", "b", "c"], "edges": [["a", "b"], ["b", "c"]]}
+    (tmp_path / "network.json").write_text(json.dumps(network))
+    for a, b, moves in (("a", "b", previous), ("b", "c", current)):
+        for repeat, dg in enumerate((-11.9, -12.1)):
+            _write_legs(tmp_path, f"{a}~{b}", repeat, _with_moves(dg, moves), _with_moves(-10.5, NO_MOVES))
+        single = combine_network(tmp_path, [a, b], [(a, b)], 2, {})
+        assert single["dg"] is not None and single["edges"][0]["ddg"] == pytest.approx(-1.5)
+    summary = analyse_directory(tmp_path)
+    assert summary["dg"] is None and summary["inconsistent_edges"]
+    old, new = [edge["conditions"]["water_moves"][key] for edge in summary["edges"]]
+    assert old["protocol"] == "lfmiddle-blocks-v1" and "trial_backend" not in old
+    assert new == {**old, "protocol": "lfmiddle-blocks-v2", "trial_backend": "openmm"}
+
+    _write_legs(tmp_path, "a~b", 2, _with_moves(-12., current), _with_moves(-10.5, NO_MOVES))
+    edge = combine_network(tmp_path, ["a", "b"], [("a", "b")], 3, {})["edges"][0]
+    assert "ddg" not in edge and edge["inconsistent_legs"]
+
+
 def test_complex_legs_of_other_grand_canonical_moves_of_water_are_not_combined(tmp_path):
     """Review of PR #21 (P1): `--edge a~b`, then another sampling.gcmc.excess_chemical_potential_kcal_per_mol and
     `--edge b~c` in the same directory: the samples of a~b were not looked at again, the conditions compared among

@@ -235,6 +235,44 @@ def test_swap_keeps_npt_starts_gc_relaxes_and_restarts_with_its_own_masks(tmp_pa
         ws.check_starts(saved, made, gc, wet.backend)
 
 
+@pytest.mark.parametrize("gc", [False, True])
+@pytest.mark.parametrize("legacy", ["starts", "samples"])
+def test_switching_trial_backend_change_refuses_restart_before_writing(tmp_path, gc, legacy):
+    from cufep.rbfe.leg import check_leg_reuse, hybrid_settings
+    from cufep.sampling.storage import ConditionsError, LegStorage
+
+    sampling = {"gcmc": {"ncmc": {}}} if gc else {"water_swap": {"enabled": True}}
+    sampling["terminal_flip"] = {"enabled": False}
+    cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"}, "sampling": sampling})
+    current = hybrid_settings(cfg, "complex")
+    previous = hybrid_settings(cfg, "complex")
+    switch = previous["gcmc"]["ncmc"] if gc else previous["water_swap"]
+    switch.pop("trial_backend", None)
+    switch["protocol"] = "lfmiddle-blocks-v1"
+
+    leg = tmp_path / "repeat_0" / "complex"
+    leg.mkdir(parents=True)
+    schedule = fixed_schedule(STAGES, {"morph": 2}, rest2_scale=cfg.sampling.rest2.scale)
+    xyz, box = np.zeros((1, 3)), np.eye(3) * 3.2
+    configs = [(xyz, box, xyz, np.array([True, False])) if gc else (xyz, box, xyz)] * 3
+    # A newer set of starts alone cannot make older samples resumable.
+    starts = previous if legacy == "starts" else current
+    npt = dict(integrator="lfmiddle", backend="cupotential", ps_per_window=ws.NPT_PS,
+               spring_kj_mol_nm2=ws.SPRING_K, box_scale=ws.BOX_SCALE,
+               starts_sha256=ws._digest(np.stack(c) for c in zip(*configs, strict=True)))
+    record = {"settings": starts, "states": [s.to_dict() for s in schedule.states], "grandfep_npt": npt}
+    positions, boxes, velocities, *masks = publish_windows(leg, schedule, configs, record, leg="complex")
+    store = LegStorage(leg / "hrex", 3, 3)
+    store.check_conditions({"backend": "cupotential", "settings": previous})
+    store.append(np.zeros((3, 3)), np.arange(3), np.ones(3))
+    store.write_checkpoint(positions, velocities, boxes, np.arange(3), 1, water_on=masks[0] if gc else None)
+    store.close()
+    before = {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
+    with pytest.raises(WorkflowError if legacy == "starts" else ConditionsError, match="lfmiddle-blocks-v1"):
+        check_leg_reuse(cfg, tmp_path, "complex", 0)
+    assert before == {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
+
+
 def test_trial_half_kicks_prevent_first_step_heating_and_reverse_the_oscillator():
     """Two independent responses of a 12 Da oscillator with omega*dt=1.2 and no friction."""
     from test_water_swap import _lf_context, _small, _snapshot

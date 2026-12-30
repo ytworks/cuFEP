@@ -1199,9 +1199,12 @@ def switching_record(switch) -> dict:
 
     Earlier LFMiddle records omitted the velocity conversions or made them
     only at the ends of the path. Water-Swap also lacked the bulk correction
-    in the first version. Keep those records unmodified on analysis.
+    in the first version. Blocks v1 ran trials on the live backend. Keep
+    those records unmodified on analysis, including the absent backend key.
     """
-    return {**switch.model_dump(mode="json"), "protocol": "lfmiddle-blocks-v1"}
+    from cufep.backends.openmm_stock import StockBackend
+
+    return {**switch.model_dump(mode="json"), "protocol": "lfmiddle-blocks-v2", "trial_backend": StockBackend.name}
 
 
 def gcmc_record(cfg: Config) -> dict:

@@ -9,8 +9,8 @@ For equally probable directions the log Metropolis ratio is
     log(N_S(start) V_T(start) / (N_T(end) V_S(end))) - work / kT.
 
 The sphere follows a shared ligand atom and its radius scales with the cube root of the
-volume ratio. Check both switching waters at the end. A separate Context on the live
-backend contains the auxiliary molecule and its own barostat. Evaluate endpoint
+volume ratio. Check both switching waters at the end. A separate stock OpenMM Context
+on the same device contains the auxiliary molecule and its own barostat. Evaluate endpoint
 corrections in the live Context and commit positions, velocities and cell only on acceptance.
 """
 from __future__ import annotations
@@ -27,6 +27,7 @@ import openmm.unit as u
 from cufep.alchemy.factory import REST2_DS, SOFTCORE_FORCE_NAME, SOFTCORE_POWERS, softcore_energy
 from cufep.alchemy.lrc import nearest_image
 from cufep.backends.base import needs_a_new_process, raised_by_a_backend
+from cufep.backends.openmm_stock import StockBackend
 from cufep.sampling.grandfep import SWAP_PATH, disable_com_removal, switching_integrator
 from cufep.sampling.relocation_mc import (
     KB_KJ_PER_MOL_K,
@@ -294,8 +295,8 @@ class WaterSwapMover:
     satisfied. Keep the physical System fixed after construction. The state parameters and
     current box are read from the live Context for each attempt. When continuing an NPT
     run, pass the original prepared box volume in ``reference_volume_nm3``.
-    Workers supply the unconverted System as ``trial_source`` so that trial
-    forces are built before the backend prepares them for the chosen device.
+    Workers supply the unconverted System as ``trial_source``. Both water paths
+    use stock OpenMM for the trial and the live Hamiltonian at both endpoints.
     """
 
     def __init__(self, context, waters, centre_atom: int, temperature_K: float, seed: int, *,
@@ -348,6 +349,11 @@ class WaterSwapMover:
                      for name in platform.getPropertyNames() if name in inherit}
             self.trial = mm.Context(self._system, self.md, platform, props)
         else:
+            # A divergent proposal can fault the entire MPS device on cuPotential.
+            # Keep its nonbonded force and integrator out of the trial from the start.
+            if trial_backend.name == "cupotential":
+                trial_backend = StockBackend(platform=trial_backend.platform_name, precision=trial_backend.precision,
+                                             cpu_threads=trial_backend.cpu_threads)
             if device is None and "DeviceIndex" in platform.getPropertyNames():
                 device = int(platform.getPropertyValue(context, "DeviceIndex").split(",")[0])
             prepared = trial_backend.prepare_system(self._system, device)
@@ -360,6 +366,7 @@ class WaterSwapMover:
                                                     timestep_fs * u.femtosecond, seed=md_seed)
             disable_com_removal(self.md)
             self.trial = trial_backend.make_context(prepared, self.md, device)
+        self.trial_backend_name = StockBackend.name if trial_backend is None else trial_backend.name
 
     def _switch(self, stage):
         for side, index in (("old", 80 - stage), ("new", stage)):

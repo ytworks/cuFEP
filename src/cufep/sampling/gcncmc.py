@@ -40,13 +40,13 @@ class GrandCanonicalMover(GcmcMover):
             raise GcmcError("sampling.gcmc.ncmc requires a single trial at each interval")
         self.context = context
         self.switch = WaterSwitch(context, spec)
-        self.engine = f"{backend.name if backend is not None else 'openmm'} NCMC GCNCMC"
         source = mm.XmlSerializer.deserialize(system_xml)
         every_water_on(source, spec)
         self.path = _WaterPath(context, spec.waters, spec.centre, spec.temperature_K,
                                int(self.rng.integers(1, 2**31)), radius_nm=spec.radius_nm,
                                timestep_fs=timestep_fs, trial_source=source, grand=True,
                                friction_per_ps=friction_per_ps, trial_backend=backend, device=device)
+        self.engine = f"{self.path.trial_backend_name} NCMC GCNCMC"
         self.trial_switch = WaterSwitch(self.path.trial, spec, on=np.ones(len(spec.waters), dtype=bool))
 
     def _proposal(self, x, v, box, water, insert, *, full_box=False):

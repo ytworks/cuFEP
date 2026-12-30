@@ -481,7 +481,7 @@ def integrator_of(spec: LegSpec, backend, seed):
 
 
 class ReplicaWorker:
-    """Advances replicas and their water trials on the worker's backend."""
+    """Advance replicas on the selected backend, with separate stock OpenMM trials for NCMC."""
 
     def __init__(self, spec: LegSpec, device: int | None, arrays: SharedArrays, worker_id: int = 0,
                  start: int = 0) -> None:

@@ -67,7 +67,6 @@ class SwapAdapter:
             raise ValueError("Water-Swap requires an NPT leg")
         if backend is None:
             backend = backend_of(spec)
-        self.engine = f"{backend.name} NCMC Water-Swap"
         source = mm.XmlSerializer.deserialize(spec.system_xml)
         self.mover = WaterSwapMover(context, swap.waters, swap.centre, spec.temperature_K, seed,
                                     radius_nm=swap.radius_nm, timestep_fs=spec.timestep_fs,
@@ -75,6 +74,7 @@ class SwapAdapter:
                                     trial_backend=backend, device=device, barostat=spec.barostat,
                                     pressure_bar=spec.pressure_bar, barostat_frequency=spec.barostat_frequency,
                                     reference_volume_nm3=swap.reference_volume_nm3)
+        self.engine = f"{self.mover.trial_backend_name} NCMC Water-Swap"
 
     def attempt(self, state, *, equilibration=False):
         import math

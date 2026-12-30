@@ -309,8 +309,10 @@ complex and NPT in solvent. Its independent options include the
 proper torsion scaling at hot-region boundaries and [in-simulation ligand
 dispersion correction](rbfe.md#ligandenvironment-dispersion).
 Both water protocols use LFMiddle for window-specific restrained NPT,
-ordinary MD and switching. The trial Context runs on the same backend
-and device as the replica. [Switching and records](rbfe-water.md#switching-and-records)
+ordinary MD and switching. The replica's backend evaluates the physical
+endpoints. The worker uses a separate stock OpenMM Context for NCMC trials
+on the replica's device at the same precision.
+[Switching and records](rbfe-water.md#switching-and-records)
 describes how velocities are converted before and after each propagation block.
 The [GrandFEP comparison](rbfe-grandfep-audit.md) records the reference
 implementation and the choices specific to cuFEP.
@@ -1613,10 +1615,12 @@ belong together:
   change of GPUs: if one does not start, every worker that was started is stopped before the
   error is raised, and the workers and the GPUs the sampler names agree.
 - A failure during the run of a leg (a replica that became non-finite, a fault of a kernel, a
-  worker that died, hung or did not start) is recovered on the backend of the leg and is never
-  repeated on stock OpenMM (the owner's decision of 2026-12-15, issue #37: the faults of the plugin
-  came with replicas that became non-finite, and stock OpenMM gave "Particle coordinate is NaN"
-  on the same legs). The work of a failed worker is done again from the same configurations on a
+  worker that died, hung or did not start) is recovered on the backend of the leg
+  (the owner's decision of 2026-12-15, issue #37). In that investigation, the plugin
+  faults coincided with replicas becoming non-finite, and stock OpenMM reported
+  "Particle coordinate is NaN" on the same legs. A retry keeps cuPotential for
+  ordinary MD on a cuPotential leg and stock OpenMM for any NCMC trials.
+  The work of a failed worker is done again from the same configurations on a
   new worker of its device with a new random stream, five times in all at most (cuFEP's own
   number); then the leg fails with the reason. A process that met an error after which it cannot use
   the GPU again (CUDA's sticky errors, as 719, which a fault of a kernel of the plugin is) is not
@@ -1983,14 +1987,16 @@ the replicas are independent during an iteration; they meet only when lambda win
 exchanged.
 
 - A worker is a process with a live OpenMM Context on one GPU. For Water-Swap or
-  GCNCMC it also holds a trial Context on that GPU. It advances the replicas
+  GCNCMC it also holds a stock OpenMM trial Context on that GPU. It advances the replicas
   assigned to it one after another. It loads a replica's coordinates from shared memory,
   sets its lambda window, runs the MD of one iteration, evaluates the energy at all lambda
   windows and writes the result back.
 - When all workers have finished, the job exchanges lambda windows between replicas and
   commits the iteration. Only energies and window indices pass between processes. If a
-  worker fails, its input is still intact; it is restarted and the iteration repeated, five times in all at
-  most, on cuPotential (never on stock OpenMM). The same holds for a window of the lambda precalculation.
+  worker fails, its input stays intact. A new worker repeats the failed segment
+  from that input with a new random stream, for at most five attempts in all.
+  The leg and its water trials each keep their original backend. The same retry
+  limit applies to a window of the lambda precalculation.
   A worker that the MPS server does not take when it starts (after a fatal GPU error on a
   device the server takes no new client until every client of that device has left) is
   started again after 10 s, 61 starts at most (up to 600 s of waiting, about ten times the

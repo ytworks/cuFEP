@@ -27,9 +27,13 @@ Water-Swap も指定しなければ通常の NPT になる。水法、窓配置�
 [水法の設定、受理式、原典へのリンク](rbfe-water.md)を参照。切替の長さと越境判定は公開コードに合わせた。
 両方式とも 80 摂動、端点を除く 79 点で各 40 歩、4 fs、合計 12.64 ps。
 [積分器の変更](https://github.com/ytworks/cuFEP/pull/102#issuecomment-8219427595)により、
-窓別拘束 NPT、通常の MD、切替のすべてで LFMiddle を使う。切替は本計算と同じバックエンド、
-同じデバイスの別の Context で行う。既定では両者とも cuPotential の非結合力、積分器、
-等方バロスタットを使う。膜では半等方圧、GCNCMC の切替では固定セルとする。
+窓別拘束 NPT、通常の MD、切替のすべてで LFMiddle を使う。
+[試行用 Context の変更](https://github.com/ytworks/cuFEP/pull/102#issuecomment-8225344882)により、
+cuPotential 使用時も水の切替は同じ GPU・同じ精度の stock OpenMM CUDA で行う。
+拘束 NPT、通常 MD、両端での物理系のエネルギー評価には引き続き cuPotential を使う。
+Water-Swap の切替では溶液で等方圧、膜で半等方圧を保ち、GCNCMC ではセルを固定する。
+切替条件に `protocol: lfmiddle-blocks-v2` と `trial_backend: openmm` を記録し、
+旧版の水法とは別に集計する。
 
 試行開始時は水の並べ替え前の力で速度を半歩進め、座標と時刻をそろえて反転する。
 摂動 1～79 の各点で、新しい試行系の力で半歩戻して 40 歩伝播する。
@@ -133,8 +137,8 @@ BAR の全水 NPT での GPU 障害記録を一時領域から分離し、再開
 - [摩擦ゼロでの往復試験](../tests/conftest.py)では、換算質量 3 Da の結合の平衡距離を切り替えた。
   `6221ef9` で往復位置誤差は約 0.0121 nm、往復仕事の和は約 −7.05 kJ/mol だった。
   各ブロックの前後で速度を変換すると、OpenMM Reference で 6.66×10⁻¹⁵ nm と 2.86×10⁻¹² kJ/mol、
-  cuPotential で 2.34×10⁻¹³ nm と 0 kJ/mol になった。新しい水法は `lfmiddle-blocks-v1` を記録し、
-  古い LFMiddle と BAOAB の完走結果とは分けて集計する。
+  cuPotential で 2.34×10⁻¹³ nm と 0 kJ/mol になった。これは `lfmiddle-blocks-v1` で
+  切替にも本計算と同じバックエンドを使ったときの測定値である。
 - [BAR](../tests/unit/test_grandfep_bar.py) の補完を、重なりが 0 または非有限の例と、
   補完の根拠になるペアがない例で検証した。GPU 障害を模した[再開試験](../tests/unit/test_bar_method.py)では、
   4 fs から 2 fs への降格が次のプロセスに引き継がれた。3 fs で 25 歩の交換間隔が 2 fs で

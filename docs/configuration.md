@@ -257,9 +257,10 @@ With `region: ligand` it requires explicit protein residues. Both index-based
 ladders require `scale > 1`.
 
 [Water-Swap and GCNCMC](rbfe-water.md) require 4 fs after the initial 1 fs warm-up, HMR,
-`hbonds`, TIP3P, HREX and no GaMD. Their restrained NPT, ordinary complex MD
-and switching use LFMiddle on the same backend. A 2 fs fallback stops the switching
-protocol. Automatic RBFE chemical potentials and standard volumes also
+`hbonds`, TIP3P, HREX and no GaMD. Restrained NPT and ordinary MD use LFMiddle
+on the leg's backend. NCMC trials use stock OpenMM's LFMiddle on the replica's
+device, including with `backend.fallback: none`. A 2 fs fallback stops the
+switching protocol. Automatic RBFE chemical potentials and standard volumes also
 require the calibrated salt concentration of 0.15 M. The optional RBFE
 [dispersion correction](rbfe.md#ligandenvironment-dispersion) acts during
 sampling. [All-window trajectories](rbfe-windows.md#record-every-window-including-water)

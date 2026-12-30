@@ -121,14 +121,17 @@ It then draws new thermal velocities
 and applies velocity constraints. Each replica carries its own water mask
 throughout sampling in the common cell.
 
-The start record identifies the integrator as `lfmiddle` and names the backend.
-Reusing a start requires both to match the leg. The `water_swap` or `gcmc.ncmc`
-settings in the windows and samples record `protocol: lfmiddle-blocks-v1`.
-The same identifier in the leg's `water_moves` distinguishes these trials from
-BAOAB and earlier LFMiddle trials, even those with 3,160 steps. Earlier starts
-cannot be resumed. Completed estimates remain readable separately and cannot
-be combined with this protocol. Older 3,200-step records retain their original
-trial definitions. Legs without switching keep their original settings.
+The start record identifies the restrained NPT integrator as `lfmiddle` and
+names its backend. The `water_swap` or `gcmc.ncmc` settings in the windows and
+samples separately record `protocol: lfmiddle-blocks-v2` and `trial_backend: openmm`.
+These are output fields. Reusing a start or checkpoint requires matching
+conditions, including the switching protocol.
+
+In `lfmiddle-blocks-v1`, trials used the replica's backend. Completed v1,
+earlier LFMiddle and BAOAB estimates remain readable under their original
+protocols. cuFEP keeps them separate from v2 even when the number of steps
+agrees. Older 3,200-step records retain their original trial definitions.
+Legs without switching keep their original settings.
 
 ## Switching and records
 
@@ -174,11 +177,23 @@ oxygen that crosses the boundary and returns during a trial remains eligible.
 cuFEP uses [LangevinMiddleIntegrator (LFMiddle)][lfmiddle] for restrained
 NPT, HREX equilibration, production and switching. This differs from
 [GrandFEP's choice of integrator][integrators]. The friction is
-`dynamics.friction_per_ps` and the constraint tolerance is 10⁻⁶. The trial
-has its own Context on the production backend and device. By default both
-Contexts use cuPotential for the nonbonded force, integration and isotropic
-pressure control. Membranes use OpenMM's semi-isotropic barostat in NPT.
+`dynamics.friction_per_ps` and the constraint tolerance is 10⁻⁶.
 Restrained NPT and switching both omit centre-of-mass motion removal.
+
+On a cuPotential leg, the plugin runs restrained NPT and ordinary MD.
+The worker uses a separate stock OpenMM Context for NCMC trials on the same
+CUDA device at the same precision, even with `backend.fallback: none`. With stock OpenMM
+selected for the leg, both Contexts use that backend. Water-Swap retains the
+barostat type and frequency during the trial, including semi-isotropic
+pressure control in membranes. GCNCMC keeps the common cell fixed.
+
+A nonfinite work value or a recoverable `Particle coordinate is NaN` error
+during propagation rejects that trial as `nonfinite work`. The live replica
+keeps its positions, velocities, cell and water mask. CUDA errors such as
+`CUDA_ERROR_LAUNCH_FAILED (719)` still reach the worker's error handler.
+When a worker restarts, it repeats its segment from the saved input with a
+new random stream. The samples record the successful attempt. Matching
+trial counts alone cannot rule out bias if failures depend on the proposal.
 
 LFMiddle stores velocities half a step behind positions. Between ordinary
 MD segments and on restart, cuFEP keeps that convention. Each perturbation
@@ -299,6 +314,7 @@ selection for warming, NVT and NPT, use a new `output.dir`.
 
 | Complex leg record | Contents |
 | --- | --- |
+| `result.json` → `water_moves` | Switching protocol and trial backend under `water_swap` or `ncmc`, as recorded in the samples. |
 | `result.json` → `grandfep_npt` | Integrator, backend, per-window final boxes, volumes, XY areas, heights, water counts and number densities. GCNCMC also records the common cell, active and ghost counts and the resulting densities. |
 | `water_swap_site` or `gcmc_site` | Hybrid centre atom and, respectively, prepared volume or fixed sphere radius. |
 | `water_swap` or `gcmc` | Attempts and acceptances by window and direction. |

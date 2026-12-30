@@ -1706,6 +1706,23 @@ def _check_nv_water_context(ctx, barostat):
     assert sum(isinstance(f, mm.MonteCarloMembraneBarostat) for f in forces) == (barostat == "membrane")
 
 
+def _check_stock_water_trial(path, barostat):
+    import openmm.unit as u
+
+    live, trial = path.context, path.trial
+    assert trial.getPlatform().getName() == "CUDA"
+    for name in ("DeviceIndex", "Precision"):
+        assert trial.getPlatform().getPropertyValue(trial, name) == live.getPlatform().getPropertyValue(live, name)
+    assert isinstance(trial.getIntegrator(), mm.LangevinMiddleIntegrator)
+    assert path.md.getStepSize().value_in_unit(u.femtosecond) == pytest.approx(4.)
+    assert path.live_endpoints
+    forces = trial.getSystem().getForces()
+    assert sum(isinstance(f, mm.NonbondedForce) for f in forces) == 1
+    assert not any(isinstance(f, mm.CMMotionRemover) for f in forces)
+    assert sum(isinstance(f, mm.MonteCarloBarostat) for f in forces) == (barostat == "isotropic")
+    assert sum(isinstance(f, mm.MonteCarloMembraneBarostat) for f in forces) == (barostat == "membrane")
+
+
 @needs_plugin
 @pytest.mark.cupotential
 @pytest.mark.parametrize("gc", [False, True], ids=["swap", "gcncmc"])
@@ -1716,10 +1733,12 @@ def test_cupotential_water_trials_at_every_perturbation(hybrid_gcmc_leg, gc, sto
     import openmm.unit as u
 
     from cufep.sampling.states import set_state
+    from cufep.sampling.water_swap import endpoint_difference
     from cufep.sampling.worker import ReplicaWorker
 
     hybrid, every, schedule, box, moves = hybrid_gcmc_leg
     spec, _ = _grandfep_hybrid_spec(hybrid_gcmc_leg, gc, "cupotential", barostat="isotropic")
+    kt = 8.31446261815324e-3 * spec.temperature_K
     box = box.copy()
     xyz = hybrid.positions
     if not gc:
@@ -1742,8 +1761,7 @@ def test_cupotential_water_trials_at_every_perturbation(hybrid_gcmc_leg, gc, sto
         path = worker.gcmc.path if gc else worker.mover.mover
         if config.backend == "cupotential":
             _check_nv_water_context(live, spec.barostat)
-            _check_nv_water_context(path.trial, spec.barostat)
-            assert path.md.getComFrequency() == 0
+            _check_stock_water_trial(path, spec.barostat)
         live.setPositions(hybrid.positions)
         set_state(live, schedule.states[len(schedule.states) // 2])
         path._start(box, xyz, np.zeros_like(xyz), True)
@@ -1757,6 +1775,20 @@ def test_cupotential_water_trials_at_every_perturbation(hybrid_gcmc_leg, gc, sto
             state = path.trial.getState(getEnergy=True, getForces=True)
             energies.append(state.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole))
             forces.append(state.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer))
+        if config.backend == "cupotential":
+            # Compare the same physical endpoints on live and trial, including the change of mask
+            # for insertion or the replacement of the original water by the auxiliary molecule.
+            x = hybrid.positions
+            y = x.copy()
+            if gc:
+                initial = mask.copy()
+                initial[0] = False
+                worker.gcmc.set_on(initial)
+                delta = endpoint_difference(live, x, box, y, box, switch=worker.gcmc.switch, proposed=mask)
+            else:
+                y[moves.waters[0]] = xyz[-3:]
+                delta = endpoint_difference(live, x, box, y, box)
+            assert energies[-1] - energies[0] == pytest.approx(delta, abs=kt * EWALD_LEVEL_KT["cupotential"])
         worker.close()
         return np.array(energies), np.array(forces)
 
@@ -1765,7 +1797,6 @@ def test_cupotential_water_trials_at_every_perturbation(hybrid_gcmc_leg, gc, sto
     assert np.isfinite([ref_e, measured_e]).all()
     np.testing.assert_allclose(measured_e, ref_e, rtol=PLUGIN_ENERGY_LEVEL)
     # Also compare differences. A missing charge offset could hide in the total energy of the water box.
-    kt = 8.31446261815324e-3 * spec.temperature_K
     np.testing.assert_allclose(measured_e - measured_e[0], ref_e - ref_e[0],
                                rtol=0., atol=kt * EWALD_LEVEL_KT["cupotential"])
     relative = np.linalg.norm(measured_f - ref_f, axis=(1, 2)) / np.linalg.norm(ref_f, axis=(1, 2))
@@ -1779,18 +1810,11 @@ def test_cupotential_reverses_all_eighty_interacting_perturbations(stock_md_step
     from conftest import check_ncmc_round_trip
 
     check_ncmc_round_trip(get_backend("cupotential"), position_tol=1e-5, velocity_tol=5e-4, work_tol=1e-3)
-    assert sum(stock_md_steps) == 0
+    assert sum(stock_md_steps) == 2 * 3160
 
 
-@needs_plugin
-@pytest.mark.cupotential
-@pytest.mark.parametrize("gc", [False, True], ids=["swap", "gcncmc"])
-def test_cupotential_first_step_across_an_accepted_water_move(gc, monkeypatch):
-    """Two basis responses of an isolated oscillator, omega*dt = 1.2, alongside ideal rigid waters.
-
-    Its half-step kinetic temperature is constant with zero friction. Supplying on-step velocities
-    at the first kick would give 2.08 times that value. Check the actual first trial and live steps.
-    """
+def _ideal_water_move(gc, monkeypatch):
+    """Two basis responses of an isolated oscillator, omega*dt = 1.2, alongside ideal rigid waters."""
     import openmm.unit as u
 
     from cufep.sampling.gcmc import GcmcSpec
@@ -1848,7 +1872,21 @@ def test_cupotential_first_step_across_an_accepted_water_move(gc, monkeypatch):
     mover.rng = np.random.default_rng(1)
     monkeypatch.setattr(path, "_water_velocity", lambda rotation: np.zeros((3, 3)))
     _check_nv_water_context(live, "none")
-    _check_nv_water_context(path.trial, "none")
+    _check_stock_water_trial(path, "none")
+    return live, mover, path
+
+
+@needs_plugin
+@pytest.mark.cupotential
+@pytest.mark.parametrize("gc", [False, True], ids=["swap", "gcncmc"])
+def test_cupotential_first_step_across_an_accepted_water_move(gc, monkeypatch, stock_md_steps):
+    """The half-step kinetic temperature is constant with zero friction. Supplying on-step velocities
+    at the first kick would give 2.08 times that value. Check the actual first trial and live steps.
+    """
+    import openmm.unit as u
+
+    live, mover, path = _ideal_water_move(gc, monkeypatch)
+    md = live.getIntegrator()
 
     def temperature_ratio(ctx):
         state = ctx.getState(getVelocities=True)
@@ -1856,7 +1894,7 @@ def test_cupotential_first_step_across_an_accepted_water_move(gc, monkeypatch):
         return np.sum(half[:2, 0] ** 2) / 37.5**2
 
     first = []
-    advance = type(md).step
+    advance = type(path.md).step
 
     def observe(integrator, n):
         if integrator is path.md and not first:
@@ -1865,16 +1903,74 @@ def test_cupotential_first_step_across_an_accepted_water_move(gc, monkeypatch):
             n -= 1
         advance(integrator, n)
 
-    monkeypatch.setattr(type(md), "step", observe)
+    monkeypatch.setattr(type(path.md), "step", observe)
     md.step(1)
     before = temperature_ratio(live)
+    if gc:
+        result = mover.attempt(None)
+        assert result["insertions_accepted"] == 1
+        work = result["trial"][2]
+    else:
+        result = mover.attempt()
+        assert result.accepted
+        work = result.work_kj_mol
+    # The oscillator changes potential energy during propagation, but not at any perturbation.
+    # Its trial endpoint terms must cancel against those measured in the live Context.
+    assert work == pytest.approx(0., abs=1e-3)
+    md.step(1)
+    assert len(first) == 1
+    assert sum(stock_md_steps) == 3160
+    np.testing.assert_allclose([before, first[0], temperature_ratio(live)], 1., rtol=PLUGIN_FORCE_LEVEL)
+
+
+@needs_plugin
+@pytest.mark.cupotential
+@pytest.mark.parametrize("gc", [False, True], ids=["swap", "gcncmc"])
+def test_cupotential_rejects_a_nonfinite_water_trial_and_keeps_both_contexts(gc, monkeypatch):
+    """A NaN on stock CUDA must reject only this proposal. Never give a nonfinite position to the plugin."""
+    import openmm.unit as u
+
+    from cufep.sampling.water_swap import REASONS
+
+    live, mover, path = _ideal_water_move(gc, monkeypatch)
+
+    def snapshot():
+        state = live.getState(getPositions=True, getVelocities=True)
+        return (state.getPositions(asNumpy=True).value_in_unit(u.nanometer),
+                state.getVelocities(asNumpy=True).value_in_unit(u.nanometer / u.picosecond),
+                state.getPeriodicBoxVectors(asNumpy=True).value_in_unit(u.nanometer))
+
+    before = snapshot()
+    if gc:
+        mask = mover.on
+    advance = path.md.step
+
+    def diverge(steps):
+        advance(steps)
+        x = path.trial.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.nanometer)
+        x[0] = np.nan
+        path.trial.setPositions(x)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(path.md, "step", diverge)
+        if gc:
+            trial = mover.attempt(None)["trial"]
+            assert not trial[1] and REASONS[trial[7]] == "nonfinite work"
+            np.testing.assert_array_equal(mover.on, mask)
+            np.testing.assert_array_equal(mover.switch.on, mask)
+        else:
+            result = mover.attempt()
+            assert not result.accepted and result.reason == "nonfinite work"
+    for initial, final in zip(before, snapshot(), strict=True):
+        np.testing.assert_array_equal(initial, final)
+    # Repeat the same proposal with the same two Contexts and a finite trajectory.
+    mover.rng = np.random.default_rng(1)
     if gc:
         assert mover.attempt(None)["insertions_accepted"] == 1
     else:
         assert mover.attempt().accepted
-    md.step(1)
-    assert len(first) == 1
-    np.testing.assert_allclose([before, first[0], temperature_ratio(live)], 1., rtol=PLUGIN_FORCE_LEVEL)
+    live.getIntegrator().step(1)
+    assert all(np.isfinite(column).all() for column in snapshot())
 
 
 def _mps_pids(command):
@@ -1921,7 +2017,7 @@ def test_grandfep_hybrid_water_clock(tmp_path, hybrid_gcmc_leg, gc, backend):
     finally:
         if daemon is not None:
             daemon.stop()
-    engine = f"{backend} NCMC " + ("GCNCMC" if gc else "Water-Swap")
+    engine = "openmm NCMC " + ("GCNCMC" if gc else "Water-Swap")
     assert any(f"{backend}/CUDA" in line and engine in line for line in lines), lines
     data = read_samples(tmp_path)
     conditions = data["attrs"]["conditions"]

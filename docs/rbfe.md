@@ -273,6 +273,10 @@ from the minimised input pose. Both legs use the ABFE `sampling.pre_equilibratio
 For cuPotential, use a fresh `output.dir` if an older `equil.npz` lacks the initial MD
 backend record. `--reschedule` retains that file.
 
+For [Water-Swap and GCNCMC](rbfe-water.md#one-switching-path), only the
+NCMC trial uses a separate stock OpenMM Context on the replica's device.
+The leg's backend still runs ordinary MD and evaluates both physical endpoints.
+
 Hamiltonian replica exchange applies REST2 to the atoms of the hybrid ligand that the
 transformation changes, using the scale from the ABFE `sampling.rest2` settings. Each
 window runs 1 ns of equilibration and 5 ns of production, the defaults of OpenFE's
