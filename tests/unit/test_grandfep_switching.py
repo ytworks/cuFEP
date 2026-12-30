@@ -179,3 +179,44 @@ def test_summary_uses_the_protocol_of_the_stored_trials(legacy, steps):
     summary = trial_summary({"attrs": {"conditions": {"settings": settings}}, "ncmc": trials}, 0)
     assert summary["by_phase"]["production"][0]["complete"] == 1
     assert ("no ghost" in summary["reason_codes"]) == legacy
+
+
+@pytest.mark.parametrize("into,seed", [(True, 8), (False, 10)])
+def test_single_water_binomial_ratio_in_a_changing_cell(monkeypatch, into, seed):
+    """For N=1 no spectator can change sides. Separate the ideal binomial odds from V(0)/V(T)."""
+    from test_water_swap import _Direction
+
+    # Use a known non-crossing path in each direction on the Reference platform.
+    mover, x, box = _small(n=1, seed=seed)
+    if not into:
+        x[1:] += x[0] + [.2, 0, 0] - x[1]
+        mover.context.setPositions(x)
+    mover.rng = _Direction(into)
+    monkeypatch.setattr(mover, "_anchor", lambda b, c, r, d: c + [.2 if d else .9, 0., 0.])
+    result = mover.attempt()
+    assert result.accepted and result.steps == 3160 and result.work_kj_mol == pytest.approx(0.)
+    _, trial_v, trial_box, *_ = _snapshot(mover.trial)
+    assert not np.array_equal(box, trial_box)
+    p = 4 * np.pi * mover.radius**3 / (3 * np.linalg.det(box))
+    odds = p / (1 - p) if into else (1 - p) / p
+    assert np.exp(result.log_ratio) == pytest.approx(odds * np.linalg.det(box) / np.linalg.det(trial_box))
+    _, live_v, live_box, *_ = _snapshot(mover.context)
+    np.testing.assert_array_equal(live_box, trial_box)
+    np.testing.assert_array_equal(live_v[1:], -trial_v[-3:])
+
+
+def test_ideal_whole_cell_poisson_balance_after_full_switches():
+    from test_gcncmc import _Draws, _ideal_mover
+
+    mover = _ideal_mover()
+    box = _snapshot(mover.context)[2]
+    mean = np.linalg.det(box) / mover.spec.standard_volume_nm3
+    ratios = []
+    for insert in (True, False):
+        mover.rng = _Draws(insert, True)
+        trial = mover.attempt(None)["trial"]
+        assert trial[1] == 1 and trial[5] == 3160 and trial[6] == 1
+        assert trial[2] == pytest.approx(0.)
+        np.testing.assert_array_equal(_snapshot(mover.context)[1][0], _snapshot(mover.path.trial)[1][0])
+        ratios.append(trial[3])
+    assert ratios[0] / ratios[1] == pytest.approx(mean)  # P(1)/P(0)

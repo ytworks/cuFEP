@@ -43,19 +43,23 @@ class TrajectorySpec:
     def conditions(self):
         return {"stride": self.stride, "topology_sha256": self.topology_sha256}
 
+    def due(self, row):
+        return (row + 1) % self.stride == 0
+
     def snapshot(self, row, arrays, current, has_ghosts):
         """Copy from the completed buffer before workers can reuse it."""
-        if (row + 1) % self.stride:
+        if not self.due(row):
             return None
         # A restart needs the checksum, but only the first frame ever writes the topology.
         topology = zlib.compress(self.topology_json, level=1) if row + 1 == self.stride else None
-        return (row, np.array(arrays.pos[current], dtype="f4"), np.array(arrays.box[current], dtype="f8"),
+        return (row, np.array(arrays.wrapped, dtype="f4"), np.array(arrays.box[current], dtype="f8"),
                 arrays.won[current] > 0.5 if has_ghosts else None, topology)
 
 
 def write_snapshots(h5, frames):
     """Part of the same commit as the energies. Avoid stacking a checkpoint's worth of coordinates."""
     group = h5.create_group("trajectory")
+    group.attrs["wrapped"] = True
     group.create_dataset("row", data=np.array([frame[0] for frame in frames], dtype="i8"))
     if frames[0][4] is not None:
         group.create_dataset("topology_zlib", data=np.frombuffer(frames[0][4], dtype="u1"))
@@ -85,10 +89,44 @@ def _topology(group, expected):
     return top, np.asarray(table["waters"], dtype=int)
 
 
+def _legacy_context(top):
+    """Older segments have unwrapped positions. Use the saved bonds, including hybrid constraints,
+    to let OpenMM image these frames without requiring the original force field or a GPU.
+    """
+    import openmm as mm
+
+    system = mm.System()
+    for _ in top.atoms():
+        system.addParticle(1.)
+    bonds = mm.HarmonicBondForce()
+    for a, b in top.bonds():
+        bonds.addBond(a.index, b.index, 0., 0.)
+    system.addForce(bonds)
+    return mm.Context(system, mm.VerletIntegrator(.001), mm.Platform.getPlatformByName("Reference"))
+
+
+def _dcd_box(box):
+    """Use obtuse angles at equivalent half-cell tilts of a rhombic dodecahedron.
+
+    Subtracting a lattice vector leaves the periodic images unchanged. Flipping an
+    arbitrary triclinic tilt would change the lattice, so keep those vectors intact.
+    """
+    import openmm as mm
+    import openmm.unit as unit
+
+    a, b, c = box.copy()
+    if b[0] == 0.:
+        if c[0] == a[0] / 2:
+            c -= a
+        if c[1] == b[1] / 2:
+            c -= b
+    return tuple(mm.Vec3(*v) for v in (a, b, c)) * unit.nanometer
+
+
 def _snapshots(parts, info):
     """Yield each committed frame in order, without loading a whole trajectory into memory."""
     start, stride = 0, int(info["stride"])
-    top = waters = None
+    top = waters = legacy = None
     for path, count, _, _ in parts:
         stop = start + count
         first = (start // stride + 1) * stride - 1
@@ -99,6 +137,9 @@ def _snapshots(parts, info):
                 group = h5["trajectory"]
                 if top is None:
                     top, waters = _topology(group, info["topology_sha256"])
+                wrapped = group.attrs.get("wrapped", False)
+                if not wrapped and legacy is None:
+                    legacy = _legacy_context(top)
                 for i, row in enumerate(range(first, stop, stride)):
                     if i >= len(group["row"]) or group["row"][i] != row:
                         raise StorageError(f"{path}: missing trajectory frame at row {row}")
@@ -108,18 +149,36 @@ def _snapshots(parts, info):
                     on = group["water_on"][i] if len(waters) else None
                     if on is not None and on.shape != (len(states), len(waters)):
                         raise StorageError(f"{path}: water mask disagrees with trajectory topology")
-                    yield row, top, waters, states, group["positions_nm"][i], group["box_nm"][i], on
+                    xyz, boxes = group["positions_nm"][i], group["box_nm"][i]
+                    if not wrapped:
+                        import openmm.unit as unit
+
+                        for replica, box in enumerate(boxes):
+                            legacy.setPeriodicBoxVectors(*box)
+                            legacy.setPositions(xyz[replica])
+                            frame = legacy.getState(getPositions=True, enforcePeriodicBox=True)
+                            xyz[replica] = frame.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
+                    yield row, top, waters, states, xyz, boxes, on
         start = stop
+
+
+def _window_metadata(window):
+    from cufep.rbfe.states import lambda_functions
+
+    x = window["lambda_hybrid"]
+    three_stage = window.get("three_stage", False)
+    return {"lambda": x, "three_stage": three_stage, "rest2_scale": window.get("rest2_scale", 1.),
+            "lambda_terms": lambda_functions(x, three_stage=three_stage)}
 
 
 def export_trajectory(leg, output):
     """Write one DCD and one frame index per window, plus the common hybrid topology."""
-    import openmm as mm
     import openmm.app as app
     import openmm.unit as unit
 
     parts, attrs = stored_layout(Path(leg) / "hrex")
-    info = (attrs.get("conditions") or {}).get("trajectory")
+    conditions = attrs.get("conditions") or {}
+    info = conditions.get("trajectory")
     if not info or sum(part[1] for part in parts) < info["stride"]:
         raise StorageError(f"{leg}: no stored all-window trajectory (sampling.trajectory_interval_ps)")
     output = Path(output)
@@ -131,8 +190,14 @@ def export_trajectory(leg, output):
     windows = attrs.get("states") or []
     if not windows or any(not isinstance(w, dict) or w.get("lambda_hybrid") is None for w in windows):
         raise StorageError(f"{leg}: the stored windows must record lambda_hybrid for an RBFE trajectory")
+    metadata = [_window_metadata(w) for w in windows]
+    timestep_fs = conditions.get("timestep_fs")
+    steps = conditions.get("steps_per_iteration")
+    if (not isinstance(steps, int) or steps < 1 or not isinstance(timestep_fs, (int, float)) or timestep_fs <= 0
+            or not np.isclose(timestep_fs * steps * .001, attrs.get("iteration_ps", np.nan), atol=0., rtol=1e-10)):
+        raise StorageError(f"{leg}: missing or inconsistent trajectory timestep_fs or steps_per_iteration")
+    stride = int(info["stride"]) * steps
     output.parent.mkdir(parents=True, exist_ok=True)
-    dt, stride = float(attrs["iteration_ps"]), int(info["stride"])
     writers, frames = [], 0
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         with ExitStack() as files:
@@ -140,7 +205,7 @@ def export_trajectory(leg, output):
                 if len(states) != len(windows):
                     raise StorageError(f"{leg}: trajectory state count differs from the stored windows at row {row}")
                 for state, replica in enumerate(np.argsort(states)):
-                    box = tuple(mm.Vec3(*v) for v in boxes[replica]) * unit.nanometer
+                    box = _dcd_box(boxes[replica])
                     if not frames:
                         top.setPeriodicBoxVectors(box)
                         if state == 0:
@@ -149,13 +214,13 @@ def export_trajectory(leg, output):
                         stem = Path(tmp) / f"window_{state:03d}"
                         dcd = files.enter_context(stem.with_suffix(".dcd").open("wb"))
                         index = files.enter_context(stem.with_suffix(".jsonl").open("w"))
-                        writers.append((app.DCDFile(dcd, top, dt * unit.picosecond, stride, stride), index))
+                        writers.append((app.DCDFile(dcd, top, timestep_fs * unit.femtosecond, stride, stride), index))
                     writer, index = writers[state]
                     writer.writeModel(xyz[replica] * unit.nanometer, periodicBoxVectors=box)
                     ghosts = [] if on is None else waters[~on[replica]].tolist()
-                    meta = {"row": row, "time_ps": (row + 1) * dt, "replica": int(replica), "state": state,
-                            "lambda": windows[state]["lambda_hybrid"], "ghost_water_atoms": ghosts,
-                            "equilibration": row < boundary}
+                    meta = {"row": row, "time_ps": (row + 1) * attrs["iteration_ps"],
+                            "replica": int(replica), "state": state, **metadata[state],
+                            "ghost_water_atoms": ghosts, "equilibration": row < boundary}
                     index.write(json.dumps(meta, allow_nan=False) + "\n")
                 frames += 1
         Path(tmp).rename(output)

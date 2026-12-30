@@ -374,10 +374,20 @@ def _require_water_starts(hrex: Path) -> None:
                             "Restore start_configs.npz or use --reschedule")
 
 
-def _check_fixed_cell(leg_dir: Path, box: np.ndarray | None) -> None:
+def _check_fixed_cell(leg_dir: Path, box: np.ndarray | None, *, common_cell=False) -> None:
     """The live correction must use the cell of the checkpoint or the retained window starts."""
     from cufep.workflow import fixed_cell_of
 
+    if common_cell:
+        checkpoint = leg_dir / "hrex" / "checkpoint.npz"
+        if checkpoint.exists():
+            with np.load(checkpoint, allow_pickle=False) as data:
+                cells = data.get("boxes")
+                if (cells is None or cells.ndim != 3 or cells.shape[1:] != (3, 3) or not len(cells)
+                        or box is None or not np.allclose(cells, box, atol=1e-6, rtol=0)):
+                    raise WorkflowError(f"{leg_dir}: saved fixed cell differs from the GCNCMC common cell. "
+                                        "Restore matching start_configs.npz and checkpoint.npz or use --reschedule")
+        return
     kept = fixed_cell_of(leg_dir)
     if kept is not None and (box is None or not np.allclose(kept, box, atol=1e-6, rtol=0)):
         reason = "has no matching pre-equilibration" if box is None else "differs from the pre-equilibration"
@@ -392,7 +402,7 @@ def fixed_box_system(rcfg, built, gcmc, box, leg_dir=None):
         from cufep.rbfe.dispersion import fixed_cell_correction
 
         if leg_dir is not None:
-            _check_fixed_cell(leg_dir, box)
+            _check_fixed_cell(leg_dir, box, common_cell=getattr(gcmc, "ncmc", None) is not None)
         fixed_cell_correction(built.hybrid, gcmc, box)
         built.xml = mm.XmlSerializer.serialize(built.hybrid.system)
 
@@ -627,6 +637,8 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
         stored = stored_windows(leg_dir, leg, STAGES, hybrid_settings(rcfg, leg), quiet)
         if stored is not None:
             check_starts(stored[1], stored[2], gcmc_in(rcfg, leg))
+            if rcfg.alchemy.ligand_lj_lrc and gcmc_in(rcfg, leg):
+                _check_fixed_cell(leg_dir, stored[1][1][0], common_cell=True)
         else:
             _require_water_starts(hrex)
     if "gamd" in schedule.provenance:

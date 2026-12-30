@@ -32,9 +32,9 @@ OpenMM, on all GPUs of a machine, from two files.
 ## Current Status
 
 Snapshot date: 2026-12-30. OpenMM 8.6.1, staged v2 restraint, opt-in GaMD. Only in-run LRC for RBFE. ABFE unchanged.
-PR #102: docs/plans/2026-12-30-rbfe-grandfep-revision.md. Old Stage 1a used ad9b6c4. No new accuracy runs.
-All 73 edges prepared and minimised. Four GPU smoke runs and restarts passed on the earlier implementation.
-Analysis version 10. The accuracy pages and benchmark records (#32) predate those changes.
+PR #102: docs/plans/2026-12-30-rbfe-grandfep-revision.md. Stage 1a used ad9b6c4. No new accuracy runs.
+Default ABFE and RBFE matched d2fe912 in 30 synthetic checks, including systems, states and analysis v10.
+Official Docker: 1,882 CPU and 153 GPU tests passed, lint and harness passed. See docs/rbfe-grandfep-audit.md.
 REST2 stays the default. PR #42 compared REST2 and GaMD on TYK2 (22 edges) and A2A (21).
 Full ABFE is paused. A saved GaMD calibration requires its original start configurations.
 PR #43: each new RBFE leg defaults to 12 initial adaptive windows or 12 fixed windows.
@@ -111,6 +111,11 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-30 — [amendment] Export wrapped RBFE trajectories and retain water diagnostics
+- What: Record molecule images, MD timing, coupling terms and site details. Reject inconsistent restarts.
+- Why: Trajectory timing and the GCNCMC common cell must match the simulation that generated the samples.
+- Refs: PR #102 comment 8215859773, docs/rbfe-grandfep-audit.md, docs/rbfe-windows.md.
 
 ### 2026-12-30 — [amendment] Apply REST2 boundary scaling to protein regions
 - What: Scale proper torsions at the hot boundary and check for missing NCMC starts before cell reuse.

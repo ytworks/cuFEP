@@ -137,7 +137,10 @@ and production must each span whole samples, and equilibration must also end
 on a slot boundary. With `time_per_iteration_ps: 0.8`, **0.6144 ns** is
 768 slots and 768 samples per window. This gives 384 Water-Swap or 192 GCNCMC
 attempts per window before production. A length of 0.614 ns ends halfway
-through a slot. For Water-Swap, the shortest MD segment between samples and
+through a slot. The benchmark smoke tier's 50 ps is also a half-slot
+boundary. When using a water protocol in that tier, explicitly set a compatible
+equilibration duration, for example 0.06 ns with the default 2.5 ps sample interval.
+For Water-Swap, the shortest MD segment between samples and
 exchanges must allow at least one move of the barostat.
 
 ### One switching path

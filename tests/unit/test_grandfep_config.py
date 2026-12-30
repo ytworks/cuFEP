@@ -72,3 +72,14 @@ def test_water_protocol_refuses_bad_calibration_or_missing_npt_moves_before_prep
     with pytest.raises(ValueError, match="barostat_frequency"):
         RbfeConfig.model_validate({**BASE, "sampling": {"water_swap": {"enabled": True}},
                                    "dynamics": {"barostat_frequency": 50}})
+
+
+@pytest.mark.parametrize("placement", ["overlap", "bar"])
+def test_gc_windows_are_prepared_in_npt_even_when_production_has_a_fixed_cell(placement):
+    schedule = {"start_configurations": "precalculation",
+                "adaptive": {"placement": placement, "window_ps": {"complex": .04, "solvent": 1.},
+                             "equilibration_ps": 0., "sample_interval_ps": .004}}
+    base = {**BASE, "lambda_schedule": schedule}
+    RbfeConfig.model_validate(base)  # instantaneous GCMC keeps the cell fixed from pre-equilibration
+    with pytest.raises(ValueError, match="barostat_frequency"):
+        RbfeConfig.model_validate({**base, "sampling": {"gcmc": {"ncmc": {}}}})

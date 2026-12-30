@@ -960,8 +960,8 @@ class Config(CommonConfig):
 
 def makes_water_moves(cfg: "CommonConfig", leg: str | None) -> bool:
     """Whether ``leg`` makes grand canonical moves of water (``sampling.gcmc``): the complex leg, if they are
-    enabled. Such a leg has ghost waters from its pre-equilibration on and no barostat in its alchemical run: its
-    lambda windows and its replica exchange keep the cell of its pre-equilibration."""
+    enabled. Instantaneous GCMC fixes the pre-equilibration cell. GCNCMC prepares wet NPT windows and
+    fixes the common cell only for replica exchange."""
     return leg == "complex" and bool(cfg.sampling.gcmc.enabled)
 
 
@@ -983,11 +983,9 @@ def md_segments(cfg: "CommonConfig") -> list[tuple[str, int]]:
     # window to window: no other configuration shares its Context, so it is not listed here
     a = ls.adaptive
     # every leg whose windows get this MD: those of a precalculation, and windows that are given to a leg and
-    # started as those of one (review of f3559f6: only the legs that run a precalculation were looked at). A leg
-    # with grand canonical moves of water has no barostat in its alchemical run, and a stretch of any length is
-    # one it can run (second review: its short windows had the whole configuration refused)
+    # started as those of one. GCNCMC still has a barostat in these preparatory windows.
     for leg in ls.window_md_legs():
-        if makes_water_moves(cfg, leg):
+        if makes_water_moves(cfg, leg) and getattr(cfg.sampling.gcmc, "ncmc", None) is None:
             continue
         eq_steps, n_samples, per_sample = precalculation_steps(a.window(leg), a.equilibration(leg),
                                                                a.sample_interval_ps, dt)

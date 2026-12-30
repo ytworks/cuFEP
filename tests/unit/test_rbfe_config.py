@@ -17,11 +17,20 @@ def test_documented_defaults_are_the_defaults_of_the_code(repo):
     """docs/rbfe.md gives the defaults of the sections of a relative run; they are those of the code."""
     text = (repo / "docs" / "rbfe.md").read_text()
     block = yaml.safe_load(re.search(r"```yaml\n(.*?)```", text, re.S).group(1))
-    defaults = RbfeConfig.model_validate(_minimal()).model_dump(mode="json")
+    cfg = RbfeConfig.model_validate(_minimal())
+    defaults = cfg.model_dump(mode="json")
+    # Disabled switches are omitted from old-compatible dumps. Document their inactive values too.
+    sampling = defaults["sampling"]
+    swap = cfg.sampling.water_swap
+    sampling["water_swap"] = {**swap.model_dump(mode="json"), "ligand_atom": swap.ligand_atom}
+    sampling["gcmc"]["ncmc"] = cfg.sampling.gcmc.ncmc
+    for name in ("relocation_mc", "record_every_window", "record_torsions", "record_whole_system_frames",
+                 "boosted_end_replicas"):
+        sampling.pop(name)  # ABFE only
     for section, values in block.items():
         for key, value in values.items():
             assert defaults[section][key] == value, f"{section}.{key}"
-    for section in ("network", "mapping", "alchemy", "lambda_schedule"):
+    for section in ("network", "mapping", "alchemy", "lambda_schedule", "sampling"):
         assert block[section] == defaults[section], section
 
 

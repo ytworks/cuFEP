@@ -338,7 +338,8 @@ def analyze(directory: str, config, equilibration_ns, equilibration_iterations) 
         out["restraint_choice"] = result["restraint_choice"]
     if "edge" in result:
         out.update({k: result[k] for k in ("edge", "leg", "repeat", "water_moves", "water_swap", "water_swap_site",
-                                           "gcmc", "ncmc", "terminal_flip", "dummy_bonded_terms", "md_ps")
+                                           "gcmc", "gcmc_site", "grandfep_npt", "ncmc", "terminal_flip",
+                                           "dummy_bonded_terms", "md_ps")
                     if k in result})
     click.echo(jsonio.dumps(out, indent=1))
 
@@ -371,6 +372,7 @@ def rbfe() -> None:
         cufep rbfe plan config.yaml     # ligands, edges and mappings, without simulating
         cufep rbfe run config.yaml      # run (or resume) every edge
         cufep rbfe analyze OUTPUT_DIR   # the ddG and dG from the results the legs have
+        cufep rbfe export-trajectory LEG -o DIR   # one DCD and frame index per window
     """
 
 

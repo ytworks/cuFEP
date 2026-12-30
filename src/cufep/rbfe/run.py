@@ -1014,7 +1014,8 @@ def _sampling_diagnostics(result: dict) -> dict:
     """Keep the per-window numbers with the edge even when the run's large leg directories are removed."""
     analysis = result.get("analysis") or {}
     values = {key: analysis[key] for key in ("round_trips", "swap_acceptance_neighbour") if key in analysis}
-    values.update({key: result[key] for key in ("md_ps", "gcmc", "water_swap", "ncmc") if result.get(key) is not None})
+    fields = ("md_ps", "gcmc", "gcmc_site", "water_swap", "water_swap_site", "ncmc", "grandfep_npt")
+    values.update({key: result[key] for key in fields if result.get(key) is not None})
     return values
 
 

@@ -728,7 +728,7 @@ class ReplicaExchangeSampler:
             self.storage.close()
             raise
         self.arrays = SharedArrays(self.k, spec.n_atoms, self.k, fallback_dir=str(self.storage.dir),
-                                   n_waters=spec.n_switched_waters)
+                                   n_waters=spec.n_switched_waters, trajectory=spec.trajectory is not None)
         #: the storage holds samples of an earlier version whose conditions are not recorded: they
         #: are not continued, and nothing is written to their file
         self.unrecorded = self.conditions_of_storage == "unrecorded"
@@ -1010,6 +1010,11 @@ class ReplicaExchangeSampler:
             return False
         if ckpt["positions"].shape != self.arrays.pos[0].shape:
             raise SamplerError("the checkpoint does not match this leg (different size or number of states)")
+        states = ckpt["state_of_replica"]
+        if self.spec.trajectory is not None and (
+                states.dtype.kind not in "iu" or states.shape != (self.k,)
+                or not np.array_equal(np.sort(states), np.arange(self.k))):
+            raise SamplerError("the checkpoint has an invalid window permutation for the trajectory")
         self.arrays.pos[self.cur] = ckpt["positions"]
         self.arrays.vel[self.cur] = ckpt["velocities"]
         self.arrays.box[self.cur] = ckpt["boxes"]
@@ -1036,7 +1041,7 @@ class ReplicaExchangeSampler:
                 f"{rows} that its checkpoint names: the samples were changed after the checkpoint was written. "
                 "Nothing was changed; the samples can be analysed (cufep analyze), and --reschedule starts the leg anew"
             )
-        self.state_of_replica = ckpt["state_of_replica"].astype(int)
+        self.state_of_replica = states.astype(int)
         self.iteration = ckpt["iteration"]
         self.last_checkpoint = int(ckpt["iteration"])
         # one more start of this leg: its workers get random streams that no earlier start used
@@ -1144,8 +1149,9 @@ class ReplicaExchangeSampler:
         most; only then is the failure raised, and the leg fails with it. It is not repeated on stock
         OpenMM (the owner's decision of 2026-12-15).
         """
+        capture = self.spec.trajectory is not None and self.spec.trajectory.due(self.storage.n_iterations)
         for w, worker in enumerate(self.workers):
-            worker.submit(self.cur, self._assignments(w), self.iteration, record, steps)
+            worker.submit(self.cur, self._assignments(w), self.iteration, record, steps, capture)
         timeout = self._timeout()
         results: list[dict | None] = [None] * len(self.workers)
         # the worker that gave each result, fixed when it gave it: a worker that gave its result can be replaced
@@ -1175,7 +1181,7 @@ class ReplicaExchangeSampler:
                 if not new:
                     replaced |= self._restart_worker(w)
                 new = False
-                self.workers[w].submit(self.cur, self._assignments(w), self.iteration, record, steps)
+                self.workers[w].submit(self.cur, self._assignments(w), self.iteration, record, steps, capture)
                 try:
                     results[w], ran_by[w] = self.workers[w].result(timeout), self.workers[w].worker_id
                     break
@@ -1230,8 +1236,11 @@ class ReplicaExchangeSampler:
         if self._partial_sample:
             raise SamplerError("Interrupted within a GrandFEP sample. Resume from the last complete checkpoint.")
         grandfep = self.spec.grandfep_equilibration_steps is not None
-        if grandfep and steps is not None and int(steps) != self.spec.steps_per_iteration:
-            raise ValueError("A GrandFEP sample must have the configured number of MD steps")
+        if steps is not None and int(steps) != self.spec.steps_per_iteration:
+            if grandfep:
+                raise ValueError("A GrandFEP sample must have the configured number of MD steps")
+            if self.spec.trajectory is not None:
+                raise ValueError("A trajectory sample must have the configured number of MD steps")
         if self.unrecorded and store:
             self.storage.refuse_unrecorded()
         if steps is not None:                        # in this process: never a WorkerError

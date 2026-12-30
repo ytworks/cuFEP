@@ -1158,14 +1158,17 @@ def test_single_leg_analysis_uses_the_recorded_hybrid_protocol(tmp_path, hamilto
     from cufep.cli import main
     from cufep.workflow import analyse_leg_directory
 
-    leg = tmp_path / "a~b" / "repeat_0" / "solvent"
+    leg = tmp_path / "a~b" / "repeat_0" / "complex"
     if hamiltonian:
         leg /= "previous_1"
     data = leg_with_tail(n=240, tail=lambda it, rng: rng.normal(-4, 1, it.size))
     settings = {"rbfe": {"alchemy": {"ligand_lj_lrc": hamiltonian}}}
     storage = LegStorage(leg / "hrex", 3, 3)
-    storage.set_meta(temperature_K=298.15, iteration_ps=2.5, leg="a~b/r0/solvent",
-                     conditions={"protocol": "hybrid", "settings": settings})
+    site = {"center_atom_index": 7, "radius_nm": .85}
+    metadata = {"npt_volumes_nm3": [24., 23., 24.5]}
+    storage.set_meta(temperature_K=298.15, iteration_ps=2.5, leg="a~b/r0/complex",
+                     conditions={"protocol": "hybrid", "settings": settings, "gcmc_site": site})
+    np.savez(leg / "start_configs.npz", made_with=json.dumps({"grandfep_npt": metadata}))
     # An older hybrid directory can contain endpoint data. Never treat it as an ABFE leg.
     if not hamiltonian:
         storage.set_meta(lrc_s6=1., lrc_s12=1., lrc_cutoff_nm=1.)
@@ -1194,6 +1197,11 @@ def test_single_leg_analysis_uses_the_recorded_hybrid_protocol(tmp_path, hamilto
     assert "delta_g_decouple" not in answer and removed.isdisjoint(answer)
     assert answer["lrc_method"] == result["lrc_method"]
     assert not (leg / "result.json").exists()
+    from cufep.rbfe.run import _sampling_diagnostics
+
+    for record in (answer, _sampling_diagnostics(result)):
+        assert record["gcmc_site"] == site
+        assert record["grandfep_npt"] == metadata
 
 
 def test_every_part_is_the_reported_quantity_and_its_error_agrees_with_the_scatter():

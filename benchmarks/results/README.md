@@ -1,7 +1,9 @@
 # Recorded benchmark results
 
-The [GrandFEP options](../../docs/plans/2026-12-30-rbfe-grandfep-revision.md) are under evaluation.
-The historical estimates below retain their original settings. Pilot runs do not replace them.
+The [GrandFEP options](../../docs/rbfe-grandfep-audit.md) are opt-in.
+The tables below use the settings of the recorded commits. They exclude
+the earlier Stage 1a runs on `ad9b6c4`. No accuracy results from the
+[revised protocols](../../docs/plans/2026-12-30-rbfe-grandfep-revision.md) are reported here.
 
 These full absolute and relative runs used the defaults at the recorded commits. All ligands and their original
 values are included. In the absolute records, legs that had no result, and

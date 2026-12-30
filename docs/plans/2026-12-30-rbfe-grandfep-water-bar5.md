@@ -1,6 +1,10 @@
 # PR #102　水サンプリングの原著準拠とBAR再配置上限5回でのLRC再評価
 
-Status: In progress — Stage 1a approved for all six edges per method on 2026-12-30.
+Status: In progress — Stage 1a completed on the previous implementation. Further accuracy runs await the owner.
+
+旧版 `ad9b6c4` の Stage 1a のみ実施した。この文書は当時の条件の記録として残す。
+[現行の実装仕様](2026-12-30-rbfe-grandfep-revision.md)では水移動の伝播、越境判定とBARの手順が異なる。
+旧結果は現行版の精度検証に含めない。次の精度試験と各段階の採否はオーナーが判断する。
 
 2026年12月30日追記。オーナー指示により物性・精度計算は製品の共通処理を必ず通す。
 部分実行は `cufep rbfe run CONFIG --edge A~B`、通常の集計は `cufep rbfe analyze` を用いる。

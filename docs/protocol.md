@@ -287,11 +287,15 @@ configurations of their replicas, replica exchange, fallback to stock OpenMM, an
 the engine of a leg (`src/cufep/engine/`), which `cufep rbfe` shares (`docs/rbfe.md`); the restraint (step 2)
 and the correction for releasing it are the ABFE's.
 
-The [relative protocol](rbfe.md) also supports [water transfers at constant
-pressure and grand canonical switching](rbfe-water.md), [redistribution of
-windows by neighbouring BAR errors](rbfe-windows.md), REST2 scaling of
-proper torsions crossing the hot region and an [in-simulation ligand
-dispersion correction](rbfe.md#ligandenvironment-dispersion). These options are off by default.
+The [relative protocol](rbfe.md) defaults to instantaneous GCMC in the
+complex and NPT in solvent. Its independent options include the
+[three-stage λ path and window-index REST2 ladders](rbfe.md#independent-lambda-paths-and-rest2-schedules),
+[Water-Swap in NPT or GCNCMC in a common fixed cell](rbfe-water.md),
+[continuous BAR placement and all-window trajectories](rbfe-windows.md),
+proper torsion scaling at hot-region boundaries and [in-simulation ligand
+dispersion correction](rbfe.md#ligandenvironment-dispersion).
+The [GrandFEP comparison](rbfe-grandfep-audit.md) records the reference
+implementation and the choices specific to cuFEP.
 
 1. Pre-equilibration: minimise, 0.25 ns NVT and 0.5 ns NPT on stock OpenMM, then 5 ns NPT
    on the backend of the leg (solvent leg: 0.1, 0.2 and 0.5 ns), with a frame every 20 ps
@@ -1134,8 +1138,9 @@ the rule of the mover for the velocities of an inserted water
 whether they made the moves and in the two numbers of the water before they are combined
 ("Running again in the same output directory", the legs of a ligand).
 
-Not in this version: nonequilibrium insertions (GCNCMC), moves in the whole cell, moves in the
-solvent leg, the moves together with the water relocation moves.
+ABFE uses instantaneous insertions and deletions in the complex-leg sphere.
+It cannot combine these with relocation moves. Whole-cell trials and
+[GCNCMC](rbfe-water.md) are options of the RBFE complex leg only.
 
 ## Checks of the analysis
 

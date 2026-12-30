@@ -243,18 +243,24 @@ windows; `lambda_schedule.adaptive` holds its parameters. The rule is described 
 `schedule.yaml` in the leg directory; copying them into `lambda_schedule.windows` reproduces
 the schedule in fixed mode.
 
-For [RBFE](rbfe.md#lambda-windows), omitting `lambda_schedule.adaptive.initial_windows` starts
-the single morph stage with `min(12, candidates, max_windows)` windows. An explicit count or list
-must fit the candidate grid and the cap. In fixed mode, omitting `lambda_schedule.windows`
-gives each leg 12 evenly spaced λ values, including 0 and 1. RBFE with REST2 requires
-a nonempty hot region and at least one intermediate window with a scale above 1 per leg.
+For [RBFE](rbfe.md#lambda-windows) the default overlap method starts the morph
+stage with `min(12, candidates, max_windows)` windows on the candidate grid.
+[BAR placement](rbfe-windows.md) uses continuous λ values, initially
+`min(12, max_windows)` evenly spaced points. Each of up to five rounds samples
+all windows in NPT with adjacent exchanges (1 ns per window, 0.8 ps per exchange).
+In fixed mode, omitting `lambda_schedule.windows` gives each leg 12 evenly
+spaced points from 0 to 1. The [three-stage path and window-index ladders](rbfe.md#independent-lambda-paths-and-rest2-schedules)
+are independent of placement. REST2 requires a nonempty hot region and an
+intermediate window with a scale above 1 in each leg. Optional
+[boundary scaling](rbfe.md#sampling) applies to proper torsions in all regions.
 
-RBFE has optional [fixed-count BAR placement and all-window trajectories](rbfe-windows.md),
-[Water-Swap and GCNCMC](rbfe-water.md), [boundary torsions](rbfe.md#lambda-windows)
-and [in-simulation ligand dispersion correction](rbfe.md#ligandenvironment-dispersion).
-For either water switching method, the trial step cannot exceed the actual MD step.
-A 4 fs trial requires `dynamics.constraints: hbonds` and hydrogen mass repartitioning.
-See [switching and records](rbfe-water.md#switching-and-records) for the effect of a 2 fs fallback.
+[Water-Swap and GCNCMC](rbfe-water.md) require 4 fs throughout, HMR,
+`hbonds`, TIP3P, HREX and no GaMD. A 2 fs fallback stops the switching
+protocol. Automatic RBFE chemical potentials and standard volumes also
+require the calibrated salt concentration of 0.15 M. The optional RBFE
+[dispersion correction](rbfe.md#ligandenvironment-dispersion) acts during
+sampling. [All-window trajectories](rbfe-windows.md#record-every-window-including-water)
+are off by default.
 
 For ABFE the precalculation starts from `lambda_schedule.adaptive.initial_windows`. Each stage is given
 either as a number of evenly spaced windows or as its lambda values, an increasing list from

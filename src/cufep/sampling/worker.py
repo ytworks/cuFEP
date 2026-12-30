@@ -288,26 +288,32 @@ class SharedArrays:
     FIELDS = ("pos", "vel", "box", "u", "vol", "won")
 
     def __init__(self, n_replicas: int, n_atoms: int, n_states: int, names: dict | None = None,
-                 fallback_dir: str | None = None, n_waters: int = 0) -> None:
+                 fallback_dir: str | None = None, n_waters: int = 0, trajectory: bool = False) -> None:
         self.shapes = {"pos": (2, n_replicas, n_atoms, 3), "vel": (2, n_replicas, n_atoms, 3),
                        "box": (2, n_replicas, 3, 3), "u": (n_replicas, n_states), "vol": (n_replicas,),
                        "won": (2, n_replicas, max(1, int(n_waters)))}
         self.owner = names is None
+        # Only the coordinates for output need a third, single-precision buffer. A single
+        # copy suffices: the controller takes its snapshot before advancing any replica.
+        if trajectory or (names is not None and "wrapped" in names):
+            self.shapes["wrapped"] = (n_replicas, n_atoms, 3)
+        dtypes = {k: np.dtype("f4" if k == "wrapped" else "f8") for k in self.shapes}
         self._owner_lock = None
         if self.owner:
-            total = sum(int(np.prod(s)) * 8 for s in self.shapes.values())
+            total = sum(int(np.prod(s)) * dtypes[k].itemsize for k, s in self.shapes.items())
             base = _shared_directory(total, fallback_dir)
             os.makedirs(base, exist_ok=True)
             remove_orphaned_arrays(base)
             self.directory, self._owner_lock = owned_directory(base)
-            self._paths = {k: os.path.join(self.directory, f"{k}.f8") for k in self.FIELDS}
+            self._paths = {k: os.path.join(self.directory, f"{k}.f{dt.itemsize}") for k, dt in dtypes.items()}
             mode = "w+"
         else:
             self.directory = None
             self._paths = dict(names)
             mode = "r+"
-        self._maps = {k: np.memmap(self._paths[k], dtype=np.float64, mode=mode, shape=self.shapes[k])
-                      for k in self.FIELDS}
+        self._maps = {k: np.memmap(self._paths[k], dtype=dt, mode=mode, shape=self.shapes[k])
+                      for k, dt in dtypes.items()}
+        self.wrapped = self._maps.get("wrapped")
         self.pos, self.vel, self.box, self.u, self.vol, self.won = (self._maps[k] for k in self.FIELDS)
         if self.owner:
             self.vel[:] = np.nan          # NaN velocities = "draw from Maxwell-Boltzmann"
@@ -322,7 +328,7 @@ class SharedArrays:
         return os.path.dirname(self._paths["pos"])
 
     def close(self) -> None:
-        self.pos = self.vel = self.box = self.u = self.vol = self.won = None
+        self.pos = self.vel = self.box = self.u = self.vol = self.won = self.wrapped = None
         self._maps = {}
         if self.owner and self.directory:
             shutil.rmtree(self.directory, ignore_errors=True)
@@ -531,7 +537,7 @@ class ReplicaWorker:
         return f"{self.spec.backend}/{platform.getName()} on {device} (index {index}){moves}"
 
     def run(self, cur: int, assignments: list[tuple[int, int]], iteration: int, record: bool,
-            steps: int | Segment | None = None) -> dict:
+            steps: int | Segment | None = None, capture: bool = False) -> dict:
         """Advance replicas by one iteration, or to the next exchange/sample in the GrandFEP protocol."""
         from cufep.sampling.relocation_mc import attempts_due
         from cufep.sampling.states import set_state
@@ -619,6 +625,11 @@ class ReplicaWorker:
                 off = self.gcmc.waters[~on].reshape(-1)
             if segment and not segment.sample:
                 continue
+            if capture:
+                # Keep the unwrapped positions above for MD and checkpointing. Let OpenMM
+                # translate whole molecules before reducing the output precision.
+                frame = self.context.getState(getPositions=True, enforcePeriodicBox=True)
+                arrays.wrapped[replica] = frame.getPositions(asNumpy=True).value_in_unit(u.nanometer)
             if self.spec.site is not None:
                 # the numbers of the binding site of this configuration, by the state it was simulated in
                 from cufep.sampling.site import site_numbers
@@ -688,8 +699,7 @@ def worker_main(conn, spec: LegSpec, device: int | None, shm_names: dict, worker
             if msg[0] == "stop":
                 break
             if msg[0] == "run":
-                _cmd, cur, assignments, iteration, record, steps = msg
-                result = worker.run(cur, assignments, iteration, record, steps)
+                result = worker.run(*msg[1:])
                 conn.send(("done", result))
             elif msg[0] == "window":                     # one window of the adaptive precalculation
                 from cufep.alchemy.schedule import run_window

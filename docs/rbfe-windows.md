@@ -85,10 +85,15 @@ replica. The segment's `states` row maps replicas to windows **before** the
 exchange. For GCMC and GCNCMC, `water_on` gives the active mask in the water
 order stored with the topology in the first snapshot segment. Snapshots
 are committed with the energy rows and follow checkpoint truncation.
+Workers wrap whole molecules into the periodic box before converting the
+coordinates to float32. The dynamics and checkpoints use the original
+coordinates. Legacy unwrapped snapshots are wrapped using the stored bonds
+during export.
 The controller writes the compressed topology with the first snapshot.
 Workers receive no trajectory topology. Export requires a known end of
-equilibration and a hybrid λ for each window. A completed legacy run can
-still establish a zero equilibration length from its result record.
+equilibration and a hybrid λ for each window. The saved `timestep_fs` times
+`steps_per_iteration` divided by 1000 must equal `iteration_ps`. A completed
+legacy run can still establish a zero equilibration length from its result record.
 
 Export a leg to a new directory with
 
@@ -100,7 +105,11 @@ Load `topology.cif` and a window's `window_000.dcd` (or another index) for
 coordinates and periodic boxes. Each line of `window_000.jsonl` describes
 the corresponding frame in order, including `row`, `time_ps`, `equilibration`,
 `state`, `lambda` and `replica`. A window can switch replicas between frames.
-The atom order is that of the hybrid system, including dummy atoms and ghost
+The DCD header gives the actual MD step and the number of MD steps
+between frames. Half-cell tilts of a rhombic dodecahedron use the equivalent
+obtuse angles. General triclinic lattices are preserved. JSONL also gives
+`three_stage`, the per-term couplings in `lambda_terms` before tempering,
+and `rest2_scale`. The atom order is that of the hybrid system, including dummy atoms and ghost
 waters. **Exclude the zero-based atom indices in each frame's
 `ghost_water_atoms` before measuring water occupancy.** The list contains
 one group per inactive water and is empty when all waters are active.

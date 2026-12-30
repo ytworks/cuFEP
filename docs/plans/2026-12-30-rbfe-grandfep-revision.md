@@ -1,5 +1,5 @@
 # PR #102　GrandFEP の追加機能と既存 RBFE の互換性
-Status: In progress
+Status: Done (PR #102)
 Refs: [確定仕様と検証項目](https://github.com/ytworks/cuFEP/pull/102#issuecomment-8215859773), [GrandFEP 5e94f82](https://github.com/deGrootLab/GrandFEP/tree/5e94f82e10c657dbeccace07fe3febd077828524), [Hui & de Groot](https://doi.org/10.1021/acs.jctc.6c00593)
 
 ## Context
@@ -24,3 +24,9 @@ Refs: [確定仕様と検証項目](https://github.com/ytworks/cuFEP/pull/102#is
 各変更について公式イメージで対象回帰試験、全 CPU 試験、関連 GPU 試験、lint と harness を実施する。
 旧結果の読取、異なる設定での再開拒否、保存前後のエネルギー、遷移の詳細釣り合い、固定セル、
 既定値と d2fe912 の一致を検査する。独立レビューを経て既存の PR #102 に順次 push し、CI を確認する。
+
+## 検証記録
+公式 Docker の CPU 1,882件、GPU 153件、lint と開発ハーネス4項目を確認した。
+再開検査の変更後に関連 GPU 27件を再実行した。重複分は153件に加算していない。
+[既定値と設定例の検証、原典との対応](../rbfe-grandfep-audit.md#検証範囲)に確認範囲を示す。
+実装の完了は精度による採用判断を含まない。

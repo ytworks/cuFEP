@@ -519,8 +519,11 @@ the short-range potential. The analytic form requires the soft core to
 end before the cutoff. The sum over identical waters scales with the number
 currently interacting, including at both endpoints of insertion or deletion.
 The pre-equilibration and NPT legs use OpenMM's volume-dependent integral.
-When resuming with the fixed-cell correction, the box in `equil.npz` must
-match the checkpoint or, in its absence, the starts of the retained windows.
+With instantaneous GCMC, the box in `equil.npz` must match the checkpoint
+or, in its absence, the starts of the retained windows. With GCNCMC the
+fixed cell comes from the restrained window starts in `start_configs.npz`.
+This file is required whenever samples or a checkpoint exist. The original
+NPT box in `equil.npz` cannot replace the compressed cell.
 This check precedes replacement of the run records even if sampling has yet
 to start. Restore the matching file or use `--reschedule` to replace the windows.
 
@@ -581,6 +584,13 @@ lambda_schedule:
     max_windows: 100
     legs: each
 sampling:
+  pre_equilibration:
+    complex: {nvt_ns: 0.25, npt_ns: 0.5, md_ns: 5.0}
+    solvent: {nvt_ns: 0.1, npt_ns: 0.2, md_ns: 0.5}
+  exchange: hrex
+  time_per_iteration_ps: 2.5
+  seed: 20261118
+  checkpoint_interval_ps: 250.0
   trajectory_interval_ps: null
   production_ns: 5.0
   equilibration_ns: 1.0
@@ -597,8 +607,13 @@ sampling:
     sigma0_kcal_per_mol: 6.0
     calibration_ns: 1.0
     pocket_cutoff_nm: 0.4         # used only by the ABFE complex leg
+  water_swap:
+    enabled: false
+    radius_nm: 0.85
+    ligand_atom: null
   gcmc:
     enabled: true
+    ncmc: null                    # {} selects GCNCMC (radius_nm: 0.85, ligand_atom: null)
     interval_ps: 4.0
     attempts: 2500
     batch_size: 1000
@@ -637,6 +652,11 @@ the path, schedule, placement and water method independently.
 | settings | recommended value | basis |
 |---|---|---|
 | `alchemy.lambda_path`, `sampling.rest2.schedule` | `openfe`, `lambda_linear` | Original cuFEP path and temperature scale. The three-stage and window-index alternatives follow [GrandFEP LambdaOpt](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/mdrun/lambda_opt.py#L104-L159). |
+| `lambda_schedule.adaptive.placement`, `bar_*` | overlap. For BAR, 5 rounds, 1000 ps per window and 0.8 ps between exchanges | [LambdaOpt](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/mdrun/lambda_opt.py) with ratio 1.4, damping 0.8 and limits 0.08 absolute and 0.8 relative. cuFEP uses full precision and directly fills missing errors across all pairs. |
+| `sampling.water_swap`, `sampling.gcmc.ncmc` | disabled and null | [Hui and de Groot 2026](https://doi.org/10.1021/acs.jctc.6c00593), [switching protocols](rbfe-water.md). Follow the public implementation for 79 interior intervals and the endpoint crossing test. cuFEP uses the cube root of the volume ratio, restrained solute heavy atoms and distinct ghosts. |
+| `sampling.rest2.boundary_torsions` | false | [GrandFEP relative.py](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/relative.py#L3456-L3473). Apply the exponent n/4 to proper torsions only, with any cuFEP hot region. |
+| `alchemy.ligand_lj_lrc` | false | [GrandFEP hybrid force](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/relative.py#L3745-L3752). OpenMM integral in NPT and the equivalent analytic term for a changing water mask at constant volume. |
+| `sampling.trajectory_interval_ps` | null | [GrandFEP base.py](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/sampler/base.py#L1912) wraps molecules. cuFEP stores compressed snapshots and exports per-window DCD and JSONL on demand. |
 | `mapping.*` | Kartograf's defaults | Kartograf (Ries et al. 2024); the defaults of OpenFE's relative protocol (since openfe 1.7) |
 | `alchemy.softcore_alpha` | 0.85 | Gapsys et al. 2012; OpenFE's `softcore_alpha` |
 | `alchemy.dummy_bonded_terms` | separated | the owner's decision of 2026-11-30 (plan of 2026-11-28, issue #27): the terms of Fleck, Wieder and Boresch 2021 (three nonredundant terms per dummy), with the dihedral that anchors a dummy of a dual or triple junction counted from an atom on its bridge, which is cuFEP's own ("Hybrid topology" above, with what was measured); `all` keeps every bonded term of a dummy, as OpenFE's hybrid topology does, and was the default until then |
