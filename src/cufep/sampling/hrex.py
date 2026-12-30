@@ -1252,7 +1252,12 @@ class ReplicaExchangeSampler:
                 sampled_states = self.state_of_replica.copy()
                 frac = 0.0
                 new = sampled_states
-                if self.exchange:
+                if self.spec.bar_precalculation:
+                    new = exchange_neighbours(u, sampled_states, self.iteration, self.spec.seed, swaps)
+                    self.accepted += int(swaps[:, 1].sum())
+                    self.attempted += int(swaps[:, 0].sum())
+                    frac = float(np.mean(new != sampled_states))
+                elif self.exchange:
                     rng = np.random.default_rng([int(self.spec.seed) & 0x7FFFFFFF, self.iteration, 0x5EED])
                     new, acc, att = mix_replicas(u, self.state_of_replica, rng, neighbour_counts=swaps)
                     frac = float(np.mean(new != self.state_of_replica))

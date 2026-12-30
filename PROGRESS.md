@@ -112,6 +112,11 @@ Open items:
 
 ## Change Log
 
+### 2026-12-30 — [amendment] Run continuous BAR placement in RBFE
+- What: Sample each placement anew in wet NPT with alternating exchanges and decorrelated BAR errors.
+- Why: The final redistribution can be used without another round. A saved history must reproduce the same path.
+- Refs: PR #102 comment 8215859773, docs/rbfe-windows.md, tests/unit/test_bar_method.py.
+
 ### 2026-12-30 — [amendment] Align water moves and starts with GrandFEP
 - What: Use 79 interior propagation intervals, endpoint checks, NPT Swap and fixed-cell GCNCMC.
 - Why: Both switching methods need the specified velocities, volumes, water clock and restart conditions.

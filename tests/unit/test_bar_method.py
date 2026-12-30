@@ -1,165 +1,210 @@
-"""Pure BAR uses neighbouring uncertainties only."""
+"""Continuous BAR through the RBFE leg, including the settings required for safe restart."""
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from cufep.alchemy import bar_placement, schedule
-from cufep.alchemy.schedule import AlsSettings, Schedule, adaptive_schedule
-from cufep.engine.protocol import stage_parameter
+from cufep.alchemy import bar_placement
+from cufep.alchemy.schedule import Schedule
+from cufep.engine.leg import LegRun
+from cufep.rbfe import bar_sampling, leg
+from cufep.rbfe.config import RbfeConfig
+from cufep.rbfe.states import hybrid_states_from_lambdas
+from cufep.workflow import WorkflowError
+
+FIRST = [0., 0.432123456789, 1.]
 
 
-def _run(monkeypatch, *, stage="vanish", windows=5, method="bar", moves=1, candidates=101, options=None):
-    """Real BAR on harmonic oscillators with a nonlinear separation. A configuration marks its sampling task."""
-    tasks_run = []
-
-    class Pool:
-        def run(self, tasks):
-            out = []
-            for task in tasks:
-                state = task["state"]
-                lam = state["lambda_hybrid"] if stage == "morph" else 1 - state["lambda_sterics"]
-                grid = np.linspace(0.0, 1.0, task["candidates"])
-                x = np.random.default_rng(9).normal(4 * lam**2, 1.0, task["n_samples"])
-                tasks_run.append(round(lam, 6))
-                out.append({"energies": {stage: 0.5 * (x[:, None] - 4 * grid**2)**2},
-                            "config": (round(lam, 6), len(tasks_run))})
-            return out
-
-    monkeypatch.setattr(schedule, "_snapshot", lambda *_: None)
-    context = SimpleNamespace(getParameters=lambda: {stage_parameter(stage): 0.0})
-    settings = AlsSettings(initial_windows={stage: windows}, placement=method, bar_iterations=moves,
-                           candidates=candidates, overlap_threshold=0.03, window_ps=4.0, sample_interval_ps=0.002,
-                           start_configurations="sequential", bar_options=options)
-    result, configs = adaptive_schedule(context, None, [stage], 300.0, 2.0, settings, lambda _: None, pool=Pool())
-    return result, configs, tasks_run
+def _config(**adaptive):
+    return RbfeConfig.model_validate({"system": {"protein": "p.pdb", "ligands": "l.sdf"},
+                                      "lambda_schedule": {"adaptive": {"placement": "bar", **adaptive}},
+                                      "sampling": {"terminal_flip": {"enabled": False}}})
 
 
-@pytest.fixture
-def no_overlap(monkeypatch):
-    def unexpected(*args, **kwargs):
-        pytest.fail("BAR placement invoked overlap refinement")
-
-    for name in ("als_step", "stage_overlap", "pair_overlap"):
-        monkeypatch.setattr(schedule, name, unexpected)
-
-
-@pytest.mark.parametrize("stage", ["vanish", "morph"])
-def test_bar_samples_and_measures_the_final_grid_without_adding_windows(stage, tmp_path, monkeypatch, no_overlap):
-    result, configs, sampled = _run(monkeypatch, stage=stage)
-    p = result.provenance
-    assert p["method"] == "bar" and "overlap_threshold" not in p and "overlap_matrix" not in p
-    first, last = p["bar_history"]
-    assert first["status"] == "redistributed"
-    assert first["new_indices"] == last["indices"]
-    assert "new_indices" not in last and len(last["errors_kT"]) == 4
-    assert last["status"] == p["iterations"][-1]["status"]
-    assert p["windows_simulated"] == len(sampled) > 5
-    assert len(configs) == len(set(result.state_ids)) == 5
-    expected = [i / 100 for i in last["indices"]]
-    assert result.windows()[stage] == expected == [x for x, _ in configs]
-    assert set(expected) <= set(sampled)
-    path = tmp_path / "schedule.yaml"
-    result.save(path)
-    assert Schedule.load(path).to_dict() == result.to_dict()
+def test_continuous_initial_windows_ignore_the_candidate_grid():
+    a = _config(candidates=3).lambda_schedule.adaptive
+    assert a.bar_initial_lambda() == [i / 11 for i in range(12)]
+    assert (a.bar_iterations, a.bar_exchange_ps, a.bar_window("complex")) == (5, 0.8, 1000.)
+    assert _config(candidates=3, initial_windows=FIRST).lambda_schedule.adaptive.bar_initial_lambda() == FIRST
+    assert _config(max_windows=4).lambda_schedule.adaptive.bar_initial_lambda() == [0., 1 / 3, 2 / 3, 1.]
 
 
-def test_bar_samples_a_returning_window_and_preserves_its_id(monkeypatch, no_overlap):
-    errors = iter(([1, 8], [8, 1], [1, 1]))
-    monkeypatch.setattr(bar_placement, "_errors", lambda *_: next(errors))
-    result, configs, sampled = _run(monkeypatch, windows=3, moves=2)
-    assert sampled == [0, 0.5, 1, 0.58, 0.5]
-    assert configs[1] == (0.5, 5)
-    assert result.state_ids == [0, 1, 2]
-    assert result.provenance["windows_simulated"] == 5
-    assert result.provenance["bar_history"][-1]["status"] == "balanced" and not result.notes
+@pytest.mark.parametrize("options", [
+    {"bar_window_ps": 0.8}, {"bar_window_ps": 2.01}, {"bar_exchange_ps": .801, "bar_window_ps": 8.01},
+    {"bar_iterations": 0}, {"bar_iterations": True}, {"bar_exchange_ps": 0.}, {"bar_exchange_ps": np.nan},
+    {"bar_exchange_ps": 0.001}, {"bar_window_ps": np.inf}, {"bar_window_ps": {"solvent": 1., "complex": 0.}},
+    {"initial_windows": [0., 0.1, 0.1, 1.]}, {"initial_windows": [0.1, 1.]}, {"initial_windows": [0., 0.9]},
+    {"initial_windows": 4, "max_windows": 3}, {"placement": "overlap", "bar_iterations": 2},
+    {"placement": "overlap", "bar_options": {"damping": 0.1}},
+])
+def test_invalid_bar_inputs_are_refused_before_sampling(options):
+    with pytest.raises(ValueError):
+        _config(**options)
 
 
-@pytest.mark.parametrize("error", [None, 0, -1, np.nan, np.inf])
-def test_bar_refuses_an_invalid_uncertainty_even_after_the_last_move(monkeypatch, no_overlap, error):
-    from cufep.analysis import mbar
-
-    errors = iter((1, 8, 1, error))
-    monkeypatch.setattr(mbar, "bar_between_neighbours", lambda *_: (0, next(errors)))
-    with pytest.raises(ValueError, match="BAR.*vanish.*58, 100"):
-        _run(monkeypatch, windows=3)
+def test_actual_step_is_checked_before_bar_sampling():
+    a = _config(initial_windows=FIRST).lambda_schedule.adaptive
+    assert a.bar_steps("complex", 2.) == (1250, 400)
+    with pytest.raises(ValueError, match="bar_exchange_ps"):
+        a.bar_steps("complex", 3.)
 
 
-def test_bar_stops_on_a_coarse_grid_without_claiming_balance(monkeypatch, no_overlap):
-    monkeypatch.setattr(bar_placement, "_errors", lambda *_: [1, 8])
-    result, _, sampled = _run(monkeypatch, windows=3, candidates=11)
-    assert sampled == [0, 0.5, 1]
-    assert result.provenance["iterations"][-1]["status"] == "grid limited"
-    assert "grid limited" in result.notes[0]
+def _sample(tmp_path, monkeypatch, cfg, *, source="solvent", errors=None):
+    """Observe the actual per-round windows, while avoiding long MD in the driver test."""
+    job = SimpleNamespace(leg=source, tag="edge", devices=[None], oversubscription=1)
+    run = LegRun(job, cfg, tmp_path, lambda _: None, 73)
+    system = SimpleNamespace(getNumParticles=lambda: 1)
+    wet = SimpleNamespace(xml="wet", hybrid=SimpleNamespace(system=system), edge_dir=tmp_path, flip=None,
+                          barostat="isotropic", membrane_info=None, prep={})
+    start = (np.zeros((1, 3)), np.eye(3), np.ones((1, 3)))
+    starts, rounds, last = [], [], [start] * 3
+    ghosts = source == "complex" and cfg.sampling.gcmc.enabled
+    if ghosts:
+        def build(config, edge, name, log):
+            assert name == "complex" and edge == tmp_path
+            assert not config.sampling.gcmc.enabled
+            return wet
+
+        def equilibrate(wet_run, prep, sys, barostat, membrane):
+            assert wet_run.leg_dir != tmp_path and wet_run.leg_dir.parent == tmp_path
+            assert sys is system and not wet_run.cfg.sampling.gcmc.enabled
+            path = wet_run.leg_dir / "equil.npz"
+            np.savez(path, positions=start[0], box=start[1], velocities=start[2], timestep_fs=4.)
+            return np.load(path), None
+
+        monkeypatch.setattr(leg, "build_leg", build)
+        monkeypatch.setattr(bar_sampling, "pre_equilibrated", equilibrate)
+
+    def initialize(leg_run, spec, schedule, initial, sys, n_atoms, minimize, relax):
+        assert sys is system and spec.system_xml == "wet"
+        assert spec.backend == "openmm" and spec.barostat == "isotropic"
+        assert spec.gcmc is spec.relocation is spec.flip is None
+        assert minimize == leg.MINIMIZE_STEPS > 0 and relax == leg.START_MD_PS > 0
+        for a, b in zip(start, initial, strict=True):
+            np.testing.assert_array_equal(a, b)
+        starts.append(schedule.windows()["morph"])
+        return last
+
+    def sample(leg_run, spec, current, iteration, n_samples, steps):
+        nonlocal last
+        assert current is last and iteration == len(rounds)
+        assert spec.bar_precalculation and (not ghosts or not leg_run.cfg.sampling.gcmc.enabled)
+        assert spec.barostat == "isotropic" and spec.pressure_bar is not None
+        assert spec.exchange == "hrex" and spec.gcmc is spec.relocation is spec.flip is None
+        assert spec.system_xml == "wet" and spec.n_states == 3
+        rounds.append((spec.states, n_samples, steps))
+        last = [tuple(x + iteration + 1 for x in start) for _ in range(3)]
+        return np.zeros((3, 12, 3)), last
+
+    def measure(*_):
+        return np.array([1., 9.] if errors is None else next(errors)), np.array([0.1, 0.2])
+
+    monkeypatch.setattr(bar_sampling, "starts_from", initialize)
+    monkeypatch.setattr(bar_sampling, "sample_bar_round", sample)
+    monkeypatch.setattr(bar_placement, "_measure", measure)
+    built = SimpleNamespace(edge_dir=tmp_path) if ghosts else wet
+    result = bar_sampling.bar_windows(run, built, "openmm", None if ghosts else start, 4., has_ghosts=ghosts)
+    assert starts == [FIRST]
+    return result, rounds
 
 
-def test_bar_diagnoses_a_two_window_stage_too(monkeypatch, no_overlap):
-    monkeypatch.setattr(bar_placement, "_errors", lambda *_: [None])
-    with pytest.raises(ValueError, match="BAR.*vanish.*0, 100"):
-        _run(monkeypatch, windows=2)
+def test_iteration_limit_uses_fifth_update_without_a_sixth_evaluation(tmp_path, monkeypatch):
+    cfg = _config(initial_windows=FIRST, candidates=3)
+    cfg.alchemy.lambda_path = "grandfep"
+    cfg.sampling.rest2.schedule = "index_square_h"
+    schedule, rounds = _sample(tmp_path, monkeypatch, cfg)
+    p = schedule.provenance
+    assert p["status"] == "iteration limit" and p["method"] == "bar"
+    assert len(rounds) == len(p["bar_history"]) == 5
+    assert p["windows_simulated"] == 15 and p["window_ps_integrated"] == 1000.
+    assert p["initial_lambda"] == {"morph": FIRST}
+    assert p["lambda_path"] == "grandfep" and p["rest2_schedule"] == "index_square_h"
+    windows = FIRST
+    for (states, n, steps), record in zip(rounds, p["bar_history"], strict=True):
+        assert (n, steps) == (1250, 200)
+        expected = hybrid_states_from_lambdas(windows, cfg.sampling.rest2.scale,
+                                               lambda_path="grandfep", rest2_schedule="index_square_h")
+        assert states == [state.to_dict() for state in expected]
+        assert record["lambda"] == windows and record["status"] == "redistributed"
+        windows = record["new_lambda"]
+    assert schedule.windows()["morph"] == windows != p["bar_history"][-1]["lambda"]
+    leg.check_bar_placement(cfg, schedule, "result", "solvent")
+    file = tmp_path / "schedule.yaml"
+    schedule.save(file)
+    assert Schedule.load(file).to_dict() == schedule.to_dict()
 
 
-@pytest.mark.parametrize("options, target", [({"ratio_threshold": 1.9}, 0.5), ({"damping": 0.1}, 0.54),
-                                             ({"max_shift": 0.02}, 0.52), ({"max_relative_shift": 0.06}, 0.53)])
-def test_bar_placement_controls_are_applied_and_recorded(monkeypatch, options, target):
-    monkeypatch.setattr(bar_placement, "_errors", lambda *_: [1, 8])
-    result, _, sampled = _run(monkeypatch, windows=3, options=options)
-    assert result.provenance["bar_options"] == options
-    assert result.windows()["vanish"] == [0, target, 1]
-    assert target in sampled
-    if target != 0.5:
-        final = result.provenance["bar_history"][-1]
-        assert final["status"] == "iteration limit" and "new_indices" not in final
-        assert "iteration limit" in result.notes[0]
+def test_balanced_exit_after_two_rounds_and_override_of_threshold(tmp_path, monkeypatch):
+    cfg = _config(initial_windows=FIRST, bar_options={"ratio_threshold": 1.7, "max_shift": 0.02})
+    schedule, rounds = _sample(tmp_path, monkeypatch, cfg, errors=iter(([1., 9.], [1., 4.])))
+    assert schedule.provenance["status"] == "balanced" and len(rounds) == 2
+    assert schedule.provenance["bar_history"][-1]["status"] == "balanced"
+    assert schedule.stage_lambda[1] == pytest.approx(FIRST[1] + 0.02)
+    leg.check_bar_placement(cfg, schedule, "result", "solvent")
 
 
-def test_overlap_alone_refuses_unused_bar_controls(monkeypatch):
-    with pytest.raises(ValueError, match="bar_options"):
-        _run(monkeypatch, method="overlap", moves=0, options={"damping": 0.1})
+def test_conventional_gcmc_uses_an_independent_all_water_start_and_leg_lengths(tmp_path, monkeypatch):
+    cfg = _config(initial_windows=FIRST, bar_window_ps={"solvent": 4., "complex": 6.},
+                  bar_exchange_ps=0.4, bar_iterations=1)
+    cfg.sampling.gcmc.enabled = True
+    schedule, rounds = _sample(tmp_path, monkeypatch, cfg, source="complex")
+    assert cfg.sampling.gcmc.enabled
+    assert schedule.provenance["bar_source_leg"] == "complex"
+    assert len(rounds) == 1 and rounds[0][1:] == (15, 100)
+    assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("method, moves", [("bar", 0), ("bar", -1), ("bar", True), ("overlap", 1), ("unknown", 1)])
-def test_invalid_bar_settings_stop_before_sampling(monkeypatch, method, moves):
-    with pytest.raises(ValueError, match="bar_iterations|method"):
-        _run(monkeypatch, method=method, moves=moves)
-
-
-def test_bar_restart_requires_same_placement_before_writing(tmp_path, monkeypatch):
-    from cufep.rbfe.config import RbfeConfig
-    from cufep.rbfe.leg import check_leg_reuse
-    from cufep.workflow import WorkflowError
-
-    def config(**adaptive):
-        adaptive = {"window_ps": 4., "equilibration_ps": 0., "sample_interval_ps": 0.002,
-                    "start_configurations": "sequential", **adaptive}
-        return RbfeConfig.model_validate({"system": {"protein": "p.pdb", "ligands": "l.sdf"},
-                                          "lambda_schedule": {"adaptive": adaptive},
-                                          "sampling": {"rest2": {"scale": 1}, "terminal_flip": {"enabled": False}}})
-
-    original = config(placement="bar", initial_windows=5, bar_iterations=1)
+def test_bar_restart_checks_source_and_continuous_settings_before_writing(tmp_path, monkeypatch):
+    cfg = _config(initial_windows=FIRST)
+    result, _ = _sample(tmp_path, monkeypatch, cfg)
     path = tmp_path / "repeat_0" / "solvent" / "schedule.yaml"
     path.parent.mkdir(parents=True)
-    options = original.lambda_schedule.adaptive.bar_options.model_dump()
-    result, _, _ = _run(monkeypatch, stage="morph", options=options)
-    result.provenance["bar_source_leg"] = "solvent"
     result.save(path, leg="solvent")
-    content = path.read_bytes()
-    check_leg_reuse(original, tmp_path, "solvent", 0)
-    for other in (config(), config(placement="bar", initial_windows=5), config(placement="bar", bar_iterations=1),
-                  config(placement="bar", initial_windows=5, bar_iterations=1, window_ps=9.),
-                  config(placement="bar", initial_windows=5, bar_iterations=1, start_configurations="walk"),
-                  config(placement="bar", initial_windows=5, bar_iterations=1, bar_options={"damping": 0.3})):
+    before = path.read_bytes()
+    leg.check_leg_reuse(cfg, tmp_path, "solvent", 0)
+    # ALS-only changes cannot change the BAR trajectory.
+    leg.check_leg_reuse(_config(initial_windows=FIRST, candidates=3, window_ps=9.), tmp_path, "solvent", 0)
+    for other in ({"placement": "overlap", "initial_windows": 3}, {"bar_iterations": 1}, {"initial_windows": 3},
+                  {"bar_window_ps": 500.}, {"bar_exchange_ps": 0.4}, {"bar_options": {"damping": 0.3}}):
         with pytest.raises(WorkflowError, match="BAR placement.*--reschedule"):
-            check_leg_reuse(other, tmp_path, "solvent", 0)
-    complex_path = path.parent.parent / "complex" / "schedule.yaml"
-    complex_path.parent.mkdir()
-    result.save(complex_path, leg="complex")
-    copied = config(placement="bar", initial_windows=5, bar_iterations=1, legs="solvent")
-    check_leg_reuse(copied, tmp_path, "complex", 0)
+            leg.check_leg_reuse(_config(**{"initial_windows": FIRST, **other}), tmp_path, "solvent", 0)
+    assert path.read_bytes() == before
+    target = path.parent.parent / "complex" / path.name
+    target.parent.mkdir()
+    copied = _config(initial_windows=FIRST, legs="solvent", bar_window_ps={"solvent": 1000., "complex": 12.})
+    np.savez(path.parent / "start_configs.npz", positions=np.zeros((3, 1, 3)))
+    inherited = leg._schedule_from_solvent(copied, tmp_path, 0, lambda _: None)
+    assert inherited.windows() == result.windows() and inherited.provenance == result.provenance
+    inherited.save(target, leg="complex")
+    leg.check_leg_reuse(copied, tmp_path, "complex", 0)
     with pytest.raises(WorkflowError, match="BAR placement.*--reschedule"):
-        check_leg_reuse(original, tmp_path, "complex", 0)
-    result.provenance = {"method": "adaptive lambda scheduling"}
-    assert path.read_bytes() == content
-    result.save(path, leg="solvent")
+        leg.check_leg_reuse(cfg, tmp_path, "complex", 0)
+    copied.lambda_schedule.adaptive.bar_window_ps = 12.
     with pytest.raises(WorkflowError, match="BAR placement.*--reschedule"):
-        check_leg_reuse(original, tmp_path, "solvent", 0)
+        leg._schedule_from_solvent(copied, tmp_path, 0, lambda _: None)
+    with pytest.raises(WorkflowError, match="BAR placement.*--reschedule"):
+        leg.check_leg_reuse(copied, tmp_path, "complex", 0)
+
+
+def test_incomplete_or_inconsistent_bar_measurements_are_not_reused(tmp_path, monkeypatch):
+    cfg = _config(initial_windows=FIRST, bar_iterations=1)
+    schedule, _ = _sample(tmp_path, monkeypatch, cfg)
+    history = schedule.provenance["bar_history"]
+    original = history[0]
+    for key, value in (("max_over_mean", 1.), ("errors_kT", [1.]), ("overlaps", []), ("samples", [1, 1, 0]),
+                       ("raw_errors_kT", [5., 5.]), ("new_lambda", [0., np.nan, 1.]), ("status", "balanced")):
+        history[0] = {**original, key: value}
+        with pytest.raises(WorkflowError, match="--reschedule"):
+            leg.check_bar_placement(cfg, schedule, "bad history", "solvent")
+        history[0].pop(key)
+        with pytest.raises(WorkflowError, match="--reschedule"):
+            leg.check_bar_placement(cfg, schedule, "incomplete history", "solvent")
+
+
+@pytest.mark.parametrize("key", ["lambda_path", "rest2_schedule", "bar_source_leg", "initial_lambda", "bar_history"])
+def test_incomplete_or_grid_bar_provenance_cannot_be_reused(tmp_path, monkeypatch, key):
+    cfg = _config(initial_windows=FIRST, bar_iterations=1)
+    schedule, _ = _sample(tmp_path, monkeypatch, cfg)
+    schedule.provenance.pop(key)
+    with pytest.raises(WorkflowError, match="BAR placement.*--reschedule"):
+        leg.check_bar_placement(cfg, schedule, "old result", "solvent")

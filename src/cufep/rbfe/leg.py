@@ -486,30 +486,72 @@ def check_hybrid_path(rcfg, schedule, source) -> None:
 
 
 def check_bar_placement(rcfg, schedule, source, leg: str) -> None:
-    """An existing BAR schedule and a requested one must agree, including a solvent grid copied to a complex."""
-    from cufep.alchemy.candidates import initial_window_indices
-
+    """Check the placement inputs and the measured-to-final lambda history, including copied schedules."""
     adaptive = getattr(getattr(rcfg, "lambda_schedule", None), "adaptive", None)
     requested = getattr(adaptive, "placement", None) == "bar"
     saved = schedule.provenance
     if not requested and saved.get("method") != "bar":
         return  # existing non-BAR schedules are retained as before
-    if requested:
-        top = adaptive.candidates - 1
-        first = initial_window_indices(adaptive.initial_windows, adaptive.candidates)
-        origin = "solvent" if adaptive.legs == "solvent" else leg
-        expected = {"method": "bar", "bar_iterations": adaptive.bar_iterations,
-                    "bar_options": adaptive.bar_options.model_dump(), "candidates": adaptive.candidates,
-                    "bar_source_leg": origin, "window_ps": adaptive.window(origin),
-                    "equilibration_ps": adaptive.equilibration(origin),
-                    "sample_interval_ps": adaptive.sample_interval_ps,
-                    "start_configurations": adaptive.start_configurations,
-                    "initial_lambda": {"morph": [round(i / top, 6) for i in first]}}
-        if adaptive.start_configurations == "walk":
-            expected["walk_ps"] = adaptive.walk_ps
-        if schedule.mode == "adaptive" and all(saved.get(key) == value for key, value in expected.items()):
+    if requested and schedule.mode == "adaptive":
+        from cufep.rbfe.bar_sampling import bar_settings
+
+        expected = bar_settings(rcfg, leg)
+        if (all(saved.get(key) == value for key, value in expected.items())
+                and _bar_history_matches(schedule, rcfg.thermodynamics.temperature_K)):
             return
     raise WorkflowError(f"{source}: saved and requested BAR placement differ. Use --reschedule to replace the windows")
+
+
+def _bar_history_matches(schedule, temperature_K):
+    """A final unevaluated proposal and an early stop have different last records."""
+    saved = schedule.provenance
+    history = saved.get("bar_history")
+    if not isinstance(history, list) or not 1 <= len(history) <= saved["bar_iterations"]:
+        return False
+    windows = saved["initial_lambda"]["morph"]
+    from cufep.alchemy.bar_placement import placement_from_measurements
+
+    n = len(windows)
+    frames = round(saved["bar_window_ps"] / saved["bar_exchange_ps"])
+    if saved.get("windows_simulated") != n * len(history):
+        return False
+    for i, record in enumerate(history):
+        if not isinstance(record, dict) or record.get("iteration") != i or record.get("lambda") != windows:
+            return False
+        counts, discarded = record.get("samples"), record.get("equilibration_frames")
+        if any(not isinstance(v, list) or len(v) != n for v in (counts, discarded)):
+            return False
+        if any(type(c) is not int or type(d) is not int or c < 1 or d < 0 or c + d > frames
+               for c, d in zip(counts, discarded, strict=True)):
+            return False
+        raw, overlaps = record.get("raw_errors_kT"), record.get("overlaps")
+        if any(not isinstance(v, list) or len(v) != n - 1 for v in (raw, overlaps)):
+            return False
+        if any(x is not None and type(x) not in (int, float) for x in raw + overlaps):
+            return False
+        try:
+            _, expected = placement_from_measurements(np.asarray(windows, dtype=float), np.asarray(raw, dtype=float),
+                                                       np.asarray(overlaps, dtype=float), discarded, counts,
+                                                       temperature_K, **saved["bar_options"])
+        except (TypeError, ValueError, ArithmeticError):
+            return False
+        if any(record.get(key) != value for key, value in expected.items()):
+            return False
+        if record.get("status") == "balanced":
+            if i != len(history) - 1 or "new_lambda" in record or saved.get("status") != "balanced":
+                return False
+            break
+        if record.get("status") != "redistributed":
+            return False
+        windows = record.get("new_lambda")
+        if (not isinstance(windows, list) or len(windows) != n
+                or not all(type(x) in (int, float) and 0 <= x <= 1 for x in windows)
+                or not all(a < b for a, b in zip(windows, windows[1:]))):
+            return False
+    else:
+        if len(history) != saved["bar_iterations"] or saved.get("status") != "iteration limit":
+            return False
+    return windows == schedule.stage_lambda == [s.lambda_hybrid for s in schedule.states]
 
 
 def check_switching_step(rcfg, leg: str, timestep_fs: float) -> None:
@@ -887,8 +929,6 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
         """The settings of a precalculation of this leg (``lambda_schedule.adaptive``)."""
         a = rcfg.lambda_schedule.adaptive
         return AlsSettings(overlap_threshold=a.overlap_threshold, overlap_matrix=a.overlap_matrix,
-                           placement=a.placement, bar_iterations=a.bar_iterations if a.placement == "bar" else 0,
-                           bar_options=a.bar_options.model_dump() if a.placement == "bar" else None,
                            candidates=a.candidates, initial_windows={"morph": a.initial_windows},
                            window_ps=a.window(job.leg), equilibration_ps=a.equilibration(job.leg),
                            sample_interval_ps=a.sample_interval_ps, start_configurations=a.start_configurations,
@@ -975,6 +1015,15 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                                                  rest2_scale, **path_options)
                 cfgs, made = starts_of_given_windows(schedule, backend)
                 how = {**made, "windows": "given"}
+            elif a.placement == "bar" and (a.legs == "each" or job.leg == "solvent"):
+                from cufep.rbfe.bar_sampling import bar_windows
+
+                schedule = bar_windows(run, built, backend, start, timestep_fs,
+                                       has_ghosts=gcmc is not None and not grand)
+                # Only lambda positions are inherited. The last proposal need not have been sampled,
+                # and production may use a different water protocol and cell than the NPT rounds.
+                cfgs, made = starts_of_given_windows(schedule, backend)
+                how = {**made, "windows": "chosen by this precalculation"}
             elif a.legs == "each" or job.leg == "solvent":
                 als = als_of_leg()
                 pool_spec = spec_of(ends, backend, seed=seed + 23)
@@ -982,8 +1031,6 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                 ctx, integ = leg_context(pool_spec, hybrid.system, start[1], start[0], start[2], run.device0, seed,
                                          start=start_of_the_process(run.job), log=log)
                 schedule, cfgs = adaptive_windows(run, pool_spec, ctx, integ, STAGES, als, n_atoms)
-                if als.placement == "bar":
-                    schedule.provenance["bar_source_leg"] = job.leg
                 del ctx, integ
                 how = {"start_configurations": als.start_configurations,
                        **({"walk_ps": float(als.walk_ps)} if als.start_configurations == "walk" else {}),
@@ -1232,6 +1279,8 @@ def md_of_leg(leg_dir: Path, schedule, samples: dict) -> dict:
         if made.get("windows") == "chosen by this precalculation":
             p = schedule.provenance
             first = sum(int(v) for v in p["initial_windows"].values()) - (len(p["initial_windows"]) - 1)
+            if p.get("method") == "bar" and "bar_start_ps" in p:
+                ps += first * float(p["bar_start_ps"])
             if p.get("start_configurations") == "walk":
                 dt = float(samples["attrs"]["conditions"]["timestep_fs"])
                 ps += first * md_steps(float(p["walk_ps"]), dt) * dt / 1000.0

@@ -560,7 +560,9 @@ lambda_schedule:
   start_configurations: pre_equilibration
   adaptive:
     placement: overlap
-    bar_iterations: 2
+    bar_iterations: 5
+    bar_exchange_ps: 0.8
+    bar_window_ps: 1000.0
     bar_options: {ratio_threshold: 1.4, damping: 0.8, max_shift: 0.08, max_relative_shift: 0.8}
     overlap_threshold: 0.04
     overlap_matrix: stage

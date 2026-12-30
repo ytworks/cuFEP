@@ -425,7 +425,9 @@ def rbfe_plan(config: str) -> None:
         a = ls.adaptive
         if a.placement == "bar":
             count = len(a.initial_windows) if isinstance(a.initial_windows, list) else a.initial_windows
-            method = (f"BAR with {count} windows, up to {a.bar_iterations} redistributions, "
+            lengths = ", ".join(f"{leg} {a.bar_window(leg):g} ps" for leg in ls.precalculated_legs())
+            method = (f"continuous BAR with {count} windows, up to {a.bar_iterations} NPT exchange rounds "
+                      f"({lengths} per window per round, exchanges every {a.bar_exchange_ps:g} ps), "
                       f"ratio threshold {a.bar_options.ratio_threshold:g}")
         else:
             method = f"from {a.initial_windows}, overlap threshold {a.overlap_threshold:g}"

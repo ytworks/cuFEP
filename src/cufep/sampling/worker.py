@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from cufep.engine.protocol import ABFE, state_from_dict
+from cufep.engine.protocol import ABFE, HYBRID, state_from_dict
 from cufep.sampling.grandfep_clock import Segment, check_clock
 
 
@@ -95,9 +95,16 @@ class LegSpec:
     trajectory: object | None = None
     #: At this ordinary MD step a GrandFEP leg changes from equilibration to production water proposals.
     grandfep_equilibration_steps: int | None = None
+    #: One GrandFEP BAR placement round. NPT, adjacent exchanges, potential energies without pV.
+    bar_precalculation: bool = False
 
     def __post_init__(self) -> None:
         self.check_segment(self.steps_per_iteration, "the MD of one replica in one iteration")
+        if self.bar_precalculation and (
+                self.protocol != HYBRID or not self.has_barostat or self.exchange != "hrex"
+                or self.gcmc is not None or self.relocation is not None or self.flip is not None
+                or self.grandfep_equilibration_steps is not None):
+            raise ValueError("BAR placement requires hybrid NPT replica exchange without MC moves")
         if self.grandfep_equilibration_steps is not None:
             check_clock(self)
         for name, ids in (("state_ids", self.state_ids), ("parent_state_ids", self.parent_state_ids)):
@@ -157,6 +164,8 @@ class LegSpec:
             site["gcmc_site"] = {"center_atom_index": int(self.gcmc.centre), "radius_nm": float(self.gcmc.radius_nm)}
         if self.grandfep_equilibration_steps is not None:
             site["grandfep_equilibration_steps"] = int(self.grandfep_equilibration_steps)
+        if self.bar_precalculation:
+            site["bar_precalculation"] = True
         return {"states": [dict(s) for s in self.states], "temperature_K": float(self.temperature_K),
                 "pressure_bar": None if self.pressure_bar is None else float(self.pressure_bar),
                 "barostat": self.barostat, "barostat_frequency": int(self.barostat_frequency),
@@ -334,7 +343,7 @@ def tail_summary(lrc: dict) -> dict:
 
 
 #: what a random stream of a worker is for
-INTEGRATOR_STREAM, BAROSTAT_STREAM, RELOCATION_STREAM, GCMC_STREAM, FLIP_STREAM = 0, 1, 2, 3, 4
+INTEGRATOR_STREAM, BAROSTAT_STREAM, RELOCATION_STREAM, GCMC_STREAM, FLIP_STREAM, BAR_STREAM = 0, 1, 2, 3, 4, 5
 
 
 def water_movers(spec, context, start: int = 0, worker_id: int = 0) -> tuple:
@@ -480,7 +489,9 @@ class ReplicaWorker:
                                                        spec.timestep_fs * u.femtoseconds, seed=seed)
         self.context = self.backend.make_context(system, self.integrator, device)
         self.states = spec.lambda_states()
-        pressure_for_u = spec.pressure_bar if spec.barostat != "none" else None
+        # GrandFEP detects equilibration from U/kT in each window. The pV term cancels in
+        # exchanges but would change that time series. The barostat itself remains active.
+        pressure_for_u = spec.pressure_bar if spec.has_barostat and not spec.bar_precalculation else None
         self.evaluator = make_state_evaluator(self.context, self.states, spec.temperature_K, pressure_for_u)
         self.temperature = temperature
         self.lrc = None

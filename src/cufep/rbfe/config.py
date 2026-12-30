@@ -124,7 +124,9 @@ class HybridAdaptiveConfig(_Section):
     """
 
     placement: Literal["overlap", "bar"] = "overlap"
-    bar_iterations: int = Field(default=2, ge=1, strict=True)
+    bar_iterations: int = Field(default=5, ge=1, strict=True)
+    bar_exchange_ps: float = Field(default=0.8, gt=0.0, allow_inf_nan=False)
+    bar_window_ps: float | PrecalculationLengths = 1000.0
     bar_options: BarOptions = Field(default_factory=BarOptions)
     overlap_threshold: float = Field(default=0.04, gt=0.0, lt=0.5)
     overlap_matrix: Literal["stage", "pair"] = "stage"
@@ -149,12 +151,50 @@ class HybridAdaptiveConfig(_Section):
 
     @model_validator(mode="after")
     def _fit_default_start_to_limits(self):
-        if self.placement == "overlap" and (self.bar_iterations != 2 or self.bar_options != BarOptions()):
-            raise ValueError("bar_iterations and bar_options require lambda_schedule.adaptive.placement: bar")
+        if self.placement == "overlap" and (self.bar_iterations != 5 or self.bar_options != BarOptions()
+                                            or self.bar_exchange_ps != 0.8 or self.bar_window_ps != 1000.0):
+            raise ValueError("BAR options require lambda_schedule.adaptive.placement: bar")
         if "initial_windows" not in self.model_fields_set:
-            # Keep this implicit so later overrides of either limit can also raise the count again.
-            self.__dict__["initial_windows"] = min(DEFAULT_RBFE_WINDOWS, self.candidates, self.max_windows)
+            # A BAR schedule moves continuously, independent of the overlap candidate grid.
+            limit = min(DEFAULT_RBFE_WINDOWS, self.max_windows)
+            self.__dict__["initial_windows"] = min(limit, self.candidates) if self.placement == "overlap" else limit
+        if self.placement == "bar":
+            for leg in ("solvent", "complex"):
+                length = self.bar_window(leg)
+                if not math.isfinite(length) or length <= 0:
+                    raise ValueError(f"bar_window_ps must be positive and finite for the {leg} leg")
         return self
+
+    def bar_window(self, leg: str) -> float:
+        return float(_of_leg(self.bar_window_ps, leg))
+
+    def bar_steps(self, leg: str, timestep_fs: float) -> tuple[int, int]:
+        """Count complete exchanges and MD steps. Never shorten or extend a requested BAR round."""
+        if not math.isfinite(timestep_fs) or timestep_fs <= 0:
+            raise ValueError("BAR requires a positive finite timestep_fs")
+        exchanges = self.bar_window(leg) / self.bar_exchange_ps
+        if (not math.isfinite(exchanges) or round(exchanges) < 2
+                or not math.isclose(exchanges, round(exchanges), rel_tol=0., abs_tol=1e-9)):
+            raise ValueError(f"bar_window_ps for {leg} must be an integer multiple of bar_exchange_ps "
+                             "with at least two exchanges")
+        steps = 1000. * self.bar_exchange_ps / timestep_fs
+        if (not math.isfinite(steps) or round(steps) < 1
+                or not math.isclose(steps, round(steps), rel_tol=0., abs_tol=1e-9)):
+            raise ValueError(f"bar_exchange_ps must span a whole number of MD steps at {timestep_fs:g} fs")
+        return round(exchanges), round(steps)
+
+    def bar_initial_lambda(self) -> list[float]:
+        """The first continuous BAR schedule, with no rounding to ALS candidates."""
+        values = self.initial_windows
+        n = values if isinstance(values, int) else len(values)
+        if n < 2 or n > self.max_windows:
+            raise ValueError(f"initial_windows must have at least two windows and at most max_windows "
+                             f"({self.max_windows}), got {n}")
+        if isinstance(values, int):
+            return [i / (n - 1) for i in range(n)]
+        if values[0] != 0 or values[-1] != 1 or not all(x < y for x, y in zip(values, values[1:])):
+            raise ValueError("initial_windows must increase strictly from 0 to 1")
+        return list(values)
 
     def window(self, leg: str) -> float:
         return float(_of_leg(self.window_ps, leg))
@@ -208,7 +248,7 @@ class HybridLambdaSchedule(_Section):
         keeps) start with that MD."""
         if self.start_configurations == "precalculation":
             return ["complex", "solvent"]
-        return self.precalculated_legs()
+        return [] if self.adaptive.placement == "bar" else self.precalculated_legs()
 
     def windows_of(self, leg: str) -> int | list[float]:
         """The windows of ``leg`` in fixed mode."""
@@ -234,7 +274,7 @@ def initial_window_problems(schedule: HybridLambdaSchedule, gamd: bool = False, 
     placement of an adaptive schedule. Why adaptive lambda scheduling could not start from
     ``initial_windows`` (review of PR #17: nine windows to
     start with and ``max_windows: 2`` were accepted, and the precalculation ran nine): the windows must be
-    candidates, and no more than ``max_windows``. The rule of the ABFE
+    candidates for overlap placement, and no more than ``max_windows``. The rule of the ABFE
     (:func:`cufep.config.schema.initial_window_problems`)."""
     from cufep.alchemy.candidates import initial_window_indices
     from cufep.engine.protocol import rest2_scale_along_leg
@@ -261,19 +301,26 @@ def initial_window_problems(schedule: HybridLambdaSchedule, gamd: bool = False, 
                                 "Give lambda_schedule.windows at least 3 windows including both endpoints")
         return problems
     a = schedule.adaptive
-    try:
-        indices = initial_window_indices(a.initial_windows, a.candidates)
-    except ValueError as exc:
-        return [f"lambda_schedule.adaptive.initial_windows: {exc} (lambda_schedule.adaptive.candidates = "
-                f"{a.candidates})"]
-    n = len(indices)
+    if a.placement == "bar":
+        try:
+            values = a.bar_initial_lambda()
+        except ValueError as exc:
+            return [f"lambda_schedule.adaptive.{exc}"]
+    else:
+        try:
+            indices = initial_window_indices(a.initial_windows, a.candidates)
+        except ValueError as exc:
+            return [f"lambda_schedule.adaptive.initial_windows: {exc} (lambda_schedule.adaptive.candidates = "
+                    f"{a.candidates})"]
+        values = [i / (a.candidates - 1) for i in indices]
+    n = len(values)
     if n > a.max_windows:
         return [f"lambda_schedule.adaptive.initial_windows gives {n} lambda windows to start with, more than "
                 f"lambda_schedule.adaptive.max_windows = {a.max_windows}"]
     if gamd and n < 3:
         return ["sampling.gamd.enabled needs an intermediate window in lambda_schedule.adaptive.initial_windows. "
                 "The boost is zero at both ends"]
-    if rest2_scale > 1 and not heated(i / (a.candidates - 1) for i in indices[1:-1]):
+    if rest2_scale > 1 and not heated(values[1:-1]):
         return ["REST2 needs an intermediate window with scale above 1 in lambda_schedule.adaptive.initial_windows. "
                 "Use at least 3 windows and set max_windows to at least 3"]
     return []
@@ -470,6 +517,20 @@ class RbfeConfig(CommonConfig):
                         problems.append(f"{leg} needs finite lambda windows with exact endpoints 0 and 1")
                 problems += self.sampling.gamd.window_problems(leg, [windows])
         schedule = self.lambda_schedule
+        if schedule.adaptive.placement == "bar":
+            from cufep.steps import barostat_segment_problem
+
+            # BAR uses NPT even for a leg with fixed-volume grand canonical production.
+            try:
+                for leg in ("complex", "solvent"):
+                    _, steps = schedule.adaptive.bar_steps(leg, self.dynamics.timestep_fs)
+            except ValueError as exc:
+                problems.append(str(exc))
+            else:
+                problem = barostat_segment_problem(steps, self.dynamics.barostat_frequency,
+                                                   "lambda_schedule.adaptive.bar_exchange_ps")
+                if problem:
+                    problems.append(problem)
         if schedule.start_configurations == "precalculation" and schedule.adaptive.start_configurations != "walk":
             # (review of 3367749: such windows were started by the walk whatever the precalculation was set to)
             problems.append("lambda_schedule.start_configurations: precalculation starts the windows as a "

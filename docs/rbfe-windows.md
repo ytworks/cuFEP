@@ -12,8 +12,9 @@ lambda_schedule:
   adaptive:
     placement: bar
     initial_windows: 12
-    candidates: 101
-    bar_iterations: 2
+    bar_iterations: 5
+    bar_window_ps: 1000.0
+    bar_exchange_ps: 0.8
     bar_options:
       ratio_threshold: 1.4
       damping: 0.8
@@ -21,35 +22,47 @@ lambda_schedule:
       max_relative_shift: 0.8
 ```
 
-The window count and the two endpoints stay fixed. Each leg starts on its
-usual rounded candidate grid. The precalculation evaluates each neighbouring
-pair in both directions and obtains a BAR standard error in units of kT.
-When the largest error exceeds 1.4 times their mean, each interval gets a
-target width proportional to its current width divided by its error. Thus
-the less precise intervals shrink. The cumulative widths give the target
-positions after normalization.
+The [GrandFEP LambdaOpt algorithm](https://github.com/deGrootLab/GrandFEP/blob/5e94f82e10c657dbeccace07fe3febd077828524/grandfep/mdrun/lambda_opt.py)
+moves a fixed number of windows on a continuous interval. Start with evenly
+spaced λ values or an increasing list from 0 to 1. The overlap method's
+candidate grid does not constrain the values. The λ path and REST2 ladder
+are [independent choices](rbfe.md#independent-lambda-paths-and-rest2-schedules).
 
-The update follows [GrandFEP's lambda optimization](https://github.com/deGrootLab/GrandFEP/blob/5e94f82e10c657dbeccace07fe3febd077828524/grandfep/mdrun/lambda_opt.py).
-cuFEP takes 80% of the proposed displacement and scales the whole update
-down if a window would move by more than 0.08 in λ or 80% of the gap in its
-direction of travel. Rounding to a candidate respects both limits. The
-precalculation samples new and returning windows, reuses the samples of
-unchanged windows and recomputes **all** neighbouring errors on the final
-grid. No overlap insertion follows. The production estimator is unchanged.
+Each round samples **all** windows anew in NPT, all waters active, without
+water trials, terminal flips or GaMD boosts. The initial placement starts
+from minimised and relaxed windows. Each subsequent round starts from the
+configurations assigned to the windows after the last exchange. The default
+is 1 ns per window per round with alternating even and odd neighbour
+exchanges every 0.8 ps. The exchange period must span whole MD steps and
+each round must include at least two complete periods. A mapping with
+`complex` and `solvent` may set different `bar_window_ps` values.
 
-Each entry in `provenance.bar_history` in the leg's `schedule.yaml` records
-the sampled candidate indices, errors, ratio and action. The final status
-is `balanced` when the ratio meets the target, `grid limited` when the
-rounded move would leave the grid unchanged or merge windows, or
-`iteration limit` after the last allowed redistribution if another move
-would be possible. These describe the placement step only. An undefined
-or nonpositive uncertainty stops placement and identifies the candidate
-pair. Changing the placement method, BAR grid, precalculation times,
-starting procedure or source leg on a saved BAR schedule requires
-`--reschedule`, which starts sampling again. When `adaptive.legs: solvent`
-is used, the complex copies the solvent grid and its placement history.
-`cufep rbfe plan` shows the window count, maximum number of BAR
-redistributions and error ratio threshold when this method is selected.
+For each window cuFEP records U/kT before exchange, detects equilibration
+from its own energy and subsamples the remaining series with PyMBAR.
+The two directions of each adjacent pair give a BAR standard error.
+A missing error is estimated from the median of error times overlap
+divided by that pair's positive overlap. Any remaining NaNs use 1.3 times
+the largest available error or 1 kcal/mol if all are missing. cuFEP uses
+full precision and all pairs, including windows 10 and above. It does not
+parse rounded text logs.
+
+If the largest error is at most 1.4 times the mean, placement stops.
+Otherwise the target widths are proportional to the current widths
+divided by the corresponding errors. The update takes 80% of the displacement
+towards the normalised cumulative widths. It scales all moves together to
+limit any shift to 80% of the gap in its direction of travel and to 0.08 in λ.
+The endpoints stay at 0 and 1. The fifth round can update the placement.
+There is **no sixth evaluation**. The last measured errors describe the
+sampled placement, which may differ from the final λ values.
+
+`schedule.yaml` records the sampled λ values, discarded and retained
+counts, overlaps, raw and filled errors, ratio, action and proposed λ in
+`provenance.bar_history`. The status is `balanced` or `iteration limit`.
+With `adaptive.legs: solvent` the complex takes the solvent schedule and
+history. Each production leg prepares its own starts and uses the ordinary
+production estimator. Changes to the BAR settings, path or REST2 schedule
+require new windows (`--reschedule`). `cufep rbfe plan` reports the selected
+placement, time per window, exchange period and iteration limit.
 
 ## Record every window, including water
 
