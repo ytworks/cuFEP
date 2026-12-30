@@ -60,8 +60,7 @@ def measure(args):
         mover = WaterSwapMover(ctx, spec.waters, spec.centre, temp, args.seed + 3,
                                 reference_volume_nm3=spec.reference_volume_nm3, timestep_fs=dt,
                                 switching_timestep_fs=spec.switching_timestep_fs,
-                                stages=spec.stages, steps_per_stage=spec.steps_per_stage, grandfep=args.grandfep)
-        result["grandfep"] = args.grandfep
+                                stages=spec.stages, steps_per_stage=spec.steps_per_stage)
         result.update(switching_timestep_fs=1000 * mover.dt, steps_per_stage=mover.steps_per_stage)
         rows, reasons = [], Counter()
         z = initial_z.copy()
@@ -101,7 +100,6 @@ def measure(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=("CUDA", "CPU"), default="CUDA")
-    parser.add_argument("--grandfep", action="store_true", help="Run the reference 80-stage, 4 fs water switch")
     parser.add_argument("--attempts", type=int, default=200)
     parser.add_argument("--seed", type=int, default=20261118)
     parser.add_argument("--interval-ps", type=float, default=25.6)

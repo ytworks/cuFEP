@@ -2,6 +2,11 @@
 
 Status: In progress — Stage 1a approved for all six edges per method on 2026-12-30.
 
+2026年12月30日追記。オーナー指示により物性・精度計算は製品の共通処理を必ず通す。
+部分実行は `cufep rbfe run CONFIG --edge A~B`、再重み付けは両脚に `cufep analyze` を用いる。
+直接実行の小系データは採用しない。膜の直接試験は中止し、製品経由の小系比較は未完了。
+Stage 1aの実行記録と物性診断はこの小系比較と区別する。
+
 2026年12月30日。Stage 2は停止済み。実装・試験の開始と各段階の継続はオーナーが判断する。
 [PR #102の試験計画](https://github.com/ytworks/cuFEP/pull/102#issuecomment-8178474946)に対し、水法とBAR上限を更新する。製品の既定値は固定する。
 
