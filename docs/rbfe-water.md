@@ -239,21 +239,10 @@ waters per nm³ of the entire cell.
 
 ## Validation
 
-The CPU tests exercise the binomial occupancy of ideal fixed-number waters
-and the Poisson occupancy set by the Adams parameter. For a membrane check
-independent of the ligand, compare ordinary NPT and Water-Swap on the same
-POPC patch with a sphere centred on a lipid phosphorus.
+The CPU tests check fixed-number and grand canonical water proposals. Use the product
+workflow for any measurement on a protein or membrane, including an individual edge.
 
 ```bash
 scripts/in_docker.sh python -m pytest -q tests/unit/test_water_swap.py tests/unit/test_gcncmc.py
-scripts/in_docker.sh --gpus 0 python spikes/rbfe_water_membrane.py --output runs/water-popc.json
+scripts/in_docker.sh cufep rbfe run config.yaml --edge 'A~B'
 ```
-
-The second command uses 200 trial intervals per arm. It writes area per
-lipid, box height, volume, occupancy, potential energy and trial outcomes.
-Add `--switching-timestep-fs 1` or `--switching-timestep-fs 2` to test
-a shorter trial step while keeping 4 fs for ordinary MD.
-Compare the two arms' block means and occupancy histograms, which omit
-the first fifth of the records. Keep the raw series for inspection.
-Repeat with independent seeds and distinct output paths. This comparison
-does not measure ligand affinity or establish a default for a receptor.

@@ -1,9 +1,7 @@
 # Recorded benchmark results
 
-The [four-target RBFE study](../../docs/plans/2026-12-29-rbfe-grandfep-accuracy.md)
-keeps its screening and confirmation tables separate under `runs/rbfe-grand/`.
-HSP90 Kung and BRD4 ASH106 are held out until one protocol is frozen.
-The historical estimates below retain their original settings.
+The [GrandFEP options](../../docs/plans/2026-12-30-rbfe-grandfep-revision.md) are under evaluation.
+The historical estimates below retain their original settings. Pilot runs do not replace them.
 
 These full absolute and relative runs used the defaults at the recorded commits. All ligands and their original
 values are included. In the absolute records, legs that had no result, and

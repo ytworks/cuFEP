@@ -496,23 +496,17 @@ per neighbouring window pair and counts of water moves when the analysis recorde
 
 ## Ligand–environment dispersion
 
-The default truncates the hybrid interaction at the real-space cutoff. Both optional
-methods retain the environment's own correction. Choose at most one of the following.
+The default truncates the hybrid interaction at the real-space cutoff.
+The environment keeps its own correction. RBFE requires `analysis.lrc: none`.
+Remove the obsolete `sampling.record_lrc` key from any old input, even if it
+was false. Previously saved results that report a post-sampling correction
+are excluded from RBFE network analysis and benchmark scoring.
 
-- `alchemy.ligand_lj_lrc: true` enables the homogeneous OpenMM long-range correction
-  of the hybrid LJ interaction groups at each lambda, including volume changes,
-  exchanges and physical endpoints of water moves. This follows the
-  [hybrid force option](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/relative.py#L3745-L3752)
-  with cuFEP's soft core. The leg records `lrc_method: hamiltonian`.
-- `analysis.lrc: reweight` measures the missing energy separately at A and B.
-  For each end X, C_X = −kT log mean(exp(−ΔU_X/kT)). Each leg reports
-  MBAR + C_B − C_A. The subtracted correction in the analysis is C_A − C_B.
-  The explicit shell extends to `analysis.lrc_cutoff_nm` (2 nm by default),
-  capped within the current periodic cell as in the absolute protocol.
-  Ghost waters and dummy atoms contribute zero. Partial estimates and the block
-  jackknife use the same iterations at both ends. The independent-observation error
-  includes the covariance of the two normalized weights. The leg reports the
-  smaller effective sample size and the larger individual weight across A and B.
+Set `alchemy.ligand_lj_lrc: true` to include the homogeneous OpenMM long-range
+correction of the hybrid LJ interaction groups at each lambda, including volume
+changes, exchanges and physical endpoints of water moves. This follows the
+[hybrid force option](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/relative.py#L3745-L3752)
+with cuFEP's soft core. The leg records `lrc_method: hamiltonian`.
 
 In a fixed cell with grand canonical water moves, cuFEP integrates the
 homogeneous correction analytically. OpenMM 8.6.1 can abort during numerical
@@ -529,15 +523,9 @@ match the checkpoint or, in its absence, the starts of the retained windows.
 This check precedes replacement of the run records even if sampling has yet
 to start. Restore the matching file or use `--reschedule` to replace the windows.
 
-With `sampling.record_lrc: true` and `analysis.lrc: none`, save the paired observations
-for a subsequent comparison while leaving the primary estimate unchanged. This is a
-cuFEP option, off by default. Samples without paired observations cannot be reweighted.
-
-To compare the two estimates for a single leg, run `cufep analyze LEG_DIR`
-and then `cufep analyze LEG_DIR --config reweight.yaml` with an RBFE YAML
-that requests `analysis.lrc: reweight`. Each command prints the A-to-B
-`delta_g` in kJ/mol and leaves the run files unchanged. The recorded protocol
-determines whether the Hamiltonian already included the correction.
+For a single leg, `cufep analyze LEG_DIR` prints the A-to-B `delta_g` in kJ/mol
+and leaves the run files unchanged. The recorded protocol determines whether
+the Hamiltonian included the correction.
 
 ## Not in this version
 
@@ -590,7 +578,6 @@ lambda_schedule:
     legs: each
 sampling:
   trajectory_interval_ps: null
-  record_lrc: false
   production_ns: 5.0
   equilibration_ns: 1.0
   repeats: 1                      # one calculation per edge (the ABFE runs three)

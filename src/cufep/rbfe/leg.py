@@ -136,23 +136,6 @@ class HybridLeg:
     flip: object | None = None
     #: the regions and checksum of the dihedral boost force, when enabled
     gamd: dict | None = None
-    tail: dict | None = None
-
-
-def endpoint_tails(hybrid, cutoff_nm: float, long_cutoff_nm: float) -> dict:
-    """Measure both physical LJ tails before switching off any initial ghost waters.
-
-    The environment of both ends excludes the entire hybrid. Absent ligand
-    sites have zero epsilon, so they contribute to neither the shell nor the tail.
-    """
-    from cufep.alchemy.lrc import TailEnergy
-
-    def endpoint(parameters):
-        atoms = hybrid.ligand_atoms
-        params = [parameters.get(i, (0., 0., 0.)) for i in atoms]
-        return TailEnergy.from_system(hybrid.system, atoms, params, cutoff_nm, long_cutoff_nm).to_dict()
-
-    return {"a": endpoint(hybrid.parameters_a), "b": endpoint(hybrid.parameters_b)}
 
 
 def build_leg(rcfg, edge_dir: Path, leg: str, log=None) -> HybridLeg:
@@ -196,8 +179,6 @@ def build_leg(rcfg, edge_dir: Path, leg: str, log=None) -> HybridLeg:
                      barostat=leg_info["barostat"], membrane_info=leg_info.get("membrane_info") or {}, info=info,
                      ligand_a=[int(i) for i in a["ligand"]], ligand_b=[int(j) for j in b["ligand"]],
                      edge_dir=Path(edge_dir), gamd=gamd)
-    if rcfg.analysis.lrc == "reweight" or rcfg.sampling.record_lrc:
-        built.tail = endpoint_tails(hybrid, rcfg.dynamics.cutoff_nm, rcfg.analysis.lrc_cutoff_nm)
     built.flip = hybrid_flip_spec(rcfg, Path(edge_dir), built, leg, log or (lambda _line: None))
     return built
 
@@ -445,7 +426,7 @@ def hybrid_leg_spec(rcfg, built: HybridLeg, gcmc, leg: str, name: str, states: l
         plan = planned_iterations(s.time_per_iteration_ps, timestep_fs, s.equilibration(leg), s.production(leg))
         more["grandfep_equilibration_steps"] = plan.n_equilibration * plan.steps_per_iteration
     return LegSpec(name=name, system_xml=built.xml, states=states, n_atoms=built.hybrid.system.getNumParticles(),
-                   protocol=HYBRID, backend=backend, precision=_precision(rcfg, backend), lrc=built.tail,
+                   protocol=HYBRID, backend=backend, precision=_precision(rcfg, backend),
                    platform=rcfg.backend.platform, temperature_K=rcfg.thermodynamics.temperature_K,
                    pressure_bar=None if gcmc is not None else rcfg.thermodynamics.pressure_bar,
                    barostat="none" if gcmc is not None else barostat,
@@ -1260,6 +1241,10 @@ def hybrid_leg_result(leg_dir: Path, analysis, run_record: dict, built: HybridLe
 
     result, of = path_result(leg_dir, analysis, run_record, {"edge": run_record.get("edge")}, samples=samples,
                              schedule=schedule, command=RBFE_COMMAND, n_equilibration=n_equilibration)
+    # Decoupling diagnostics from the common analysis do not apply to a hybrid leg.
+    for fields in (result, result["analysis"]):
+        for name in ("lrc_reweight", "lrc_isotropic", "lrc_long_cutoff_nm"):
+            fields.pop(name, None)
     alchemy = ((of["conditions"] or {}).get("settings") or {}).get("rbfe", {}).get("alchemy", {})
     if alchemy.get("ligand_lj_lrc"):
         result["lrc_method"] = "hamiltonian"

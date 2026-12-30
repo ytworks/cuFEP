@@ -31,9 +31,9 @@ OpenMM, on all GPUs of a machine, from two files.
 
 ## Current Status
 
-Snapshot date: 2026-12-29. Base d2fe912, OpenMM 8.6.1, staged v2 restraint and opt-in GaMD.
-PR #102 review fixes implemented. Accuracy runs stopped. The four-edge proposal was withdrawn. Defaults unchanged.
-All 73 edges prepared and minimised. Four GPU smoke runs and restarts passed (docs/plans/2026-12-29-rbfe-grandfep-accuracy.md).
+Snapshot date: 2026-12-30. OpenMM 8.6.1, staged v2 restraint, opt-in GaMD. Only in-run LRC for RBFE. ABFE unchanged.
+PR #102: docs/plans/2026-12-30-rbfe-grandfep-revision.md. Old Stage 1a used ad9b6c4. No new accuracy runs.
+All 73 edges prepared and minimised. Four GPU smoke runs and restarts passed on the earlier implementation.
 Analysis version 10. The accuracy pages and benchmark records (#32) predate those changes.
 REST2 stays the default. PR #42 compared REST2 and GaMD on TYK2 (22 edges) and A2A (21).
 Full ABFE is paused. A saved GaMD calibration requires its original start configurations.
@@ -111,6 +111,19 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2026-12-30 — [amendment] Limit RBFE dispersion corrections to sampling
+- What: Remove endpoint collection, estimation, old study drivers and their packaging. Keep ABFE,
+  in-run LRC, the score calculation and the product CLI. Read old hybrid legs without a tail.
+- Why: The owner restricted PR #102 to the agreed GrandFEP features. Separate arms run both legs.
+- Refs: docs/plans/2026-12-30-rbfe-grandfep-revision.md, PR #102 comment 8215859773.
+
+### 2026-12-30 — [progress] Run the six Stage 1a edges with each water method
+- What: Checked all 43 archived w12 controls. After Stage 1a on 0b0cbec, ran both water methods
+  on six edges each using the product CLI, fresh legs, common ligand centres and 4 fs switches.
+  Only the original uncorrected estimates count. These runs predate the revised water protocol.
+- Why: The owner authorised the remaining four edges for each method after two initial edges.
+- Refs: ad9b6c4, runs/stage1a_water/reports_main/, docs/plans/2026-12-30-rbfe-grandfep-water-bar5.md.
 
 ### 2026-12-29 — [amendment] Check RBFE restarts and water moves before sampling
 - What: Validate retained cells, Water-Swap centres and trial steps, including recovery at 2 fs.

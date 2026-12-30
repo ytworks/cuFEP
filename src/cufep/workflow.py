@@ -6333,6 +6333,7 @@ def analyse_leg_directory(directory, config=None, equilibration_ns: float | None
     (and NoProduction, NoCorrection through it) with the reason. The one way for every tool that
     analyses a leg directory, so that they cannot differ in settings or in the equilibration."""
     from cufep.analysis.mbar import NoProduction
+    from cufep.engine.protocol import HYBRID
     from cufep.sampling.storage import equilibration_boundary, read_samples
 
     if equilibration_ns is not None and equilibration_iterations is not None:
@@ -6398,9 +6399,11 @@ def analyse_leg_directory(directory, config=None, equilibration_ns: float | None
         settings = analysis_settings_of(results["result.previous.json"]["analysis_record"], attrs)
         source = "the settings the result records that the leg had before"
     else:
-        tail = "reweight" if "lrc_s6" in attrs else "none"
-        if earlier is not None and earlier.get("lrc_method") in ("reweight", "isotropic", "none"):
-            tail = earlier["lrc_method"]
+        tail = "none"
+        if _sample_protocol(samples) != HYBRID:
+            tail = "reweight" if "lrc_s6" in attrs else "none"
+            if earlier is not None and earlier.get("lrc_method") in ("reweight", "isotropic", "none"):
+                tail = earlier["lrc_method"]
         # the defaults, with the outer radius the samples recorded their tail energies to
         settings = analysis_settings_of({"lrc": tail}, attrs)
         source = "the defaults: the leg has no record of the settings it was analysed with"

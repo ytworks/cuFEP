@@ -251,7 +251,7 @@ a nonempty hot region and at least one intermediate window with a scale above 1 
 
 RBFE has optional [fixed-count BAR placement and all-window trajectories](rbfe-windows.md),
 [Water-Swap and GCNCMC](rbfe-water.md), [boundary torsions](rbfe.md#lambda-windows)
-and [two forms of ligand dispersion correction](rbfe.md#ligandenvironment-dispersion).
+and [in-simulation ligand dispersion correction](rbfe.md#ligandenvironment-dispersion).
 For either water switching method, the trial step cannot exceed the actual MD step.
 A 4 fs trial requires `dynamics.constraints: hbonds` and hydrogen mass repartitioning.
 See [switching and records](rbfe-water.md#switching-and-records) for the effect of a 2 fs fallback.

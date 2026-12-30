@@ -97,19 +97,20 @@ def settings_differences(written: dict, given: dict) -> list[str]:
             for key in sorted(set(a) | set(b)) if key not in a or key not in b or a[key] != b[key]]
 
 
-def merged(base: dict, top: dict) -> dict:
+def merged(base: dict, top: dict, *, _path=()) -> dict:
     """``base`` with the settings of ``top`` in place of its own (sections merged, other values replaced)."""
     out = copy.deepcopy(base)
     # Dumped examples carry instantaneous GCMC defaults. A switch of mover gets
     # the same defaults as a direct RBFE YAML, retaining explicit overrides.
-    if top.get("ncmc") is not None and base.get("ncmc") is None:
+    if _path == ("sampling", "gcmc") and top.get("ncmc") is not None and base.get("ncmc") is None:
         for key in ("attempts", "batch_size", "interval_ps"):
             out.pop(key, None)
-    if isinstance(top.get("water_swap"), dict) and top["water_swap"].get("enabled") and "gcmc" not in top:
+    if (_path == ("sampling",) and isinstance(top.get("water_swap"), dict)
+            and top["water_swap"].get("enabled") and "gcmc" not in top):
         out.pop("gcmc", None)
     for key, value in top.items():
         if isinstance(value, dict) and isinstance(out.get(key), dict):
-            out[key] = merged(out[key], value)
+            out[key] = merged(out[key], value, _path=(*_path, key))
         else:
             out[key] = copy.deepcopy(value)
     return out
@@ -272,7 +273,7 @@ def _compounds_of_the_set(protocol: str, whole) -> list[str]:
     return [edge_name(*e) for e in (whole.network.edges or [])]
 
 
-def load_files(out_dir, index: dict) -> tuple[object, list[tuple[str, object]], dict[str, str]]:
+def load_files(out_dir, index: dict, *, selected=None) -> tuple[object, list[tuple[str, object]], dict[str, str]]:
     """(the configuration of the set, (name, configuration) of every compound whose file can be read, the reason for
     every compound whose file cannot), read as ``cufep run`` or ``cufep rbfe run`` reads a file. Refused before
     anything runs where the files are not those of one set (reviews of 4b40bcb and be20e03): the compounds of the
@@ -304,6 +305,8 @@ def load_files(out_dir, index: dict) -> tuple[object, list[tuple[str, object]], 
     selection = {".".join(key) for key in SELECTION[protocol]}
     problems, compounds, unreadable = [], [], {}
     for entry in index["compounds"]:
+        if selected is not None and entry["name"] not in selected:
+            continue
         try:
             cfg = load(folder / entry["file"])
         except Exception as exc:  # noqa: BLE001  that compound fails, the others run
@@ -566,23 +569,16 @@ def check_parallel_edges(protocol: str, parallel_edges: bool) -> None:
 
 
 def run_benchmark(name: str, protocol: str, tier: str, out_dir, settings_file=None, settings: dict | None = None,
-                  only=None, log=None, *, parallel_edges: bool = False,
-                  runtime_gpus: list[int] | None = None) -> tuple[object, list[str], str]:
+                  only=None, log=None, *, parallel_edges: bool = False) -> tuple[object, list[str], str]:
     """`cufep benchmark run`: inside one lock of the directory of the set, the configuration files written if the
     directory has none (or the index there checked against ``name``, ``protocol`` and ``tier``), run, the results of the
     set put together and the report written from them (review of be20e03: the files were written before the lock and
-    the report after it). For parallel edges, runtime_gpus can resolve an automatic allocation for this invocation
-    without changing the benchmark files. Returns (the summary of the set, what failed, the report)."""
+    the report after it).
+    Returns (the summary of the set, what failed, the report)."""
     from cufep.run import _Log, lock_output_directory
 
     check_parallel_edges(protocol, parallel_edges)
     benchmark_entry(name, protocol)
-    if runtime_gpus is not None:
-        if not parallel_edges:
-            raise BenchmarkFilesError("runtime_gpus requires parallel_edges")
-        if (not runtime_gpus or any(type(g) is not int or g < 0 for g in runtime_gpus)
-                or len(set(runtime_gpus)) != len(runtime_gpus)):
-            raise BenchmarkFilesError("runtime_gpus must be a nonempty list of distinct CUDA device indices")
     out_dir = Path(out_dir).resolve()
     given = _given(protocol, settings_file, settings)  # a settings file is refused before anything is made
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -604,7 +600,7 @@ def run_benchmark(name: str, protocol: str, tier: str, out_dir, settings_file=No
         if wrong:
             raise BenchmarkFilesError(f"{config_dir(out_dir)} holds the configuration files of another set: "
                                       + ", ".join(wrong))
-        options = {"parallel_edges": True, "runtime_gpus": runtime_gpus} if parallel_edges else {}
+        options = {"parallel_edges": True} if parallel_edges else {}
         summary, failed = _run_files(out_dir, index, only, log or _Log(out_dir / "cufep.log"), **options)
         if protocol == "rbfe":
             from cufep.benchmarks.relative import report
@@ -628,8 +624,7 @@ def run_files(out_dir, only=None, log=None) -> tuple[object, list[str]]:
         lock.close()
 
 
-def _run_files(out_dir: Path, index: dict, only, log, *, parallel_edges=False,
-               runtime_gpus=None) -> tuple[object, list[str]]:
+def _run_files(out_dir: Path, index: dict, only, log, *, parallel_edges=False) -> tuple[object, list[str]]:
     """The run of a set inside its lock: the files read and checked, the auto settings resolved once, the checks a run
     makes before it writes made for every compound, the records of the set written; then the compounds in the order of
     the set, each prepared ahead by the worker process while the one before it runs (nothing of one that is prepared
@@ -648,12 +643,15 @@ def _run_files(out_dir: Path, index: dict, only, log, *, parallel_edges=False,
     # (the files of the set read from its own configs/, never through a link: review of 97b74b9)
     refuse_links_on_the_way(out_dir, [config_dir(out_dir)])
     protocol = index["protocol"]
-    whole, compounds, unreadable = load_files(out_dir, index)
     listed = [entry["name"] for entry in index["compounds"]]
     unknown = sorted(set(only or []) - set(listed))
     if unknown:
         raise BenchmarkFilesError(f"not compounds of the benchmark in {config_dir(out_dir)}: {', '.join(unknown)}")
     chosen = [n for n in listed if not only or n in only]
+    if parallel_edges and only:
+        whole, compounds, unreadable = load_files(out_dir, index, selected=set(chosen))
+    else:
+        whole, compounds, unreadable = load_files(out_dir, index)
     if parallel_edges:
         from cufep.benchmarks.relative import experiment
         from cufep.rbfe.run import _run
@@ -662,10 +660,6 @@ def _run_files(out_dir: Path, index: dict, only, log, *, parallel_edges=False,
         # Do not silently run a missing or unreadable edge from the set's configuration.
         if unreadable:
             raise BenchmarkFilesError("; ".join(unreadable.values()))
-        if runtime_gpus is not None:
-            if whole.resources.gpus not in ("auto", runtime_gpus):
-                raise BenchmarkFilesError("runtime_gpus conflicts with the saved resources.gpus")
-            whole.resources.gpus = list(runtime_gpus)
         # The network driver checks both selected legs and results it combines, records interruptions,
         # and resumes samples. The caller holds the lock through the benchmark report.
         summary = _run(whole, out_dir, False, log, only_edges=chosen if only else None,

@@ -19,7 +19,7 @@ import yaml
 
 from cufep import jsonio
 from cufep.files import publish_text, publish_with
-from cufep.rbfe.config import RbfeConfig, RbfeSampling
+from cufep.rbfe.config import RBFE_LRC_METHODS, RbfeConfig, RbfeSampling
 from cufep.rbfe.network import Edge, cycle_closures, edge_ddg, ligand_dg
 from cufep.rbfe.prep import edge_name, prep_record
 from cufep.workflow import (
@@ -320,8 +320,7 @@ def read_leg_result(file: Path) -> dict | None:
                             "back, or run the leg again") from exc
     problem = leg_result_problem(result)
     if problem:
-        raise WorkflowError(f"{file} is not the result of a leg ({problem}); it is damaged. Put the file back, or "
-                            "run the leg again")
+        raise WorkflowError(f"{file} is not the result of a leg ({problem}). Check the saved RBFE result.")
     return result
 
 
@@ -337,8 +336,7 @@ def finished_leg_result(leg_dir: Path) -> dict | None:
     if state == "finished":
         problem = leg_result_problem(data)
         if problem:
-            raise WorkflowError(f"{file} is not the result of a leg ({problem}); it is damaged. Put the file back, or "
-                                "run the leg again")
+            raise WorkflowError(f"{file} is not the result of a leg ({problem}). Check the saved RBFE result.")
         return data
     if state == "failed" and data.get("unreadable") == "result.json":
         raise WorkflowError(f"{file} cannot be read ({data['error']}); it is damaged. Put the file back, or run the "
@@ -357,6 +355,8 @@ def leg_result_problem(result) -> str | None:
 
     if not isinstance(result, dict):
         return "it is not a record"
+    if result.get("lrc_method") is not None and result["lrc_method"] not in RBFE_LRC_METHODS:
+        return f"unsupported RBFE dispersion correction {result['lrc_method']!r}"
     for key in ("delta_g", "delta_g_error"):
         if result.get(key) is not None and not number(result[key]):
             return f"{key} is not a number"
@@ -1198,8 +1198,7 @@ def water_rules(results: list[dict]) -> dict[str | None, list[str]]:
 #: treatment of the dispersion tail. (The prepared systems differ from edge to edge; what they are made from besides
 #: the ligands is compared by network_differences.)
 NETWORK_CONDITIONS = (("temperature_K", "temperature (K)"), ("pressure_bar", "pressure (bar)"),
-                      ("lrc_method", "correction for the dispersion tail"),
-                      ("lrc_long_cutoff_nm", "outer radius of the dispersion tail (nm)"))
+                      ("lrc_method", "correction for the dispersion tail"))
 #: what the prepared systems of all edges of one network must have been made from alike (rbfe.prep.edge_made_from)
 SHARED_PREPARATION = ("protein_sha256", "forcefield", "membrane", "solvation", "box_shape", "backend",
                       "thermodynamics", "dynamics")
@@ -1219,9 +1218,6 @@ def network_differences(out_dir: Path, results: list[dict]) -> list[str]:
     done = [r for r in results if "ddg" in r]
     for key, name in NETWORK_CONDITIONS:
         values = [(r["edge"], (r.get("conditions") or {}).get(key)) for r in done]
-        if key == "lrc_long_cutoff_nm":
-            values = [(r["edge"], r["conditions"].get(key)) for r in done
-                      if (r.get("conditions") or {}).get("lrc_method") == "reweight"]
         known = [(edge, value) for edge, value in values if value is not None]
         if any(not _same(value, known[0][1]) for _edge, value in known[1:]):
             out.append(f"{name}: " + ", ".join(f"{edge} {value}" for edge, value in known))

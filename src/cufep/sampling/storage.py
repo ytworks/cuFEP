@@ -118,7 +118,7 @@ RECORD_ROWS = {"box": ("f4", np.nan), "workers": ("i4", -1), "states_after": ("i
                "active_waters": ("i4", -1),
                "restraint": ("f8", np.nan), "gamd_boost": ("f8", np.nan), "ncmc": ("f8", np.nan)}
 OPTIONAL_ROW_DATASETS = ("swaps", "relocations", "gcmc", "flips", "site", *RECORD_ROWS)
-TAIL_DATASETS = ("lrc_iter", "lrc_du", "lrc_du_b")
+TAIL_DATASETS = ("lrc_iter", "lrc_du")
 FRAME_DATASETS = ("frame_iter", "frames", "frame_box")
 #: the dataset in which samples of the previous version say how much of every dataset is stored
 #: (:func:`committed_counts`); this version writes it once, with zeros, in the empty samples.h5 of
@@ -875,8 +875,6 @@ class LegStorage:
         kept = {}
         if "lrc_du" in record:
             kept["lrc_du"] = float(record["lrc_du"])
-            if "lrc_du_b" in record:
-                kept["lrc_du_b"] = float(record["lrc_du_b"])
         if "frame" in record and self.n_frame_atoms and self._has_frames:
             kept["frame"] = np.array(record["frame"], dtype="f4")
             kept["box"] = np.array(record["box"], dtype="f4")
@@ -931,11 +929,6 @@ class LegStorage:
                     h5.create_dataset(name, data=np.stack([row[8][name] for row in self._rows]))
             h5.create_dataset("lrc_iter", data=np.array([it for it, _ in tail], dtype="i8"))
             h5.create_dataset("lrc_du", data=np.array([du for _, du in tail], dtype="f8"))
-            b = [r["lrc_du_b"] for _, r in self._records if "lrc_du_b" in r]
-            if b:
-                if len(b) != len(tail):
-                    raise StorageError("incomplete pair of RBFE endpoint tail energies")
-                h5.create_dataset("lrc_du_b", data=np.asarray(b, dtype="f8"))
             h5.create_dataset("frame_iter", data=np.array([it for it, _ in frames], dtype="i8"))
             if self._has_frames:
                 if frames:

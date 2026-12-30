@@ -290,8 +290,8 @@ and the correction for releasing it are the ABFE's.
 The [relative protocol](rbfe.md) also supports [water transfers at constant
 pressure and grand canonical switching](rbfe-water.md), [redistribution of
 windows by neighbouring BAR errors](rbfe-windows.md), REST2 scaling of
-proper torsions crossing the hot region and two [ligand dispersion
-corrections](rbfe.md#ligandenvironment-dispersion). These options are off by default.
+proper torsions crossing the hot region and an [in-simulation ligand
+dispersion correction](rbfe.md#ligandenvironment-dispersion). These options are off by default.
 
 1. Pre-equilibration: minimise, 0.25 ns NVT and 0.5 ns NPT on stock OpenMM, then 5 ns NPT
    on the backend of the leg (solvent leg: 0.1, 0.2 and 0.5 ns), with a frame every 20 ps

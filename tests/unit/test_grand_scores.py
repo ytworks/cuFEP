@@ -1,4 +1,4 @@
-"""The comparison in docs/plans/2026-12-29-rbfe-grandfep-accuracy.md."""
+"""Compare complete pairs of relative calculations without selecting a protocol."""
 from __future__ import annotations
 
 import copy
@@ -22,7 +22,8 @@ def _network(prediction, measured):
     exp = dict(zip(names, measured))
     values = {name: {"dg": dg, "se": 0.1} for name, dg in zip(names, prediction)}
     edges = [{"edge": f"{a}~{b}", "ligand_a": a, "ligand_b": b, "ddg": values[b]["dg"] - values[a]["dg"],
-              "exp_ddg": exp[b] - exp[a], "se": 0.1, "not_reliable": [], "few_samples": []}
+              "exp_ddg": exp[b] - exp[a], "se": 0.1, "not_reliable": [], "few_samples": [],
+              "conditions": {"lrc_method": "none"}}
              for a, b in zip(names, names[1:])]
     return {"ligands": names, "experiment_kcal_mol": exp, "dg": {"values": values}, "edges": edges}
 
@@ -115,6 +116,7 @@ def test_incomplete_or_mismatched_networks_are_not_ranked(score):
     for change in (
         lambda t: t["edges"][0].pop("ddg"),
         lambda t: t["edges"][0].update(se=math.nan),
+        lambda t: t["edges"][0]["conditions"].update(lrc_method="reweight"),
         lambda t: t["edges"][0].update(edge="b~a", ligand_a="b", ligand_b="a", exp_ddg=-1, ddg=-1),
         lambda t: t["edges"].append(t["edges"][0]),
         lambda t: t["edges"].pop(),

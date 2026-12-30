@@ -439,7 +439,6 @@ class TailSeries:
     s6: float = 0.0
     s12: float = 0.0
     cutoff_nm: float = 0.0
-    endpoint_b: np.ndarray | None = None
 
     def estimate(self, select) -> tuple[float | None, float | None, int, str]:
         """(correction in kJ/mol, its standard error for independent observations, number of
@@ -461,21 +460,6 @@ class TailSeries:
             from cufep.alchemy.lrc import tail_free_energy
 
             value, error = tail_free_energy(values, self.temperature_K)
-            if self.endpoint_b is not None:
-                other = self.endpoint_b[select]
-                if not np.isfinite(other).all():
-                    return None, None, int(values.size), "non-finite tail energies at endpoint B"
-                # The estimator subtracts the correction, so supply C_A - C_B.
-                # The paired influence functions retain the within-iteration covariance.
-                # The reported block jackknife also recomputes MBAR for each deletion.
-                value -= tail_free_energy(other, self.temperature_K)[0]
-                kt = 8.31446261815324e-3 * self.temperature_K
-
-                def weights(du):
-                    w = np.exp((np.min(du) - du) / kt)
-                    return w / w.mean()
-
-                error = kt * np.std(weights(values) - weights(other), ddof=1) / np.sqrt(values.size)
             return float(value), float(error), int(values.size), ""
         # the homogeneous tail is C / V in every configuration; in NPT the free energy of adding it is
         # -kT ln < exp(-C / (kT V)) >, the same estimate as for the recorded tail energies, not C / <V>
@@ -500,26 +484,25 @@ class TailSeries:
         energies = np.asarray(self.values[select], dtype=float)
         if self.method == "isotropic":
             energies = self.isotropic_energies(energies)
-        # Report the more concentrated weights of the two physical endpoints.
-        if self.endpoint_b is not None:
-            energies = np.stack([energies, self.endpoint_b[select]])
         x = -energies / (R_GAS * self.temperature_K)
         if not x.size or not np.all(np.isfinite(x)):
             return None, None
-        w = np.exp(x - x.max(axis=-1, keepdims=True))
-        w /= w.sum(axis=-1, keepdims=True)
-        return float(1.0 / np.sum(w ** 2, axis=-1).max()), float(w.max())
+        w = np.exp(x - x.max())
+        w /= w.sum()
+        return float(1.0 / np.sum(w ** 2)), float(w.max())
 
 
 def tail_series(samples: dict, method: str, n_equilibration: int, n: int, temperature_K: float) -> TailSeries:
     """The observations for the tail correction ``method`` in the production [n_equilibration,
     n_equilibration + n) of ``samples``. Raises NoCorrection if the samples hold none of them."""
     attrs = samples.get("attrs", {})
-    conditions = attrs.get("conditions") or {}
-    relative = conditions.get("protocol") == "hybrid" or "lrc_du_b" in samples
     empty = np.zeros(0)
     if method == "none":
         return TailSeries("none", empty, empty, temperature_K)
+    # A legacy hybrid run may hold endpoint data. Never use it as a decoupling leg.
+    conditions = attrs.get("conditions")
+    if isinstance(conditions, dict) and conditions.get("protocol") == "hybrid":
+        raise NoCorrection("post-sampling dispersion corrections are unavailable for RBFE")
     if method == "reweight":
         iterations = np.asarray(samples.get("lrc_iter", empty), dtype=int)
         values = np.asarray(samples.get("lrc_du", empty), dtype=float)
@@ -528,18 +511,8 @@ def tail_series(samples: dict, method: str, n_equilibration: int, n: int, temper
                                "correction by reweighting needs them")
         times = iterations - int(n_equilibration)
         inside = (times >= 0) & (times < n)
-        other = None
-        if iterations.ndim != 1 or values.shape != iterations.shape:
-            raise NoCorrection("the recorded tail energies and iteration numbers do not match")
-        if relative:
-            b = np.asarray(samples.get("lrc_du_b", empty), dtype=float)
-            if b.shape != values.shape or np.any(np.diff(iterations) <= 0):
-                raise NoCorrection("RBFE reweighting needs one pair of endpoint energies per recorded iteration")
-            other = b[inside]
-        return TailSeries("reweight", times[inside], values[inside], temperature_K, endpoint_b=other)
+        return TailSeries("reweight", times[inside], values[inside], temperature_K)
     if method == "isotropic":
-        if relative:
-            raise NoCorrection("the single coupled-state isotropic correction is unavailable for RBFE")
         if not all(key in attrs for key in ("lrc_s6", "lrc_s12", "lrc_cutoff_nm")):
             raise NoCorrection(
                 "the samples hold no Lennard-Jones sums of the ligand (they were made with analysis.lrc: "

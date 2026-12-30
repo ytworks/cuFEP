@@ -13,6 +13,7 @@ import csv
 from pathlib import Path
 
 from cufep.benchmarks.runner import _shorten, benchmark_entry, data_root, read_reference
+from cufep.rbfe.config import RBFE_LRC_METHODS
 
 TIERS = ("smoke", "full")
 #: the shortened settings of the smoke tier (the numbers of the absolute smoke tier, for the sections a relative
@@ -329,6 +330,9 @@ def _rows(name: str, run_dir: Path, summary: dict) -> tuple[list[dict], list[dic
             "openfe_minus_exp": None if of is None else of["dg"] - ref["exp"]})
     edges = []
     for e in summary["edges"]:
+        method = (e.get("conditions") or {}).get("lrc_method")
+        if method is not None and method not in RBFE_LRC_METHODS:
+            raise ValueError(f"{e['edge']}: unsupported RBFE dispersion correction {method!r}")
         a, b, key = e["ligand_a"], e["ligand_b"], frozenset((e["ligand_a"], e["ligand_b"]))
         fep, of = fep_edges.get(key), of_edges.get(key)
         windows, overlap, backend = e.get("windows") or {}, e.get("lowest_overlap") or {}, e.get("backend") or {}

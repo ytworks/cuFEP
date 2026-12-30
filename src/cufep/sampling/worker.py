@@ -330,8 +330,6 @@ def tail_summary(lrc: dict) -> dict:
         return dict(lrc)
     from cufep.alchemy.lrc import TailEnergy
 
-    if "b" in lrc:
-        return {**TailEnergy.from_dict(lrc["a"]).summary(), "endpoint_b": TailEnergy.from_dict(lrc["b"]).summary()}
     return TailEnergy.from_dict(lrc).summary()
 
 
@@ -484,12 +482,10 @@ class ReplicaWorker:
         pressure_for_u = spec.pressure_bar if spec.barostat != "none" else None
         self.evaluator = make_state_evaluator(self.context, self.states, spec.temperature_K, pressure_for_u)
         self.temperature = temperature
-        self.lrc = self.lrc_b = None
+        self.lrc = None
         if spec.lrc is not None:
             from cufep.alchemy.lrc import TailEnergy
-            self.lrc = TailEnergy.from_dict(spec.lrc.get("a", spec.lrc))
-            if "b" in spec.lrc:
-                self.lrc_b = TailEnergy.from_dict(spec.lrc["b"])
+            self.lrc = TailEnergy.from_dict(spec.lrc)
         # the water moves of the leg on this Context (water_movers)
         self.mover, self.relocation_steps, self.gcmc, self.gcmc_steps = water_movers(spec, self.context, start,
                                                                                      worker_id)
@@ -624,8 +620,6 @@ class ReplicaWorker:
 
                 out.setdefault("restraint", []).append(
                     (int(state_index), coordinates_in_cell(self.group_restraint, np.asarray(pos), np.asarray(new_box))))
-            if record and state_index == len(self.states) - 1 and self.lrc_b is not None:
-                out["lrc_du_b"] = self.lrc_b.energy(np.asarray(pos), np.asarray(new_box), off=off)
             if record and state_index == 0:
                 rec = {"replica": replica}
                 if self.lrc is not None:

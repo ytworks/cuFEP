@@ -145,6 +145,17 @@ def _write_legs(out_dir, edge: str, repeat: int, complex_, solvent) -> None:
         (leg_dir / "result.json").write_text(json.dumps(result))
 
 
+def test_legacy_corrected_legs_cannot_be_combined_even_when_their_methods_match(tmp_path):
+    from cufep.rbfe.run import combine_network
+    from cufep.workflow import WorkflowError
+
+    _write_legs(tmp_path, "a~b", 0, dict(_leg_result(-12), lrc_method="reweight"),
+                dict(_leg_result(-10), lrc_method="reweight"))
+    with pytest.raises(WorkflowError, match="unsupported RBFE dispersion correction"):
+        combine_network(tmp_path, ["a", "b"], [("a", "b")], 1, {})
+    assert not (tmp_path / "summary.json").exists()
+
+
 def test_legs_of_other_conditions_or_without_a_standard_error_give_no_ddg_and_the_network_goes_on(tmp_path):
     """Review of PR #17: the legs of an edge run at 298 K and 310 K (two runs of --leg in one directory) were
     subtracted, and a leg whose standard error could not be determined (null) stopped the whole combination with a

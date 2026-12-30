@@ -927,7 +927,7 @@ class ReplicaExchangeSampler:
                                   | ({} if named["scheme"] == "group_centres" else {"scheme": named["scheme"]}))
         if spec.lrc is not None:
             from cufep.alchemy.lrc import TailEnergy
-            tail = TailEnergy.from_dict(spec.lrc.get("a", spec.lrc))
+            tail = TailEnergy.from_dict(spec.lrc)
             self.storage.set_meta(lrc_s6=tail._s6, lrc_s12=tail._s12, lrc_cutoff_nm=tail.cutoff_nm)  # noqa: SLF001
 
     # -- state ------------------------------------------------------------------------
@@ -1335,15 +1335,9 @@ class ReplicaExchangeSampler:
                 row = self.storage.append(u, sampled_states, self.arrays.vol.copy(), swaps=swaps,
                                           relocations=relocations, gcmc=gcmc, flips=flips, site=site,
                                           restraint=restraint, **followed)
-                records = [res["recorded"] for res in results if res.get("recorded")]
-                if record and self.spec.lrc and "b" in self.spec.lrc:
-                    # Endpoint states may be assigned to the same worker or to different ones.
-                    b = [res["lrc_du_b"] for res in results if "lrc_du_b" in res]
-                    if len(records) != 1 or "lrc_du" not in records[0] or len(b) != 1:
-                        raise RuntimeError("missing or duplicate endpoint tail energy in an HREX iteration")
-                    records[0]["lrc_du_b"] = b[0]
-                for rec in records:
-                    self.storage.append_record(row, rec)
+                for res in results:
+                    if res.get("recorded"):
+                        self.storage.append_record(row, res["recorded"])
             self.state_of_replica = new
             self.iteration += 1
             self._partial_sample = False

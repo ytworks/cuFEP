@@ -30,7 +30,7 @@ def test_movers_first_apply_at_exchange_and_only_in_the_complex(gc):
         top.addAtom(name, element, water)
     prep = dict(topology=top, protein=[], positions=np.zeros((4, 3)), box=np.eye(3) * 4)
     hybrid = SimpleNamespace(core=[0], system=SimpleNamespace(getNumParticles=lambda: 4))
-    built = SimpleNamespace(barostat="membrane", prep=prep, hybrid=hybrid, ligand_a=[0], xml="system", tail=None,
+    built = SimpleNamespace(barostat="membrane", prep=prep, hybrid=hybrid, ligand_a=[0], xml="system",
                             edge_dir=None, flip=None)
     moves = SimpleNamespace(centre=0, radius_nm=0.85) if gc else None
     args = (cfg, built, moves, "complex", "example", [HybridState(0.).to_dict()], "openmm", 4, 625)

@@ -12,6 +12,7 @@ import networkx as nx
 import numpy as np
 
 from cufep.benchmarks.stats import metrics
+from cufep.rbfe.config import RBFE_LRC_METHODS
 from cufep.rbfe.prep import edge_name
 
 DRAWS, SEED = 2000, 0
@@ -97,6 +98,8 @@ def _target(summary):
         name = edge_name(a, b)
         if (a not in graph or b not in graph or a == b or graph.has_edge(a, b) or edge["edge"] != name):
             raise ValueError(f"invalid or duplicate edge {name}")
+        if edge["conditions"]["lrc_method"] not in RBFE_LRC_METHODS:
+            raise ValueError(f"{name} has an unsupported RBFE dispersion correction")
         graph.add_edge(a, b)
         if _number(edge["se"], f"{name} standard error") <= 0:
             raise ValueError(f"{name} needs a positive standard error")

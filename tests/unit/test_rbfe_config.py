@@ -36,7 +36,8 @@ def test_documented_defaults_are_the_defaults_of_the_code(repo):
     ({"network": {"edges": [["a", "a"]]}}, "to itself"),
     ({"network": {"edges": [["a", "b"], ["b", "a"]]}}, "twice"),
     ({"analysis": {"lrc": "isotropic"}}, "lrc"),
-    ({"analysis": {"lrc": "reweight"}, "alchemy": {"ligand_lj_lrc": True}}, "ligand_lj_lrc"),
+    ({"analysis": {"lrc": "reweight"}}, "lrc"),
+    ({"sampling": {"record_lrc": True}}, "record_lrc"),
     ({"sampling": {"rest2": {"scale": 1, "boundary_torsions": True}}}, "boundary_torsions"),
     # Explicit starts must fit both limits.
     ({"lambda_schedule": {"adaptive": {"initial_windows": 12, "candidates": 11}}},

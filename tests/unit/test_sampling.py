@@ -1150,38 +1150,6 @@ def test_a_tail_correction_without_observations_in_the_production_is_no_correcti
     assert shown.exit_code == 1 and "cannot be estimated from the production" in shown.output
 
 
-def test_hybrid_endpoint_tails_follow_the_same_blocks_even_after_restart(tmp_path):
-    from cufep.analysis.mbar import NoCorrection
-    from cufep.sampling.storage import LegStorage, read_samples
-
-    data = leg_with_tail(n=240, tail=lambda it, rng: rng.normal(-4, 1, it.size))
-    storage = LegStorage(tmp_path, 3, 3)
-    storage.set_meta(conditions={"protocol": "hybrid"})
-    for i in range(240):
-        storage.append(data["u"][i], data["states"][i], np.ones(3))
-        if i % 4 == 0:
-            a = data["lrc_du"][i // 4]
-            storage.append_record(i, {"lrc_du": a, "lrc_du_b": a + 2.5})
-        if i == 119:
-            storage.flush()
-            storage = LegStorage(tmp_path, 3, 3)
-    storage.flush()
-    samples = read_samples(tmp_path)
-    result = analyze_leg(samples, 298.15, n_equilibration=0, tail="reweight")
-    assert result.delta_g == pytest.approx(2.5)
-    assert result.first_half[0] == pytest.approx(2.5)
-    assert result.second_half[0] == pytest.approx(2.5)
-    assert result.correction_error == pytest.approx(0., abs=1e-12)
-    # Only one observation dominates the B correction, while A looks well sampled.
-    samples["lrc_du_b"][0] -= 200
-    result = analyze_leg(samples, 298.15, n_equilibration=0, tail="reweight")
-    assert result.correction_effective_samples == pytest.approx(1.)
-    assert result.correction_largest_weight == pytest.approx(1.)
-    del samples["lrc_du_b"]
-    with pytest.raises(NoCorrection, match="pair"):
-        analyze_leg(samples, 298.15, n_equilibration=0, tail="reweight")
-
-
 @pytest.mark.parametrize("hamiltonian", [False, True])
 def test_single_leg_analysis_uses_the_recorded_hybrid_protocol(tmp_path, hamiltonian):
     """A hybrid transformation has no decoupling or release step, even before its first result exists."""
@@ -1198,14 +1166,14 @@ def test_single_leg_analysis_uses_the_recorded_hybrid_protocol(tmp_path, hamilto
     storage = LegStorage(leg / "hrex", 3, 3)
     storage.set_meta(temperature_K=298.15, iteration_ps=2.5, leg="a~b/r0/solvent",
                      conditions={"protocol": "hybrid", "settings": settings})
+    # An older hybrid directory can contain endpoint data. Never treat it as an ABFE leg.
     if not hamiltonian:
         storage.set_meta(lrc_s6=1., lrc_s12=1., lrc_cutoff_nm=1.)
-    storage.set_plan(8, 240, {"lrc": "none"})
+    storage.set_plan(8, 240, {"lrc": "none"} if hamiltonian else None)
     for i in range(240):
         storage.append(data["u"][i], data["states"][i], np.ones(3))
         if not hamiltonian and i % 4 == 0:
-            a = data["lrc_du"][i // 4]
-            storage.append_record(i, {"lrc_du": a, "lrc_du_b": a + (100. if i < 40 else 2.5)})
+            storage.append_record(i, {"lrc_du": data["lrc_du"][i // 4]})
     storage.close()
     result = analyse_leg_directory(leg)["result"]
     assert "delta_g_decouple" not in result and "restraint_release" not in result
@@ -1213,16 +1181,18 @@ def test_single_leg_analysis_uses_the_recorded_hybrid_protocol(tmp_path, hamilto
     assert result["lrc_method"] == ("hamiltonian" if hamiltonian else "none")
 
     config = tmp_path / "relative.yaml"
-    method = "none" if hamiltonian else "reweight"
-    config.write_text(f"system: {{protein: p.pdb, ligands: molecules.sdf}}\nanalysis: {{lrc: {method}}}\n")
+    assert "lrc_reweight" not in result and "lrc_reweight" not in result["analysis"]
+    removed = {"lrc_reweight", "lrc_isotropic", "lrc_long_cutoff_nm"}
+    assert removed.isdisjoint(result) and removed.isdisjoint(result["analysis"])
+    config.write_text("system: {protein: p.pdb, ligands: molecules.sdf}\n")
     shown = CliRunner().invoke(main, ["analyze", str(leg / "hrex"), "--config", str(config),
                                       "--equilibration-iterations", "40"])
     assert shown.exit_code == 0, shown.output
     answer = json.loads(shown.output)
     assert answer["n_iterations_used"] == 200
-    assert answer["delta_g"] == pytest.approx(0. if hamiltonian else 2.5)
-    assert "delta_g_decouple" not in answer
-    assert answer["lrc_method"] == ("hamiltonian" if hamiltonian else "reweight")
+    assert answer["delta_g"] == pytest.approx(0.)
+    assert "delta_g_decouple" not in answer and removed.isdisjoint(answer)
+    assert answer["lrc_method"] == result["lrc_method"]
     assert not (leg / "result.json").exists()
 
 

@@ -368,8 +368,6 @@ class RbfeRest2Config(Rest2Config):
 
 
 class RbfeSampling(SamplingConfig):
-    #: Also measure the two physical tails when the primary estimate is uncorrected.
-    record_lrc: bool = False
     #: All windows, all atoms (independent of the sparse state-0 solute frames).
     trajectory_interval_ps: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     #: per lambda window, used for the estimate: 5 ns, the default of OpenFE's relative protocol; one number or
@@ -442,10 +440,13 @@ class RbfeSampling(SamplingConfig):
         return f"{float(self.production_ns):g}"
 
 
+#: Methods a stored RBFE result can report. Older releases may omit the method.
+RBFE_LRC_METHODS = ("none", "hamiltonian")
+
+
 class RbfeAnalysis(AnalysisConfig):
-    #: the Lennard-Jones of the ligand with its surroundings beyond the cutoff is not corrected (OpenFE's
-    #: use_dispersion_correction: False for the hybrid; the NonbondedForce of the environment keeps its own)
-    lrc: Literal["none", "reweight"] = "none"
+    #: The optional ligand LJ correction is part of the Hamiltonian (alchemy.ligand_lj_lrc).
+    lrc: Literal["none"] = "none"
 
 
 class RbfeOutput(OutputConfig):
@@ -475,10 +476,6 @@ class RbfeConfig(CommonConfig):
         rest2 = self.sampling.rest2
         if rest2.boundary_torsions and (rest2.scale <= 1 or rest2.region != "perturbed"):
             problems.append("sampling.rest2.boundary_torsions requires region perturbed and scale > 1")
-        if self.alchemy.ligand_lj_lrc and (self.analysis.lrc != "none" or self.sampling.record_lrc):
-            problems.append("alchemy.ligand_lj_lrc requires analysis.lrc none and sampling.record_lrc false")
-        if self.sampling.record_lrc and not self.analysis.lrc_cutoff_nm > self.dynamics.cutoff_nm:
-            problems.append("sampling.record_lrc requires analysis.lrc_cutoff_nm above dynamics.cutoff_nm")
         problems += initial_window_problems(self.lambda_schedule, gamd=self.sampling.gamd.enabled,
                                             rest2_scale=rest2.scale)
         if self.lambda_schedule.mode == "fixed":

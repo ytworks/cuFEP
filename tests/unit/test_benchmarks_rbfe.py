@@ -243,9 +243,8 @@ def test_parallel_edges_use_one_locked_network_and_leave_the_saved_gpu_settings_
     # With a saved index, the protocol can be omitted even for an RBFE-only target.
     result = CliRunner().invoke(cli.main, ["benchmark", "run", target, "--parallel-edges", "-o", str(out)])
     assert result.exit_code == 0 and calls == [expected, expected], result.output
-    _, failed, _ = configs.run_benchmark(target, "rbfe", "full", out, only=selected, parallel_edges=True,
-                                        runtime_gpus=[0, 1])
-    assert failed == ["failed leg"] and calls[2] == (edges, selected, [0, 1], experiment(target))
+    _, failed, _ = configs.run_benchmark(target, "rbfe", "full", out, only=selected, parallel_edges=True)
+    assert failed == ["failed leg"] and calls[2] == (edges, selected, "auto", experiment(target))
     assert all(p.read_bytes() == data for p, data in saved.items())
     with pytest.raises(configs.BenchmarkFilesError, match="not compounds"):
         configs.run_benchmark(target, "rbfe", "full", out, only=["missing"], parallel_edges=True)
@@ -253,6 +252,14 @@ def test_parallel_edges_use_one_locked_network_and_leave_the_saved_gpu_settings_
     with pytest.raises(configs.BenchmarkFilesError, match="cannot be read"):
         configs.run_benchmark(target, "rbfe", "full", out, parallel_edges=True)
     assert len(calls) == 3
+    configs.run_benchmark(target, "rbfe", "full", out, only=selected, parallel_edges=True)
+    assert len(calls) == 4 and calls[-1] == calls[2]
+
+
+def test_water_overrides_do_not_drop_unrelated_nested_settings():
+    from cufep.benchmarks.configs import merged
+
+    assert merged({"other": {"attempts": 3}}, {"other": {"ncmc": {}}}) == {"other": {"attempts": 3, "ncmc": {}}}
 
 
 @pytest.mark.parametrize("name", ["tyk2", "hsp90_kung"])
@@ -284,20 +291,6 @@ def test_relative_plan_describes_bar_instead_of_overlap(tmp_path):
     assert result.exit_code == 0, result.output
     assert "BAR" in result.output and "overlap threshold" not in result.output
     assert "3 windows" in result.output and "up to 3" in result.output and "ratio threshold 1.75" in result.output
-
-
-def test_parallel_edges_require_rbfe_and_respect_explicit_gpu_selection(tmp_path):
-    from cufep.benchmarks.configs import BenchmarkFilesError, run_benchmark, write_files
-
-    out = tmp_path / "set"
-    with pytest.raises(BenchmarkFilesError, match="rbfe"):
-        run_benchmark("tyk2", "abfe", "full", out, parallel_edges=True)
-    with pytest.raises(BenchmarkFilesError, match="parallel"):
-        run_benchmark("tyk2", "rbfe", "smoke", out, runtime_gpus=[1])
-    assert not out.exists()
-    write_files("tyk2", "rbfe", "smoke", out, settings={"resources": {"gpus": [0]}})
-    with pytest.raises(BenchmarkFilesError, match="resources.gpus"):
-        run_benchmark("tyk2", "rbfe", "smoke", out, parallel_edges=True, runtime_gpus=[1])
 
 
 @pytest.mark.needs("pdbfixer")
@@ -413,6 +406,15 @@ def _edge(a, b, ddg=None, backend=("cupotential", "cupotential"), missing=None):
                  lowest_overlap={"complex": 0.11, "solvent": 0.2}, not_reliable=[],
                  backend={"complex": [backend[0]], "solvent": [backend[1]]})
     return e
+
+
+def test_legacy_corrected_summary_cannot_be_scored_as_a_standard_run(tmp_path):
+    edge = _edge("ejm_31", "ejm_49", 1.0)
+    edge["conditions"] = {"lrc_method": "reweight"}
+    run = _synthetic_run(tmp_path, {"ejm_31": -10., "ejm_49": -9.}, [edge])
+    with pytest.raises(ValueError, match="unsupported RBFE dispersion correction"):
+        relative.report("tyk2", run)
+    assert not (run / "rbfe_report.json").exists()
 
 
 def test_the_report_compares_every_method_on_the_same_compounds_and_edges_in_the_direction_of_the_run(tmp_path):

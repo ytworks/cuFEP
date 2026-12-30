@@ -285,42 +285,26 @@ def test_rest2_proper_energy_and_forces_match_a_scaled_periodic_torsion(n_hot, p
     np.testing.assert_allclose(*forces, rtol=0, atol=1e-9)
 
 
-def test_hybrid_tail_uses_only_the_physical_ligand_and_interacting_waters(edge):
-    from cufep.alchemy.lrc import TailEnergy
-    from cufep.rbfe.leg import endpoint_tails
-
-    h = _hybrid(edge, rest2=True, rest2_region="perturbed")
-    tails = endpoint_tails(h, 0.9, 2.0)
-    for name, system, pos, atoms in (("a", *edge[:3]), ("b", *edge[3:6])):
-        nb = next(f for f in system.getForces() if isinstance(f, mm.NonbondedForce))
-        params = [[v.value_in_unit_system(u.md_unit_system) for v in nb.getParticleParameters(i)] for i in atoms]
-        physical = TailEnergy.from_system(system, atoms, params, 0.9)
-        hybrid = TailEnergy.from_dict(tails[name])
-        # B's input conformer places the common atoms differently from the hybrid, which starts from A.
-        mapping = h.a_to_hybrid if name == "a" else h.b_to_hybrid
-        pos = h.positions[[mapping[i] for i in range(len(pos))]]
-        assert not set(h.ligand_atoms).intersection(hybrid.env)
-        for count in (0, 9):
-            assert hybrid.energy(h.positions, edge[-1], off=hybrid.env[:count]) == pytest.approx(
-                physical.energy(pos, edge[-1], off=physical.env[:count]), abs=1e-8)
-
-
 def test_in_run_correction_is_the_homogeneous_ligand_tail_at_both_ends(edge):
-    from cufep.rbfe.leg import endpoint_tails
     from cufep.rbfe.states import HybridState
 
     plain, live = [_hybrid(edge, ligand_lj_lrc=b) for b in (False, True)]
     box = edge[-1]
     before, after = [reference_context(h.system, h.positions, box) for h in (plain, live)]
     n = live.system.getNumParticles()
-    for x, tail in enumerate(endpoint_tails(plain, 0.9, 2.0).values()):
+    for x, (system, atoms) in enumerate(((edge[0], edge[2]), (edge[3], edge[5]))):
         forces = []
         for ctx in (before, after):
             _set(ctx, HybridState(float(x)))
             forces.append(ctx.getState(getForces=True).getForces(asNumpy=True).value_in_unit_system(u.md_unit_system))
         np.testing.assert_allclose(*forces, atol=1e-7, rtol=0)
-        sigma = (np.array(tail["lig_sigma"])[:, None] + np.array(tail["env_sigma"])) * 0.5
-        eps = np.sqrt(np.outer(tail["lig_epsilon"], tail["env_epsilon"]))
+        # Evaluate the integral independently from each physical endpoint's force field.
+        nb = next(f for f in system.getForces() if isinstance(f, mm.NonbondedForce))
+        params = np.array([[v.value_in_unit_system(u.md_unit_system) for v in nb.getParticleParameters(i)]
+                           for i in range(nb.getNumParticles())])
+        env = np.delete(params, atoms, axis=0)
+        sigma = (params[atoms, 1, None] + env[:, 1]) * 0.5
+        eps = np.sqrt(np.outer(params[atoms, 2], env[:, 2]))
         integral = 16 * np.pi * np.sum(eps * (sigma**12 / (9 * 0.9**9) - sigma**6 / (3 * 0.9**3)))
         # OpenMM normalises the pair sum by N(N+1)/2 before multiplying by N^2/2V.
         expected = integral * n / ((n + 1) * np.linalg.det(box))
