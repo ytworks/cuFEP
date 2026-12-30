@@ -481,3 +481,77 @@ def build_hybrid_edge(smiles_b: str = PHENOL, core_b: dict | None = None, box_nm
         return system_a, pos_a, ligand_a, system_b, pos_b, ligand_b, core, box, (modeller.topology,
                                                                                modeller_b.topology)
     return system_a, pos_a, ligand_a, system_b, pos_b, ligand_b, core, box
+
+
+def check_hot_protein_and_tail(make_context, tolerance):
+    """Seven protein sites, two waters and a ligand with a changing LJ well.
+
+    Compare the fixed-cell correction and all-state evaluator with a separate,
+    static System per mask using OpenMM's native ligand tail. The ordered
+    protein chains have 4, 3, 2 and 1 hot atoms. The fifth torsion is improper.
+    """
+    from types import SimpleNamespace
+
+    import openmm as mm
+    import openmm.unit as u
+
+    from cufep.alchemy.schedule import fixed_schedule
+    from cufep.rbfe.dispersion import fixed_cell_correction
+    from cufep.rbfe.hybrid import make_hybrid_system
+    from cufep.rbfe.states import HybridEnergyEvaluator
+    from cufep.sampling.gcmc import WaterSwitch, ghosts_off
+    from cufep.sampling.states import set_state
+
+    box = np.eye(3) * 3.2
+    xyz = [[.3 + i * .35, .7 + .12 * (i % 2), .6 + .07 * (i % 3)] for i in range(7)]
+    for x in (.6, 1.7):
+        xyz.extend([[x, 1.6, .6], [x+.09, 1.6, .6], [x, 1.69, .6]])
+    xyz = np.array([*xyz, [1., 1.2, .55]])
+    waters = np.arange(7, 13).reshape(2, 3)
+    epsilon = np.array([.27] * 7 + [.62, 0., 0.] * 2 + [.45])
+    spec = SimpleNamespace(waters=waters, sigma=np.full(14, .31), epsilon=epsilon, charge=np.zeros(14),
+                           cutoff_nm=.9, initial_on=lambda: np.ones(2, dtype=bool))
+
+    def end(depth):
+        system = mm.System()
+        system.setDefaultPeriodicBoxVectors(*box)
+        nb = mm.NonbondedForce()
+        nb.setNonbondedMethod(mm.NonbondedForce.PME)
+        nb.setUseDispersionCorrection(False)
+        nb.setCutoffDistance(.9)
+        bonds, terms = mm.HarmonicBondForce(), mm.PeriodicTorsionForce()
+        for i, eps in enumerate(epsilon):
+            system.addParticle(12.)
+            nb.addParticle(0., .31, depth if i == 13 else eps)
+        for i in range(6):
+            bonds.addBond(i, i+1, .36, 50.)
+        for i in range(4):
+            terms.addTorsion(i, i+1, i+2, i+3, 3, .4, 5.)
+        terms.addTorsion(0, 2, 1, 3, 2, .2, 7.)
+        for force in (nb, bonds, terms):
+            system.addForce(force)
+        return system
+
+    hybrid = make_hybrid_system(end(.45), xyz, [13], end(.21), xyz, [13], {13: 13}, rest2=True,
+                                rest2_atoms=range(4), boundary_torsions=True, ligand_lj_lrc=True)
+    assert (hybrid.rest2_torsions, hybrid.boundary_terms) == (4, 3)
+    native = mm.XmlSerializer.clone(hybrid.system)
+    fixed_cell_correction(hybrid, spec, box)
+    ctx = make_context(hybrid.system, xyz, box)
+    switch = WaterSwitch(ctx, spec)
+    states = fixed_schedule(["morph"], {"morph": 6}, rest2_scale=2.).states
+    evaluator = HybridEnergyEvaluator(ctx, states, 300., None)
+    for mask in ([True, False], [True, True]):
+        switch.apply(mask)
+        reference = mm.XmlSerializer.clone(native)
+        ghosts_off(reference, waters[~np.array(mask)].ravel())
+        other = make_context(reference, xyz, box)
+        reduced, _ = evaluator.reduced_potentials()
+        for state, value in zip(states, reduced, strict=True):
+            set_state(ctx, state)
+            set_state(other, state)
+            assert value == pytest.approx(evaluator.beta * potential(other), abs=tolerance)
+            forces = [c.getState(getForces=True).getForces(asNumpy=True).value_in_unit_system(u.md_unit_system)
+                      for c in (ctx, other)]
+            np.testing.assert_allclose(*forces, rtol=0., atol=tolerance)
+        del other

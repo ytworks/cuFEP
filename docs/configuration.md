@@ -253,6 +253,8 @@ spaced points from 0 to 1. The [three-stage path and window-index ladders](rbfe.
 are independent of placement. REST2 requires a nonempty hot region and an
 intermediate window with a scale above 1 in each leg. Optional
 [boundary scaling](rbfe.md#sampling) applies to proper torsions in all regions.
+With `region: ligand` it requires explicit protein residues. Both index-based
+ladders require `scale > 1`.
 
 [Water-Swap and GCNCMC](rbfe-water.md) require 4 fs throughout, HMR,
 `hbonds`, TIP3P, HREX and no GaMD. Their restrained NPT, ordinary complex MD

@@ -258,8 +258,9 @@ record of the start configurations does not tell what made the windows (a leg th
 number is not given. The start is that of a precalculation that walks (`adaptive.start_configurations: walk`, the
 default); with `sequential` the setting is refused. The MD of a window made so is held to the interval of the
 barostat as that of a window of a precalculation is (it must hold a move of the barostat), in every leg that gets it
-and has a barostat: the complex leg with grand canonical moves of water has none in its alchemical run, and a
-window of any length is one it can run.
+and has a barostat. The complex leg with instantaneous GCMC uses fixed volume during
+alchemical sampling. GCNCMC first prepares the windows in restrained NPT and then
+fixes a common box. BAR placement always uses NPT.
 
 ### Sampling
 
@@ -309,7 +310,10 @@ With `sampling.rest2.boundary_torsions: true`, every region scales a proper
 torsion by `s^(n/4)` for n hot atoms. This includes the protein boundary of
 `region: pocket` and of `region: ligand` with explicit `residues`. The peak
 temperature scale must exceed 1. Here s is its reciprocal at that window. This applies to the complete interpolated energy and to terms common to the two
-ligands. Improper torsions keep their energy. The two endpoints always have s = 1.
+ligands. Improper torsions keep their energy, including terms unique to either ligand
+that [GrandFEP scales](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/relative.py#L4507-L4572).
+With `region: ligand`, boundary scaling requires explicit protein residues because
+no covalent bond connects the ligand to its environment. The two endpoints always have s = 1.
 See [the source of the rule](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/relative.py#L3456-L3473).
 The default is false. In the leg result, `rest2.torsion_terms_scaled` counts
 nonzero scaled proper terms, including interpolated core terms. The subset
@@ -338,7 +342,7 @@ evaluated with a stand-in energy in which each atom of the hybrid ligand has its
 lambda of the window; the one that passes is tested with the full potential of the replica. The solvent leg has no
 moves. The windows a leg does not choose itself make the moves in the MD of their start too, on workers and in the
 process of the leg alike. `auto` gives the excess chemical potential and the standard volume of the water only at
-the conditions they were determined at (298.15 K, 1 bar, a cutoff of 0.9 nm; `docs/configuration.md`): a run under
+the conditions they were determined at (298.15 K, 1 bar, 0.15 M ionic strength and a cutoff of 0.9 nm). A run under
 others gives its own numbers or switches the moves off. A directory of a version before the moves, run again with
 its YAML, is refused before anything is written (the pre-equilibration of its complex legs was made without
 ghosts), and says that `sampling.gcmc.enabled: false` continues it as it was made.
@@ -352,8 +356,12 @@ position, a ring atom of another element) is rarely turned by MD in a pocket; th
 orientation directly. The method is terminal flip Monte Carlo as SOMD2 implements it (OpenBioSim/somd2,
 `runner/_samplers/_terminal_flip.py`: an anchor outside rings, a ring atom as pivot, everything beyond the pivot
 turned by a multiple of 360/n degrees taken from the ring, the Metropolis criterion on the potential energy of the
-Context, one attempt per cycle; its papers, doi:10.1021/acs.jctc.6c00177 and doi:10.1021/acs.jctc.6c00593, were
-not read). cuFEP's rule is narrower, and where it differs it is cuFEP's own (the first scope of issue #27):
+Context, one attempt per cycle). GrandFEP's
+[TerminalFlipMC](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/sampler/base.py#L2175)
+accepts manually specified rotations and redraws velocities. Its
+[`scale_dihe`](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/Script/hybrid.py#L106)
+treats dummy torsions by periodicity, retaining periodicity two and impropers.
+cuFEP retains its separated dummy bonded terms and automatic half-turn rule (issue #27):
 
 - the axis is a bond in no ring and the pivot an atom of an aromatic ring (the anchor may be an atom of another
   ring, as in a biaryl);
@@ -643,7 +651,8 @@ lambda. For `index_square_h` and `index_linear_h`, let u be the window index
 divided by the last index. The weights are u(1−u) and min(u, 1−u), respectively.
 Divide by the largest weight and interpolate the energy multiplier from 1
 to the reciprocal of the requested peak temperature scale. This normalisation
-also puts the requested peak at the centre for an odd number of windows.
+puts the requested peak at the central window for an odd count and at both
+central windows for an even count. Index schedules require a scale above one.
 After insertion, adaptive placement samples the updated ladder again. Select
 the path, schedule, placement and water method independently.
 

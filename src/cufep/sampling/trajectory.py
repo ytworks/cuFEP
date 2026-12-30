@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import tempfile
 import zlib
 from contextlib import ExitStack
@@ -101,11 +102,20 @@ def _legacy_context(top):
     bonds = mm.HarmonicBondForce()
     for a, b in top.bonds():
         bonds.addBond(a.index, b.index, 0., 0.)
+    # A four-site water's extra point is absent from the chemical bonds. The
+    # old topology omits its virtual-site definition, so join it for imaging.
+    for water in top.residues():
+        if water.name == "HOH":
+            oxygen = next((a for a in water.atoms() if a.element and a.element.symbol == "O"), None)
+            if oxygen is not None:
+                for point in water.atoms():
+                    if point.element is None:
+                        bonds.addBond(oxygen.index, point.index, 0., 0.)
     system.addForce(bonds)
     return mm.Context(system, mm.VerletIntegrator(.001), mm.Platform.getPlatformByName("Reference"))
 
 
-def _dcd_box(box):
+def _dcd_box(box, *, imaging=False):
     """Use obtuse angles at equivalent half-cell tilts of a rhombic dodecahedron.
 
     Subtracting a lattice vector leaves the periodic images unchanged. Flipping an
@@ -115,11 +125,13 @@ def _dcd_box(box):
     import openmm.unit as unit
 
     a, b, c = box.copy()
-    if b[0] == 0.:
-        if c[0] == a[0] / 2:
-            c -= a
-        if c[1] == b[1] / 2:
-            c -= b
+    if abs(b[0]) <= 1e-12:
+        # Subtracting a full vector from just below half would violate OpenMM's
+        # reduced-cell bound. Snap the output copy only, keeping the sign while
+        # imaging older positions in their original cell.
+        for axis, half in enumerate((a[0] / 2, b[1] / 2)):
+            if math.isclose(abs(c[axis]), half, rel_tol=1e-7, abs_tol=1e-12):
+                c[axis] = math.copysign(half, c[axis]) if imaging else -half
     return tuple(mm.Vec3(*v) for v in (a, b, c)) * unit.nanometer
 
 
@@ -154,7 +166,7 @@ def _snapshots(parts, info):
                         import openmm.unit as unit
 
                         for replica, box in enumerate(boxes):
-                            legacy.setPeriodicBoxVectors(*box)
+                            legacy.setPeriodicBoxVectors(*_dcd_box(box, imaging=True))
                             legacy.setPositions(xyz[replica])
                             frame = legacy.getState(getPositions=True, enforcePeriodicBox=True)
                             xyz[replica] = frame.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
@@ -165,9 +177,12 @@ def _snapshots(parts, info):
 def _window_metadata(window):
     from cufep.rbfe.states import lambda_functions
 
-    x = window["lambda_hybrid"]
+    x, scale = window["lambda_hybrid"], window.get("rest2_scale", 1.)
     three_stage = window.get("three_stage", False)
-    return {"lambda": x, "three_stage": three_stage, "rest2_scale": window.get("rest2_scale", 1.),
+    if (type(x) not in (float, int) or not 0 <= x <= 1 or type(scale) not in (float, int)
+            or not math.isfinite(scale) or scale < 1 or not isinstance(three_stage, bool)):
+        raise StorageError("invalid trajectory lambda_hybrid, rest2_scale or three_stage")
+    return {"lambda": x, "three_stage": three_stage, "rest2_scale": scale,
             "lambda_terms": lambda_functions(x, three_stage=three_stage)}
 
 
@@ -179,6 +194,8 @@ def export_trajectory(leg, output):
     parts, attrs = stored_layout(Path(leg) / "hrex")
     conditions = attrs.get("conditions") or {}
     info = conditions.get("trajectory")
+    if info is not None and (not isinstance(info, dict) or type(info.get("stride")) is not int or info["stride"] < 1):
+        raise StorageError(f"{leg}: invalid trajectory stride")
     if not info or sum(part[1] for part in parts) < info["stride"]:
         raise StorageError(f"{leg}: no stored all-window trajectory (sampling.trajectory_interval_ps)")
     output = Path(output)
@@ -193,9 +210,11 @@ def export_trajectory(leg, output):
     metadata = [_window_metadata(w) for w in windows]
     timestep_fs = conditions.get("timestep_fs")
     steps = conditions.get("steps_per_iteration")
-    if (not isinstance(steps, int) or steps < 1 or not isinstance(timestep_fs, (int, float)) or timestep_fs <= 0
-            or not np.isclose(timestep_fs * steps * .001, attrs.get("iteration_ps", np.nan), atol=0., rtol=1e-10)):
-        raise StorageError(f"{leg}: missing or inconsistent trajectory timestep_fs or steps_per_iteration")
+    time_ps = attrs.get("iteration_ps")
+    if (type(steps) is not int or steps < 1
+            or any(type(v) not in (float, int) or not math.isfinite(v) or v <= 0 for v in (timestep_fs, time_ps))
+            or not math.isclose(timestep_fs * steps * .001, time_ps, rel_tol=1e-10)):
+        raise StorageError(f"{leg}: invalid trajectory timestep_fs, steps_per_iteration or iteration_ps")
     stride = int(info["stride"]) * steps
     output.parent.mkdir(parents=True, exist_ok=True)
     writers, frames = [], 0

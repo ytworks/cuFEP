@@ -8,6 +8,18 @@ import pytest
 from conftest import build_hybrid_edge, potential, reference_context
 
 
+def test_bad_saved_state_cannot_produce_nonphysical_couplings():
+    from cufep.rbfe.states import HybridState, lambda_functions, validate_hybrid_states
+
+    for scale in (math.nan, math.inf):
+        with pytest.raises(ValueError, match="rest2_scale"):
+            validate_hybrid_states([HybridState(0), HybridState(.5, scale), HybridState(1)])
+    for x in (-.01, 1.01, math.nan, math.inf):
+        for path in (False, True):
+            with pytest.raises(ValueError, match="lambda"):
+                lambda_functions(x, three_stage=path)
+
+
 def test_unique_charges_vanish_before_sterics_change_and_return_afterwards():
     from cufep.rbfe.states import HybridState, hybrid_states_from_lambdas
 

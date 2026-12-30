@@ -520,6 +520,11 @@ class RbfeConfig(CommonConfig):
         rest2 = self.sampling.rest2
         if rest2.boundary_torsions and rest2.scale <= 1:
             problems.append("sampling.rest2.boundary_torsions requires sampling.rest2.scale > 1")
+        if rest2.boundary_torsions and rest2.region == "ligand" and not rest2.residues:
+            problems.append("sampling.rest2.boundary_torsions requires residues for region: ligand. "
+                            "The whole ligand has no covalent boundary with the environment")
+        if rest2.schedule != "lambda_linear" and rest2.scale <= 1:
+            problems.append("an index-based sampling.rest2.schedule requires sampling.rest2.scale > 1")
         problems += initial_window_problems(self.lambda_schedule, gamd=self.sampling.gamd.enabled,
                                             rest2_scale=rest2.scale, rest2_schedule=rest2.schedule)
         if self.lambda_schedule.mode == "fixed":

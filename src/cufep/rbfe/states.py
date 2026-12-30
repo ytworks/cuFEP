@@ -74,6 +74,8 @@ MORPH = "morph"
 def lambda_functions(x: float, *, three_stage: bool = False) -> dict[str, float]:
     """Unscaled hybrid parameters. Only the unique atoms change path under GrandFEP."""
     x = float(x)
+    if not 0.0 <= x <= 1.0:
+        raise ValueError(f"lambda outside [0, 1]: {x}")
     if three_stage:
         delete = min(1.0, 3.0 * x)
         lj_insert = lj_delete = min(1.0, max(0.0, 3.0 * x - 1.0))
@@ -179,8 +181,8 @@ def validate_hybrid_states(states: list[HybridState]) -> None:
     for s in states:
         if not 0.0 <= s.lambda_hybrid <= 1.0:
             raise ValueError(f"lambda outside [0, 1] in {s}")
-        if s.rest2_scale < 1.0:
-            raise ValueError(f"{s}: rest2_scale must be at least 1")
+        if not math.isfinite(s.rest2_scale) or s.rest2_scale < 1.0:
+            raise ValueError(f"{s}: rest2_scale must be finite and at least 1")
     for s in (states[0], states[-1]):
         if s.gamd is not None:
             raise ValueError("GaMD must be off in the first and last states")

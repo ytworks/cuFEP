@@ -1139,7 +1139,7 @@ class ReplicaExchangeSampler:
         self.log(f"[{self.spec.name}] iteration {self.iteration}: worker {worker.worker_id} (device {worker.device}, "
                  f"process {process}) failed with replica(s) {replicas} in state(s) {states}; {kept}")
 
-    def _advance(self, record: bool, steps: int | Segment | None) -> list[dict]:
+    def _advance(self, record: bool, steps: int | Segment | None, *, capture=False) -> list[dict]:
         """One iteration or exchange segment on every worker.
 
         Workers read buffer ``cur`` and write the other one, so a worker that fails (a replica that
@@ -1149,7 +1149,6 @@ class ReplicaExchangeSampler:
         most; only then is the failure raised, and the leg fails with it. It is not repeated on stock
         OpenMM (the owner's decision of 2026-12-15).
         """
-        capture = self.spec.trajectory is not None and self.spec.trajectory.due(self.storage.n_iterations)
         for w, worker in enumerate(self.workers):
             worker.submit(self.cur, self._assignments(w), self.iteration, record, steps, capture)
         timeout = self._timeout()
@@ -1194,7 +1193,7 @@ class ReplicaExchangeSampler:
         self._ran_by = ran_by
         return results
 
-    def _advance_grandfep(self, record, swaps):
+    def _advance_grandfep(self, record, swaps, *, capture):
         """Run a whole sample interval, preserving the clock across samples and restarts.
 
         Only the final state assignment and energy matrix are a sample. Accumulate
@@ -1209,7 +1208,7 @@ class ReplicaExchangeSampler:
         spec = self.spec
         for segment in segments(self.iteration, spec.steps_per_iteration, spec.grandfep_equilibration_steps,
                                 spec.gcmc is not None):
-            batch = self._advance(record and segment.sample, segment)
+            batch = self._advance(record and segment.sample, segment, capture=capture and segment.sample)
             self.cur = 1 - self.cur
             sampled_states = self.state_of_replica
             if self.exchange and segment.exchange is not None:
@@ -1250,12 +1249,14 @@ class ReplicaExchangeSampler:
         for _ in range(int(n_iterations)):
             t0 = time.perf_counter()
             record = store and record_stride > 0 and self.iteration % record_stride == 0
+            trajectory = self.spec.trajectory
+            capture = store and trajectory is not None and trajectory.due(self.storage.n_iterations)
             swaps = np.zeros((max(0, self.k - 1), 2), dtype="i8")
             if grandfep:
-                results, sampled_states, new, frac = self._advance_grandfep(record, swaps)
+                results, sampled_states, new, frac = self._advance_grandfep(record, swaps, capture=capture)
                 u = self.arrays.u.copy()
             else:
-                results = self._advance(record, steps)
+                results = self._advance(record, steps, capture=capture)
                 self.cur = 1 - self.cur
                 u = self.arrays.u.copy()
                 sampled_states = self.state_of_replica.copy()
@@ -1345,8 +1346,8 @@ class ReplicaExchangeSampler:
                     for state_index, values in boosts:
                         by_state[state_index] = values
                     followed["gamd_boost"] = by_state
-                if self.spec.trajectory is not None:
-                    followed["trajectory"] = self.spec.trajectory.snapshot(
+                if capture:
+                    followed["trajectory"] = trajectory.snapshot(
                         self.storage.n_iterations, self.arrays, self.cur, self.spec.gcmc is not None)
                 row = self.storage.append(u, sampled_states, self.arrays.vol.copy(), swaps=swaps,
                                           relocations=relocations, gcmc=gcmc, flips=flips, site=site,

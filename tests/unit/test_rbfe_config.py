@@ -48,6 +48,9 @@ def test_documented_defaults_are_the_defaults_of_the_code(repo):
     ({"analysis": {"lrc": "reweight"}}, "lrc"),
     ({"sampling": {"record_lrc": True}}, "record_lrc"),
     ({"sampling": {"rest2": {"scale": 1, "boundary_torsions": True}}}, "boundary_torsions"),
+    ({"sampling": {"rest2": {"region": "ligand", "boundary_torsions": True}}}, "boundary_torsions"),
+    ({"sampling": {"rest2": {"scale": 1, "schedule": "index_linear_h"}}}, "rest2.schedule"),
+    ({"sampling": {"rest2": {"scale": 1, "schedule": "index_square_h"}}}, "rest2.schedule"),
     # Explicit starts must fit both limits.
     ({"lambda_schedule": {"adaptive": {"initial_windows": 12, "candidates": 11}}},
      "12 windows do not fit on 11 candidates"),

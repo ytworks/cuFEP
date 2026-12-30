@@ -182,10 +182,10 @@ def test_water_trials_follow_md_and_replace_exchange_across_a_checkpoint(tmp_pat
         previous = sampler.current_configurations()
         advance = sampler._advance
 
-        def interrupt(record, segment):
+        def interrupt(record, segment, **kwargs):
             if segment.sample:
                 raise RuntimeError("lost the final segment")
-            return advance(record, segment)
+            return advance(record, segment, **kwargs)
 
         monkeypatch.setattr(sampler, "_advance", interrupt)
         with pytest.raises(RuntimeError, match="lost the final segment"):

@@ -62,6 +62,42 @@ def test_export_refuses_unknown_frame_metadata_before_creating_the_directory(tmp
         assert not json.loads((out / "window_000.jsonl").read_text())["equilibration"]
 
 
+@pytest.mark.parametrize("field,bad", [("iteration_ps", None), ("iteration_ps", True), ("iteration_ps", np.inf),
+                                       ("timestep_fs", True), ("steps_per_iteration", True), ("stride", True)])
+def test_export_refuses_corrupt_clock_before_creating_the_directory(tmp_path, monkeypatch, field, bad):
+    from cufep.sampling import trajectory
+
+    info = {"stride": 1}
+    conditions = {"trajectory": info, "timestep_fs": 1., "steps_per_iteration": 1000}
+    attrs = {"conditions": conditions, "iteration_ps": 1., "states": [{"lambda_hybrid": 0.}],
+             "n_equilibration_iterations": 0, "n_planned_iterations": 1}
+    if field == "steps_per_iteration":
+        attrs["iteration_ps"] = .001
+    target = info if field == "stride" else attrs if field == "iteration_ps" else conditions
+    target[field] = bad
+    monkeypatch.setattr(trajectory, "stored_layout", lambda _: ([(None, 1, 0, 0)], attrs))
+    with pytest.raises(StorageError, match=field):
+        export_trajectory(tmp_path, tmp_path / "new" / "frames")
+    assert not (tmp_path / "new").exists()
+
+
+def test_legacy_wrapping_keeps_the_virtual_site_with_its_water():
+    from cufep.sampling.trajectory import _legacy_context
+
+    top = app.Topology()
+    water = top.addResidue("HOH", top.addChain())
+    oxygen = top.addAtom("O", app.element.oxygen, water)
+    for name in ("H1", "H2"):
+        top.addBond(oxygen, top.addAtom(name, app.element.hydrogen, water))
+    top.addAtom("M", None, water)
+    ctx = _legacy_context(top)
+    ctx.setPeriodicBoxVectors(*np.eye(3) * 3.)
+    xyz = np.array([[2.98, 1., 1.], [3.06, 1., 1.05], [3.06, 1., .95], [2.995, 1., 1.]])
+    ctx.setPositions(xyz)
+    x = ctx.getState(getPositions=True, enforcePeriodicBox=True).getPositions(asNumpy=True)
+    np.testing.assert_allclose(x.value_in_unit(mm.unit.nanometer), xyz - [3., 0., 0.])
+
+
 def test_trajectory_is_not_sent_to_workers_and_the_controller_keeps_it(monkeypatch):
     from cufep.sampling import hrex
 
@@ -177,6 +213,12 @@ def test_recording_does_not_change_the_dynamics_and_survives_resume(tmp_path):
                        timestep_fs=2., steps_per_iteration=1, seed=11, trajectory=trajectory)
         return ReplicaExchangeSampler(spec, tmp_path / name, inline=True, log=lambda _: None)
 
+    with sampler("warmup", recorded) as smp:
+        smp.initialize(initial, box, velocities=np.zeros((6, 3)))
+        smp.run(1)
+        smp.arrays.wrapped.fill(np.nan)
+        smp.run(1, store=False)
+        assert np.isnan(smp.arrays.wrapped).all()
     end = []
     for name, info in (("plain", None), ("all", recorded)):
         with sampler(name, info) as smp:
@@ -235,7 +277,7 @@ def test_export_uses_the_hybrid_path_and_a_consistent_triclinic_cell(tmp_path, l
     store.set_meta(states=[state.to_dict()], iteration_ps=2.5)
     store.set_plan(0, 2)
     # The second, more general cell has no equivalent negative half-cell convention.
-    boxes = np.array([[[3., 0., 0.], [0., 3., 0.], [1.5, 1.5, 3. / np.sqrt(2)]],
+    boxes = np.array([[[3., 0., 0.], [1.e-14, 3., 0.], [np.nextafter(1.5, 0.), 1.5, 3. / np.sqrt(2)]],
                       [[3., 0., 0.], [.1, 3., 0.], [.7, -.5, 3.]]])
     xyz = np.array([[.05, 1., .2], [-.05, 1., .2], [.15, 1., .2], [2., .1, 1.], [2.1, .1, 1.], [1.9, .1, 1.]])
     for row, box in enumerate(boxes):

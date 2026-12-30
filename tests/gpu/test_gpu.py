@@ -1205,6 +1205,21 @@ def minimised_on_stock_openmm(system, positions, box, state) -> np.ndarray:
 
 
 @needs_plugin
+def test_cupotential_boundary_terms_and_fixed_cell_tail_with_a_hot_protein():
+    from conftest import check_hot_protein_and_tail
+
+    backend = get_backend("cupotential", precision="mixed")
+
+    def context(system, xyz, box):
+        ctx = backend.make_context(backend.prepare_system(system), mm.VerletIntegrator(.001), 0)
+        ctx.setPeriodicBoxVectors(*box)
+        ctx.setPositions(xyz)
+        return ctx
+
+    check_hot_protein_and_tail(context, .02)
+
+
+@needs_plugin
 def test_hybrid_backends_agree_at_every_state(hybrid_leg):
     """The states of a hybrid System: each backend gives the differences between the windows that a tight Ewald
     sum gives (the plugin carries the charges of the ligand as offsets under five global parameters, six with the

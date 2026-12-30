@@ -285,9 +285,9 @@ def test_rest2_proper_energy_and_forces_match_a_scaled_periodic_torsion(n_hot, p
     np.testing.assert_allclose(*forces, rtol=0, atol=1e-9)
 
 
-@pytest.mark.parametrize("region,residues", [("pocket", []), ("ligand", ["A:1"])])
-def test_protein_boundary_torsion_matches_scaled_reference(region, residues):
-    """Two atoms of the peptide torsion belong to a hot residue. Its improper stays cold."""
+@pytest.mark.parametrize("region,n_hot", [("pocket", 2), *(("ligand", n) for n in range(1, 5))])
+def test_protein_boundary_torsion_matches_scaled_reference(region, n_hot):
+    """Scale the peptide proper by s^(n_hot/4). Its improper stays cold."""
     import openmm.app as app
 
     from cufep.rbfe.config import RbfeConfig
@@ -295,18 +295,21 @@ def test_protein_boundary_torsion_matches_scaled_reference(region, residues):
     from cufep.rbfe.states import HybridState
     from cufep.workflow import rest2_region
 
+    residues = [] if region == "pocket" else ["A:1"]
     cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"},
                                      "sampling": {"rest2": {"region": region, "residues": residues,
                                                              "boundary_torsions": True}}})
     top = app.Topology()
     chain = top.addChain("A")
     xyz = np.array([[0., 0., 0.], [.12, .05, 0.], [.25, .04, .06], [.36, .12, .10], [-.21, 0., .04]])
-    for rid, count in enumerate([2, 2, 1], start=1):
+    for rid, count in enumerate([n_hot, 4 - n_hot, 1], start=1):
+        if not count:
+            continue
         res = top.addResidue("ALA" if rid < 3 else "MOL", chain, str(rid))
         for _ in range(count):
             top.addAtom("C", app.element.carbon, res)
     hot, _ = rest2_region(cfg.sampling.rest2, top, xyz, [4], range(4), {"A": "A"})
-    assert set(hot) == {0, 1}
+    assert set(hot) == set(range(n_hot))
 
     def torsions(k):
         force = mm.PeriodicTorsionForce()
@@ -327,17 +330,23 @@ def test_protein_boundary_torsion_matches_scaled_reference(region, residues):
         original.addForce(force)
     hybrid = make_hybrid_system(original, xyz, [4], original, xyz, [4], {4: 4}, rest2=True,
                                 rest2_atoms=hot, boundary_torsions=True)
-    assert hybrid.boundary_terms == 1
+    assert hybrid.rest2_torsions == 1 and hybrid.boundary_terms == int(n_hot < 4)
     for i in reversed(range(hybrid.system.getNumForces())):
         if not isinstance(hybrid.system.getForce(i), (mm.PeriodicTorsionForce, mm.CustomTorsionForce)):
             hybrid.system.removeForce(i)
-    direct.addForce(torsions(5. / math.sqrt(1.5)))
+    direct.addForce(torsions(5. / 1.5 ** (n_hot / 4)))
     actual, expected = [reference_context(sys, xyz, 3. * np.eye(3)) for sys in (hybrid.system, direct)]
     _set(actual, HybridState(0.45, 1.5))
     assert potential(actual) == pytest.approx(potential(expected), abs=1e-10)
     forces = [ctx.getState(getForces=True).getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer)
               for ctx in (actual, expected)]
     np.testing.assert_allclose(*forces, rtol=0, atol=1e-9)
+
+
+def test_boundary_terms_and_fixed_cell_tail_with_a_hot_protein():
+    from conftest import check_hot_protein_and_tail
+
+    check_hot_protein_and_tail(reference_context, 1e-6)
 
 
 def test_in_run_correction_is_the_homogeneous_ligand_tail_at_both_ends(edge):
