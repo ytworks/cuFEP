@@ -110,6 +110,13 @@ Open items:
 
 ## Change Log
 
+### 2027-01-01 — [amendment] Check the first BAR input against the ALS morph grid
+- What: Track the read-only audit of the pre-review TYK2 edge and its w12 controls. Compare
+  the final morph grid with the first BAR input on both legs at full precision.
+- Why: Comparing the whole stage dictionary with a list rejected a matching grid. Reproduced
+  the mismatch and checked both stored schedules in the 76960f4 image. No MD or analysis change.
+- Refs: PR #102 comment 8259807351, spikes/alsopt/adopt-first.py, docs/plans/2027-01-01-rbfe-als-then-bar.md
+
 ### 2027-01-01 — [design] Let ALS choose the number of windows before BAR
 - What: Add RBFE placement `als_then_bar`. Keep the final ALS positions for the first BAR round,
   record both histories, check them on restart and count both stages in the MD total.
