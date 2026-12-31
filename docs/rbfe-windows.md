@@ -82,6 +82,48 @@ production estimator. Changes to the BAR settings, path or REST2 schedule
 require new windows (`--reschedule`). `cufep rbfe plan` reports the selected
 placement, time per window, exchange period and iteration limit.
 
+## Choose the count with ALS and then redistribute with BAR
+
+```yaml
+lambda_schedule:
+  mode: adaptive
+  adaptive:
+    placement: als_then_bar
+    initial_windows: 12
+    overlap_threshold: 0.04
+```
+
+This cuFEP option combines [adaptive lambda scheduling (ALS)](rbfe.md#lambda-windows)
+with the BAR procedure above. Each leg starts on the ALS candidate grid.
+It completes the usual overlap checks and insertions, then passes every
+final λ value to BAR at full precision. BAR runs even when ALS adds no
+windows or stops at a grid or window limit. It preserves the resulting
+count and can move the interior windows off the grid. The ALS overlap
+criterion applies to the grid placement only. Check production overlaps
+separately. With `legs: solvent`, only the solvent performs both steps.
+
+BAR starts its own all-water NPT relaxation. Production prepares fresh
+starts at the resulting λ values and uses the same MBAR analysis as before.
+In `schedule.yaml`, `provenance.als` records the grid settings, measurements
+and decisions. Its `final_lambda` must match `provenance.initial_lambda` for
+BAR. Restart checks both histories. Use `--reschedule` to change either
+placement procedure. The MD total includes both stages on the source leg.
+
+Before starting ALS, the leg checks the BAR exchange period against its
+actual time step and any recorded reduction for the independent all-water
+preparation. After ALS, the leg releases the extra GPU slots before that
+preparation starts. A smaller BAR step is possible only for the separate
+all-water preparation of a conventional GCMC complex.
+
+With [selective dihedral GaMD](protocol.md#selective-dihedral-gamd), ALS
+calibrates the interior grid windows for its overlap measurements. BAR
+runs without a boost. Each production leg calibrates its own final windows
+again, even if BAR left their positions unchanged. The source leg records
+the ALS calibration in `provenance.als.gamd` and the production calibration
+in `provenance.gamd`. Both count towards its MD total. A complex that
+inherits solvent windows retains neither solvent calibration. Its own
+production calibration is the only one recorded on that leg.
+
 ## Record every window, including water
 
 ```yaml

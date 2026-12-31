@@ -201,8 +201,9 @@ explicitly, without cutoff, as the ABFE computes them (`docs/protocol.md`, "Inte
 
 ### Lambda windows
 
-See [BAR placement and water trajectories](rbfe-windows.md) for fixed-count
-redistribution of the initial grid and optional all-window recording and export.
+See [BAR placement and water trajectories](rbfe-windows.md) for redistribution
+of the initial windows (`bar`) or the windows chosen by ALS (`als_then_bar`),
+and for optional all-window recording and export.
 
 Omit `lambda_schedule` to start both the complex and solvent legs with 12 adaptive windows.
 Rounding 12 evenly spaced points to the nearest of 101 candidates gives the initial λ values
@@ -663,7 +664,8 @@ Divide by the largest weight and interpolate the energy multiplier from 1
 to the reciprocal of the requested peak temperature scale. This normalisation
 puts the requested peak at the central window for an odd count and at both
 central windows for an even count. Index schedules require a scale above one.
-After insertion, adaptive placement samples the updated ladder again. Select
+After insertion, adaptive placement samples the updated ladder again.
+With `placement: als_then_bar`, BAR then redistributes the final ALS windows. Select
 the path, schedule, placement and water method independently.
 
 ## Basis of the recommended values

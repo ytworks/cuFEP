@@ -512,7 +512,7 @@ def check_hybrid_path(rcfg, schedule, source) -> None:
     if (saved.get("lambda_path", "openfe") != path or saved.get("rest2_schedule", "lambda_linear") != ladder
             or any(st.three_stage != (path == "grandfep") for st in schedule.states)):
         raise WorkflowError(f"{source}: different RBFE lambda path or REST2 schedule. Use --reschedule")
-    if path == "openfe" and ladder == "lambda_linear":
+    if path == "openfe" and ladder == "lambda_linear" and saved.get("placement") != "als_then_bar":
         return  # Keep support for older user-supplied windows with individual scales.
     try:
         expected = hybrid_states_from_lambdas(schedule.stage_lambda, schedule.rest2_scale,
@@ -528,22 +528,27 @@ def check_hybrid_path(rcfg, schedule, source) -> None:
 def check_bar_placement(rcfg, schedule, source, leg: str) -> None:
     """Check the placement inputs and the measured-to-final lambda history, including copied schedules."""
     adaptive = getattr(getattr(rcfg, "lambda_schedule", None), "adaptive", None)
-    requested = getattr(adaptive, "placement", None) == "bar"
+    requested = getattr(adaptive, "uses_bar", False)
     saved = schedule.provenance
-    if not requested and saved.get("method") != "bar":
+    if not requested and saved.get("method") != "bar" and saved.get("placement") != "als_then_bar":
         return  # existing non-BAR schedules are retained as before
     if requested and schedule.mode == "adaptive":
-        from cufep.rbfe.bar_sampling import bar_settings
+        from cufep.rbfe.bar_sampling import als_history_matches, bar_settings
 
         expected = bar_settings(rcfg, leg)
-        if (all(saved.get(key) == value for key, value in expected.items())
-                and _bar_history_matches(schedule, rcfg.thermodynamics.temperature_K)):
-            return
+        try:
+            if (all(saved.get(key) == value for key, value in expected.items())
+                    and als_history_matches(rcfg, saved, inherited=leg != saved["bar_source_leg"])
+                    and _bar_history_matches(schedule, rcfg)):
+                return
+        except (TypeError, ValueError, ArithmeticError):
+            pass  # malformed values in the saved measurements
     raise WorkflowError(f"{source}: saved and requested BAR placement differ. Use --reschedule to replace the windows")
 
 
-def _bar_history_matches(schedule, temperature_K):
+def _bar_history_matches(schedule, rcfg):
     """A final unevaluated proposal and an early stop have different last records."""
+    temperature_K = rcfg.thermodynamics.temperature_K
     saved = schedule.provenance
     history = saved.get("bar_history")
     if not isinstance(history, list) or not 1 <= len(history) <= saved["bar_iterations"]:
@@ -553,8 +558,24 @@ def _bar_history_matches(schedule, temperature_K):
 
     n = len(windows)
     frames = round(saved["bar_window_ps"] / saved["bar_exchange_ps"])
-    if saved.get("windows_simulated") != n * len(history):
+    if saved.get("initial_windows") != {"morph": n} or saved.get("windows_simulated") != n * len(history):
         return False
+    if "als" in saved:
+        from cufep.steps import md_steps
+        from cufep.workflow import gcmc_in
+
+        # Only an independent all-water preparation can recover at a shorter step than ALS.
+        dt = saved.get("bar_timestep_fs")
+        source, als_dt = saved["bar_source_leg"], saved["als"]["timestep_fs"]
+        independent = gcmc_in(rcfg, source) and rcfg.sampling.water_switch is None
+        if type(dt) not in (float, int) or not 0 < dt <= als_dt or (not independent and dt != als_dt):
+            return False
+        frames, steps = rcfg.lambda_schedule.adaptive.bar_steps(source, dt,
+                                                               barostat_frequency=rcfg.dynamics.barostat_frequency)
+        if (saved.get("window_ps_integrated") != frames * steps * dt / 1000.
+                or saved.get("equilibration_ps_integrated") != 0.
+                or saved.get("bar_start_ps") != md_steps(START_MD_PS, dt) * dt / 1000.):
+            return False
     for i, record in enumerate(history):
         if not isinstance(record, dict) or record.get("iteration") != i or record.get("lambda") != windows:
             return False
@@ -987,7 +1008,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                            window_ps=a.window(job.leg), equilibration_ps=a.equilibration(job.leg),
                            sample_interval_ps=a.sample_interval_ps, start_configurations=a.start_configurations,
                            walk_ps=a.walk_ps, max_windows=a.max_windows, rest2_scale=float(rest2_scale),
-                           **path_options)
+                           retain_overlap=a.placement == "als_then_bar", **path_options)
 
     def starts_of_given_windows(schedule, backend: str) -> tuple[list, dict]:
         """The start configurations of windows that the leg does not choose itself, and how they were made
@@ -1073,26 +1094,40 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
                                                  rest2_scale, **path_options)
                 cfgs, made = starts_of_given_windows(schedule, backend)
                 how = {**made, "windows": "given"}
-            elif a.placement == "bar" and (a.legs == "each" or job.leg == "solvent"):
-                from cufep.rbfe.bar_sampling import bar_windows
-
-                schedule = bar_windows(run, built, backend, start, timestep_fs,
-                                       has_ghosts=gcmc is not None and not grand)
-                # Only lambda positions are inherited. The last proposal need not have been sampled,
-                # and production may use a different water protocol and cell than the NPT rounds.
-                cfgs, made = starts_of_given_windows(schedule, backend)
-                how = {**made, "windows": "chosen by this precalculation"}
             elif a.legs == "each" or job.leg == "solvent":
-                als = als_of_leg()
-                pool_spec = spec_of(ends, backend, seed=seed + 23)
-                # the Context of this process, which walks through the windows of the first iteration
-                ctx, integ = leg_context(pool_spec, hybrid.system, start[1], start[0], start[2], run.device0, seed,
-                                         start=start_of_the_process(run.job), log=log)
-                schedule, cfgs = adaptive_windows(run, pool_spec, ctx, integ, STAGES, als, n_atoms)
-                del ctx, integ
-                how = {"start_configurations": als.start_configurations,
-                       **({"walk_ps": float(als.walk_ps)} if als.start_configurations == "walk" else {}),
-                       "windows": "chosen by this precalculation"}
+                schedule = None
+                has_ghosts = gcmc is not None and not grand
+                if a.uses_als and a.uses_bar:
+                    from cufep.rbfe.bar_sampling import check_bar_step
+
+                    # A restarted worker can see a lower step than the preflight of the original run.
+                    check_bar_step(rcfg, job.leg, leg_dir, timestep_fs, seed,
+                                   is_complex and rcfg.membrane.enabled, has_ghosts)
+                if a.uses_als:
+                    als = als_of_leg()
+                    pool_spec = spec_of(ends, backend, seed=seed + 23)
+                    ctx, integ = leg_context(pool_spec, hybrid.system, start[1], start[0], start[2], run.device0, seed,
+                                             start=start_of_the_process(run.job), log=log)
+                    schedule, cfgs = adaptive_windows(run, pool_spec, ctx, integ, STAGES, als, n_atoms)
+                    del ctx, integ
+                    if a.uses_bar:
+                        from cufep.backends.base import release_runtime_contexts
+
+                        del cfgs  # BAR starts in its own all-water NPT ensemble.
+                        release_runtime_contexts(run.log)  # The BAR round can switch to a worker pool (issue #37).
+                        if job.control is not None:
+                            job.control.serial()  # Return pinned ALS workers before single-device wet NPT.
+                if a.uses_bar:
+                    from cufep.rbfe.bar_sampling import bar_windows
+
+                    schedule = bar_windows(run, built, backend, start, timestep_fs,
+                                           has_ghosts=has_ghosts, als_schedule=schedule)
+                    # The last proposal need not have been sampled, and production can use a different cell.
+                    cfgs, made = starts_of_given_windows(schedule, backend)
+                else:
+                    made = {"start_configurations": als.start_configurations,
+                            **({"walk_ps": float(als.walk_ps)} if als.start_configurations == "walk" else {})}
+                how = {**made, "windows": "chosen by this precalculation"}
             else:
                 placement = _schedule_from_solvent(rcfg, edge_dir, job.repeat, log, job.control)
                 schedule = without_calibration(placement)
@@ -1335,15 +1370,20 @@ def md_of_leg(leg_dir: Path, schedule, samples: dict) -> dict:
             boost = schedule.provenance["gamd"]
             ps += boost["n_calibrated"] * boost["calibration_ps"]
         if made.get("windows") == "chosen by this precalculation":
-            p = schedule.provenance
-            first = sum(int(v) for v in p["initial_windows"].values()) - (len(p["initial_windows"]) - 1)
-            if p.get("method") == "bar" and "bar_start_ps" in p:
-                ps += first * float(p["bar_start_ps"])
-            if p.get("start_configurations") == "walk":
-                dt = float(samples["attrs"]["conditions"]["timestep_fs"])
-                ps += first * md_steps(float(p["walk_ps"]), dt) * dt / 1000.0
-            ps += int(p["windows_simulated"]) * (float(p["window_ps_integrated"])
-                                                 + float(p["equilibration_ps_integrated"]))
+            placement = schedule.provenance
+            if "gamd" in placement.get("als", {}):
+                boost = placement["als"]["gamd"]
+                ps += boost["n_calibrated"] * boost["calibration_ps"]
+            for p in ([placement["als"], placement] if "als" in placement else [placement]):
+                first = sum(int(v) for v in p["initial_windows"].values()) - (len(p["initial_windows"]) - 1)
+                if p.get("method") == "bar" and "bar_start_ps" in p:
+                    ps += first * float(p["bar_start_ps"])
+                if p.get("start_configurations") == "walk":
+                    dt = float(p["timestep_fs"] if "timestep_fs" in p
+                               else samples["attrs"]["conditions"]["timestep_fs"])
+                    ps += first * md_steps(float(p["walk_ps"]), dt) * dt / 1000.0
+                ps += int(p["windows_simulated"]) * (float(p["window_ps_integrated"])
+                                                     + float(p["equilibration_ps_integrated"]))
         # the start of windows the leg did not choose, or start configurations made again for the windows it chose
         # (the record then holds how they were made, cufep.engine.leg.record_the_start_used)
         if "window_md_ps" in made:

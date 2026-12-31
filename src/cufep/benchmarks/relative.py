@@ -41,11 +41,11 @@ def benchmark_rbfe_config(name: str, tier: str, out_dir: str | Path | None = Non
 
 def validate_benchmark_rbfe(data: dict, tier: str):
     """Resolve the smoke BAR length after overrides, using only complete exchange intervals."""
-    from cufep.rbfe.config import HybridAdaptiveConfig, RbfeConfig
+    from cufep.rbfe.config import BAR_PLACEMENTS, HybridAdaptiveConfig, RbfeConfig
 
     schedule = data.get("lambda_schedule")
     adaptive = schedule.get("adaptive") if isinstance(schedule, dict) else None
-    if (tier == "smoke" and isinstance(adaptive, dict) and adaptive.get("placement") == "bar"
+    if (tier == "smoke" and isinstance(adaptive, dict) and adaptive.get("placement") in BAR_PLACEMENTS
             and "bar_window_ps" not in adaptive):
         options = HybridAdaptiveConfig.model_validate(adaptive)
         interval = options.bar_exchange_ps

@@ -106,6 +106,7 @@ class HybridAlchemyConfig(_Section):
 
 
 DEFAULT_RBFE_WINDOWS = 12
+BAR_PLACEMENTS = ("bar", "als_then_bar")
 
 
 class BarOptions(_Section):
@@ -123,7 +124,7 @@ class HybridAdaptiveConfig(_Section):
     By default each leg starts from up to 12 windows and adapts independently (docs/rbfe.md).
     """
 
-    placement: Literal["overlap", "bar"] = "overlap"
+    placement: Literal["overlap", "bar", "als_then_bar"] = "overlap"
     bar_iterations: int = Field(default=5, ge=1, strict=True)
     bar_exchange_ps: float = Field(default=0.8, gt=0.0, allow_inf_nan=False)
     bar_window_ps: float | PrecalculationLengths = 1000.0
@@ -149,16 +150,24 @@ class HybridAdaptiveConfig(_Section):
     #: the precalculation of the solvent leg decides the windows of both legs (the paper's)
     legs: Literal["solvent", "each"] = "each"
 
+    @property
+    def uses_als(self) -> bool:
+        return self.placement in ("overlap", "als_then_bar")
+
+    @property
+    def uses_bar(self) -> bool:
+        return self.placement in BAR_PLACEMENTS
+
     @model_validator(mode="after")
     def _fit_default_start_to_limits(self):
-        if self.placement == "overlap" and (self.bar_iterations != 5 or self.bar_options != BarOptions()
-                                            or self.bar_exchange_ps != 0.8 or self.bar_window_ps != 1000.0):
-            raise ValueError("BAR options require lambda_schedule.adaptive.placement: bar")
+        if not self.uses_bar and (self.bar_iterations != 5 or self.bar_options != BarOptions()
+                                  or self.bar_exchange_ps != 0.8 or self.bar_window_ps != 1000.0):
+            raise ValueError("BAR options require lambda_schedule.adaptive.placement: bar or als_then_bar")
         if "initial_windows" not in self.model_fields_set:
-            # A BAR schedule moves continuously, independent of the overlap candidate grid.
+            # Direct BAR has no candidate grid. A preceding ALS pass still needs one.
             limit = min(DEFAULT_RBFE_WINDOWS, self.max_windows)
-            self.__dict__["initial_windows"] = min(limit, self.candidates) if self.placement == "overlap" else limit
-        if self.placement == "bar":
+            self.__dict__["initial_windows"] = min(limit, self.candidates) if self.uses_als else limit
+        if self.uses_bar:
             for leg in ("solvent", "complex"):
                 length = self.bar_window(leg)
                 if not math.isfinite(length) or length <= 0:
@@ -255,7 +264,7 @@ class HybridLambdaSchedule(_Section):
         keeps) start with that MD."""
         if self.start_configurations == "precalculation":
             return ["complex", "solvent"]
-        return [] if self.adaptive.placement == "bar" else self.precalculated_legs()
+        return self.precalculated_legs() if self.adaptive.uses_als else []
 
     def windows_of(self, leg: str) -> int | list[float]:
         """The windows of ``leg`` in fixed mode."""
@@ -295,8 +304,9 @@ def initial_window_problems(schedule: HybridLambdaSchedule, gamd: bool = False, 
 
     if schedule.mode != "adaptive":
         problems = []
-        if schedule.adaptive.placement == "bar":
-            problems.append("lambda_schedule.adaptive.placement: bar needs lambda_schedule.mode: adaptive")
+        if schedule.adaptive.uses_bar:
+            problems.append(f"lambda_schedule.adaptive.placement: {schedule.adaptive.placement} "
+                            "needs lambda_schedule.mode: adaptive")
         for leg in ("complex", "solvent"):
             windows = schedule.windows_of(leg)
             n = windows if isinstance(windows, int) else len(windows)
@@ -308,7 +318,7 @@ def initial_window_problems(schedule: HybridLambdaSchedule, gamd: bool = False, 
                                 "Give lambda_schedule.windows at least 3 windows including both endpoints")
         return problems
     a = schedule.adaptive
-    if a.placement == "bar":
+    if not a.uses_als:
         try:
             values = a.bar_initial_lambda()
         except ValueError as exc:
@@ -536,7 +546,7 @@ class RbfeConfig(CommonConfig):
                         problems.append(f"{leg} needs finite lambda windows with exact endpoints 0 and 1")
                 problems += self.sampling.gamd.window_problems(leg, [windows])
         schedule = self.lambda_schedule
-        if schedule.adaptive.placement == "bar":
+        if schedule.adaptive.uses_bar:
             # BAR uses NPT even for a leg with fixed-volume grand canonical production.
             try:
                 for leg in ("complex", "solvent"):

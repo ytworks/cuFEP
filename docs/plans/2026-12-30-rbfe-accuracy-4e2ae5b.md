@@ -1,6 +1,11 @@
 # PR #102　4e2ae5b の RBFE 精度検証計画（8 GPU）
 
-Status: In progress (Stage 1a, PR #102)
+Status: In progress (Stage 2, PR #102)
+
+2027-01-01 更新。現行 Stage 2 は 3段階 λ＋境界二面角＋BAR。境界二面角＋BAR は
+TYK2 のみで終了。Stage 3 の候補選定は [ALS 後の LambdaOpt](2027-01-01-rbfe-als-then-bar.md)
+の比較を先に行う。以下は当初の計画を残す。
+
 Refs: [オーナーの最終改訂版](https://github.com/ytworks/cuFEP/pull/102#issuecomment-8222165932)、
 [NCMC 試行の変更方針](https://github.com/ytworks/cuFEP/pull/102#issuecomment-8225344882)、
 [LFMiddle の修正と検証](2026-12-30-lfmiddle-review.md)、[水法の仕様](../rbfe-water.md)、

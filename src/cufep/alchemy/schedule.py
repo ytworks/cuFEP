@@ -448,11 +448,18 @@ class Schedule:
             states = [state_from_dict(s, name) for s in d["states"]]
             validate_states(states)
             n = len(states)
+            # Only the saved leg label identifies the owner after a solvent schedule is copied.
+            # Analysis without a run configuration also needs both calibration durations.
+            provenance = dict(d.get("provenance", {}))
+            if provenance.get("placement") == "als_then_bar" and d.get("leg") is not None:
+                owns_als = d["leg"] == provenance["bar_source_leg"]
+                if ("gamd" in provenance["als"]) != (owns_als and "gamd" in provenance):
+                    raise ValueError("inconsistent ALS GaMD calibration for this leg")
             # (a file written before the states had IDs, or one of a user that gives none: those of the positions)
             return cls(stages=[canonical_stage(s) for s in d["stages"]], states=states,
                        stage_of_state=list(d.get("stage_of_state", [0] * n)),
                        stage_lambda=list(d.get("stage_lambda", d.get("progress", [0.0] * n))),
-                       mode=str(d.get("mode", "fixed")), provenance=dict(d.get("provenance", {})),
+                       mode=str(d.get("mode", "fixed")), provenance=provenance,
                        notes=list(d.get("notes", [])), rest2_scale=float(d.get("rest2_scale", 1.0)),
                        leg=d.get("leg"), path=None if d.get("path") is None else dict(d["path"]),
                        state_ids=list(d.get("state_ids") or []))
@@ -661,6 +668,18 @@ class AlsSettings:
     gamd: dict | None = None
     lambda_path: str = "openfe"
     rest2_schedule: str = "lambda_linear"
+    #: Preserve the measurements needed to replay ALS before reusing a downstream BAR schedule.
+    retain_overlap: bool = False
+
+
+def als_decision(indices, read, threshold, room, top):
+    """Apply ALS and express its decision on the candidate grid as it appears in the history."""
+    new, rec = als_step(indices, read, threshold, room=room)
+    return new, {"lambda": [round(i / top, 6) for i in indices],
+                 "bad_sections": [[round(a / top, 6), round(b / top, 6)] for a, b in rec["bad_sections"]],
+                 "status": rec["status"],
+                 **({"section": [round(v / top, 6) for v in rec["section"]],
+                     "new_lambda": [round(v / top, 6) for v in rec["new_windows"]]} if new is not None else {})}
 
 
 def state_at(stage: str, lam: float, stages=None, rest2_scale: float = 1.0, path: dict | None = None):
@@ -1211,15 +1230,11 @@ def adaptive_schedule(context, integrator, stages: list[str], temperature_K: flo
             # windows of the leg from its own samples); the rule reads it, or each pair alone
             sup = stage_overlap(energies, windows[k])
             read = pair_overlap(energies, windows[k]) if by_pair else sup
-            new, rec = als_step(windows[k], read, s.overlap_threshold, room=s.max_windows - total_windows())
-            rec = {"iteration": iteration, "stage": name,
-                   "lambda": [round(i / top, 6) for i in rec.pop("windows")],
+            new, decision = als_decision(windows[k], read, s.overlap_threshold, s.max_windows - total_windows(), top)
+            rec = {"iteration": iteration, "stage": name, **decision,
                    "superdiagonal": [round(float(v), 4) for v in sup],
                    **({"pair_overlap": [round(float(v), 4) for v in read]} if by_pair else {}),
-                   "bad_sections": [[round(a / top, 6), round(b / top, 6)] for a, b in rec.pop("bad_sections")],
-                   "status": rec["status"],
-                   **({"section": [round(v / top, 6) for v in rec["section"]],
-                       "new_lambda": [round(v / top, 6) for v in rec["new_windows"]]} if new is not None else {})}
+                   **({"decision_overlap": [float(v) for v in read]} if s.retain_overlap else {})}
             records.append(rec)
             if new is None:
                 status[k] = rec["status"]

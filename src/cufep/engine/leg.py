@@ -732,7 +732,8 @@ def path_result(leg_dir: Path, analysis, run: dict, identity: dict, samples: dic
         notes += [n for n in schedule.notes if n not in notes]
     result["notes"] = notes + quality_warnings(result, a, command)
     # windows that adaptive lambda scheduling added to its start, per stage (None: fixed windows)
-    start = schedule.provenance.get("initial_windows") if schedule is not None and schedule.mode == "adaptive" else None
+    placement = schedule.provenance if schedule is not None and schedule.mode == "adaptive" else {}
+    start = placement.get("als", placement).get("initial_windows")
     result["lambda_windows_added"] = (
         {name: len(values) - int(start[name]) for name, values in schedule.windows().items() if name in start}
         if start else None)

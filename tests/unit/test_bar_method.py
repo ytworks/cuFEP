@@ -32,6 +32,7 @@ def test_continuous_initial_windows_ignore_the_candidate_grid():
     assert (a.bar_iterations, a.bar_exchange_ps, a.bar_window("complex")) == (5, 0.8, 1000.)
     assert _config(candidates=3, initial_windows=FIRST).lambda_schedule.adaptive.bar_initial_lambda() == FIRST
     assert _config(max_windows=4).lambda_schedule.adaptive.bar_initial_lambda() == [0., 1 / 3, 2 / 3, 1.]
+    assert _config(placement="als_then_bar", candidates=3).lambda_schedule.adaptive.initial_windows == 3
 
 
 @pytest.mark.parametrize("options", [
@@ -41,6 +42,9 @@ def test_continuous_initial_windows_ignore_the_candidate_grid():
     {"initial_windows": [0., 0.1, 0.1, 1.]}, {"initial_windows": [0.1, 1.]}, {"initial_windows": [0., 0.9]},
     {"initial_windows": 4, "max_windows": 3}, {"placement": "overlap", "bar_iterations": 2},
     {"placement": "overlap", "bar_options": {"damping": 0.1}},
+    {"placement": "als_then_bar", "initial_windows": FIRST},
+    {"placement": "als_then_bar", "initial_windows": 4, "candidates": 3},
+    {"placement": "als_then_bar", "bar_window_ps": 2.01},
 ])
 def test_invalid_bar_inputs_are_refused_before_sampling(options):
     with pytest.raises(ValueError):
@@ -52,6 +56,13 @@ def test_actual_step_is_checked_before_bar_sampling():
     assert a.bar_steps("complex", 2.) == (1250, 400)
     with pytest.raises(ValueError, match="bar_exchange_ps"):
         a.bar_steps("complex", 3.)
+
+
+def test_als_window_must_allow_a_barostat_move_only_when_performed():
+    short = dict(window_ps=.04, sample_interval_ps=.004, equilibration_ps=0.)
+    _config(placement="bar", **short)
+    with pytest.raises(ValueError, match="barostat_frequency"):
+        _config(placement="als_then_bar", **short)
 
 
 def _sample(tmp_path, monkeypatch, cfg, *, source="solvent", errors=None):
@@ -209,10 +220,11 @@ def test_bar_wet_npt_inherits_lowered_step_and_recovers_in_a_new_process(tmp_pat
     assert list(tmp_path.iterdir()) == [equil] and equil.read_bytes() == b"production"
 
 
+@pytest.mark.parametrize("placement", ["bar", "als_then_bar"])
 @pytest.mark.parametrize("source", ["equil", "fatal", "bar_npt", "checkpoint"])
-def test_bar_rejects_a_fractional_exchange_at_the_recovered_step_before_writing(tmp_path, source):
+def test_bar_rejects_a_fractional_exchange_at_the_recovered_step_before_writing(tmp_path, source, placement):
     # 0.075 ps means 25 steps at 3 fs but 37.5 at 2 fs.
-    cfg = _config(timestep_fs=3., bar_exchange_ps=0.075, bar_window_ps=0.15)
+    cfg = _config(timestep_fs=3., placement=placement, bar_exchange_ps=0.075, bar_window_ps=0.15)
     path = tmp_path / "edges" / "a~b" / "repeat_0" / "complex"
     path.mkdir(parents=True)
     seed = leg_seed(cfg, 0, "complex")

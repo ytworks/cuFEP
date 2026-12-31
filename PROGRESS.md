@@ -30,19 +30,19 @@ Older Change Log entries: `docs/progress/archive/change-log.md`.
 
 ## Current Status
 
-Snapshot date: 2026-12-31. OpenMM 8.6.1, staged v2 restraint, opt-in GaMD. Only in-run LRC for RBFE.
+Snapshot date: 2027-01-01. OpenMM 8.6.1, staged v2 restraint, opt-in GaMD. Only in-run LRC for RBFE.
 PR #102 plans in docs/plans/: 2026-12-30-rbfe-grandfep-revision.md and 2026-12-30-rbfe-review-8217466921.md done.
 Default ABFE and RBFE matched d2fe912 in 30 synthetic checks of systems, windows, states, records and analysis v10. No Context or MD ran in these checks.
 2026-12-30-cupotential-lfmiddle.md and 2026-12-30-lfmiddle-review.md implemented. cuPotential from warming by default. NCMC trials use stock OpenMM on the replica device (blocks v2). Stage 2 must distinguish 0b0cbec stock warming and NPT.
-2026-12-30-rbfe-accuracy-4e2ae5b.md: 61 archived pairs verified. Stage 1a on 4e2ae5b: both A2A water pilots had worker restarts. Twelve unsubmitted edges await review of the fix. Retry bias and Water-Swap stationarity remain open.
+2026-12-30-rbfe-accuracy-4e2ae5b.md: 61 archived pairs verified. Stage 2 in progress. Retry bias and Water-Swap stationarity remain open.
+2027-01-01-rbfe-als-then-bar.md: opt-in ALS followed by continuous BAR. Stage 1 started with one TYK2 edge before review fixes. The 43-edge comparison is pending.
 REST2 stays the default. PR #42 compared REST2 and GaMD on TYK2 (22 edges) and A2A (21).
 Full ABFE is paused. A saved GaMD calibration requires its original start configurations.
-PR #43 (docs/plans/2026-12-25-rbfe-initial-windows.md): 12 initial adaptive windows or 12 fixed windows per new RBFE leg.
-Stopped on request after 67 calculations. TYK2 complete, A2A complete at 9 and 12 windows with two pilot edges at 16. No GPU jobs remain from this comparison.
+PR #43 (docs/plans/2026-12-25-rbfe-initial-windows.md): 12 initial adaptive windows or 12 fixed windows per new RBFE leg. Stopped on request after 67 calculations.
 
 | item | status |
 |---|---|
-| Unit tests (CPU) | 1,964 passed in 16 groups in the official image, including separation of water protocols across restarts, repeats and edges. Lint and all four harness checks passed. |
+| Unit tests (CPU) | 1,976 passed in 16 groups before review. The expanded suite collects 1,987. All 59 BAR and RBFE GaMD cases passed after the fixes. Full post-review suite pending in CI. |
 | GPU tests | 162 passed in the official image, including POPC pre-equilibration, 81 points on each water path, live endpoint differences, a reversible interacting path, recovery after a nonfinite proposal and shared GPUs under MPS. |
 | CI | `unit` (CPU tests on the packages of `docker/conda-linux-64.lock`, those of the image); `harness` (PROGRESS.md budget, README pair, names of commercial products, the lock against the environment files, ruff) |
 | TYK2 example (ejm_31, experiment -9.54 kcal/mol) | `config.yaml` sets 5 ns of production per window (PR #4; the default stays 10 ns). With `selection: auto` in the full TYK2 run: -9.84 ± 0.33 kcal/mol; one earlier calculation: -8.94 ± 0.77. With the default `interactions` and the MD for the restraint from the pose that was given, four calculations of the same YAML and seed (4 GPUs each, PR #6): -12.16 ± 0.32 (image of 720cdb1), -12.23 ± 0.64, -8.84 ± 0.91 and -8.33 ± 0.74 (image of 1b770da, the same code of the sampling); mean -10.39, standard deviation 2.09 kcal/mol. Complex leg 42.95, 42.91, 40.19, 39.34 (standard deviation 1.86); solvent leg 20.23, 20.13, 20.77, 20.44 (0.29); release of the restraint -10.55 to -10.57. The four chose the same six anchors (backbone of VAL 981, its hydrogen bond in 764 to 771 of 800 frames) with the same reference angles. Overlap criterion met in every leg (lowest 0.131); a window with fewer than 50 independent samples in five of the eight legs (fewest 6, a solvent leg). The 1 ns blocks of one complex leg range from 38.1 to 43.2 kcal/mol. The first version of the selection (MD for the restraint after 5 ns of free MD), four runs: -10.85, -11.99, -5.83, -9.77, standard deviation 2.7. In the full TYK2 run with the defaults of 2026-11-22 (e77a6c5, PR #8): -10.08 ± 0.37 (complex leg 40.43, solvent leg 19.79; 33 and 18 windows; lowest overlap 0.154 and 0.189; a window with fewer than 50 independent samples in the complex leg). In the full TYK2 run with three calculations and the defaults of 2026-12-17 (502b183 and the two images before it, the record of `benchmarks/results/`): -10.61 ± 0.69 (calculations -9.82, -11.01, -11.01); with the defaults until then (8465a80): -9.96 ± 0.33 (-10.31, -9.65, -9.92) |
@@ -109,6 +109,17 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2027-01-01 — [design] Let ALS choose the number of windows before BAR
+- What: Add RBFE placement `als_then_bar`. Keep the final ALS positions for the first BAR round,
+  record both histories, check them on restart and count both stages in the MD total.
+- Why: Let overlap measurements determine the count even when BAR redistributes the windows.
+  The default stays overlap. Production still uses MBAR.
+- Review: Check recovered time steps before ALS, return pinned workers before wet NPT and
+  verify time steps, overlap measurements and separate GaMD calibrations on restart.
+- Checks: Reproduced seven placement failures and two GaMD history failures, then passed 59
+  focused tests. The pre-review GPU suite passed with two multi-device cases run separately.
+- Refs: PR #102 comment 8259497195, docs/plans/2027-01-01-rbfe-als-then-bar.md, docs/rbfe-windows.md
 
 ### 2026-12-31 — [amendment] Isolate water trials from the cuPotential replica
 - What: Use stock OpenMM for Water-Swap and GCNCMC trials. Preserve the 79 LFMiddle blocks,

@@ -209,12 +209,13 @@ def test_parallel_edges_use_one_locked_network_and_leave_the_saved_gpu_settings_
     assert len(calls) == 4 and calls[-1] == calls[2]
 
 
-def test_smoke_bar_round_uses_complete_exchanges_and_respects_explicit_lengths(tmp_path):
+@pytest.mark.parametrize("placement", ["bar", "als_then_bar"])
+def test_smoke_bar_round_uses_complete_exchanges_and_respects_explicit_lengths(tmp_path, placement):
     from cufep.benchmarks.configs import set_configuration
     from cufep.rbfe.config import RbfeConfig
 
     def bar(tier, **options):
-        settings = {"lambda_schedule": {"adaptive": {"placement": "bar", **options}}}
+        settings = {"lambda_schedule": {"adaptive": {"placement": placement, **options}}}
         cfg = RbfeConfig.model_validate(set_configuration("tyk2", "rbfe", tier, tmp_path, settings))
         return cfg.lambda_schedule.adaptive
 
@@ -247,20 +248,24 @@ def test_parallel_edges_refuse_abfe_before_reading_its_example(tmp_path, name, m
     assert not out.exists()
 
 
-def test_relative_plan_describes_bar_instead_of_overlap(tmp_path):
+@pytest.mark.parametrize("placement", ["bar", "als_then_bar"])
+def test_relative_plan_describes_bar_and_any_preceding_als(tmp_path, placement):
     import yaml
 
     from cufep import cli
     from cufep.rbfe.config import load_rbfe_config
 
     cfg = load_rbfe_config(example_path("hsp90_kung")).model_dump(mode="json")
-    cfg["lambda_schedule"]["adaptive"] = {"placement": "bar", "initial_windows": [0., 0.5, 1.],
+    cfg["lambda_schedule"]["adaptive"] = {"placement": placement, "initial_windows": [0., 0.5, 1.],
                                           "bar_iterations": 3, "bar_options": {"ratio_threshold": 1.75}}
     path = tmp_path / "bar.yaml"
     path.write_text(yaml.safe_dump(cfg))
     result = CliRunner().invoke(cli.main, ["rbfe", "plan", str(path)])
     assert result.exit_code == 0, result.output
-    assert "BAR" in result.output and "overlap threshold" not in result.output
+    if placement == "als_then_bar":
+        assert "ALS then continuous BAR" in result.output and "overlap threshold 0.04" in result.output
+    else:
+        assert "BAR" in result.output and "overlap threshold" not in result.output
     assert "3 windows" in result.output and "up to 3" in result.output and "ratio threshold 1.75" in result.output
 
 

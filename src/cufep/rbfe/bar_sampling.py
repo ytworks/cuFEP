@@ -13,7 +13,7 @@ from cufep.engine.leg import LegRun, pre_equilibrated, start_of_the_process
 from cufep.rbfe.states import hybrid_states_from_lambdas
 from cufep.sampling.hrex import FAILURES_DIR
 from cufep.sampling.worker import BAR_STREAM, LEG_PROCESS_WORKER, LegSpec, stream_seed
-from cufep.steps import md_steps
+from cufep.steps import md_steps, precalculation_steps
 from cufep.workflow import (
     WorkflowError,
     equil_made_with,
@@ -28,10 +28,76 @@ def bar_settings(cfg, leg):
     """Settings of the source leg, also used to check an inherited schedule on restart."""
     a = cfg.lambda_schedule.adaptive
     origin = "solvent" if a.legs == "solvent" else leg
-    return {"method": "bar", "bar_iterations": a.bar_iterations, "bar_options": a.bar_options.model_dump(),
-            "bar_source_leg": origin, "bar_window_ps": a.bar_window(origin), "bar_exchange_ps": a.bar_exchange_ps,
-            "initial_lambda": {"morph": a.bar_initial_lambda()}, "lambda_path": cfg.alchemy.lambda_path,
-            "rest2_schedule": cfg.sampling.rest2.schedule}
+    p = {"method": "bar", "bar_iterations": a.bar_iterations, "bar_options": a.bar_options.model_dump(),
+         "bar_source_leg": origin, "bar_window_ps": a.bar_window(origin), "bar_exchange_ps": a.bar_exchange_ps,
+         "lambda_path": cfg.alchemy.lambda_path, "rest2_schedule": cfg.sampling.rest2.schedule}
+    if a.placement == "als_then_bar":
+        p["placement"] = a.placement  # The first continuous windows are determined by the ALS measurements.
+    else:
+        p["initial_lambda"] = {"morph": a.bar_initial_lambda()}
+    return p
+
+
+def als_history_matches(cfg, p, *, inherited=False):
+    """Replay the morph decisions, including redistribution of old candidates and the stopping rule."""
+    from cufep.alchemy.candidates import initial_window_indices
+    from cufep.alchemy.gamd_schedule import als_calibration_matches
+    from cufep.alchemy.schedule import als_decision
+
+    a, leg = cfg.lambda_schedule.adaptive, p["bar_source_leg"]
+    if a.placement != "als_then_bar":
+        return "placement" not in p and "als" not in p
+    als = p.get("als")
+    if not isinstance(als, dict):
+        return False
+    dt = als.get("timestep_fs")
+    if type(dt) not in (float, int) or not 0 < dt <= cfg.dynamics.timestep_fs:
+        return False
+    top = a.candidates - 1
+    indices = initial_window_indices(a.initial_windows, a.candidates)
+    equil, samples, steps = precalculation_steps(a.window(leg), a.equilibration(leg), a.sample_interval_ps, dt)
+    expected = {"method": "adaptive lambda scheduling", "candidates": a.candidates, "max_windows": a.max_windows,
+                "overlap_threshold": a.overlap_threshold, "overlap_matrix": a.overlap_matrix,
+                "window_ps": a.window(leg), "equilibration_ps": a.equilibration(leg),
+                "sample_interval_ps": a.sample_interval_ps, "start_configurations": a.start_configurations,
+                "window_ps_integrated": samples * steps * dt / 1000., "equilibration_ps_integrated": equil * dt / 1000.,
+                "initial_windows": {"morph": len(indices)},
+                "initial_lambda": {"morph": [round(i / top, 6) for i in indices]}}
+    if (any(als.get(key) != value for key, value in expected.items())
+            or als.get("walk_ps") != (a.walk_ps if a.start_configurations == "walk" else None)
+            or als.get("lambda_path", "openfe") != p["lambda_path"]
+            or als.get("rest2_schedule", "lambda_linear") != p["rest2_schedule"]):
+        return False
+    records = als.get("iterations")
+    if not isinstance(records, list) or not 1 <= len(records) <= a.max_windows - len(indices) + 1:
+        return False
+    indexed = p["rest2_schedule"] != "lambda_linear" and cfg.sampling.rest2.scale > 1
+    seen, simulated = set(), 0
+    for iteration, record in enumerate(records, 1):
+        if not isinstance(record, dict) or record.get("iteration") != iteration or record.get("stage") != "morph":
+            return False
+        raw = record.get("decision_overlap")
+        # NaN marks a deficient pair. Infinities and impossible probabilities cannot be measurements.
+        upper = 0.5 if a.overlap_matrix == "pair" else 1.
+        if (not isinstance(raw, list) or len(raw) != len(indices) - 1
+                or any(type(x) not in (float, int) or x < 0 or x > upper + 1e-10 for x in raw)):
+            return False
+        key = "pair_overlap" if a.overlap_matrix == "pair" else "superdiagonal"
+        if not np.array_equal(record.get(key), [round(x, 4) for x in raw], equal_nan=True):
+            return False
+        simulated += len(indices) if indexed else len(set(indices) - seen)
+        seen.update(indices)
+        new, decision = als_decision(indices, raw, a.overlap_threshold, a.max_windows - len(indices), top)
+        if any(record.get(key) != value for key, value in decision.items()):
+            return False
+        if new is None:
+            final = {"morph": [i / top for i in indices]}
+            return (iteration == len(records) and "section" not in record and "new_lambda" not in record
+                    and als.get("windows_simulated") == simulated
+                    and als.get("final_lambda") == final == p.get("initial_lambda")
+                    and als_calibration_matches(p, cfg.sampling.gamd, inherited=inherited))
+        indices = new
+    return False
 
 
 def _schedule(windows, scale, provenance):
@@ -96,13 +162,24 @@ def _all_water_start(run, built, start, timestep_fs, has_ghosts):
     return cfg, wet, start, timestep_fs
 
 
-def bar_windows(run, built, backend, start, timestep_fs, *, has_ghosts):
+def bar_windows(run, built, backend, start, timestep_fs, *, has_ghosts, als_schedule=None):
     """Optimize windows. Only their schedule is transferred to production."""
     from cufep.mps import thread_percentage
     from cufep.rbfe.leg import START_MD_PS, hybrid_leg_spec, relaxed_starts
 
     job = run.job
     p = bar_settings(run.cfg, job.leg)
+    if p.get("placement") == "als_then_bar":
+        if als_schedule is None:
+            raise WorkflowError("ALS followed by BAR requires the completed ALS schedule")
+        first = list(als_schedule.stage_lambda)
+        p["initial_lambda"] = {"morph": first}
+        p["als"] = {**als_schedule.provenance, "final_lambda": {"morph": list(first)},
+                    "max_windows": run.cfg.lambda_schedule.adaptive.max_windows, "timestep_fs": float(timestep_fs)}
+        if not als_history_matches(run.cfg, p):
+            raise WorkflowError("The ALS measurements do not reproduce the initial BAR windows")
+    elif als_schedule is not None:
+        raise WorkflowError("An ALS schedule can only seed BAR with placement: als_then_bar")
     check_bar_step(run.cfg, job.leg, run.leg_dir, timestep_fs, run.seed,
                    job.leg == "complex" and run.cfg.membrane.enabled, has_ghosts)
     cfg, wet, start, dt = _all_water_start(run, built, start, timestep_fs, has_ghosts)
@@ -134,7 +211,10 @@ def bar_windows(run, built, backend, start, timestep_fs, *, has_ghosts):
              windows_simulated=len(first) * len(history), window_ps_integrated=samples * steps * dt / 1000.,
              equilibration_ps_integrated=0., bar_start_ps=md_steps(START_MD_PS, dt) * dt / 1000.,
              bar_start_backend=spec.backend, bar_timestep_fs=dt)
-    return _schedule(final, scale, p)
+    schedule = _schedule(final, scale, p)
+    if als_schedule is not None:
+        schedule.notes.extend(als_schedule.notes)
+    return schedule
 
 
 def sample_bar_round(run, spec: LegSpec, configs: list, iteration: int, n_samples: int,

@@ -425,10 +425,13 @@ def rbfe_plan(config: str) -> None:
         click.echo(f"lambda windows: fixed, {ls.windows_text()}")
     else:
         a = ls.adaptive
-        if a.placement == "bar":
+        if a.uses_bar:
             count = len(a.initial_windows) if isinstance(a.initial_windows, list) else a.initial_windows
             lengths = ", ".join(f"{leg} {a.bar_window(leg):g} ps" for leg in ls.precalculated_legs())
-            method = (f"continuous BAR with {count} windows, up to {a.bar_iterations} NPT exchange rounds "
+            placement = (f"ALS then continuous BAR, starting with {count} windows, "
+                         f"overlap threshold {a.overlap_threshold:g}, up to {a.max_windows} windows"
+                         if a.uses_als else f"continuous BAR with {count} windows")
+            method = (f"{placement}, up to {a.bar_iterations} NPT exchange rounds "
                       f"({lengths} per window per round, exchanges every {a.bar_exchange_ps:g} ps), "
                       f"ratio threshold {a.bar_options.ratio_threshold:g}")
         else:

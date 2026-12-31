@@ -250,7 +250,7 @@ def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict
                                         f"Restore {edge_dir}/prep/prep.json or run in a new output directory. "
                                         "Nothing was changed.")
                 schedule = rcfg.lambda_schedule
-                bar = (schedule.adaptive.placement == "bar" and leg in schedule.precalculated_legs()
+                bar = (schedule.adaptive.uses_bar and leg in schedule.precalculated_legs()
                        and (reschedule or not (path / "schedule.yaml").exists()))
                 in_membrane = leg == "complex" and rcfg.membrane.enabled
                 seed = leg_seed(rcfg, r, leg)
