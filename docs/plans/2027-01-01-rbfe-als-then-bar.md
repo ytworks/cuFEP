@@ -37,17 +37,3 @@ GaMD 使用時は ALS の内部窓と本計算の最終窓で独立に較正し�
 溶媒から複合体へは両較正を渡さない。再開時には設定、較正記録、MD 量を検査する。
 本検証の設定では GaMD を使わない。修正前に開始した TYK2 の先行1辺は、
 修正版で履歴、刻み幅、MD 量と結果の互換性を照合してから集計する。
-
-## 先行1辺の照合
-
-`spikes/alsopt/adopt-first.py` は、先行辺 `ejm_31~ejm_42` の両脚を読み取り専用で検査する。
-ALS の最終値はステージ別の辞書、BAR の初回入力は配列なので、
-`als.final_lambda.morph` と `bar_history[0].lambda` を丸めずに比較する。
-照合は残りの辺の投入前に、`76960f4` の公式イメージと当時の `runs/` を使って行う。
-出力は検査記録の JSON。計算、再解析、ファイルの更新は行わない。
-
-```sh
-scripts/in_docker.sh --image "$(cat runs/alsopt/image-id.txt)" \
-    --mount "$PWD/runs:/work/runs:ro" env -u PYTHONPATH CUFEP_DATA=/opt/cufep \
-    python -B spikes/alsopt/adopt-first.py
-```
