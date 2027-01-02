@@ -350,10 +350,11 @@ def perturbed_atoms(core: set[int], unique: set[int], terms_with_unique, core_te
 
 
 def _check_charge_sites(waters, balance, env, hot_env, core, h_to_b, particles_a, particles_b,
-                        exceptions_a, exceptions_b, difference) -> None:
+                        exceptions_a, exceptions_b, charge_a, charge_b) -> None:
     """Only the named alchemical waters may have changed parameters in the environment."""
     from cufep.alchemy.charge import require_charge
 
+    difference = charge_a - charge_b
     if balance:
         require_charge(difference, what="difference of the balanced ligands")
         if waters or len(set(balance)) != len(balance):
@@ -361,9 +362,10 @@ def _check_charge_sites(waters, balance, env, hot_env, core, h_to_b, particles_a
         if set(balance) <= core:
             return
         if (not set(balance) <= set(env) - set(hot_env)
-                or any(abs(particles_a[i][0]) != 1.0 for i in balance)
                 or any(i in balance or j in balance for i, j in exceptions_a)):
             raise AlchemyError("balance_atoms must be mapped atoms or independent cold monovalent ions")
+        for i in balance:
+            require_charge(particles_a[i][0], -math.copysign(1., charge_a), "monovalent counterion")
         return
     sites = {i for w in waters for i in w}
     require_charge(abs(difference), len(waters), "absolute difference of the ligands")
@@ -374,8 +376,8 @@ def _check_charge_sites(waters, balance, env, hot_env, core, h_to_b, particles_a
     for oxygen, *others in waters:
         water = [oxygen, *others]
         require_charge(math.fsum(particles_a[i][0] for i in water), what="alchemical water")
+        require_charge(particles_b[h_to_b[oxygen]][0], math.copysign(1., difference), "opposite ion")
         if (particles_a[oxygen][2] <= 0 or particles_b[h_to_b[oxygen]][2] <= 0
-                or particles_b[h_to_b[oxygen]][0] != math.copysign(1, difference)
                 or any(particles_a[i][2] or particles_b[h_to_b[i]][2] or particles_b[h_to_b[i]][0] for i in others)):
             raise AlchemyError("each neutral water must become one opposite ion with noninteracting extra sites")
         for k, i in enumerate(water):
@@ -476,9 +478,10 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     balance = tuple(balance_atoms)
     sites = {i for w in waters for i in w}
     if waters or balance:
-        difference = math.fsum(particles_a[i][0] for i in lig_a) - math.fsum(particles_b[i][0] for i in lig_b)
+        charge_a = math.fsum(particles_a[i][0] for i in lig_a)
+        charge_b = math.fsum(particles_b[i][0] for i in lig_b)
         _check_charge_sites(waters, balance, env, rest2_atoms, core_set, h_to_b, particles_a, particles_b,
-                            exceptions_a, exceptions_b, difference)
+                            exceptions_a, exceptions_b, charge_a, charge_b)
     for i, j in zip(env_a, env_b):
         if i not in sites and particles_a[i] != particles_b[j]:
             raise AlchemyError(f"environment atom {i} of A and {j} of B have other parameters")

@@ -70,7 +70,7 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
     from cufep.prep.forcefield import ForceFieldSpec, SystemSpec, create_system, make_forcefield
     from cufep.prep.ligand import assign_partial_charges
     from cufep.prep.solvate import SolvationSpec, combine, ligand_atom_indices, min_box_height_nm, solvate
-    from cufep.rbfe.charge import prep_digest, prepare_charge
+    from cufep.rbfe.charge import prep_digest, prepare_charges
     from cufep.rbfe.mapping import constrained_bond_rule, kartograf_mapping, lomap_score
     from cufep.workflow import _check_box, _remove_clashing_waters
 
@@ -140,7 +140,7 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
     info = {"ligand_a": ligand_a.name, "ligand_b": ligand_b.name, "lomap_score": score, "made_from": made_from,
             "membrane": membrane, "box_shape": box_shape, "solvent_box_shape": solvent_shape,
             "box_built_for_backend": cfg.backend.name, "input_chains": dict(protein.input_chains)}
-    legs, pending = {}, {}
+    legs, pending, charge_inputs = {}, {}, {}
     for leg, with_protein in (("complex", True), ("solvent", False)):
         modeller_a, system_a, modeller_b, system_b, membrane_info = build(with_protein)
         atoms_a, atoms_b = ligand_atom_indices(modeller_a.topology), ligand_atom_indices(modeller_b.topology)
@@ -154,13 +154,18 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
                      "barostat": "membrane" if (with_protein and membrane) else "isotropic",
                      "membrane_info": membrane_info}
         if "charge" in made_from:
-            legs[leg]["charge"] = prepare_charge(
-                made_from["charge"], *pending[leg][0], *pending[leg][1], system_mapping(kept, atoms_a, atoms_b),
-                forcefield, membrane_info)
+            charge_inputs[leg] = (*pending[leg][0], *pending[leg][1], system_mapping(kept, atoms_a, atoms_b),
+                                  forcefield, membrane_info)
         removed = sorted(set(mapping) - set(kept))
         if removed:
             notes.append(f"{leg} leg: {len(removed)} hydrogen(s) left the mapping because a constrained bond changes "
                          "(OpenFE's rule)")
+    if charge_inputs:
+        charges = prepare_charges(made_from["charge"], charge_inputs)
+        for leg, charge in charges.items():
+            legs[leg]["charge"] = charge
+        if reason := charges["complex"].get("fallback_reason"):
+            notes.append(f"both legs use mapped_core in place of solvent_ions ({reason})")
     prep_dir.mkdir(parents=True, exist_ok=True)
     for leg, (a, b) in pending.items():
         _write_end_state(prep_dir, f"{leg}_a", *a)

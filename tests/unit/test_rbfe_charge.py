@@ -94,6 +94,89 @@ def test_both_legs_of_an_anion_have_neutral_endpoints(tmp_path, monkeypatch, sec
         prepared_edge(cfg, a, b, edge, "cube")
 
 
+def test_only_one_leg_has_a_counterion_at_zero_salt(tmp_path, monkeypatch):
+    import json
+
+    import openmm.app as app
+
+    from cufep.rbfe.prep import prepare_edge, prepared_edge
+    from cufep.workflow import WorkflowError
+
+    cfg = _config(tmp_path, tmp_path / "out", "fixed")
+    cfg.sampling.gcmc.enabled = False
+    cfg.alchemy.ion_min_distance_nm = .1
+    a, b = _charged_pair(tmp_path, monkeypatch, "[O-]c1ccccc1F")
+    # A structural Na+ neutralises this complex. The free ligand gets an added Na+.
+    protein = _protein()
+    top = protein.topology
+    top.addAtom("NA", app.element.sodium, top.addResidue("NA", top.addChain()))
+    protein.positions = [*protein.positions.value_in_unit(u.nanometer), mm.Vec3(.4, .5, .5)] * u.nanometer
+    edge = tmp_path / "edge"
+    info = prepare_edge(cfg, a, b, protein, edge, "cube")
+    assert info == prepared_edge(cfg, a, b, edge, "cube")
+    for leg, n in (("complex", 0), ("solvent", 1)):
+        record = info["legs"][leg]["charge"]
+        assert record["requested_method"] == "solvent_ions"
+        assert record["method"] == "mapped_core"
+        assert record["candidate_ion"] == "Na+"
+        assert record["ion_candidate_count"] == record["eligible_ion_count"] == n
+        assert "complex" in record["fallback_reason"]
+        assert record["atoms"]
+    cfg.alchemy.ion_min_distance_nm = .8
+    with pytest.raises(WorkflowError, match="other inputs or settings"):
+        prepared_edge(cfg, a, b, edge, "cube")
+    cfg.alchemy.ion_min_distance_nm = .1
+    info["legs"]["solvent"]["charge"]["eligible_ion_count"] = 0
+    (edge / "prep/prep.json").write_text(json.dumps(info))
+    with pytest.raises(WorkflowError, match="compensating sites"):
+        prepared_edge(cfg, a, b, edge, "cube")
+
+
+def test_balance_requires_an_independent_opposite_ion_beyond_the_minimum():
+    import openmm.app as app
+
+    from cufep.alchemy.charge import ChargeSiteError
+    from cufep.rbfe.charge import prepare_charges
+
+    system, nb, top = mm.System(), mm.NonbondedForce(), app.Topology()
+    system.addForce(nb)
+    top.setPeriodicBoxVectors(10. * np.eye(3) * u.nanometer)
+    chain = top.addChain()
+    # One of the four chlorides is close across a box face, one has an
+    # exception, and one is a neutral site. The extra cations are like-signed.
+    for i, (element, charge) in enumerate(zip(("C", "Cl", "Cl", "Cl", "Cl", "Na", "Na"),
+                                              (1., -1., -1., -1., 0., 1., 1.), strict=True)):
+        top.addAtom(element, app.element.get_by_symbol(element), top.addResidue("LIG" if not i else element, chain))
+        system.addParticle(12.)
+        nb.addParticle(charge, .31, .42)
+    nb.addException(0, 3, 0., .2, 0.)
+
+    def leg(x, mapped=True):
+        xyz = np.zeros((7, 3))
+        xyz[:, 0] = [0., 9.8, x, 4., 5., 3., 2.]
+        model = app.Modeller(top, xyz * u.nanometer)
+        return (model, system, [0], model, system, [0], {0: 0} if mapped else {}, None, {})
+
+    plan = {"method": "solvent_ions", "formal_charges_e": [1, 1], "ion_min_distance_nm": .8}
+    legs = {"complex": leg(1.3), "solvent": leg(1.2)}
+    records = prepare_charges(plan, legs)
+    for name, distance in (("complex", 1.3), ("solvent", 1.2)):
+        sites = records[name]
+        assert sites["atoms"] == [2] and sites["ion"] == "Cl-"
+        assert sites["ion_candidate_count"] == 2 and sites["eligible_ion_count"] == 1
+        assert sites["initial_separation_nm"] == pytest.approx([distance])
+        assert sites["sigma_nm_epsilon_kj_mol"] == [[.31, .42]]
+    legs["solvent"] = leg(.7)
+    records = prepare_charges(plan, legs)
+    for record in records.values():
+        assert record["method"] == "mapped_core" and record["atoms"] == [0]
+        assert "solvent" in record["fallback_reason"]
+    assert records["solvent"]["farthest_ion_nm"] == pytest.approx(.7)
+    legs["complex"] = leg(1.3, mapped=False)
+    with pytest.raises(ChargeSiteError, match="mapped heavy atom"):
+        prepare_charges(plan, legs)
+
+
 def test_charged_gcmc_samples_restart_and_tamper(tmp_path, monkeypatch):
     from cufep.rbfe import leg
     from cufep.rbfe.prep import prepare_edge
@@ -235,6 +318,50 @@ def test_membrane_selects_only_added_bulk_waters_in_both_poses_and_all_images():
     assert min(distances) >= .8
     with pytest.raises(WorkflowError, match="eligible bulk"):
         select_sites(a, [i], b, [i], 3, .8, **options)
+
+    # This water straddles the z wrap. Every site is in bulk despite the opposite signs.
+    wrapped = water(5., 4.99)
+    xyz[wrapped[1]] = [4.94, 0., -4.93]
+    b = app.Modeller(topology, np.asarray(xyz) * u.nanometer)
+    xyz[i] = [.1, 0., 3.]
+    a = app.Modeller(topology, np.asarray(xyz) * u.nanometer)
+    sites, _ = select_sites(a, [i], b, [i], 3, .8, **options)
+    assert wrapped in sites
+
+
+@pytest.mark.parametrize("metal", [False, True])
+def test_water_pair_exists_but_the_farthest_site_blocks_both(metal):
+    import openmm.app as app
+
+    from cufep.rbfe.charge import select_sites
+
+    box = np.array([[10., 0., 0.], [0., 10., 0.], [5., 5., np.sqrt(50.)]])
+    top = app.Topology()
+    top.setPeriodicBoxVectors(box * u.nanometer)
+    chain, xyz = top.addChain(), []
+    if metal:
+        top.addAtom("ZN", app.element.zinc, top.addResidue("ZN", chain))
+        xyz.append([3., 3., 0.])
+    ligand = top.addAtom("C", app.element.carbon, top.addResidue("LIG", chain)).index
+    xyz.append([0., 0., 0.])
+
+    def water(point):
+        r = top.addResidue("HOH", chain)
+        for element in (app.element.oxygen, app.element.hydrogen, app.element.hydrogen):
+            top.addAtom(element.symbol, element, r)
+        xyz.extend(point + np.array([[0., 0., 0.], [-.06, .08, 0.], [.06, .08, 0.]]))
+        return [i.index for i in r.atoms()]
+
+    if metal:
+        water([3., 3.1, 0.] + 2 * box[2])  # closer than .8 nm to a structural ion in another image
+    water([3., 0., 0.])
+    pair = [water([2.4, 0., 0.]), water([3.6, 0., 0.])]
+    a = app.Modeller(top, np.asarray(xyz) * u.nanometer)
+    xyz[ligand] = [6., 0., 0.]
+    b = app.Modeller(top, np.asarray(xyz) * u.nanometer)
+    sites, d = select_sites(a, [ligand], b, [ligand], 2, .8, water=True, membrane_info={})
+    assert sorted(sites) == pair
+    assert min(d) == pytest.approx(1.08)
 
 
 def test_charge_reversal_and_closed_cycle_against_a_symmetric_electrostatic_reference():

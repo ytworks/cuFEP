@@ -135,6 +135,32 @@ def test_balancing_equal_charges_also_updates_intraligand_coulomb(rest2, region,
     assert potential(ctx, {12}) == pytest.approx(ONE_4PI_EPS0 * q[0] * q[1] / .4, abs=1e-8)
 
 
+@pytest.mark.parametrize("region,hot_scale", [("ligand", .64), ("perturbed", 1.)])
+def test_mapped_core_one_four_keeps_interpolated_exception(region, hot_scale):
+    """A 1–4 exception interpolates its force-field products even when both atoms balance PME."""
+    edge, _ = _edge(0)
+    products = (.5 * .2 / 1.2, -.1 * .7 / 1.2)
+    for system, atoms, qq in [(edge[0], edge[2], products[0]), (edge[3], edge[5], products[1])]:
+        system.getForce(0).addException(atoms[0], atoms[1], qq, .3, .1)
+    hybrid = make_hybrid_system(*edge, balance_atoms=[0, 1], rest2=True, rest2_region=region)
+    for force in hybrid.system.getForces():
+        if force.getName() == LIGAND_COULOMB_FORCE_NAME:
+            force.setForceGroup(12)
+    ctx = reference_context(hybrid.system, hybrid.positions, BOX)
+    set_state(ctx, HybridState(.5, 1.5625))
+    charges = _charges(ctx)
+    assert abs(charges.sum()) < 1e-8
+    assert charges[2] == pytest.approx(0.) and charges[6] == pytest.approx(0.)
+    # Only the two mapped sites contribute at the midpoint. The shifted charge
+    # product would give a different energy and radial force.
+    qq = hot_scale * sum(products) / 2
+    assert qq != pytest.approx(charges[0] * charges[1] / 1.2)
+    expected = ONE_4PI_EPS0 * qq / .4
+    assert potential(ctx, {12}) == pytest.approx(expected, abs=1e-8)
+    f = ctx.getState(getForces=True, groups={12}).getForces(asNumpy=True).value_in_unit_system(u.md_unit_system)
+    np.testing.assert_allclose(f[:2, 0], [-expected / .4, expected / .4], atol=1e-8)
+
+
 @pytest.mark.parametrize("delta,four,region", [(1, False, "off"), (-1, True, "perturbed"),
                                                (2, True, "pocket"), (-2, False, "ligand")])
 def test_water_becomes_counterion_with_physical_endpoint_energies_and_forces(delta, four, region):
@@ -244,6 +270,29 @@ def test_charged_fixed_cell_tail_matches_native_lrc_after_switching_mobile_water
             set_state(ref, state)
             assert potential(ctx) == pytest.approx(potential(ref), abs=1e-5)
         del ref
+
+
+@pytest.mark.parametrize("delta", [0, 1])
+def test_monovalent_sites_accept_roundoff_but_not_another_charge(delta):
+    from cufep.alchemy.charge import total_charges
+
+    edge, waters = _edge(delta)
+    # B places all environment atoms before its ligand.
+    sites = [(edge[3], waters[0][0] - len(edge[2]))] if delta else [(edge[0], 5), (edge[3], 2)]
+
+    def build(charge):
+        for system, index in sites:
+            nb = system.getForce(0)
+            _, sigma, epsilon = nb.getParticleParameters(index)
+            nb.setParticleParameters(index, charge, sigma, epsilon)
+        return make_hybrid_system(*edge, rest2=True, alchemical_waters=waters, balance_atoms=[] if delta else [5])
+
+    hybrid = build(-1. + 5e-9)
+    states = [HybridState(.0), HybridState(.5, 1.5), HybridState(1.)]
+    assert max(map(abs, total_charges(hybrid.system, states))) < 1e-8
+    for wrong in (-1. + 2e-8, 1.):
+        with pytest.raises(AlchemyError, match="opposite ion|monovalent"):
+            build(wrong)
 
 
 def test_alchemical_water_cannot_be_hot_or_repeated():

@@ -85,11 +85,21 @@ Solvation neutralizes state A. On an equal nonzero charge edge, the unique atoms
 change charge on different parts of the path. REST2 may also scale a charged hot
 region. By default `alchemy.same_charge_balance: solvent_ions` distributes the
 opposite of this residual over one added counterion per unit of absolute ligand
-charge, chosen successively farthest from both solutes and from one another.
-If the salt concentration and box do not supply enough ions, preparation stops.
-The alternative `mapped_core` distributes it over mapped heavy ligand atoms and
-updates their intramolecular electrostatics. The compensation vanishes at both
-physical endpoints. Neutral edges retain their existing path.
+charge. Only independent chloride ions for a positive ligand or sodium ions for
+a negative ligand are eligible. If either leg lacks enough well-separated ions,
+**both legs use `mapped_core`**. This also covers zero added salt when the protein
+and ligand cancel. No extra salt is added. Each leg's `charge` in `prep/prep.json`
+records the requested and actual methods (`requested_method`, `method`), species,
+candidate count, count clearing the solute cutoff, farthest distance and any
+`fallback_reason`. Changing the cutoff requires a fresh preparation.
+
+You can select `mapped_core` directly. It distributes the residual over mapped
+heavy ligand atoms. Ordinary particle charges enter PME. The separate 1–4
+charge products keep the hybrid's interpolation of the endpoint exceptions.
+Both paths preserve the physical endpoints and should give the same free energy
+at equilibrium. Their sampling efficiency and finite-run errors can differ.
+The default keeps the residual off the ligand where possible. Neither path has
+demonstrated better accuracy. Neutral edges retain their existing path.
 
 For a change in formal charge use `alchemy.charge_change: water_to_ion`. One or two
 added bulk waters become Cl− for an increase, Na+ for a decrease. The oxygen carries
@@ -101,13 +111,22 @@ atoms and hot environment on intermediate windows. Its changing LJ interactions
 are in the hybrid soft-core force. The force field of the chosen water supplies
 the ion parameters.
 
-All sites must initially be at least `alchemy.ion_min_distance_nm` (default 0.8 nm)
-from protein heavy atoms, both ligand poses and previous selections under periodic
-boundaries. The maximum of the minimum distances determines each choice. Crystal
-waters are ineligible. In POPC every site has to be beyond the builder's bulk
-boundary on the same side of the membrane. No restraint holds it there. GCMC,
-relocation and Water-Swap leave these waters out of both the ghost and move pools.
-The two legs choose their sites independently. The site indices belong to A.
+Each selected water or ion must initially be at least `alchemy.ion_min_distance_nm`
+(default 0.8 nm) from receptor heavy atoms including structural metals and ions,
+both ligand poses and the other selections under periodic boundaries. Each leg
+tries the farthest site first and backtracks if that would block a valid set.
+Only added solvent is eligible. In POPC every site of a selected molecule must
+lie beyond the bulk boundary in absolute wrapped z. A water may straddle the
+periodic boundary. No restraint holds it there. Site indices belong to A.
+A lack of suitable waters fails that edge. There is no change of method for
+`water_to_ion`.
+
+RBFE keeps GCMC enabled by default with `water_to_ion`. The charged benchmark
+protocols explicitly turn it off. GCMC, GCNCMC, relocation and Water-Swap exclude
+the transforming waters from their ghost and move pools. The screening potential
+uses the starting water charges and omits the soft-core oxygen LJ interaction.
+The full-energy Metropolis correction accounts for the difference. Efficiency
+near a mobile ion and GPU stability still need measurement.
 
 The fixed 24-window schedule uses `lambda_schedule: {mode: fixed, windows: 24}`.
 Adaptive overlap, BAR and ALS followed by BAR use the same Hamiltonian. The
@@ -721,6 +740,9 @@ the path, schedule, placement and water method independently.
 | `alchemy.ligand_lj_lrc` | false | [GrandFEP hybrid force](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/relative.py#L3745-L3752). OpenMM integral in NPT and the equivalent analytic term for a changing water mask at constant volume. |
 | `sampling.trajectory_interval_ps` | null | [GrandFEP base.py](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/sampler/base.py#L1912) wraps molecules. cuFEP stores compressed snapshots and exports per-window DCD and JSONL on demand. |
 | `mapping.*` | Kartograf's defaults | Kartograf (Ries et al. 2024); the defaults of OpenFE's relative protocol (since openfe 1.7) |
+| `alchemy.charge_change` | none | A change of formal charge requires explicit `water_to_ion`. [Mey et al., §7.2.3](https://pmc.ncbi.nlm.nih.gov/articles/PMC8388617/) discuss co-alchemical ions. The water sites and compensation of each PME coefficient are cuFEP choices. |
+| `alchemy.ion_min_distance_nm` | 0.8 nm | cuFEP initial separation for solvent counterions and transforming waters. This construction setting neither restrains the sites nor tests trajectory quality. |
+| `alchemy.same_charge_balance` | solvent_ions | [Petrov et al.](https://pmc.ncbi.nlm.nih.gov/articles/PMC10809403/) discuss avoiding net-charge changes. The two equal-charge paths and the switch of both legs to `mapped_core` on ion shortage are cuFEP choices. |
 | `alchemy.softcore_alpha` | 0.85 | Gapsys et al. 2012; OpenFE's `softcore_alpha` |
 | `alchemy.dummy_bonded_terms` | separated | the owner's decision of 2026-11-30 (plan of 2026-11-28, issue #27): the terms of Fleck, Wieder and Boresch 2021 (three nonredundant terms per dummy), with the dihedral that anchors a dummy of a dual or triple junction counted from an atom on its bridge, which is cuFEP's own ("Hybrid topology" above, with what was measured); `all` keeps every bonded term of a dummy, as OpenFE's hybrid topology does, and was the default until then |
 | `network.*` | LOMAP, score 0.4, every ligand in a cycle, paths of at most 6 edges | lomap2's defaults of `generate_lomap_network`, with which the OpenFE benchmark (Baumann et al. 2026) planned its networks |
