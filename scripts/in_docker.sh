@@ -94,6 +94,7 @@ ARGS=(--user "$(id -u):$(id -g)" -v "$ROOT":/work -w "$WORKDIR"
       --shm-size="${SHM_SIZE:-16g}" --ulimit core=0
       -e PYTHONPATH=/work/src
       -e CUFEP_DATA=/work
+      -e XDG_CACHE_HOME=/tmp
       -e CUDA_MPS_PIPE_DIRECTORY=/tmp/cufep-no-mps
       -e OPENMM_CPU_THREADS="${OPENMM_CPU_THREADS:-4}")
 if [[ "$GPUS" == all ]]; then

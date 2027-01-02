@@ -128,7 +128,7 @@ RUN micromamba run -n cufep pip install --no-deps /opt/cufep \
  && cp /opt/cufep/LICENSE /licenses/cuFEP-LICENSE
 
 # A world-writable home so the image works with `--user $(id -u):$(id -g)`.
-RUN mkdir -p /home/cufep /work && chmod 1777 /home/cufep /work
+RUN mkdir -p /home/cufep/.cache /work && chmod 1777 /home/cufep /home/cufep/.cache /work
 ENV HOME=/home/cufep \
     CUFEP_DATA=/opt/cufep \
     PATH=/opt/conda/envs/cufep/bin:${PATH} \

@@ -838,6 +838,26 @@ class RelocationError(ValueError):
     stops_the_leg = True
 
 
+def exchangeable_waters(topology, excluded_waters=()):
+    """Ordinary waters in topology order, excluding complete water-to-ion residues."""
+    excluded = {frozenset(sites) for sites in excluded_waters}
+    if len(excluded) != len(excluded_waters):
+        raise RelocationError("duplicate alchemical water")
+    waters = []
+    for residue in topology.residues():
+        if residue.name != "HOH":
+            continue
+        if excluded:
+            sites = frozenset(a.index for a in residue.atoms())
+            if sites in excluded:
+                excluded.remove(sites)
+                continue
+        waters.append(residue)
+    if excluded:
+        raise RelocationError("alchemical waters must be complete water residues")
+    return waters
+
+
 def check_cell(box: np.ndarray, radius_nm: float, cutoff_nm: float) -> None:
     """The sphere and the cutoff must be less than half the smallest height of the cell: else the
     nearest image of a water does not decide its region, nor that of an atom its interaction.
@@ -852,11 +872,11 @@ def check_cell(box: np.ndarray, radius_nm: float, cutoff_nm: float) -> None:
 def relocation_spec(system, topology, positions: np.ndarray, box: np.ndarray, ligand, cutoff_nm: float,
                     softcore_alpha: float, softcore_b: int, temperature_K: float, trial_poses: int,
                     inner_fraction: float | None, interval_ps: float, radius_margin_nm: float,
-                    *, fixed_radius_nm: float | None = None) -> RelocationSpec:
+                    *, fixed_radius_nm: float | None = None, excluded_waters=()) -> RelocationSpec:
     """What a mover needs, from the fully interacting ``system`` of a leg (the one the alchemical
     System is made from), its ``topology`` and the pose that was prepared (``positions``, ``box``).
 
-    The waters that can be moved are the residues named HOH: all of them. As in the paper they
+    The waters that can be moved are the HOH residues except co-alchemical sites. As in the paper they
     must be alike (the same charge and Lennard-Jones parameters site by site) and must not
     interact within themselves (every nonbonded exception inside one is zero), so that the energy
     of a water with everything else is the energy of its sites with all other atoms. The sphere
@@ -874,9 +894,7 @@ def relocation_spec(system, topology, positions: np.ndarray, box: np.ndarray, li
     mass = np.array([system.getParticleMass(i).value_in_unit(u.dalton) for i in range(system.getNumParticles())])
     atoms = list(topology.atoms())
     waters = []
-    for residue in topology.residues():
-        if residue.name != "HOH":
-            continue
+    for residue in exchangeable_waters(topology, excluded_waters):
         members = [a.index for a in residue.atoms()]
         oxygen = [i for i in members if atoms[i].element is not None and atoms[i].element.symbol == "O"]
         if len(oxygen) != 1:

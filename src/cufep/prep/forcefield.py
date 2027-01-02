@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import openmm as mm
 import openmm.app as app
 import openmm.unit as unit
 
 from cufep.steps import HMR_THRESHOLD_AMU
+
+PHOSPHORYLATED = frozenset({"SEP", "TPO", "PTR", "S1P", "T1P", "Y1P"})
 
 
 @dataclass
@@ -17,6 +20,21 @@ class ForceFieldSpec:
     lipid: str | None = "amber19/lipid21.xml"
     ligand: str = "openff-2.2.1"
     extra: tuple[str, ...] = ()
+    phosphorylated: bool = False
+
+    @classmethod
+    def from_config(cls, cfg) -> ForceFieldSpec:
+        return cls(protein=cfg.protein, water=cfg.water, lipid=cfg.lipid, ligand=cfg.ligand,
+                   phosphorylated=cfg.phosphorylated)
+
+
+def _phosphate_files() -> tuple[Path, Path]:
+    import openmmforcefields
+
+    # The phosaa14SB parameters refer to types N, CT, P etc., not the prefixed protein-N of
+    # OpenMM's built-in protein-only XML. Use the pair distributed together in AmberTools.
+    amber = Path(openmmforcefields.__file__).parent / "ffxml" / "amber"
+    return amber / "ff14SB.xml", amber / "phosaa14SB.xml"
 
 
 @dataclass
@@ -41,7 +59,20 @@ def make_forcefield(spec: ForceFieldSpec, ligands=(), include_lipid: bool = Fals
     if include_lipid and spec.lipid:
         files.append(spec.lipid)
     files.extend(spec.extra)
+    if spec.phosphorylated:
+        if spec.protein != ForceFieldSpec.protein:
+            raise ValueError("forcefield.phosphorylated requires amber14/protein.ff14SB.xml")
+        base, extension = _phosphate_files()
+        files[0] = str(base)
+        files.append(str(extension))
     forcefield = app.ForceField(*files)
+    residues = set(PHOSPHORYLATED) if spec.phosphorylated else set()
+    forcefield._cufep_templates = {name: forcefield._templates[name] for name in residues}
+    ligands = tuple(ligands)
+    if len(ligands) > 1:
+        from cufep.prep.cofactors import check_unique_templates
+
+        check_unique_templates(ligands, forcefield)
     molecules = [lig.offmol for lig in ligands]
     if molecules:
         from openmmforcefields.generators import SMIRNOFFTemplateGenerator

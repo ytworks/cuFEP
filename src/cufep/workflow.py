@@ -385,8 +385,8 @@ def check_manual_anchors(cfg: Config, lig_dir: Path) -> None:
 WATER_CLASH_NM = 0.22
 
 
-def check_ligand(ligand) -> None:
-    """Stop on a ligand that cuFEP cannot treat (a net charge).
+def check_ligand(ligand, cfg: Config | None = None) -> None:
+    """An absolute calculation of a charged ligand needs an explicit charge path.
 
     Earlier versions also stopped on a ligand with less than half of its heavy atoms near the protein,
     one closer than 0.2 nm to a protein atom or 0.3 nm to a metal ion, and warned of a metal ion within
@@ -394,11 +394,10 @@ def check_ligand(ligand) -> None:
     """
     from cufep.prep.ligand import LigandError
 
-    if ligand.formal_charge != 0:
+    if getattr(ligand, "formal_charge", 0) and (cfg is None or cfg.alchemy.charge_change != "counterion"):
         raise LigandError(
-            f"ligand '{ligand.name}' has formal charge {ligand.formal_charge:+d}. Charged ligands need a "
-            "finite-size/co-alchemical ion treatment that cuFEP 0.1 does not have. Provide a neutral "
-            "protonation state, or wait for charged-ligand support.")
+            f"ligand '{ligand.name}' has formal charge {ligand.formal_charge:+d}. "
+            "Use alchemy.charge_change: counterion for charged ligands.")
 
 
 def _remove_clashing_waters(modeller, ligand_xyz_nm: np.ndarray) -> int:
@@ -424,7 +423,8 @@ def _solute_of(topology, ligand_atoms) -> dict:
     prepared system records them (:func:`_write_system`, :func:`load_prepared`)."""
     from cufep.prep.protein import AMINO_ACIDS, CAPS
 
-    protein = [a.index for a in topology.atoms() if a.residue.name in AMINO_ACIDS or a.residue.name in CAPS]
+    protein = [a.index for a in topology.atoms() if a.residue.name in AMINO_ACIDS or a.residue.name in CAPS
+               or (a.residue.name.startswith("X") and a.residue.name[1:].isdigit())]
     ligand = [int(i) for i in ligand_atoms]
     return {"topology": topology, "protein": protein, "ligand": ligand, "solute": sorted(set(protein) | set(ligand))}
 
@@ -457,6 +457,7 @@ def load_prepared(prep_dir: Path, name: str) -> dict:
     info_file = Path(prep_dir) / "prep.json"
     info = json.loads(info_file.read_text()) if info_file.exists() else {}
     return {"input_chains": info.get("input_chains"),       # None for a preparation of an earlier version
+            **({"charge": info["charge"][name]} if name in info.get("charge", {}) else {}),
             "ligand_json": Path(prep_dir) / "ligand.json",   # the prepared ligand, where it is (softened_axes_of)
             "system_xml": (prep_dir / f"{name}_system.xml").read_text(),
             "topology": topology_from_dict(json.loads((prep_dir / f"{name}_topology.json").read_text())),
@@ -793,7 +794,7 @@ def leg_seed(cfg: Config, repeat: int, leg: str) -> int:
 #: analysed (recorded whole, the alchemy section would differ from theirs by a key, and every
 #: stored leg would be refused); at another value it is written, and differs from samples that
 #: do not have it.
-ALCHEMY_SETTINGS_ADDED = {"softcore_b": 1, "annihilate_electrostatics": False,
+ALCHEMY_SETTINGS_ADDED = {"softcore_b": 1, "annihilate_electrostatics": False, "charge_change": "none",
                           # the path of a leg (cufep.alchemy.paths): that of the first versions
                           "restraint_schedule": "sequential", "torsion_softening": "off"}
 
@@ -1256,11 +1257,13 @@ def leg_system(cfg: Config, prep: dict, leg: str):
     return system, spec
 
 
-def alchemy_record(cfg: Config, leg: str | None = None) -> dict:
+def alchemy_record(cfg: Config, leg: str | None = None, charge: dict | None = None) -> dict:
     """The ``alchemy`` section as the conditions of samples record it (ALCHEMY_SETTINGS_ADDED). For the solvent
     ``leg`` without ``restraint_schedule``: that leg has no restraint, so its System, its states and its samples
     are the same whatever the setting is, and its record does not name it."""
     record = cfg.alchemy.model_dump(mode="json")
+    if charge is None:  # a neutral ligand in a file of both kinds uses the ordinary System
+        record.pop("charge_change", None)
     if leg == "solvent":
         record.pop("restraint_schedule", None)
     return {key: value for key, value in record.items()
@@ -1348,16 +1351,18 @@ def fixed_cell_of(leg_dir: Path) -> np.ndarray | None:
     return None
 
 
-def samples_settings(cfg: Config, leg: str | None = None) -> dict:
+def samples_settings(cfg: Config, leg: str | None = None, charge: dict | None = None) -> dict:
     """The settings that the samples of a leg depend on and that their other recorded conditions
     (states, temperature, pressure, dynamics, System checksum) do not name in the words of the
     configuration: the soft-core and the electrostatics inside the ligand, REST2, the length of an
     iteration and the tail correction; and, for the ``leg`` that has them (the complex leg), the
     water relocation moves. The moves are written only where they are made, so that the samples
     of every leg without them, also those of earlier versions, have the record they had."""
-    settings = {"alchemy": alchemy_record(cfg, leg), "rest2": cfg.sampling.rest2.model_dump(mode="json"),
+    settings = {"alchemy": alchemy_record(cfg, leg, charge), "rest2": cfg.sampling.rest2.model_dump(mode="json"),
                 "time_per_iteration_ps": float(cfg.sampling.time_per_iteration_ps),
                 "tail": None if cfg.analysis.lrc == "none" else {"cutoff_nm": float(cfg.analysis.lrc_cutoff_nm)}}
+    if charge is not None:
+        settings["charge"] = charge
     if cfg.sampling.gamd.enabled:
         settings["gamd"] = cfg.sampling.gamd.model_dump(mode="json")
     if leg == "complex" and cfg.sampling.relocation_mc.enabled:
@@ -1482,7 +1487,7 @@ def with_boosted_starts(cfg: Config, leg: str, schedule, configs: tuple) -> tupl
     return tuple(np.concatenate([np.asarray(a), np.asarray(a)[rows]]) for a in configs)
 
 
-def windows_settings(cfg: Config, leg: str | None = None) -> dict:
+def windows_settings(cfg: Config, leg: str | None = None, charge: dict | None = None) -> dict:
     """The settings of the System that the start configurations of the lambda windows of a leg
     were made with, and its windows too where the same precalculation chose them: the soft-core
     and the electrostatics inside the ligand, and REST2. (What else the System depends on is
@@ -1491,7 +1496,9 @@ def windows_settings(cfg: Config, leg: str | None = None) -> dict:
     keeps them, and its log says so every time. With the receptor confined
     (``receptor_reorganization.mode: confine_release``, the complex leg) the settings of its region
     are among them, and only then."""
-    settings = {"alchemy": alchemy_record(cfg, leg), "rest2": cfg.sampling.rest2.model_dump(mode="json")}
+    settings = {"alchemy": alchemy_record(cfg, leg, charge), "rest2": cfg.sampling.rest2.model_dump(mode="json")}
+    if charge is not None:
+        settings["charge"] = charge
     if cfg.sampling.gamd.enabled:
         settings["gamd"] = cfg.sampling.gamd.model_dump(mode="json")
     if receptor_confined(cfg, leg):
@@ -1499,12 +1506,13 @@ def windows_settings(cfg: Config, leg: str | None = None) -> dict:
     return settings
 
 
-def start_record(cfg: Config, schedule, how: dict, leg: str | None = None) -> dict:
+def start_record(cfg: Config, schedule, how: dict, leg: str | None = None, charge: dict | None = None) -> dict:
     """What is written with the start configurations of the lambda windows of a leg (``made_with``
     of ``start_configs.npz``): how they were made (``how``: the way, and whether this
     precalculation chose the windows or they were given), the settings of the System they were
     made with (:func:`windows_settings`) and the windows they are of."""
-    return {**how, "settings": windows_settings(cfg, leg), "states": [state.to_dict() for state in schedule.states]}
+    return {**how, "settings": windows_settings(cfg, leg, charge),
+            "states": [state.to_dict() for state in schedule.states]}
 
 
 def start_record_of(start_file: Path) -> dict:
@@ -1567,6 +1575,8 @@ def check_windows_settings(made: dict, settings: dict, where: Path, log=print) -
     (:func:`windows_settings` for the ABFE; a relative leg has its own)."""
     stored = made.get("settings")
     if stored is None:
+        if "charge" in settings:
+            raise WorkflowError(f"{where}: no record of the requested charge protocol. Use --reschedule.")
         if "water_swap" in settings or (settings.get("gcmc") or {}).get("ncmc"):
             raise WorkflowError(f"{where}: no record of the requested water protocol. Use --reschedule.")
         log(f"the lambda windows of this leg and their start configurations: {where} was written by a version that "
@@ -1624,6 +1634,24 @@ def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: 
                                   softcore_b=cfg.alchemy.softcore_b,
                                   softened_axes=None if ligand_axes is None else
                                   [(prep["ligand"][i], prep["ligand"][j]) for i, j in ligand_axes])
+    charge = prep.get("charge")
+    charge_solute = []
+    if charge is not None:
+        from cufep.alchemy.charge import heavy_solute
+        from cufep.alchemy.counterion import install, select_ions
+
+        if cfg.alchemy.charge_change != "counterion":
+            raise WorkflowError("the prepared system requires alchemy.charge_change: counterion")
+        actual = select_ions(system, prep["topology"], prep["positions"], prep["box"], prep["ligand"],
+                             charge["formal_charge_e"], cfg.forcefield.water)
+        if actual != charge:
+            raise WorkflowError("the prepared counterions differ from the solvated system")
+        charge_solute = heavy_solute(prep["topology"], prep["solute"])
+        install(alch, charge, gcmc)
+    elif cfg.alchemy.charge_change == "counterion":
+        from cufep.alchemy.charge import require_charge
+
+        require_charge(math.fsum(p[0] for p in alch.ligand_parameters), what="ligand without a counterion")
     if restraint is not None:
         from cufep.alchemy.lddm import SphericalEulerRestraint
 
@@ -1679,6 +1707,7 @@ def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: 
         except RelocationError as exc:
             raise WorkflowError(f"sampling.relocation_mc cannot be used with this system: {exc}") from exc
     return SimpleNamespace(alch=alch, xml=xml, tail=tail, rest2_on=rest2_on, hot_atoms=hot_atoms,
+                           charge=charge, charge_solute=charge_solute,
                            hot_residues=hot_residues, relocation=relocation, gcmc=gcmc, gamd=gamd,
                            leg="complex" if is_complex else "solvent", path=leg_path, ligand_axes=ligand_axes)
 
@@ -1698,6 +1727,14 @@ def leg_spec(cfg: Config, built, states: list[dict], barostat: str, timestep_fs:
     iteration_ps = cfg.sampling.time_per_iteration_ps
     # a leg with grand canonical moves of water has no barostat: its cell is fixed (alchemical_box)
     fixed_cell = getattr(built, "gcmc", None) is not None
+    charge = getattr(built, "charge", None)
+    settings = samples_settings(cfg, getattr(built, "leg", None), charge)
+    if charge:
+        from cufep.alchemy.charge import total_charges
+        from cufep.engine.protocol import state_from_dict
+
+        more["charge_totals"] = total_charges(built.alch.system, [state_from_dict(s) for s in states])
+        more["charge_solute"] = built.charge_solute
     return LegSpec(
         name=more.pop("name", "leg"),
         system_xml=built.xml,
@@ -1719,7 +1756,7 @@ def leg_spec(cfg: Config, built, states: list[dict], barostat: str, timestep_fs:
         seed=seed,
         cpu_threads=cfg.resources.cpu_threads_per_worker,
         lrc=built.tail,
-        settings=samples_settings(cfg, getattr(built, "leg", None)),
+        settings=settings,
         relocation=getattr(built, "relocation", None),
         gcmc=getattr(built, "gcmc", None),
         box_safety=1.3 if barostat == "membrane" and not fixed_cell else None,
@@ -1761,8 +1798,13 @@ def conditions_of_this_run(cfg: Config, lig_dir: Path, leg: str, repeat: int, pr
     restraint = restraint_from_dict(json.loads((leg_dir / "restraint.json").read_text())["restraint"]) \
         if is_complex else None
     system, gcmc = leg_system(cfg, prep, leg)
+    receptor = None
+    if receptor_confined(cfg, leg):
+        from cufep.receptor_cycle import check_stored_restraint
+
+        receptor = check_stored_restraint(cfg, leg_dir, lambda _line: None)
     built = alchemical_leg(
-        cfg, system, prep, alchemical_box(eq, gcmc, leg_dir), restraint, is_complex, gcmc
+        cfg, system, prep, alchemical_box(eq, gcmc, leg_dir), restraint, is_complex, gcmc, receptor=receptor
     )
     schedule = Schedule.load(leg_dir / "schedule.yaml")
     barostat = prep_info["complex_barostat"] if is_complex else "isotropic"
@@ -1986,7 +2028,8 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
         if start_file.exists():
             made = start_record_of(start_file)
             if starts_are_of(made, schedule):         # start configurations of other windows are made again
-                check_windows_settings(made, windows_settings(cfg, leg), start_file, quiet)
+                charge = (prep_info.get("charge") or {}).get(leg)
+                check_windows_settings(made, windows_settings(cfg, leg, charge), start_file, quiet)
         has_starts = has_starts_of(leg_dir, schedule)
     n_stored, conditions = stored_conditions(leg_dir / "hrex")
     if n_stored == 0:
@@ -1994,7 +2037,10 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
         # again the leg holds the conditions recorded with that checkpoint against those of this run
         # (cufep.engine.leg.check_kept_windows), after the run has written its record: they are compared here,
         # as those of samples are (third review of PR #21, the class of the relative leg's)
-        conditions = None if has_starts or windows is None else start_conditions(leg_dir)
+        needs_check = prep_info.get("charge") or (not has_starts and windows is not None)
+        conditions = start_conditions(leg_dir) if needs_check else None
+        if conditions is None and prep_info.get("charge") and (leg_dir / "hrex" / "checkpoint.npz").exists():
+            raise ConditionsError(f"{leg_dir}: counterion checkpoint without sampling conditions")
         if conditions is None:
             samples_have_their_windows()
             return
@@ -2012,6 +2058,8 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
     if conditions is None:
         from cufep.sampling.storage import stored_attributes
 
+        if prep_info.get("charge"):
+            raise ConditionsError(f"{leg_dir}: counterion samples without sampling conditions")
         used_timestep = (
             float(np.load(equil_file)["timestep_fs"]) if equil_file.exists() else float(cfg.dynamics.timestep_fs)
         )
@@ -2045,7 +2093,18 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
                 **conditions}
     differing = [f"{key}: {recorded[key]} -> {value}" for key, value in current.items()
                  if key in recorded and not _same(recorded[key], value)]
-    if isinstance(conditions.get("settings"), dict):
+    if prep_info.get("charge"):
+        from cufep.alchemy.charge import check_charge_checkpoint
+
+        # Both the atom numbers in the record and the actual PME offsets in the System must agree.
+        check_charge_checkpoint(leg_dir / "hrex", conditions)
+        current = conditions_of_this_run(cfg, lig_dir, leg, repeat, prep_info,
+                                         str(conditions.get("backend") or cfg.backend.name), n_stored)
+        if (not (conditions.get("settings") or {}).get("charge") or not conditions.get("system_sha256")
+                or not conditions.get("charge_totals_e")):
+            raise ConditionsError(f"{leg_dir}: missing counterion conditions")
+        differing += conditions_differences(conditions, current)
+    elif isinstance(conditions.get("settings"), dict):
         differing += settings_differences(conditions["settings"], samples_settings(cfg, leg))
     elif not differing:
         # samples that record their conditions without the settings behind them: all their conditions,
@@ -2061,6 +2120,7 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
 def check_prepared(cfg: Config, ligand, lig_dir: Path, membrane: bool, box_shape: str, log=print) -> dict | None:
     """The record of the prepared systems of a ligand if they exist and this run can use them (None
     if there are none yet); raises WorkflowError if they were made from other input or settings."""
+    check_ligand(ligand, cfg)
     done = lig_dir / "prep" / "prep.json"
     if not done.exists():
         return None
@@ -2070,6 +2130,28 @@ def check_prepared(cfg: Config, ligand, lig_dir: Path, membrane: bool, box_shape
                     contradictions=prep_contradictions(info, ligand.name, membrane, box_shape,
                                                        cfg.membrane.complex_leg))
     from cufep.prep.solvate import box_height_problem
+
+    if getattr(ligand, "formal_charge", 0) or "charge" in info:
+        import openmm as mm
+
+        from cufep.alchemy.counterion import cycle_identity, select_ions
+
+        records = info.get("charge") or {}
+        if (not info.get("made_from") or not getattr(ligand, "formal_charge", 0)
+                or set(records) != {"complex", "solvent"}):
+            raise WorkflowError(f"{ligand.name}: missing or inconsistent counterion preparation")
+        try:
+            if cycle_identity(records["complex"]) != cycle_identity(records["solvent"]):
+                raise WorkflowError(f"{ligand.name}: incompatible counterions in the two prepared systems")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise WorkflowError(f"{ligand.name}: invalid counterion preparation ({exc})") from exc
+        for leg, record in records.items():
+            prepared = load_prepared(done.parent, leg)
+            actual = select_ions(mm.XmlSerializer.deserialize(prepared["system_xml"]), prepared["topology"],
+                                 prepared["positions"], prepared["box"], prepared["ligand"],
+                                 ligand.formal_charge, cfg.forcefield.water)
+            if actual != record:
+                raise WorkflowError(f"{ligand.name}: the {leg} counterions differ from the prepared system")
 
     # a box an earlier version made too small for the cutoff: refused before any MD
     for leg in ("complex", "solvent", BILAYER_COMPLEX):
@@ -2119,6 +2201,8 @@ def prep_made_from(cfg: Config, ligand, membrane: bool, box_shape: str) -> dict:
     return {
         "protein_sha256": hashlib.sha256(protein.read_bytes()).hexdigest() if protein.exists() else "file not found",
         "ligand": ligand.digest(),                      # chemistry and coordinates of the SDF record
+        **({"charge": {"method": cfg.alchemy.charge_change, "formal_charge_e": ligand.formal_charge}}
+           if getattr(ligand, "formal_charge", 0) else {}),
         "cofactors": data["system"]["cofactors"],
         "forcefield": data["forcefield"],
         "dynamics": {k: data["dynamics"][k] for k in ("cutoff_nm", "hmr_mass_amu", "constraints")},
@@ -3650,9 +3734,8 @@ def receptor_in_its_environment(cfg: Config, protein, ligand, bilayer: bool, mem
     from cufep.prep.forcefield import ForceFieldSpec, SystemSpec, create_system, make_forcefield
     from cufep.prep.solvate import SolvationSpec, combine, ligand_atom_indices, min_box_height_nm, solvate
 
-    ligands = [] if ligand is None else [ligand]
-    ffspec = ForceFieldSpec(protein=cfg.forcefield.protein, water=cfg.forcefield.water,
-                            lipid=cfg.forcefield.lipid, ligand=cfg.forcefield.ligand)
+    ligands = ([] if ligand is None else [ligand]) + list(getattr(protein, "cofactors", ()))
+    ffspec = ForceFieldSpec.from_config(cfg.forcefield)
     if forcefield is None:
         forcefield = make_forcefield(ffspec, ligands, include_lipid=membrane)
     sysspec = SystemSpec(cutoff_nm=cfg.dynamics.cutoff_nm, hydrogen_mass_amu=cfg.dynamics.hmr_mass_amu,
@@ -3705,15 +3788,16 @@ def prepare_ligand(cfg: Config, ligand, protein, lig_dir: Path, membrane: bool, 
     info = check_prepared(cfg, ligand, lig_dir, membrane, box_shape, log)
     if info is not None:
         return info
-    prep_dir.mkdir(parents=True, exist_ok=True)
-    check_ligand(ligand)
+    if not ligand.formal_charge:
+        prep_dir.mkdir(parents=True, exist_ok=True)
     warnings: list[str] = []
     t0 = time.perf_counter()
-    assign_partial_charges(ligand, cfg.forcefield.ligand_charges, cache_dir=cfg.output.dir / "cache")
+    # The two charged boxes must be checked before any preparation (including the cache) is published.
+    assign_partial_charges(ligand, cfg.forcefield.ligand_charges,
+                           cache_dir=None if ligand.formal_charge else cfg.output.dir / "cache")
     log(f"{ligand.name}: partial charges ({cfg.forcefield.ligand_charges}) in {time.perf_counter() - t0:.0f} s")
-    ffspec = ForceFieldSpec(protein=cfg.forcefield.protein, water=cfg.forcefield.water,
-                            lipid=cfg.forcefield.lipid, ligand=cfg.forcefield.ligand)
-    forcefield = make_forcefield(ffspec, [ligand], include_lipid=membrane)
+    ffspec = ForceFieldSpec.from_config(cfg.forcefield)
+    forcefield = make_forcefield(ffspec, [ligand, *getattr(protein, "cofactors", ())], include_lipid=membrane)
     sysspec = SystemSpec(cutoff_nm=cfg.dynamics.cutoff_nm, hydrogen_mass_amu=cfg.dynamics.hmr_mass_amu,
                          constraints="hbonds" if cfg.dynamics.constraints in ("auto", "hbonds") else "none")
     # Every box height is at least 3 x cutoff for the cuPotential plugin and 2 x cutoff for stock
@@ -3742,15 +3826,12 @@ def prepare_ligand(cfg: Config, ligand, protein, lig_dir: Path, membrane: bool, 
     if for_restraint is not None:
         solute_correspondence(_solute_of(for_restraint["modeller"].topology, for_restraint["ligand"]),
                               _solute_of(built["modeller"].topology, built["ligand"]))
-        _write_system(prep_dir, BILAYER_COMPLEX, for_restraint["modeller"], for_restraint["system"],
-                      for_restraint["ligand"])
         restraint_record = {"name": BILAYER_COMPLEX, "barostat": for_restraint["barostat"],
                             "n_atoms": for_restraint["system"].getNumParticles(),
                             "membrane_info": for_restraint["membrane_info"]}
         warnings += [note for note in for_restraint["notes"] if note.startswith("membrane: ")]
     warnings += built["notes"]
     barostat, membrane_info = built["barostat"], built["membrane_info"]
-    _write_system(prep_dir, "complex", built["modeller"], built["system"], built["ligand"])
     n_complex = built["system"].getNumParticles()
 
     # ---- ligand in solvent -----------------------------------------------------------------
@@ -3760,7 +3841,30 @@ def prepare_ligand(cfg: Config, ligand, protein, lig_dir: Path, membrane: bool, 
                                                 ionic_strength_M=ionic, min_edge_nm=min_edge))
     _check_box(modeller, cfg.dynamics.cutoff_nm, f"{ligand.name}: the solvated ligand")
     system = create_system(forcefield, modeller.topology, sysspec)
-    _write_system(prep_dir, "solvent", modeller, system, ligand_atom_indices(modeller.topology))
+    solvent_ligand = ligand_atom_indices(modeller.topology)
+    charge = {}
+    if ligand.formal_charge:
+        import openmm.unit as unit
+
+        from cufep.alchemy.counterion import cycle_identity, select_ions
+
+        def selection(m, physical, atoms, water):
+            return select_ions(physical, m.topology, np.asarray(m.positions.value_in_unit(unit.nanometer)),
+                               np.asarray(m.topology.getPeriodicBoxVectors().value_in_unit(unit.nanometer)),
+                               atoms, ligand.formal_charge, water)
+
+        charge = {"complex": selection(built["modeller"], built["system"], built["ligand"],
+                                       cfg.bilayer_water if in_leg else cfg.forcefield.water),
+                  "solvent": selection(modeller, system, solvent_ligand, cfg.forcefield.water)}
+        if cycle_identity(charge["complex"]) != cycle_identity(charge["solvent"]):
+            raise WorkflowError("the two legs require the same water model and matching counterions")
+        prep_dir.mkdir(parents=True, exist_ok=True)
+
+    if for_restraint is not None:
+        _write_system(prep_dir, BILAYER_COMPLEX, for_restraint["modeller"], for_restraint["system"],
+                      for_restraint["ligand"])
+    _write_system(prep_dir, "complex", built["modeller"], built["system"], built["ligand"])
+    _write_system(prep_dir, "solvent", modeller, system, solvent_ligand)
     publish_text(prep_dir / "ligand.json", ligand.offmol.to_json())
     info = {"ligand": ligand.name, "n_atoms_complex": n_complex, "n_atoms_solvent": system.getNumParticles(),
             "complex_barostat": barostat, "membrane": membrane, "box_shape": box_shape,
@@ -3772,6 +3876,8 @@ def prepare_ligand(cfg: Config, ligand, protein, lig_dir: Path, membrane: bool, 
     if restraint_record is not None:
         # the system of the MD from which the restraint is chosen, where it is not the one of the alchemical run
         info["restraint_system"] = restraint_record
+    if charge:
+        info["charge"] = charge
     publish_text(done, json.dumps(info, indent=1))       # last: the mark that the preparation is complete
     log(f"{ligand.name}: complex {n_complex} atoms, solvent leg {system.getNumParticles()} atoms"
         + (f"; complex in the bilayer, for the MD of the restraint, {restraint_record['n_atoms']} atoms"
@@ -5684,7 +5790,9 @@ def run_leg(job: LegJob) -> dict:
                 raise WorkflowError(f"lambda_schedule.file is set but there is no schedule at {src}")
             given = given_schedule(src, job.leg, stages, rest2.scale if rest2_on else 1.0, leg_path=leg_path)
             _check_external_gamd(given, cfg.sampling.gamd.enabled)
-        stored = stored_windows(leg_dir, job.leg, stages, windows_settings(cfg, job.leg), log, leg_path=built.path)
+        charge = getattr(built, "charge", None)
+        settings = windows_settings(cfg, job.leg, charge)
+        stored = stored_windows(leg_dir, job.leg, stages, settings, log, leg_path=built.path)
         if stored is not None:
             schedule, configs, made = stored
             check_reuse(run, schedule, timestep_fs)
@@ -5837,7 +5945,7 @@ def run_leg(job: LegJob) -> dict:
                 if keeps:
                     # samples taken up as they were made keep their start (unknown without a record of these
                     # windows); how the file was made now is said apart (reviews of PR #18)
-                    made_with = kept_start_record(leg_dir, schedule, windows_settings(cfg, job.leg), made_with, log)
+                    made_with = kept_start_record(leg_dir, schedule, settings, made_with, log)
             elif ls.mode_of(job.leg) == "thermodynamic_length":
                 # the windows of the configuration, as many per stage, placed at equal steps of the thermodynamic
                 # length that a first placement at their given values measures (cufep.alchemy.thermodynamic_length)
@@ -5876,7 +5984,7 @@ def run_leg(job: LegJob) -> dict:
                 from cufep.engine.leg import calibrate_given
 
                 cfgs = calibrate_given(run, pool_spec, alch.system, schedule, cfgs)
-            configs = publish_windows(leg_dir, schedule, cfgs, start_record(cfg, schedule, made_with, job.leg),
+            configs = publish_windows(leg_dir, schedule, cfgs, start_record(cfg, schedule, made_with, job.leg, charge),
                                       leg=job.leg, ligand=job.ligand, repeat=job.repeat, seed=seed,
                                       backend=backend_name)
             windows_origin = made_with.get("origin_not_recorded")
@@ -6824,6 +6932,15 @@ def leg_result_from_samples(leg_dir: Path, analysis, run: dict, samples: dict | 
             # excess chemical potential and standard volume of water. The complex legs of the repeats of a ligand
             # must agree in it before they are combined (water_moves_differences; issue #20)
             result["water_moves"] = water_moves_of(of["attrs"].get("conditions"))
+    charge = _counterions_of_samples(leg_dir, of["conditions"])
+    if charge or "ion_distances" in of["samples"]:
+        from cufep.alchemy.charge import distance_statistics
+
+        distances = distance_statistics(of["samples"], of["first"])
+        if (not charge or not distances or len(distances) != len(charge["windows"])
+                or any(len(d) != len(charge["sites"]["atoms"]) for d in distances)):
+            raise WorkflowError(f"{leg_dir}: missing or inconsistent counterion records")
+        result["charge"] = dict(charge, distances=distances)
     confined = receptor_restraint_of_samples(leg_dir, of["conditions"])
     if confined is not None:
         # a complex leg whose samples were made with the receptor confined: the restraint it was confined by.
@@ -7166,6 +7283,31 @@ def samples_analysis_problems(leg_dir: Path, analysis) -> list[str]:
     return [f"the tail correction of their production cannot be estimated: {why}"] if why else []
 
 
+def _check_prepared_counterions(leg_dir: Path, charge: dict | None) -> None:
+    """In a run directory each repeat must refer to the same prepared ions. Archives stand alone."""
+    leg_dir = Path(leg_dir)
+    if leg_dir.name not in ("complex", "solvent") or not leg_dir.parent.name.startswith("repeat_"):
+        return
+    prep = _read_json(leg_dir.parent.parent / "prep" / "prep.json")
+    if prep is not None and ((prep.get("charge") or {}).get(leg_dir.name) != (charge or {}).get("sites")):
+        raise WorkflowError(f"{leg_dir}: the counterions differ from the prepared system")
+
+
+def _counterions_of_samples(leg_dir: Path, conditions: dict) -> dict | None:
+    charge = None
+    settings = conditions.get("settings") or {}
+    if ("charge_totals_e" in conditions or "charge" in settings
+            or (settings.get("alchemy") or {}).get("charge_change") == "counterion"):
+        from cufep.alchemy.counterion import from_conditions
+
+        try:
+            charge = from_conditions(conditions)
+        except (KeyError, ValueError, TypeError) as exc:
+            raise WorkflowError(f"{leg_dir}: invalid counterion samples ({exc})") from exc
+    _check_prepared_counterions(leg_dir, charge)
+    return charge
+
+
 def with_cycle_conditions(leg_dir: Path, data: dict) -> dict:
     """The result ``data`` of a leg with the condition of the cycle that it lacks and that its
     samples record: whether the electrostatics inside the ligand were annihilated.
@@ -7178,7 +7320,9 @@ def with_cycle_conditions(leg_dir: Path, data: dict) -> dict:
     no conditions, was made with the electrostatics kept (:data:`CYCLE_CONDITION_DEFAULTS`)."""
     from cufep.sampling.storage import StorageError, stored_conditions
 
-    if data.get("annihilate_electrostatics") is not None and data.get("torsion_softening") is not None:
+    _check_prepared_counterions(leg_dir, data.get("charge"))
+    if (data.get("annihilate_electrostatics") is not None and data.get("torsion_softening") is not None
+            and "charge" not in data):
         return data
     try:
         n_stored, conditions = stored_conditions(Path(leg_dir) / "hrex")
@@ -7186,6 +7330,10 @@ def with_cycle_conditions(leg_dir: Path, data: dict) -> dict:
         return data
     if n_stored == 0 or conditions is None:
         return data
+    if "charge" in data or (conditions.get("settings") or {}).get("charge"):
+        expected = _counterions_of_samples(leg_dir, conditions)
+        if expected != {k: v for k, v in (data.get("charge") or {}).items() if k != "distances"}:
+            raise WorkflowError(f"{leg_dir}: the counterions in the result differ from those in the samples")
     # (the same for the torsions about the rotatable bonds of the ligand, a condition since they can be softened)
     lacking = {"annihilate_electrostatics": electrostatics_annihilated(conditions),
                "torsion_softening": torsion_softening_of(conditions)}
@@ -7205,6 +7353,7 @@ def combined_record(leg_dir: Path, data: dict, cfg: Config) -> tuple[dict, list[
         return with_cycle_conditions(leg_dir, data), []
     conditions = attrs.get("conditions") if isinstance(attrs.get("conditions"), dict) else {}
     record = {key: data.get(key) for key, _name in CYCLE_CONDITIONS}
+    record["charge"] = _counterions_of_samples(leg_dir, conditions)
     record.update(temperature_K=attrs.get("temperature_K"), pressure_bar=pressure_of_samples(conditions),
                   lrc_method=cfg.analysis.lrc, lrc_long_cutoff_nm=recorded_tail_radius(attrs),
                   annihilate_electrostatics=electrostatics_annihilated(conditions),
@@ -7230,6 +7379,7 @@ def check_partner_legs(lig_dir: Path, ligand_name: str, selected: set, repeats: 
     used.
     """
     own = {
+        "charge": {"sites": prep_info["charge"]["complex"]} if (prep_info or {}).get("charge") else None,
         "temperature_K": float(cfg.thermodynamics.temperature_K),
         "pressure_bar": float(cfg.thermodynamics.pressure_bar),
         "prepared_systems_sha256": record_digest((prep_info or {}).get("made_from")),
@@ -7254,6 +7404,10 @@ def check_partner_legs(lig_dir: Path, ligand_name: str, selected: set, repeats: 
                 continue
             where = f"the {leg} leg of repeat {r} (finished, not part of this run)"
             record, problems = combined_record(leg_dir, data, cfg)
+            if own["charge"] is not None:
+                actual = (record.get("charge") or {}).get("sites")
+                if actual != prep_info["charge"][leg]:
+                    differing.append(f"{where}: counterions differ from the prepared system")
             legs.append((where, record))
             if leg == "complex":
                 complex_legs.append((where, water_moves_of_leg(record, leg_dir)))
@@ -7285,6 +7439,25 @@ def cycle_differences(legs: list[tuple[str, dict]]) -> tuple[list[str], list[str
     from cufep.sampling.storage import _same
 
     differing, not_compared = [], []
+    if any(result.get("charge") is not None for _, result in legs):
+        from cufep.alchemy.counterion import cycle_identity
+
+        def identity(result):
+            record = result.get("charge")
+            if record is None:
+                return None
+            sites = record["sites"]
+            if "edge" not in result:
+                return cycle_identity(sites)
+            # RBFE checks each leg's site indices against its own preparation before combining.
+            return {k: sites.get(k) for k in ("method", "formal_charges_e", "water", "ion", "sigma_nm_epsilon_kj_mol")}
+
+        try:
+            ions = [(where, identity(result)) for where, result in legs]
+            if any(value != ions[0][1] for _, value in ions[1:]):
+                differing.append("counterion: " + ", ".join(f"{where} {value}" for where, value in ions))
+        except (KeyError, ValueError, TypeError) as exc:
+            differing.append(f"invalid counterion record ({exc})")
     for key, name in CYCLE_CONDITIONS:
         applies = CYCLE_CONDITION_APPLIES.get(key, lambda _result: True)
         concerned = [(where, result) for where, result in legs if applies(result)]

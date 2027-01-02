@@ -26,7 +26,9 @@ import openmm.app as app
 import openmm.unit as unit
 from openmm.app import element as elem
 
-AMINO_ACIDS = {
+from cufep.prep.forcefield import PHOSPHORYLATED
+
+AMINO_ACIDS = set(PHOSPHORYLATED) | {
     "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE", "LEU", "LYS", "MET",
     "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL",
     "HID", "HIE", "HIP", "HSD", "HSE", "HSP", "CYX", "CYM", "ASH", "GLH", "LYN",
@@ -34,7 +36,7 @@ AMINO_ACIDS = {
 _CANONICAL = {"HID": "HIS", "HIE": "HIS", "HIP": "HIS", "HSD": "HIS", "HSE": "HIS", "HSP": "HIS",
               "CYX": "CYS", "CYM": "CYS", "ASH": "ASP", "GLH": "GLU", "LYN": "LYS"}
 CAPS = {"ACE", "NME", "NMA"}
-WATER = {"HOH", "WAT", "H2O", "TIP", "TIP3", "SOL"}
+WATER = {"HOH", "WAT", "H2O", "TIP", "TIP3", "SOL", "SPC"}
 TITRATABLE = {"HIS", "ASP", "GLU", "LYS", "CYS", "TYR", "ARG"}
 #: residues whose state infer_variant reads from the hydrogens of the file
 INFERRED = {"HIS", "ASP", "GLU", "LYS", "CYS"}
@@ -83,6 +85,7 @@ class PreparedProtein:
     #: peptide segment a chain of its own (a chain break makes two), named A, B, ... in order, so
     #: residues named in the words of the input (sampling.rest2.residues) are found through this
     input_chains: dict[str, str] = field(default_factory=dict)
+    cofactors: tuple = ()
 
     def positions_nm(self) -> np.ndarray:
         return np.asarray(self.positions.value_in_unit(unit.nanometer), dtype=float)
@@ -268,8 +271,100 @@ def _preparation_platform():
     return mm.Platform.getPlatformByName("Reference")
 
 
+def _template_names(topology, templates, report):
+    """Unambiguous PDB aliases in the phosphate inputs. Retain coordinates and chemistry."""
+    neighbors = _bonded(topology)
+    for chain in topology.chains():
+        residues = list(chain.residues())
+        for res in residues:
+            atoms = list(res.atoms())
+            if res.name in templates:
+                names = {a.name for a in templates[res.name].atoms}
+                for a in atoms:
+                    # An old PDB methyl hydrogen name, e.g. 1HG2 in TPO.
+                    if a.element == elem.hydrogen and a.name[0].isdigit() and a.name not in names:
+                        alias = a.name[1:] + a.name[0]
+                        if alias in names:
+                            report.notes.append(f"{_label(res)}: {a.name} named {alias} in the template")
+                            a.name = alias
+                continue
+            if res.name not in AMINO_ACIDS:
+                continue
+            n = next((a for a in atoms if a.name == "N"), None)
+            nh = [a for a in atoms if n and a.element == elem.hydrogen and a.index in neighbors[n.index]]
+            if len(nh) == 1 and nh[0].name == "H11":
+                report.notes.append(f"{_label(res)}: the sole hydrogen bonded to N (H11) named H")
+                nh[0].name = "H"
+            if res != residues[-1]:
+                continue
+            # OpenMM reads O1 as O. Two oxygens called O would collapse on the PDB round trip.
+            oxygens = [a for a in atoms if a.name == "O" and a.element == elem.oxygen]
+            charged = [a for a in oxygens if a.formalCharge == -1]
+            if len(oxygens) == 2 and len(charged) == 1 and not any(a.name == "OXT" for a in atoms):
+                report.notes.append(f"{_label(res)}: negatively charged terminal oxygen named OXT")
+                charged[0].name = "OXT"
+
+
+def _template_bonds(topology, positions_nm, templates):
+    """Restore ffxml connectivity that would be lost on passing a PDB through PDBFixer.
+
+    Atom names select the supplied protonation state. Refuse extra atoms, missing heavy
+    atoms and undeclared links before addHydrogens can change the state of the residue.
+    """
+    hydrogens = {}
+    if not templates:
+        return hydrogens
+    neighbors = _bonded(topology)
+    for chain in topology.chains():
+        residues = list(chain.residues())
+        for i, res in enumerate(residues):
+            template = templates.get(res.name)
+            if template is None:
+                continue
+            atoms = {a.name: a for a in res.atoms()}
+            expected = {a.name: a for a in template.atoms}
+            missing = [a.name for a in template.atoms if a.name not in atoms and a.element != elem.hydrogen]
+            extra = [n for n, a in atoms.items() if n not in expected or a.element != expected[n].element]
+            if missing or extra or len(atoms) != len(list(res.atoms())):
+                raise ProteinError(f"{_label(res)} differs from the ffxml template: "
+                                   f"missing heavy atoms {missing}, unexpected atoms {extra}")
+            by_index = {j: atoms.get(a.name) for j, a in enumerate(template.atoms)}
+            pairs = []
+            declared = [template.atoms[j].name for j in template.externalBonds]
+            hydrogens[res.index] = []
+            for a, b in template.bonds:
+                left, right = template.atoms[a], template.atoms[b]
+                if left.element == elem.hydrogen:
+                    hydrogens[res.index].append((left.name, right.name))
+                if right.element == elem.hydrogen:
+                    hydrogens[res.index].append((right.name, left.name))
+                if by_index[a] is not None and by_index[b] is not None:
+                    pairs.append((by_index[a], by_index[b]))
+            for name in declared:
+                atom = atoms.get(name)
+                if atom is None or name not in ("N", "C"):
+                    raise ProteinError(f"{_label(res)}: ExternalBond at {name} is not a peptide junction")
+                k, partner = (i-1, "C") if atom.name == "N" else (i+1, "N")
+                other = (next((a for a in residues[k].atoms() if a.name == partner), None)
+                         if 0 <= k < len(residues) else None)
+                if (other is None or other.residue.name not in AMINO_ACIDS | CAPS
+                        or np.linalg.norm(positions_nm[atom.index] - positions_nm[other.index]) > MAX_PEPTIDE_BOND_NM):
+                    raise ProteinError(f"{_label(res)}: template requires a peptide bond at {atom.name}")
+                pairs.append((atom, other))
+            bonds = {frozenset((a.index, b.index)) for a, b in pairs}
+            if any(frozenset((a.index, j)) not in bonds for a in atoms.values() for j in neighbors[a.index]):
+                raise ProteinError(f"{_label(res)}: a PDB bond conflicts with the supplied residue template")
+            for a, b in pairs:
+                if b.index not in neighbors[a.index]:
+                    topology.addBond(a, b)
+                    neighbors[a.index].add(b.index)
+                    neighbors[b.index].add(a.index)
+    return hydrogens
+
+
 def prepare_protein(pdb_path: str | Path, forcefield: app.ForceField | None = None, ph: float = 7.4,
-                    keep_water: bool = True, seed: int = PREPARATION_SEED) -> PreparedProtein:
+                    keep_water: bool = True, seed: int = PREPARATION_SEED,
+                    cofactor_chains=()) -> PreparedProtein:
     """Prepare a protein PDB for simulation. See the module docstring for the rules. The result is
     the same every time for one input: the minimisations that place missing atoms, caps and
     hydrogens run on the Reference platform with the integrator seed ``seed`` (never 0)."""
@@ -285,12 +380,31 @@ def prepare_protein(pdb_path: str | Path, forcefield: app.ForceField | None = No
 
     # ---- 1. read; replace non-standard residues PDBFixer knows (e.g. MSE -> MET) -------------
     fixer0 = PDBFixer(filename=str(pdb_path))
+    if cofactor_chains:
+        # Already read as whole molecules with chain_molecule. Keep them out of PDBFixer's
+        # replacements and cap decisions. add_cofactors restores them at their input positions.
+        removed = [r for r in fixer0.topology.residues() if r.chain.id in cofactor_chains and r.name not in WATER]
+        if sorted(c.id for c in {r.chain for r in removed}) != sorted(cofactor_chains):
+            raise ProteinError("each selected cofactor must be a unique, complete PDB chain")
+        if any((a.residue in removed) != (b.residue in removed) for a, b in fixer0.topology.bonds()):
+            raise ProteinError("a cofactor cannot be bonded to a protein chain")
+        model = app.Modeller(fixer0.topology, fixer0.positions)
+        model.delete(removed)
+        fixer0.topology, fixer0.positions = model.topology, model.positions
+    templates = getattr(forcefield, "_cufep_templates", {})
+    for res in fixer0.topology.residues():
+        if res.name == "TYS" or (res.name in PHOSPHORYLATED and res.name not in templates):
+            raise ProteinError(f"{_label(res)} requires explicit parameters for its modified residue")
     fixer0.findNonstandardResidues()
+    fixer0.nonstandardResidues = [(r, name) for r, name in fixer0.nonstandardResidues if r.name not in templates]
     if fixer0.nonstandardResidues:
         report.warnings.append("non-standard residues replaced by their standard parent: "
                                + ", ".join(f"{_label(r)}->{new}" for r, new in fixer0.nonstandardResidues))
         fixer0.replaceNonstandardResidues()
     top, pos = fixer0.topology, np.asarray(fixer0.positions.value_in_unit(unit.nanometer), dtype=float)
+    if templates:
+        _template_names(top, templates, report)
+        _template_bonds(top, pos, templates)
     nbrs = _bonded(top)
     atoms_by_index = {a.index: a for a in top.atoms()}
 
@@ -513,7 +627,9 @@ def prepare_protein(pdb_path: str | Path, forcefield: app.ForceField | None = No
     fixer.addMissingAtoms(seed=seed)
 
     # ---- 7. hydrogens: keep what is there, add what is missing ----------------------------------
-    variants = [infer_variant(res) if res.name in AMINO_ACIDS else None for res in fixer.topology.residues()]
+    special = _template_bonds(fixer.topology, np.asarray(fixer.positions.value_in_unit(unit.nanometer)), templates)
+    variants = [special.get(res.index, infer_variant(res) if res.name in AMINO_ACIDS else None)
+                for res in fixer.topology.residues()]
     # residues whose hydrogens were given but do not decide their state (infer_variant)
     undecided = {residue_key(r) for r, v in zip(fixer.topology.residues(), variants)
                  if v is None and r.name in AMINO_ACIDS and _CANONICAL.get(r.name, r.name) in INFERRED

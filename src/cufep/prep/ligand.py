@@ -134,6 +134,10 @@ def assign_partial_charges(ligand: Ligand, method: str = "am1bcc", cache_dir: st
             except (OSError, ValueError, KeyError, TypeError):
                 usable = False
             if usable:
+                # Older caches were accepted up to 1e-3 e. Retain the bits of an already
+                # normalized vector, including when it belongs to a neutral endpoint.
+                if abs(float(q.sum()) - ligand.formal_charge) >= 1e-10:
+                    q += (ligand.formal_charge - q.sum()) / len(q)
                 ligand.offmol.partial_charges = q * off_unit.elementary_charge
                 return
 

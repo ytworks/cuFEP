@@ -100,6 +100,9 @@ class LegSpec:
     bar_precalculation: bool = False
     #: Restrained NPT omits the System's CMMotionRemover and also disables the plugin's internal one.
     remove_com: bool = True
+    #: Heavy solute atoms for the periodic distances to the charge-compensating sites.
+    charge_solute: list[int] = field(default_factory=list)
+    charge_totals: list[float] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.check_segment(self.steps_per_iteration, "the MD of one replica in one iteration")
@@ -170,6 +173,7 @@ class LegSpec:
         if self.bar_precalculation:
             site["bar_precalculation"] = True
         return {"states": [dict(s) for s in self.states], "temperature_K": float(self.temperature_K),
+                **({"charge_totals_e": list(self.charge_totals)} if self.charge_totals else {}),
                 "pressure_bar": None if self.pressure_bar is None else float(self.pressure_bar),
                 "barostat": self.barostat, "barostat_frequency": int(self.barostat_frequency),
                 "exchange": str(self.exchange),
@@ -646,6 +650,11 @@ class ReplicaWorker:
                 # translate whole molecules before reducing the output precision.
                 frame = self.context.getState(getPositions=True, enforcePeriodicBox=True)
                 arrays.wrapped[replica] = frame.getPositions(asNumpy=True).value_in_unit(u.nanometer)
+            if self.spec.charge_solute:
+                from cufep.alchemy.charge import ion_distances
+
+                distances = ion_distances(pos, new_box, self.spec.charge_solute, self.spec.settings["charge"]["atoms"])
+                out.setdefault("ion_distances", []).append((int(state_index), distances))
             if self.spec.site is not None:
                 # the numbers of the binding site of this configuration, by the state it was simulated in
                 from cufep.sampling.site import site_numbers
