@@ -24,13 +24,14 @@ Older Change Log entries: `docs/progress/archive/change-log.md`.
   workers per GPU through NVIDIA MPS.
 - Benchmarks against experiment and the FEP+ predictions of the Schrödinger public binding free
   energy benchmark (MIT licence): TYK2 and A2A, plus HSP90 Kung and BRD4 ASH106 for RBFE.
-- Version 0.1: neutral ligands only, no cofactors.
+- Neutral and charged ligands. Explicit support for phosphorylated residues and noncovalent peptide chains.
 - Distribution: a Docker image built from `docker/Dockerfile`; an image with the plugin is not
   published before the licence question is settled (`docs/LICENSING.md`).
 
 ## Current Status
 
-Snapshot date: 2027-01-01. OpenMM 8.6.1, staged v2 restraint, opt-in GaMD. Only in-run LRC for RBFE.
+Snapshot date: 2027-01-02. OpenMM 8.6.1, staged v2 restraint, opt-in GaMD. Only in-run LRC for RBFE.
+Issue #103 in progress. Charged paths have CPU tests. CUDA, dual-backend and physical validation are pending.
 PR #102 plans in docs/plans/: 2026-12-30-rbfe-grandfep-revision.md and 2026-12-30-rbfe-review-8217466921.md done.
 Default ABFE and RBFE matched d2fe912 in 30 synthetic checks of systems, windows, states, records and analysis v10. No Context or MD ran in these checks.
 2026-12-30-cupotential-lfmiddle.md and 2026-12-30-lfmiddle-review.md implemented. cuPotential from warming by default. NCMC trials use stock OpenMM on the replica device (blocks v2). Stage 2 must distinguish 0b0cbec stock warming and NPT.
@@ -109,6 +110,12 @@ Open items:
   packages locked (`docker/conda-linux-64.lock`). Results: Change Log. Open by the plan's criteria: C3 for 1 of the 12 CCMA legs (both backends), the first pair of calculations of the RBFE edge 4b~4e (0.67 for 0.6); three calculations per image since: means -3.11 (SD 0.58) and -2.96 (SD 0.15), their difference 0.14 inside 2 standard errors (0.69). The owner decides on the records.
 
 ## Change Log
+
+### 2027-01-02 — progress on charged ligands and changes of formal charge
+- What: Added ABFE counterion discharge, RBFE water-to-ion transformations and two equal-charge balancing choices.
+  Recorded charges, site distances and restart identity. Added charged maps, TYS/TPO inputs and state aggregation.
+- Why: Endpoint neutralization alone left intermediate windows charged under staged electrostatics and REST2.
+- Refs: #103, docs/plans/2027-01-02-charged-ligands.md, docs/rbfe.md, docs/configuration.md, benchmarks/README.md
 
 ### 2027-01-01 — [design] Let ALS choose the number of windows before BAR
 - What: Add RBFE placement `als_then_bar`. Keep the final ALS positions for the first BAR round,
