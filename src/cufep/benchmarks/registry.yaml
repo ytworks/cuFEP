@@ -47,3 +47,108 @@ brd41_ash106:
   protein: benchmarks/brd41_ash106/inputs/brd41_ASH106_protein.pdb
   ligands: benchmarks/brd41_ash106/ligands.sdf
   reference: benchmarks/brd41_ash106/ligands.csv
+
+# The following sets keep their full directed maps. Imported sources stay under
+# the mounted working directory in frozen images. Each A2A pair is independent.
+thrombin_core:
+  title: Thrombin (2ZFF), Ross et al. jacs_set/thrombin_core
+  states: 11
+  edges: 14
+  example: benchmarks/protocols/thrombin_core_absolute.yaml
+  rbfe_example: benchmarks/protocols/thrombin_core_relative.yaml
+  protein: benchmarks/thrombin_core/inputs/thrombin_core_protein.pdb
+  ligands: benchmarks/thrombin_core/inputs/thrombin_core_ligands.sdf
+  reference: benchmarks/thrombin_core/ligands.csv
+  rbfe_edges: benchmarks/thrombin_core/inputs/thrombin_core_edges.csv
+  fepplus_edges: benchmarks/thrombin_core/inputs/edge_predictions_thrombin_core_out.csv
+  predictions: benchmarks/thrombin_core/inputs/thrombin_core_out.csv
+  subset: [6a, 6b, 1c, 7a, 1a]
+thrombin_grandfep:
+  title: Thrombin, Hui and de Groot 2026 (GrandFEP)
+  states: 21
+  edges: 21
+  origin_sha256: 8bac19432e1ccffbd12f9c7f17a7e49088c3cc0677c7203b060f54ff65ef7965
+  rbfe_example: benchmarks/protocols/thrombin_relative.yaml
+  protein: protein.pdb
+  ligands: ligands.sdf
+  reference: ligands.csv
+  rbfe_edges: edges.csv
+  grandfep_dg: references.csv
+  grandfep_ddg: edge_references.csv
+thrombin_abfep_holo:
+  title: Thrombin holo, Chen et al. 2023
+  states: 11
+  origin_sha256: 69adb6cd00ae3cdb3e747d9a83c48ea06018c7ab3fa72e1a44afc0fecd186b60
+  example: benchmarks/protocols/thrombin_absolute.yaml
+  protein: protein.pdb
+  ligands: ligands.sdf
+  reference: ligands.csv
+  subset: [6a, 6b, 1c, 7a, 1a]
+jnk1_charge:
+  title: JNK1 (2GMX), Ross et al. charge_annhil/jnk1 (3 compounds)
+  states: 5
+  edges: 8
+  rbfe_example: benchmarks/protocols/jnk1_charge.yaml
+  protein: benchmarks/jnk1_charge/inputs/jnk1_protein.pdb
+  ligands: benchmarks/jnk1_charge/ligands.sdf
+  reference: benchmarks/jnk1_charge/ligands.csv
+  rbfe_edges: benchmarks/jnk1_charge/inputs/jnk1_edges.csv
+  fepplus_edges: benchmarks/jnk1_charge/inputs/jnk1_out.csv
+  pka: benchmarks/jnk1_charge/inputs/jnk1_pka.txt
+  predictions: benchmarks/jnk1_charge/inputs/jnk1_pkacorr_out.csv
+  original_sdf: benchmarks/jnk1_charge/inputs/jnk1_ligands.sdf
+cdk2_charge:
+  title: CDK2 (1OIY), Ross et al. charge_annhil/cdk2 (3 compounds)
+  states: 4
+  edges: 6
+  rbfe_example: benchmarks/protocols/cdk2_charge.yaml
+  protein: benchmarks/cdk2_charge/inputs/cdk2_protein.pdb
+  ligands: benchmarks/cdk2_charge/ligands.sdf
+  reference: benchmarks/cdk2_charge/ligands.csv
+  rbfe_edges: benchmarks/cdk2_charge/inputs/cdk2_edges.csv
+  fepplus_edges: benchmarks/cdk2_charge/inputs/cdk2_out.csv
+  pka: benchmarks/cdk2_charge/inputs/cdk2_pka.txt
+  predictions: benchmarks/cdk2_charge/inputs/cdk2_pkacorr_out.csv
+  original_sdf: benchmarks/cdk2_charge/inputs/cdk2_ligands.sdf
+a2a_charge_4o:
+  title: A2A in POPC, Ross et al. 4o deprotonation
+  states: 2
+  edges: 1
+  pilot: true
+  rbfe_example: benchmarks/protocols/a2a_charge.yaml
+  protein: benchmarks/a2a/inputs/a2a_hip278_protein.pdb
+  ligands: benchmarks/a2a_charge/4o/ligands.sdf
+  reference: benchmarks/a2a_charge/4o/ligands.csv
+  rbfe_edges: benchmarks/a2a_charge/4o/edges.csv
+  fepplus_edges: benchmarks/a2a/inputs/edge_predictions_a2a_hip278_out.csv
+  predictions: benchmarks/a2a/inputs/a2a_hip278_sbpkacorr_out.csv
+  original_sdf: benchmarks/a2a/inputs/a2a_hip278_ligands.sdf
+  original_edges: benchmarks/a2a/inputs/a2a_hip278_edges.csv
+a2a_charge_4f:
+  title: A2A in POPC, Ross et al. 4f deprotonation
+  states: 2
+  edges: 1
+  pilot: true
+  rbfe_example: benchmarks/protocols/a2a_charge.yaml
+  protein: benchmarks/a2a/inputs/a2a_hip278_protein.pdb
+  ligands: benchmarks/a2a_charge/4f/ligands.sdf
+  reference: benchmarks/a2a_charge/4f/ligands.csv
+  rbfe_edges: benchmarks/a2a_charge/4f/edges.csv
+  fepplus_edges: benchmarks/a2a/inputs/edge_predictions_a2a_hip278_out.csv
+  predictions: benchmarks/a2a/inputs/a2a_hip278_sbpkacorr_out.csv
+  original_sdf: benchmarks/a2a/inputs/a2a_hip278_ligands.sdf
+  original_edges: benchmarks/a2a/inputs/a2a_hip278_edges.csv
+a2a_charge_4e:
+  title: A2A in POPC, Ross et al. 4e deprotonation
+  states: 2
+  edges: 1
+  pilot: true
+  rbfe_example: benchmarks/protocols/a2a_charge.yaml
+  protein: benchmarks/a2a/inputs/a2a_hip278_protein.pdb
+  ligands: benchmarks/a2a_charge/4e/ligands.sdf
+  reference: benchmarks/a2a_charge/4e/ligands.csv
+  rbfe_edges: benchmarks/a2a_charge/4e/edges.csv
+  fepplus_edges: benchmarks/a2a/inputs/edge_predictions_a2a_hip278_out.csv
+  predictions: benchmarks/a2a/inputs/a2a_hip278_sbpkacorr_out.csv
+  original_sdf: benchmarks/a2a/inputs/a2a_hip278_ligands.sdf
+  original_edges: benchmarks/a2a/inputs/a2a_hip278_edges.csv

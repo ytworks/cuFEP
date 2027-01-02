@@ -1,0 +1,11 @@
+system:
+  protein: ../thrombin_core/inputs/thrombin_core_protein.pdb
+  ligand: ../thrombin_core/inputs/thrombin_core_ligands.sdf
+forcefield:
+  cofactor_chains: ['I']
+  cofactor_charges: am1bcc-nagl
+alchemy:
+  charge_change: counterion
+sampling:
+  production_ns: 10
+  repeats: 3

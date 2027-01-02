@@ -89,7 +89,8 @@ def test_bootstrap_interval_brackets_the_estimate():
 @pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
 def test_registry_and_curated_files_are_consistent():
     registry = load_registry()
-    assert set(registry) == {"tyk2", "a2a", "hsp90_kung", "brd41_ash106"}
+    assert {k for k, entry in registry.items() if "states" not in entry} == {
+        "tyk2", "a2a", "hsp90_kung", "brd41_ash106"}
     for name, n in (("tyk2", 16), ("a2a", 17), ("hsp90_kung", 11), ("brd41_ash106", 8)):
         entry, ref = registry[name], read_reference(name)
         assert len(ref) == n

@@ -135,7 +135,10 @@ def set_configuration(name: str, protocol: str, tier: str, out_dir, settings: di
     with ``settings`` on top, checked as ``cufep run`` or ``cufep rbfe run`` checks it. Every input path is absolute
     (one still relative is read against the working directory, as on the command line), so that the files written
     from it name the same inputs wherever they are read from (review of cd337cf)."""
+    from cufep.benchmarks.published import check_settings
     from cufep.config.schema import absolute_input_paths
+
+    entry = benchmark_entry(name, protocol)
 
     if protocol == "abfe":
         from cufep.benchmarks.runner import benchmark_config
@@ -143,7 +146,9 @@ def set_configuration(name: str, protocol: str, tier: str, out_dir, settings: di
 
         data = merged(benchmark_config(name, tier, out_dir).model_dump(mode="json"), settings)
         data = absolute_input_paths(data, input_paths(protocol), Path.cwd())
-        Config.model_validate(data)
+        config = Config.model_validate(data)
+        if "states" in entry:
+            check_settings(entry, config, protocol)
         return data
     from cufep.benchmarks.relative import benchmark_rbfe_data, validate_benchmark_rbfe
 
@@ -151,7 +156,9 @@ def set_configuration(name: str, protocol: str, tier: str, out_dir, settings: di
     data = merged(base, settings)
     data = absolute_input_paths(data, input_paths(protocol), Path.cwd())
     config = validate_benchmark_rbfe(data, tier)
-    if benchmark_entry(name, protocol).get("rbfe_edges") and data["network"]["edges"] != base["network"]["edges"]:
+    if "states" in entry:
+        check_settings(entry, config, protocol)
+    if entry.get("rbfe_edges") and data["network"]["edges"] != base["network"]["edges"]:
         raise BenchmarkFilesError(f"{name}: network.edges is fixed by the published benchmark map")
     data["lambda_schedule"]["adaptive"].setdefault("initial_windows", config.lambda_schedule.adaptive.initial_windows)
     data["lambda_schedule"]["adaptive"].setdefault("bar_window_ps", config.lambda_schedule.adaptive.bar_window_ps)
@@ -243,6 +250,7 @@ def _write_files(name: str, protocol: str, tier: str, out_dir: Path, settings_fi
             "again, move that directory away")
     data = set_configuration(name, protocol, tier, out_dir, given)
     data, compounds, how = compound_configurations(protocol, data, log)
+    entry = benchmark_entry(name, protocol)
     folder.mkdir(parents=True, exist_ok=True)
     publish_text(folder / SET_FILE, _dump(data))
     for compound, values in compounds:
@@ -251,6 +259,10 @@ def _write_files(name: str, protocol: str, tier: str, out_dir: Path, settings_fi
              "settings_file": None if settings_file is None else str(settings_file), "settings": given,
              "compounds_from": how, "set": SET_FILE,
              "compounds": [{"name": compound, "file": f"{compound}.yaml"} for compound, _values in compounds]}
+    if "states" in entry:
+        from cufep.benchmarks.published import fingerprints
+
+        index["input_sha256"] = fingerprints(entry)
     publish_text(folder / INDEX, _dump(index))
     return folder
 
@@ -285,6 +297,7 @@ def load_files(out_dir, index: dict, *, selected=None) -> tuple[object, list[tup
     index are not those of the set (missing, extra, twice); a file sets anything but which compound it is otherwise
     than the file of the set (another force field, production, number of repeats, directory ...), or names another
     compound than its own. A file that cannot be read is that compound's failure alone."""
+    from cufep.benchmarks.published import validate_selection
     from cufep.rbfe.prep import edge_name
 
     out_dir = Path(out_dir).resolve()
@@ -292,6 +305,7 @@ def load_files(out_dir, index: dict, *, selected=None) -> tuple[object, list[tup
     protocol = index["protocol"]
     load = _loader(protocol)
     whole = load(folder / index["set"])
+    validate_selection(index, whole)
     if Path(whole.output.dir).resolve() != out_dir:
         raise BenchmarkFilesError(f"{folder / index['set']}: output.dir is {whole.output.dir}, not the directory of "
                                   f"the set {out_dir}; nothing was run")

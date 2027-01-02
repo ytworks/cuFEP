@@ -416,7 +416,8 @@ def rbfe_plan(config: str) -> None:
     experiment = experiment_of(rcfg, ligands)
     for lig in ligands:
         exp = experiment.get(lig.name)
-        click.echo(f"ligand {lig.name}: {lig.n_atoms} atoms" + (f", experiment {exp:.2f} kcal/mol" if exp else ""))
+        click.echo(f"ligand {lig.name}: {lig.n_atoms} atoms, charge {lig.formal_charge:+d} e"
+                   + (f", experiment {exp:.2f} kcal/mol" if exp else ""))
     for r in rows:
         click.echo(f"edge {r['ligand_a']} -> {r['ligand_b']}: {r['mapped']} atoms mapped, {r['unique_a']} unique to "
                    f"{r['ligand_a']}, {r['unique_b']} unique to {r['ligand_b']}; LOMAP score {r['lomap_score']:.2f}")
@@ -511,9 +512,14 @@ def benchmark_list() -> None:
     """Show the benchmark sets."""
     from cufep.benchmarks.runner import load_registry, read_reference
     for name, entry in load_registry().items():
-        detail = ("abfe, rbfe; subset: " + ", ".join(entry["subset"]) if "example" in entry
-                  else "rbfe only, published map")
-        click.echo(f"{name}: {entry['title']} ({len(read_reference(name))} ligands; {detail})")
+        protocols = [label for key, label in (("example", "abfe"), ("rbfe_example", "rbfe")) if key in entry]
+        detail = ", ".join(protocols)
+        if "subset" in entry:
+            detail += "; subset: " + ", ".join(entry["subset"])
+        elif protocols == ["rbfe"]:
+            detail += " only, published map"
+        count = entry.get("states") or len(read_reference(name))
+        click.echo(f"{name}: {entry['title']} ({count} ligands; {detail})")
 
 
 _PROTOCOL = click.option("--protocol", type=click.Choice(["abfe", "rbfe"]), default="abfe", show_default=True,

@@ -32,7 +32,16 @@ def data_root() -> Path:
 
 
 def load_registry() -> dict:
-    return yaml.safe_load((Path(__file__).parent / "registry.yaml").read_text())
+    registry = yaml.safe_load((Path(__file__).parent / "registry.yaml").read_text())
+    # Local imports remain mounted in /work even when the code and protocols
+    # come from the immutable /opt/cufep tree in a frozen calculation.
+    for name, entry in registry.items():
+        if "origin_sha256" in entry:
+            folder = Path.cwd() / "runs/benchmark_inputs" / name
+            for key in ("protein", "ligands", "reference", "rbfe_edges", "grandfep_dg", "grandfep_ddg"):
+                if key in entry:
+                    entry[key] = str(folder / entry[key])
+    return registry
 
 
 def benchmark_entry(name: str, protocol: str) -> dict:
@@ -43,13 +52,20 @@ def benchmark_entry(name: str, protocol: str) -> dict:
     entry = registry[name]
     if protocol == "abfe" and "example" not in entry:
         raise ValueError(f"{name} is an RBFE-only benchmark. Use --protocol rbfe with --tier smoke or full.")
+    if protocol == "rbfe" and "rbfe_example" not in entry:
+        raise ValueError(f"{name} is an ABFE-only benchmark. Use --protocol abfe.")
+    if "states" in entry:
+        from cufep.benchmarks.published import verify_inputs
+
+        verify_inputs(name, entry)
     return entry
 
 
 def read_reference(name: str) -> dict[str, dict]:
     entry = load_registry()[name]
     with open(data_root() / entry["reference"]) as fh:
-        return {r["compound"]: {"exp": float(r["exp_dg_kcal_mol"]), "fepplus": float(r["fepplus_dg_kcal_mol"])}
+        return {r["compound"]: {"exp": float(r["exp_dg_kcal_mol"]),
+                                 "fepplus": float(r["fepplus_dg_kcal_mol"]) if r["fepplus_dg_kcal_mol"] else None}
                 for r in csv.DictReader(fh)}
 
 
@@ -210,8 +226,8 @@ def breakdown_by_overlap(rows: list[dict], unreliable: set[str], unchecked: set[
     names = ", ".join(r["ligand"] for r in sorted(groups[0][1], key=lambda r: r["exp"]))
     out += [f"NOT RELIABLE (overlap below {level} in a leg, Klimovich et al. 2015): {names}. They are counted in "
             "the statistics above; here they and the other ligands are compared with experiment apart, cuFEP and "
-            "FEP+ on the same ligands (N/A: not defined for so few ligands). As above, the raw FEP+ statistics are "
-            f"not like for like; the RMSE after removing the mean error is.{note}", ""]
+            "FEP+ on the same ligands (N/A for too few ligands). Centred RMSE removes the mean error of each method "
+            f"within each group.{note}", ""]
     header, rule = "| statistic |", "|---|"
     cells: dict[str, str] = {key: "" for key in BREAKDOWN_STATISTICS}
     for group, members in groups:
@@ -245,7 +261,7 @@ def report(name: str, run_dir: str | Path, write: bool = True) -> str:
     no ligand at all is written as such, so that the files of an earlier, better state of the
     directory are not left to be read as the current result.
     """
-    benchmark_entry(name, "abfe")
+    entry = benchmark_entry(name, "abfe")
     run_dir = Path(run_dir)
     reference = read_reference(name)
     summary = json.loads((run_dir / "summary.json").read_text())
@@ -299,9 +315,35 @@ def report(name: str, run_dir: str | Path, write: bool = True) -> str:
                 "warnings": len(s.get("warnings", [])),
             }
         )
-    title = load_registry()[name]["title"]
+    title = entry["title"]
     lines = [f"# cuFEP benchmark report: {name}", "", title, "",
              f"Ligands with a result: {len(rows)} of {len(summary)} run ({len(reference)} in the set).", ""]
+    withheld = None
+    columns = REPORT_COLUMNS
+    if "states" in entry:
+        from cufep.benchmarks.configs import read_index
+        from cufep.benchmarks.map_report import RECORD_ERRORS, check_absolute
+        from cufep.benchmarks.published import fingerprints
+
+        index = read_index(run_dir)
+        if (index["benchmark"] != name or index["protocol"] != "abfe"
+                or index.get("input_sha256") != fingerprints(entry)):
+            raise ValueError("benchmark identity or inputs differ from the run")
+        repeats = benchmark_config(name, "full").sampling.repeats
+        complete = sum(row["n_repeats"] == repeats for row in rows)
+        lines += [f"Compounds with all {repeats} independent repeats: {complete}/{entry['states']}.", ""]
+        if complete != entry["states"] or len(summary) != complete or {r["ligand"] for r in rows} != set(reference):
+            withheld = "incomplete set of compounds or repeats"
+        else:
+            try:
+                counted = check_absolute(name, run_dir, summary)
+            except RECORD_ERRORS as exc:
+                withheld = str(exc) or "missing or inconsistent absolute run records"
+            else:
+                columns = (*REPORT_COLUMNS, "fewest_independent_samples")
+                for row in rows:
+                    row["fewest_independent_samples"] = counted[row["ligand"]]
+                lines += [f"Fewest independent samples across the set: {min(counted.values())}.", ""]
     if without:
         lines += ["## Ligands without a binding free energy", "", "| ligand | experiment | why |", "|---|---|---|"]
         lines += [f"| {r['ligand']} | {r['exp']:.2f} | {r['flags']} |" for r in sorted(without, key=lambda r: r["exp"])]
@@ -313,7 +355,7 @@ def report(name: str, run_dir: str | Path, write: bool = True) -> str:
         publish_text(run_dir / "benchmark_report.md", text)
 
         def table(fh) -> None:
-            w = csv.DictWriter(fh, fieldnames=list(REPORT_COLUMNS), restval="")
+            w = csv.DictWriter(fh, fieldnames=list(columns), restval="")
             w.writeheader()
             w.writerows(rows + without)
 
@@ -321,11 +363,14 @@ def report(name: str, run_dir: str | Path, write: bool = True) -> str:
         for figure, plot in ((run_dir / "benchmark_report.png", _plot),
                              (run_dir / "benchmark_report_ligands.png", _plot_ligands)):
             figure.unlink(missing_ok=True)             # never the figure of an earlier state of the run
-            if rows:
+            if rows and not withheld:
                 plot(rows, figure, name, unreliable, level)
 
-    if not rows:
-        lines.append("No ligand has a binding free energy.")
+    if not rows or withheld:
+        if not rows:
+            lines.append("No ligand has a binding free energy.")
+        if withheld:
+            lines.append(f"Accuracy comparison withheld because {withheld}.")
         text = "\n".join(lines) + "\n"
         if write:
             save(text)
@@ -396,12 +441,15 @@ def report(name: str, run_dir: str | Path, write: bool = True) -> str:
             text += f" [{ci[key][0]:.2f}, {ci[key][1]:.2f}]"
         return text
 
+    comparator = ("are Chen et al.'s raw mean of the three holo predictions for each compound. "
+                  "The comparison scores these means." if name == "thrombin_abfep_holo" else
+                  "come from relative calculations shifted as a whole to the experimental mean of the "
+                  "published set. Because the reference is fixed over that set, over a part of that set their "
+                  "mean signed error is not zero. The first three rows include the effect of this shift.")
     lines += ["", "## Agreement with experiment", "",
               "Values in brackets are 95 % bootstrap intervals over ligands. All numbers are for the ligands "
               "of this report: every ligand with a binding free energy, NOT RELIABLE ones included. FEP+ values "
-              "come from relative calculations that were shifted as a whole to the experimental mean of the "
-              "published set; over a part of that set their mean signed error is not zero. Only the rows below "
-              "the first three compare the two methods like for like.", "",
+              + comparator, "",
               "| statistic | cuFEP | FEP+ |", "|---|---|---|"]
     for key, label in STATISTICS:
         lines.append(f"| {label} | {cell('cuFEP', key)} | {cell('FEP+', key)} |")
@@ -500,6 +548,10 @@ def _cufep_series(ax, xs: dict, ys: dict, rows: list[dict], unreliable: set[str]
                         capsize=2, elinewidth=1, label=f"{what}; {error_bar_label(part)})", zorder=3, **kind)
 
 
+def _reference_label(name: str) -> str:
+    return "FEP+ (absolute, holo)" if name == "thrombin_abfep_holo" else "FEP+ (relative, shifted)"
+
+
 def _plot(rows: list[dict], path: Path, name: str, unreliable: set[str], level: str) -> None:
     """The figure of the report: every ligand with a result against experiment, the NOT RELIABLE
     ones as open circles, FEP+ as open squares; the diagonal and a band of 1 kcal/mol."""
@@ -513,7 +565,7 @@ def _plot(rows: list[dict], path: Path, name: str, unreliable: set[str], level: 
     exp = {r["ligand"]: r["exp"] for r in rows}
     _cufep_series(ax, exp, {r["ligand"]: r["cufep"] for r in rows}, rows, unreliable, level)
     ax.plot(list(exp.values()), [r["fepplus"] for r in rows], "s", ms=6, mfc="none", color=FEPPLUS_COLOUR,
-            label="FEP+ (relative, shifted)", zorder=2)
+            label=_reference_label(name), zorder=2)
     ax.set_xlim(lo, hi)
     ax.set_ylim(lo, hi)
     ax.set_xlabel("experiment (kcal/mol)")
@@ -542,7 +594,7 @@ def _plot_ligands(rows: list[dict], path: Path, name: str, unreliable: set[str],
              zorder=4)
     _cufep_series(top, left, {r["ligand"]: r["cufep"] for r in rows}, rows, unreliable, level)
     top.plot(right, [r["fepplus"] for r in ordered], "s", ms=6, mfc="none", color=FEPPLUS_COLOUR,
-             label="FEP+ (relative, shifted)", zorder=2)
+             label=_reference_label(name), zorder=2)
     top.set_ylabel("binding free energy (kcal/mol)")
     top.set_title(f"{name}: binding free energy of each ligand", pad=96)
     _legend(top, rows, loc="lower left", bbox_to_anchor=(0.0, 1.0))

@@ -1,0 +1,8 @@
+system:
+  protein: ../thrombin_core/inputs/thrombin_core_protein.pdb
+  ligands: ../thrombin_core/inputs/thrombin_core_ligands.sdf
+forcefield:
+  cofactor_chains: ['I']
+  cofactor_charges: am1bcc-nagl
+sampling:
+  gcmc: {enabled: false}

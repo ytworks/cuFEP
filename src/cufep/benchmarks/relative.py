@@ -90,6 +90,9 @@ def benchmark_rbfe_data(name: str, tier: str, out_dir: str | Path | None) -> dic
 
 def experiment(name: str) -> dict[str, float]:
     """The experimental dG (kcal/mol) of every compound of the set, from its table."""
+    entry = _entry(name)
+    if "pka" in entry or entry.get("pilot"):
+        return {}
     return {compound: ref["exp"] for compound, ref in read_reference(name).items()}
 
 
@@ -100,6 +103,11 @@ def _record_ids(name: str) -> dict[str, str]:
 
 def _fixed_edges(name: str) -> list[list[str]]:
     """The directed input map in its published order, independent of any predictions."""
+    entry = _entry(name)
+    if "states" in entry:
+        from cufep.benchmarks.published import directed_map
+
+        return [list(edge) for edge in directed_map(entry)]
     compound_of = _record_ids(name)
     with open(data_root() / _entry(name)["rbfe_edges"], newline="") as fh:
         edges = [[compound_of[row[key].strip()] for key in ("Ligand 1", "Ligand 2")] for row in csv.DictReader(fh)]
@@ -115,6 +123,8 @@ def published_edges(name: str) -> dict[frozenset, dict]:
     The map names its records (A2A: "4e D", 4jS ...), the set its compounds: a record is the compound whose record
     it is in the set's table (``sdf_record``), and an edge of another state of a compound (its other rotamer, its
     deprotonated form) is not an edge of the set (review of PR #21: the A2A edges were looked up by record names)."""
+    if "grandfep_ddg" in _entry(name):
+        return {frozenset((a, b)): {"ligand_a": a, "ligand_b": b} for a, b in _fixed_edges(name)}
     root, compound_of = data_root(), _record_ids(name)
     out = {}
     with open(root / _entry(name)["fepplus_edges"], newline="") as fh:
@@ -458,6 +468,10 @@ def report(name: str, run_dir: str | Path, write: bool = True) -> str:
     run_dir = Path(run_dir)
     summary = json.loads((run_dir / "summary.json").read_text())
     check_run_is_of_the_set(name, list(summary["ligands"]), run_dir)
+    if "states" in _entry(name):
+        from cufep.benchmarks.map_report import map_report
+
+        return map_report(name, run_dir, summary, write)
     network = run_dir / "network.json"
     edges_from = json.loads(network.read_text()).get("edges_from") if network.exists() else None
     ligands, edges, shifted = _rows(name, run_dir, summary)

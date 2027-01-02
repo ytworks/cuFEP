@@ -1,0 +1,17 @@
+# Independent reverse-direction check outside the published eight edges.
+system:
+  protein: ../jnk1_charge/inputs/jnk1_protein.pdb
+  ligands: ../jnk1_charge/ligands.sdf
+  ligand_names: [19a_charg, 19b_charg]
+network:
+  edges: [[19a_charg, 19b_charg]]
+thermodynamics:
+  ph: 7.2
+alchemy:
+  charge_change: water_to_ion
+sampling:
+  gcmc: {enabled: false}
+lambda_schedule:
+  adaptive: {initial_windows: 24}
+output:
+  dir: runs/jnk1_minus_two

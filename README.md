@@ -17,7 +17,8 @@ compute backend; stock OpenMM is the second backend and is always available. `cu
 **relative binding free energies (RBFE)** of a network of ligands with the same backends, sampling and
 analysis ([Relative binding free energies](#relative-binding-free-energies)).
 
-> **Status: version 0.1, under development.** Neutral ligands only, no cofactors yet. The
+> **Status: version 0.1, under development.** Charged-ligand calculations are experimental.
+> Their physical accuracy has yet to be validated. The
 > interfaces and the defaults may still change. See [PROGRESS.md](PROGRESS.md) for the current
 > state and [Limitations](#limitations).
 
@@ -338,8 +339,19 @@ writes the files without running anything, and `run` runs files that are there a
 | `a2a` | adenosine A2A receptor (PDB 5OLZ), in a bilayer | 17 compounds (29 states) | 21 | ABFE, RBFE |
 | `hsp90_kung` | HSP90 Kung (PDB 3RLP) | 11 | 19 | RBFE |
 | `brd41_ash106` | BRD4 ASH106 (PDB 5I88) | 8 | 11 | RBFE |
+| `thrombin_core` | Thrombin (Ross) | 11 | 14 | ABFE, RBFE |
+| `thrombin_grandfep` | Thrombin (GrandFEP, local import) | 21 | 21 | RBFE |
+| `thrombin_abfep_holo` | Thrombin (Chen, local import) | 11 | — | ABFE |
+| `jnk1_charge` | JNK1 | 3 compounds (5 states) | 8 | RBFE |
+| `cdk2_charge` | CDK2 | 3 compounds (4 states) | 6 | RBFE |
+| `a2a_charge_4o`, `a2a_charge_4f`, `a2a_charge_4e` | A2A in a bilayer | 2 states each | 1 each | RBFE pilot |
 
-An absolute set runs with the settings of its example (`examples/kinase_tyk2/config.yaml`,
+See the [charged benchmark instructions](benchmarks/README.md#charged-ligands) for the separate
+Thrombin sources, import commands and protocols. JNK1 and CDK2 reports combine the binding
+constants of protonation states using their solution populations before comparing compounds
+with experiment. Each A2A pilot checks a single change in protonation state.
+
+The TYK2 and A2A absolute sets run with the settings of their examples (`examples/kinase_tyk2/config.yaml`,
 `examples/membrane_a2a/config.yaml`: 5 ns of production per lambda window, every other setting
 the default); without `--settings`, `--repeats` or `--gpus` only the input files, the choice of ligands and the
 output directory differ (the smoke tier also shortens the sampling and runs one calculation), and the example's
@@ -348,7 +360,7 @@ A relative set (`--protocol rbfe`) runs with the settings of the set's relative 
 Use `--tier smoke` for a short run of one edge or `--tier full` for every edge. TYK2 and A2A use LOMAP.
 HSP90 and BRD4 use the original directed maps. The report includes `rbfe_report.json` with the
 rank correlations, errors and recorded exchange and water statistics.
-The inputs come from the
+The TYK2, A2A, HSP90 and BRD4 inputs come from the
 [Schrödinger public binding free energy benchmark](https://github.com/schrodinger/public_binding_free_energy_benchmark)
 (Ross et al. 2023, MIT licence; [benchmarks/README.md](benchmarks/README.md)). The report
 compares cuFEP with experiment and with the FEP+ predictions published with the set. The FEP+
@@ -386,7 +398,13 @@ accuracy pages of the wiki
 
 Version 0.1:
 
-- neutral ligands only (a ligand with a net charge stops with a message); no cofactors;
+- `alchemy.charge_change` defaults to `none`. RBFE between ligands of equal net charge works
+  with this default. For a change of ±1 or ±2 e use `water_to_ion` in RBFE. For a charged
+  ligand in ABFE use `counterion`. The charged benchmarks set `sampling.gcmc.enabled` to
+  `false`. The accuracy results above cover the original neutral benchmarks only.
+- Special residue support includes CDK2 phosphothreonine (`forcefield.phosphorylated: true`)
+  and the sulfated peptide in the Ross and Chen Thrombin inputs (`forcefield.cofactor_chains: ['I']`).
+  Arbitrary cofactors are unsupported.
 - no symmetry correction: the graph symmetry number of the ligand is reported, and a small
   symmetric ligand that turns over in its pocket leaves the unrestrained window without overlap,
   which the result reports;
