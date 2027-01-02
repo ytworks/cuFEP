@@ -433,8 +433,9 @@ def stored_conditions(directory: str | Path) -> tuple[int, dict | None]:
 
 
 #: the record of the samples of a leg, read once within :func:`one_read_of_the_records` (by directory): None
-#: where it is not read once, else what each read gave, a read that failed (None) among them
-_RECORDED: ContextVar[dict[str, dict | None] | None] = ContextVar("recorded_conditions_read", default=None)
+#: where it is not read once, else what each read gave. Absence differs from an unreadable record.
+_RECORDED: ContextVar[dict[str, dict | StorageError | None] | None] = ContextVar(
+    "recorded_conditions_read", default=None)
 
 
 @contextmanager
@@ -455,36 +456,46 @@ def one_read_of_the_records():
         _RECORDED.reset(token)
 
 
-def recorded_conditions(directory: str | Path) -> dict | None:
+def recorded_conditions(directory: str | Path, *, require_if_present: bool = False) -> dict | None:
     """The conditions recorded with the samples in ``directory``, from their record alone (the manifest; the
     file of samples of an earlier version): also where parts of the samples were set aside, which every reader
     of the samples refuses (:func:`stored_layout`), and for a leg that has no samples yet. None if nothing
     records them or the record cannot be read. For what is said of a leg from its record (the rule of the mover
     of a result, the time step of a start checkpoint), never to read or continue samples. Fourth review of PR
     #21: `cufep rbfe analyze` stopped for a whole directory when the HDF5 parts of one leg were moved away.
-    Within :func:`one_read_of_the_records` the record of a leg is read once."""
+    Within :func:`one_read_of_the_records` the record of a leg is read once.
+
+    A charged result can be archived on its own. With ``require_if_present``, a retained
+    manifest or legacy samples file must still give its conditions, even for zero rows."""
     d = Path(directory)
     read = _RECORDED.get()
-    if read is not None:
-        if str(d) not in read:
-            read[str(d)] = _recorded_conditions(d)
-        return read[str(d)]
-    return _recorded_conditions(d)
+    if read is None or str(d) not in read:
+        result = _recorded_conditions(d)
+        if read is not None:
+            read[str(d)] = result
+    else:
+        result = read[str(d)]
+    if isinstance(result, StorageError):
+        if require_if_present:
+            raise StorageError(str(result))
+        return None
+    return result
 
 
-def _recorded_conditions(d: Path) -> dict | None:
+def _recorded_conditions(d: Path) -> dict | StorageError | None:
     try:
         manifest = read_manifest(d)
         if manifest is not None:
-            conditions = (manifest.get("attrs") or {}).get("conditions")
+            attrs = manifest.get("attrs")
         elif (d / "samples.h5").exists():
             with open_samples(d / "samples.h5") as h5:
-                conditions = decoded_attributes(h5).get("conditions")
+                attrs = decoded_attributes(h5)
         else:
             return None
-    except (StorageError, OSError):
-        return None
-    return conditions if isinstance(conditions, dict) else None
+    except (StorageError, OSError, ValueError) as exc:
+        return StorageError(f"{d}: cannot read the sampling conditions ({exc})")
+    conditions = attrs.get("conditions") if isinstance(attrs, dict) else None
+    return conditions if isinstance(conditions, dict) else StorageError(f"{d}: missing sampling conditions")
 
 
 def stored_backend(directory: str | Path) -> str | None:

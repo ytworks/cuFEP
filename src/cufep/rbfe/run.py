@@ -559,14 +559,19 @@ def leg_being_run(leg_dir: Path) -> bool:
 
 def _check_charge_result(prepared, leg_dir, result):
     """Check each leg against its own prepared sites and retained sampling record."""
-    from cufep.sampling.storage import recorded_conditions
+    from cufep.sampling.storage import StorageError, recorded_conditions
 
     expected = ((prepared or {}).get("legs", {}).get(leg_dir.name, {}) or {}).get("charge")
     recorded = (result.get("charge") or {}).get("sites")
     if recorded != expected:
         raise WorkflowError(f"{leg_dir}: charge treatment does not match the preparation")
-    conditions = recorded_conditions(leg_dir / "hrex")
-    if conditions is not None and (conditions.get("settings") or {}).get("charge") != expected:
+    hrex = leg_dir / "hrex"
+    try:
+        conditions = recorded_conditions(hrex, require_if_present=True) if expected else recorded_conditions(hrex)
+    except StorageError as exc:
+        raise WorkflowError(f"{leg_dir}: cannot check the hybrid charge conditions ({exc})") from exc
+    if conditions is not None and ((conditions.get("settings") or {}).get("charge") != expected
+                                   or ("charge_totals_e" in conditions and not expected)):
         raise WorkflowError(f"{leg_dir}: charge treatment does not match the samples")
     if expected:
         from cufep.workflow import check_charged_windows

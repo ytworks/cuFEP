@@ -7370,24 +7370,22 @@ def with_cycle_conditions(leg_dir: Path, data: dict) -> dict:
     with a leg that had kept them). So the samples are asked where the result does not say, by
     the check before a run and by the combination alike; a leg whose samples are gone, or record
     no conditions, was made with the electrostatics kept (:data:`CYCLE_CONDITION_DEFAULTS`)."""
-    from cufep.sampling.storage import StorageError, stored_conditions
+    from cufep.sampling.storage import StorageError, recorded_conditions
 
     _check_prepared_counterions(leg_dir, data.get("charge"))
     if "charge" in data:
         check_charged_windows(leg_dir, data)
-    if (data.get("annihilate_electrostatics") is not None and data.get("torsion_softening") is not None
-            and "charge" not in data):
-        return data
     try:
-        n_stored, conditions = stored_conditions(Path(leg_dir) / "hrex")
-    except StorageError:
+        conditions = recorded_conditions(Path(leg_dir) / "hrex", require_if_present="charge" in data)
+    except StorageError as exc:
+        raise WorkflowError(f"{leg_dir}: cannot check counterion conditions ({exc})") from exc
+    if conditions is None:
         return data
-    if n_stored == 0 or conditions is None:
-        return data
-    if "charge" in data or (conditions.get("settings") or {}).get("charge"):
-        expected = _counterions_of_samples(leg_dir, conditions)
-        if expected != {k: v for k, v in (data.get("charge") or {}).items() if k != "distances"}:
-            raise WorkflowError(f"{leg_dir}: the counterions in the result differ from those in the samples")
+    # A complete record of the other cycle conditions does not imply a neutral leg.
+    expected = _counterions_of_samples(leg_dir, conditions)
+    recorded = {k: v for k, v in data["charge"].items() if k != "distances"} if "charge" in data else None
+    if expected != recorded:
+        raise WorkflowError(f"{leg_dir}: the counterions in the result differ from those in the samples")
     # (the same for the torsions about the rotatable bonds of the ligand, a condition since they can be softened)
     lacking = {"annihilate_electrostatics": electrostatics_annihilated(conditions),
                "torsion_softening": torsion_softening_of(conditions)}

@@ -75,6 +75,10 @@ classifying a trajectory as valid or invalid.
 The charged start record covers positions, boxes, velocities and any water masks,
 together with the selected sites and ordered states. Reuse checks this digest and
 checks the system of a charged hybrid checkpoint even before the first sample.
+A result must agree with the charge conditions in any retained sample manifest,
+including a start checkpoint with no samples or a manifest whose parts were moved.
+Dropping the charge record from a result cannot turn a charged sample into a
+neutral one. A charged result without a manifest can be read on its own.
 Preparation checksums include the endpoint files. The two ABFE legs must agree on
 the ordered ligand charges and Lennard-Jones parameters. When the samples are no
 longer retained, combination still requires a neutral total for every state and

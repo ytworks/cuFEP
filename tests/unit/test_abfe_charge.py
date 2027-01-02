@@ -399,6 +399,23 @@ def test_reanalysis_reads_production_ion_distances_and_reuse_checks_checkpoint(t
         with_cycle_conditions(directory, {k: v for k, v in repeated.items() if k != "charge"})
     archive = tmp_path / "archive"
     assert with_cycle_conditions(archive, repeated)["charge"] == result["charge"]
+    # Only the manifest was archived. Neither a preparation nor any HDF5 parts are needed
+    # to check the charged identity. A checkpoint can already have recorded it at zero rows.
+    saved = archive / "hrex" / "manifest.json"
+    saved.parent.mkdir(parents=True)
+    manifest = json.loads((hrex / "manifest.json").read_text())
+    for parts in (manifest["parts"], []):
+        saved.write_text(json.dumps(dict(manifest, parts=parts)))
+        assert with_cycle_conditions(archive, repeated)["charge"] == result["charge"]
+        with pytest.raises(WorkflowError, match="counterion"):
+            with_cycle_conditions(archive, {k: v for k, v in repeated.items() if k != "charge"})
+    saved.write_text("{")
+    with pytest.raises(WorkflowError, match="condition"):
+        with_cycle_conditions(archive, repeated)
+    # Earlier neutral results do not require their samples.
+    neutral = {k: v for k, v in repeated.items() if k != "charge"}
+    assert with_cycle_conditions(archive, neutral) == neutral
+    saved.unlink()
     repeated["charge"]["windows"][1]["total_charge_e"] = 0.5
     with pytest.raises(WorkflowError, match="charged windows"):
         with_cycle_conditions(archive, repeated)
@@ -438,3 +455,28 @@ def test_redistributed_ligand_charge_is_refused_before_reusing_either_leg(tmp_pa
     with pytest.raises(WorkflowError, match="charged endpoint"):
         prepare_ligand(cfg, ligand, None, tmp_path, False, "cube")
     assert {p: p.read_bytes() for p in directory.iterdir()} == before
+
+
+def test_hybrid_archives_distinguish_missing_files_from_unreadable_conditions(tmp_path):
+    from cufep.rbfe.run import _check_charge_result
+    from cufep.sampling.storage import one_read_of_the_records, recorded_conditions
+
+    leg = tmp_path / "complex"
+    hrex = leg / "hrex"
+    hrex.mkdir(parents=True)
+    sites = {"method": "mapped_core", "atoms": [1]}
+    prep = {"legs": {"complex": {"charge": sites}}}
+    result = {"n_states": 1, "charge": {"sites": sites,
+                                        "windows": [{"total_charge_e": 0., "rest2_scale": 1., "lambda": 0.}]}}
+    _check_charge_result(prep, leg, result)
+    manifest = hrex / "manifest.json"
+    for damaged in ("{", '{"parts":[],"attrs":{}}'):
+        manifest.write_text(damaged)
+        with one_read_of_the_records():
+            assert recorded_conditions(hrex) is None
+            manifest.unlink()
+            with pytest.raises(WorkflowError, match="conditions"):
+                _check_charge_result(prep, leg, result)
+    manifest.write_text(json.dumps({"parts": [], "attrs": {"conditions": {"charge_totals_e": [0.]}}}))
+    with pytest.raises(WorkflowError, match="charge"):
+        _check_charge_result({}, leg, {})
