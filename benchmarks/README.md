@@ -70,11 +70,19 @@ Use a clean checkout of the commit to be tested and its frozen GPU image. Record
 commit and image ID. Import the optional inputs first. The commands below use host GPU
 numbers 0–6. Each command gives its run a private group of devices and runs both legs.
 Run a block only when the previous jobs have finished and their checks have passed.
-The first block creates files and launches three pilot jobs (2 + 2 + 3 GPUs).
+First run the charged GPU tests on stock CUDA and cuPotential. Check that the
+plugin tests actually ran. These cover matched energies and forces, a charged
+REST2 pocket, 4 fs HMR NPT at both deletion points for water → Na⁺, and water
+moves with a checkpoint restart. The first pilot block then creates files and
+launches three jobs (2 + 2 + 3 GPUs).
 
 ```bash
 export IMAGE="cufep:$(git rev-parse --short HEAD)"
 docker image inspect --format '{{.Id}}' "$IMAGE"
+scripts/in_docker.sh --image "$IMAGE" --gpus 0 python -m pytest -q -rs tests/gpu/test_charged_*.py
+```
+
+```bash
 GPUS=0 spikes/run_frozen.sh benchmark configs thrombin_core --protocol rbfe --tier full -o runs/pilot/ross
 GPUS=0 spikes/run_frozen.sh benchmark configs jnk1_charge --protocol rbfe --tier full -o runs/pilot/jnk1
 GPUS=0 spikes/run_frozen.sh benchmark configs thrombin_abfep_holo --protocol abfe --tier full -o runs/pilot/chen
@@ -105,6 +113,24 @@ a2a=$!
 for pid in "$reverse" "$cdk2" "$a2a"; do
   wait "$pid" || echo "Pilot $pid failed"
 done
+```
+
+Compare the two equal-charge paths on the same Ross edge. Keep the inputs,
+sampling settings and GPUs of the first pilot and use a fresh output directory.
+Check the recorded methods in both legs of both runs. If the first run selected
+`mapped_core` automatically, it cannot serve as the solvent-ion comparison.
+Inspect ΔΔG and its uncertainty, overlap, effective samples per window and the
+mobile ion distances. In a separate JNK1 run enable the product's default GCMC
+explicitly because the benchmark overrides it. Check the active water counts
+and the exclusion of the transforming waters.
+
+```bash
+printf 'alchemy:\n  same_charge_balance: mapped_core\n' > runs/pilot/mapped.yaml
+GPUS=0 spikes/run_frozen.sh benchmark configs thrombin_core --protocol rbfe --tier full --settings runs/pilot/mapped.yaml -o runs/pilot/ross-mapped
+GPUS=0,1 spikes/run_frozen.sh rbfe run runs/pilot/ross-mapped/configs/set.yaml --edge '6a~1d'
+printf 'sampling:\n  gcmc:\n    enabled: true\n' > runs/pilot/gcmc.yaml
+GPUS=0 spikes/run_frozen.sh benchmark configs jnk1_charge --protocol rbfe --tier full --settings runs/pilot/gcmc.yaml -o runs/pilot/jnk1-gcmc
+GPUS=2,3 spikes/run_frozen.sh rbfe run runs/pilot/jnk1-gcmc/configs/set.yaml --edge '19b_charg~19a_charg'
 ```
 
 For the full sets, run these two queues concurrently (4 + 3 GPUs). Each queue
