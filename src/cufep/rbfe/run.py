@@ -110,11 +110,6 @@ def edges_of(rcfg: RbfeConfig, ligands, log=print) -> tuple[list[tuple[str, str]
     if not nx.is_connected(graph):
         raise WorkflowError("the edges do not connect all ligands of the run: "
                             + "; ".join(", ".join(sorted(c)) for c in nx.connected_components(graph)))
-    from cufep.rbfe.charge import edge_charge
-
-    by_name = {lig.name: lig for lig in ligands}
-    for a, b in edges:
-        edge_charge(rcfg, by_name[a], by_name[b])
     log(f"{len(edges)} edge(s) ({how}): " + ", ".join(f"{a} -> {b}" for a, b in edges))
     return edges, how
 
@@ -702,9 +697,6 @@ def run_rbfe(rcfg: RbfeConfig, reschedule: bool = False, log=None, only_edges=No
     the place of ``system.experiment`` and the tags of the SDF: a benchmark gives the values of its table."""
     from cufep.run import lock_output_directory
 
-    ligands = ligands_of(rcfg)
-    if any(getattr(lig, "formal_charge", 0) for lig in ligands):
-        edges_of(rcfg, ligands, lambda _: None)
     out_dir = Path(rcfg.output.dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     lock = lock_output_directory(out_dir)
@@ -759,7 +751,8 @@ def check_before_writing(rcfg: RbfeConfig, out_dir: Path, ligands, edges, select
                             units=units, repeats=repeats)
     by_name = {lig.name: lig for lig in ligands}
     prepared = {edge_name(a, b): prepared_edge(rcfg, by_name[a], by_name[b], out_dir / "edges" / edge_name(a, b),
-                                               rcfg.solvation.box_shape) for a, b in combined}
+                                               rcfg.solvation.box_shape, edge_name(a, b) in chosen)
+                for a, b in combined}
     check_pre_equilibrations(rcfg, out_dir, selected, prepared, only_legs, reschedule)
     if not reschedule:
         # (with --reschedule the windows and samples of the legs are set aside: they start anew)
@@ -807,6 +800,18 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
         log = pending_log.append
     if len(ligands) < 2:
         raise WorkflowError("a relative calculation needs at least two ligands")
+    from cufep.rbfe.charge import edge_charge
+
+    # Planning a network does not commit to a charge protocol for every edge.
+    edges, how = edges_of(rcfg, ligands, log)
+    names = [edge_name(a, b) for a, b in edges]
+    selected = [e for e, name in zip(edges, names) if not only_edges or name in only_edges]
+    unknown = sorted(set(only_edges or []) - set(names))
+    if unknown:
+        raise WorkflowError(f"--edge: {', '.join(unknown)} is not an edge of the run (edges: {', '.join(names)})")
+    by_name = {lig.name: lig for lig in ligands}
+    for a, b in selected:
+        edge_charge(rcfg, by_name[a], by_name[b])
     # the edges left out before this run (the record of the units not run as the set found it for an edge of a set,
     # which writes the edge there ahead of its run; else as this run finds it, before it writes anything): only these
     # have the legs this run does not run kept out leg by leg (review of a75d8a3)
@@ -827,14 +832,7 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
         log(f"auto: {key} = {value} ({reason})")
     for w in report.warnings:
         log(f"WARNING: {w}")
-    edges, how = edges_of(rcfg, ligands, log)
-    names = [edge_name(a, b) for a, b in edges]
-    selected = [e for e, name in zip(edges, names) if not only_edges or name in only_edges]
-    unknown = sorted(set(only_edges or []) - set(names))
-    if unknown:
-        raise WorkflowError(f"--edge: {', '.join(unknown)} is not an edge of the run (edges: {', '.join(names)})")
     check_windows_of_the_solvent_leg(rcfg, out_dir, selected, only_legs)
-    by_name = {lig.name: lig for lig in ligands}
     box_shape = rcfg.solvation.box_shape
     check_before_writing(rcfg, out_dir, ligands, edges, selected, only_legs, reschedule, log, left_out=left_out,
                          left_legs=base.legs)

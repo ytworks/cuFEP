@@ -68,6 +68,9 @@ directory, its record of the configuration and the results of its legs then stay
   given next to the results.
 - Equal formal charges are supported by default. For a change of ±1 or ±2 e, explicitly set
   `alchemy.charge_change: water_to_ion`. The same choice applies to both legs.
+  `cufep rbfe plan` shows the whole network even when this option is off.
+  A run checks the requested transformations after applying `--edge`. An edge
+  outside that selection can still contribute its previously verified results.
 
 ## The calculation of an edge
 

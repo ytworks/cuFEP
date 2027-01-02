@@ -111,6 +111,14 @@ Open items:
 
 ## Change Log
 
+### 2027-01-02 — [amendment] Apply the second review of PR #108
+- What: Plan the network once. Require an enabled transformation only for edges selected for execution.
+  Return to common preparation, logging and molecular cache handling. Make same-charge compensation explicit
+  and use GCMC by opt-in for water-to-ion networks.
+- Why: A different ligand blocked neutral edges. Charge-specific recovery could discard prior results.
+  Selecting a different Hamiltonian on ion shortage made the requested protocol ambiguous.
+- Refs: #108 review 6588989591 of 5e28177, docs/plans/2027-01-02-charged-ligands.md
+
 ### 2027-01-02 — [amendment] Review of charged paths in PR #108
 - What: Keep successful units when another lacks compensation sites. Count structural ions in the distance reference.
   Require the same balancing method in both legs. Prefer distant counterions and use mapped heavy atoms if either

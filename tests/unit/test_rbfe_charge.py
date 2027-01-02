@@ -258,7 +258,9 @@ def test_reject_before_output(tmp_path, monkeypatch):
     _charged_pair(tmp_path, monkeypatch, "[NH3+]c1ccc([NH3+])cc1")
     with pytest.raises(WorkflowError, match="±1 or ±2"):
         run_rbfe(cfg)
-    assert not cfg.output.dir.exists()
+    assert not (cfg.output.dir / "network.json").exists()
+    assert not list(cfg.output.dir.rglob("prep.json"))
+    assert not list(cfg.output.dir.rglob("hrex"))
 
 
 def test_cached_nonintegral_residue_is_normalized(tmp_path, monkeypatch):

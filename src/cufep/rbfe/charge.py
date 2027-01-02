@@ -22,7 +22,7 @@ from cufep.workflow import WorkflowError
 _IONS = {"Na+": (app.element.sodium, 1), "Cl-": (app.element.chlorine, -1)}
 
 
-def edge_charge(cfg, a, b):
+def edge_charge(cfg, a, b, *, selected=True):
     qa, qb = getattr(a, "formal_charge", 0), getattr(b, "formal_charge", 0)
     if qa == qb == 0:
         return {}
@@ -31,7 +31,7 @@ def edge_charge(cfg, a, b):
         if cfg.alchemy.same_charge_balance == "solvent_ions":
             info["ion_min_distance_nm"] = cfg.alchemy.ion_min_distance_nm
         return {**info, "method": cfg.alchemy.same_charge_balance}
-    if cfg.alchemy.charge_change != "water_to_ion":
+    if selected and cfg.alchemy.charge_change != "water_to_ion":
         raise WorkflowError(f"{a.name} -> {b.name} changes the net charge by {qb-qa:+d} e. "
                             "Set alchemy.charge_change: water_to_ion")
     if abs(qb - qa) > 2:

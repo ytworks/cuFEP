@@ -189,7 +189,7 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
     return info
 
 
-def prepared_edge(cfg, ligand_a, ligand_b, edge_dir: Path, box_shape: str) -> dict | None:
+def prepared_edge(cfg, ligand_a, ligand_b, edge_dir: Path, box_shape: str, selected=True) -> dict | None:
     """The record of the prepared systems of an edge if they exist and this run can take them, None if there are
     none yet; WorkflowError if they were made from other inputs or settings. Writes nothing: a run checks every edge
     it runs with it before it writes anything (review of PR #17)."""
@@ -199,7 +199,7 @@ def prepared_edge(cfg, ligand_a, ligand_b, edge_dir: Path, box_shape: str) -> di
     info = prep_record(edge_dir)
     if info is None:
         return None
-    if info.get("made_from") != edge_made_from(cfg, ligand_a, ligand_b, box_shape):
+    if info.get("made_from") != edge_made_from(cfg, ligand_a, ligand_b, box_shape, selected=selected):
         raise WorkflowError(f"the prepared systems in {prep_dir} were made from other inputs or settings; "
                             "remove the directory of the edge to prepare it again")
     from cufep.rbfe.charge import check_preparation
@@ -228,14 +228,14 @@ def prep_record(edge_dir: Path) -> dict | None:
     return info
 
 
-def edge_made_from(cfg, ligand_a, ligand_b, box_shape: str) -> dict:
+def edge_made_from(cfg, ligand_a, ligand_b, box_shape: str, *, selected=True) -> dict:
     """What the prepared systems of an edge are made from: the inputs (digests) and the settings that enter."""
     import hashlib
 
     from cufep.rbfe.charge import edge_charge
 
     digest = hashlib.sha256(Path(cfg.system.protein).read_bytes()).hexdigest()
-    charge = edge_charge(cfg, ligand_a, ligand_b)
+    charge = edge_charge(cfg, ligand_a, ligand_b, selected=selected)
     return {"protein_sha256": digest, "ligand_a": ligand_a.digest(), "ligand_b": ligand_b.digest(),
             **({"charge": charge} if charge else {}),
             "forcefield": cfg.forcefield.model_dump(mode="json"), "membrane": cfg.membrane.model_dump(mode="json"),
