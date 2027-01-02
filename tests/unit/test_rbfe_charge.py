@@ -102,6 +102,11 @@ def test_both_legs_of_an_anion_have_neutral_endpoints(tmp_path, monkeypatch, sec
         with pytest.raises(WorkflowError, match="other inputs or settings"):
             prepared_edge(cfg, a, b, edge, "cube", selected=False)
         cfg.alchemy.ion_min_distance_nm = minimum
+    else:
+        cfg.alchemy.same_charge_balance = "solvent_ions"
+        assert prepared_edge(cfg, a, b, edge, "cube", selected=False) == info
+        with pytest.raises(WorkflowError, match="other inputs or settings"):
+            prepared_edge(cfg, a, b, edge, "cube")
     endpoint = edge / "prep" / "complex_b_system.xml"
     endpoint.write_bytes(endpoint.read_bytes() + b" ")
     with pytest.raises(WorkflowError, match="compensating sites"):
@@ -157,6 +162,9 @@ def test_only_one_leg_has_a_counterion_at_zero_salt(tmp_path, monkeypatch):
         cfg.alchemy.same_charge_balance = mode
         with pytest.raises(WorkflowError, match="mapped_core"):
             prepared_edge(cfg, a, b, edge, "cube")
+        # A different edge can be continued with its own method in a mixed
+        # historical network. No leg of this edge is sampled or relabelled.
+        assert prepared_edge(cfg, a, b, edge, "cube", selected=False) == info
     assert path.read_bytes() == original
     cfg.alchemy.same_charge_balance = "mapped_core"
     info["legs"]["solvent"]["charge"]["method"] = "solvent_ions"

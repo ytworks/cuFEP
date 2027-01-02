@@ -24,16 +24,20 @@ from cufep.workflow import WorkflowError
 _IONS = {"Na+": (app.element.sodium, 1), "Cl-": (app.element.chlorine, -1)}
 
 
-def edge_charge(cfg, a, b, *, selected=True):
+def edge_charge(cfg, a, b, *, retained_method=None):
+    """Use a verified earlier method only when combining an edge outside this run."""
     qa, qb = getattr(a, "formal_charge", 0), getattr(b, "formal_charge", 0)
     if qa == qb == 0:
         return {}
     info = {"formal_charges_e": [qa, qb], "water": cfg.forcefield.water}
     if qa == qb:
-        if cfg.alchemy.same_charge_balance == "solvent_ions":
+        method = cfg.alchemy.same_charge_balance if retained_method is None else retained_method
+        if method not in ("none", "solvent_ions", "mapped_core"):
+            raise WorkflowError(f"{a.name} -> {b.name}: invalid equal-charge method {method}")
+        if method == "solvent_ions":
             info["ion_min_distance_nm"] = cfg.alchemy.ion_min_distance_nm
-        return {**info, "method": cfg.alchemy.same_charge_balance}
-    if selected and cfg.alchemy.charge_change != "water_to_ion":
+        return {**info, "method": method}
+    if retained_method != "water_to_ion" and cfg.alchemy.charge_change != "water_to_ion":
         raise WorkflowError(f"{a.name} -> {b.name} changes the net charge by {qb-qa:+d} e. "
                             "Set alchemy.charge_change: water_to_ion")
     if abs(qb - qa) > 2:

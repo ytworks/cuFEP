@@ -194,8 +194,12 @@ def prepared_edge(cfg, ligand_a, ligand_b, edge_dir: Path, box_shape: str, selec
         return None
     from cufep.rbfe.charge import check_preparation
 
-    expected = edge_made_from(cfg, ligand_a, ligand_b, box_shape, selected=selected)
     effective = check_preparation(prep_dir, info)
+    # A mixed historical network may contain different equal-charge paths.
+    # Only the method comes from the retained edge. Check all current inputs,
+    # including the cutoff when a solvent site was used.
+    retained = None if selected else ((effective or {}).get("charge") or {}).get("method")
+    expected = edge_made_from(cfg, ligand_a, ligand_b, box_shape, retained_method=retained)
     if effective != expected:
         if effective != info.get("made_from") and expected.get("charge", {}).get("method") != "mapped_core":
             raise WorkflowError(f"{prep_dir}: both legs were prepared with mapped_core. "
@@ -225,14 +229,14 @@ def prep_record(edge_dir: Path) -> dict | None:
     return info
 
 
-def edge_made_from(cfg, ligand_a, ligand_b, box_shape: str, *, selected=True) -> dict:
+def edge_made_from(cfg, ligand_a, ligand_b, box_shape: str, *, retained_method=None) -> dict:
     """What the prepared systems of an edge are made from: the inputs (digests) and the settings that enter."""
     import hashlib
 
     from cufep.rbfe.charge import edge_charge
 
     digest = hashlib.sha256(Path(cfg.system.protein).read_bytes()).hexdigest()
-    charge = edge_charge(cfg, ligand_a, ligand_b, selected=selected)
+    charge = edge_charge(cfg, ligand_a, ligand_b, retained_method=retained_method)
     return {"protein_sha256": digest, "ligand_a": ligand_a.digest(), "ligand_b": ligand_b.digest(),
             **({"charge": charge} if charge else {}),
             "forcefield": cfg.forcefield.model_dump(mode="json"), "membrane": cfg.membrane.model_dump(mode="json"),

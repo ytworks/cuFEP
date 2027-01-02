@@ -110,6 +110,9 @@ the method or the ion cutoff used in a search requires a fresh preparation.
 An older preparation that automatically selected `mapped_core` for both legs
 can be resumed by explicitly choosing that method. cuFEP checks the original
 records, input identities and both endpoint digests and preserves their history.
+When resuming a network that used different paths, select the edges that used
+the requested method with `--edge`. The other edges keep their recorded methods
+for analysis. Their inputs, applicable distance settings and files are still checked.
 
 For a change in formal charge use `alchemy.charge_change: water_to_ion`. One or two
 added bulk waters become Cl− for an increase, Na+ for a decrease. The oxygen carries
