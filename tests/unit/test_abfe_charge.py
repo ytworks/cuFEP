@@ -181,7 +181,14 @@ def test_selection_and_charge_method_checked_before_writing(tmp_path, monkeypatc
 
 def test_neutral_start_records_stay_compatible_while_charged_ones_bind_the_ion(tmp_path):
     from cufep.alchemy.schedule import fixed_schedule
-    from cufep.workflow import check_windows_settings, samples_settings, start_record, windows_settings
+    from cufep.workflow import (
+        check_windows_settings,
+        has_starts_of,
+        publish_windows,
+        samples_settings,
+        start_record,
+        windows_settings,
+    )
 
     cfg = Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"}})
     neutral = samples_settings(cfg, "complex"), windows_settings(cfg, "complex")
@@ -197,6 +204,21 @@ def test_neutral_start_records_stay_compatible_while_charged_ones_bind_the_ion(t
                      {"settings": windows_settings(cfg, "complex", dict(ion, atoms=[18]))}):
         with pytest.raises(WorkflowError, match="charge"):
             check_windows_settings(previous, settings, start_file)
+    starts = [(np.zeros((18, 3)), np.eye(3), np.zeros((18, 3)), [False, True]) for _ in schedule.states]
+    publish_windows(tmp_path, schedule, starts, record)
+    assert has_starts_of(tmp_path, schedule)
+    with np.load(start_file) as saved:
+        arrays = dict(saved)
+    for key in ("positions", "boxes", "velocities", "water_on"):
+        changed = arrays[key].copy()
+        changed.flat[0] = 1 - changed.flat[0]
+        np.savez(start_file, **{**arrays, key: changed})
+        with pytest.raises(WorkflowError, match="charged start"):
+            has_starts_of(tmp_path, schedule)
+    del arrays["water_on"]
+    np.savez(start_file, **arrays)
+    with pytest.raises(WorkflowError, match="charged start"):
+        has_starts_of(tmp_path, schedule)
 
 
 def test_changed_ion_identity_refused_before_publishing_either_leg(tmp_path, monkeypatch):

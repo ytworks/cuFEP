@@ -25,6 +25,15 @@ def checkpoint_identity(conditions, arrays, extra):
     identity = {"charge": conditions["settings"]["charge"], "states": conditions["states"],
                 "charge_totals_e": conditions["charge_totals_e"],
                 "system": conditions["system_sha256"], "extra": extra}
+    return _array_digest(identity, arrays)
+
+
+def start_identity(record, arrays):
+    """Bind the starts (including optional water masks) to the sites and ordered states."""
+    return _array_digest({"charge": record["settings"]["charge"], "states": record["states"]}, arrays)
+
+
+def _array_digest(identity, arrays):
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True, allow_nan=False).encode())
     for name in sorted(arrays):
         data = np.ascontiguousarray(arrays[name])

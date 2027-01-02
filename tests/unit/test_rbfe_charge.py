@@ -98,6 +98,7 @@ def test_charged_gcmc_samples_restart_and_tamper(tmp_path, monkeypatch):
     from cufep.rbfe import leg
     from cufep.rbfe.prep import prepare_edge
     from cufep.rbfe.run import _check_charge_result
+    from cufep.sampling.hrex import ReplicaExchangeSampler
     from cufep.sampling.storage import ConditionsError
     from cufep.workflow import WorkflowError
 
@@ -112,6 +113,28 @@ def test_charged_gcmc_samples_restart_and_tamper(tmp_path, monkeypatch):
     info = prepare_edge(cfg, a, b, _protein(), edge, "cube")
     job = leg.EdgeLegJob(edge=edge.name, leg="complex", repeat=0, edge_dir=str(edge), devices=[None],
                          config=cfg.model_dump(mode="json"), production_ns=cfg.sampling.production_ns, inline=True)
+
+    def stop(*args, **kwargs):
+        raise RuntimeError("stop after the initial checkpoint")
+
+    def changed_system(*args, **kwargs):
+        built = build(*args, **kwargs)
+        built.hybrid.system.addForce(mm.CustomExternalForce("0"))
+        return built
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ReplicaExchangeSampler, "run", stop)
+        assert "stop after the initial checkpoint" in leg.run_hybrid_leg_safe(job)["error"]
+    checkpoint = edge / "repeat_0/complex/hrex/checkpoint.npz"
+    manifest = checkpoint.with_name("manifest.json")
+    original = manifest.read_bytes()
+    build = leg.build_leg
+    with monkeypatch.context() as patch:
+        patch.setattr(leg, "build_leg", changed_system)
+        with pytest.raises(ConditionsError, match="System"):
+            leg.check_leg_reuse(cfg, edge, "complex", 0)
+    assert manifest.read_bytes() == original
+    leg.check_leg_reuse(cfg, edge, "complex", 0)
     result = leg.run_hybrid_leg_safe(job)
     assert "error" not in result, result
     record = result["charge"]
@@ -121,7 +144,6 @@ def test_charged_gcmc_samples_restart_and_tamper(tmp_path, monkeypatch):
         assert abs(window["total_charge_e"]) < 1e-8
         assert sites[0]["separation_nm"]["min"] > 0.
     leg.check_leg_reuse(cfg, edge, "complex", 0)
-    checkpoint = edge / "repeat_0/complex/hrex/checkpoint.npz"
     _check_charge_result(info, checkpoint.parents[1], result)
     record["windows"][1]["total_charge_e"] = 0.5
     with pytest.raises(WorkflowError, match="charged windows"):

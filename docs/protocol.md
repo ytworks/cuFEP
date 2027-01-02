@@ -72,6 +72,10 @@ The sum at every window must also have magnitude below 1e-8 e. An ion remains mo
 Its distances to the solute and its wrapped z coordinate describe its motion without
 classifying a trajectory as valid or invalid.
 
+The charged start record covers positions, boxes, velocities and any water masks,
+together with the selected sites and ordered states. Reuse checks this digest and
+checks the system of a charged hybrid checkpoint even before the first sample.
+
 On these paths, when environment Lennard-Jones parameters vary, a volume-dependent
 energy replaces the native environment dispersion correction. Its coefficients count
 unordered pairs and self terms as in OpenMM 8.6.1. Hot–cold pairs scale with the square

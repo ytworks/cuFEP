@@ -1552,6 +1552,15 @@ def has_starts_of(leg_dir: Path, schedule) -> bool:
     made = start_record_of(start_file)
     with np.load(start_file) as start:
         n_configs = len(start["positions"]) if "positions" in start.files else 0
+        if (made.get("settings") or {}).get("charge") or "charge_start_sha256" in made:
+            from cufep.alchemy.charge import start_identity
+
+            keys = ["positions", "boxes", "velocities"] + (["water_on"] if "water_on" in start.files else [])
+            if (not (made.get("settings") or {}).get("charge") or not made.get("states")
+                    or not set(keys).issubset(start.files) or n_configs != len(made["states"])
+                    or made.get("charge_start_sha256") != start_identity(made, {k: start[k] for k in keys})):
+                raise WorkflowError(f"{start_file}: charged start configurations changed. "
+                                    "Restore the original file or use --reschedule to make new windows")
         if "gamd" in schedule.provenance:
             from cufep.alchemy.gamd_schedule import start_digest
 
@@ -6390,6 +6399,12 @@ def publish_windows(leg_dir: Path, schedule, cfgs: list, record: dict, **origin)
 
         record = {**record, "states": [s.to_dict() for s in schedule.states],
                   "gamd_start_sha256": start_digest(schedule, configs)}
+    if (record.get("settings") or {}).get("charge"):
+        from cufep.alchemy.charge import start_identity
+
+        arrays = dict(zip(("positions", "boxes", "velocities", "water_on"), configs))
+        record = {**record, "states": [s.to_dict() for s in schedule.states]}
+        record["charge_start_sha256"] = start_identity(record, arrays)
     publish_npz(Path(leg_dir) / "start_configs.npz", positions=configs[0], boxes=configs[1], velocities=configs[2],
                 made_with=json.dumps(record), **({"water_on": configs[3]} if len(configs) > 3 else {}))
     schedule.save(Path(leg_dir) / "schedule.yaml", **origin)

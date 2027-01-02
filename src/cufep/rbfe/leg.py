@@ -745,7 +745,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
                 _check_fixed_cell(leg_dir, stored[1][1][0], common_cell=True)
         else:
             _require_water_starts(hrex)
-    if "gamd" in schedule.provenance:
+    if "gamd" in schedule.provenance or settings.get("charge"):
         with _reading_window_file(start_file):
             has_starts_of(leg_dir, schedule)
     if start_file.exists():
@@ -776,7 +776,9 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
         # had replaced resolved_config.yaml). With its start configurations the replica exchange takes the
         # conditions of this run for a leg without samples (LegStorage.check_conditions)
         with _reading_window_file(start_file):
-            if not (hrex / "checkpoint.npz").exists() or has_starts_of(leg_dir, schedule):
+            if not (hrex / "checkpoint.npz").exists():
+                return
+            if not settings.get("charge") and has_starts_of(leg_dir, schedule):
                 return
         conditions = start_conditions(leg_dir)
     if conditions is None:
