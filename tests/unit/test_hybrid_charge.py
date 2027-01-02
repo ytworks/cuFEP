@@ -111,6 +111,31 @@ def _check_path(hybrid, rest2, grandfep=False):
     return ctx
 
 
+@pytest.mark.parametrize("pocket", [False, True])
+def test_endpoint_neutral_path_retains_the_uncompensated_pme_energy(pocket):
+    from cufep.alchemy.charge import VOLUME_FORCE
+    from cufep.rbfe.charge import hybrid_totals
+
+    edge, _ = _edge(0, dispersion=True)
+    hybrid = make_hybrid_system(*edge, rest2=True, rest2_atoms=[3] if pocket else [], endpoint_only=True)
+    assert any(f.getName() == VOLUME_FORCE for f in hybrid.system.getForces()) == pocket
+    ctx = reference_context(hybrid.system, hybrid.positions, BOX)
+    sites = {"method": "none", "formal_charges_e": [1, 1], "atoms": []}
+    for staged in (False, True):
+        states = [HybridState(x, scale, three_stage=staged)
+                  for x, scale in [(0., 1.), (.25, 1.), (.5, 1.5625), (.81, 1.2), (1., 1.)]]
+        totals = hybrid_totals(hybrid.system, states, sites)
+        assert totals[2] == pytest.approx(-.54 if pocket else -.48)
+        evaluator = HybridEnergyEvaluator(ctx, states, 298.15, None)
+        fast, _ = evaluator.reduced_potentials()
+        for state, value, q in zip(states, fast, totals, strict=True):
+            set_state(ctx, state)
+            assert _charges(ctx).sum() == pytest.approx(q, abs=1e-12)
+            assert value == pytest.approx(evaluator.beta * potential(ctx), abs=2e-5)
+    with pytest.raises(AlchemyError, match="charge"):
+        hybrid_totals(hybrid.system, states, {"method": "mapped_core"})
+
+
 @pytest.mark.parametrize("rest2,region,target", [(False, "ligand", [5]), (True, "ligand", [5]),
                                                 (True, "ligand", [0, 1]), (True, "perturbed", [0, 1])])
 def test_balancing_equal_charges_also_updates_intraligand_coulomb(rest2, region, target):

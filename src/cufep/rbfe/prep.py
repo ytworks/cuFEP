@@ -163,8 +163,6 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
         charges = prepare_charges(made_from["charge"], charge_inputs)
         for leg, charge in charges.items():
             legs[leg]["charge"] = charge
-        if reason := charges["complex"].get("fallback_reason"):
-            notes.append(f"both legs use mapped_core in place of solvent_ions ({reason})")
     prep_dir.mkdir(parents=True, exist_ok=True)
     for leg, (a, b) in pending.items():
         _write_end_state(prep_dir, f"{leg}_a", *a)
@@ -194,12 +192,16 @@ def prepared_edge(cfg, ligand_a, ligand_b, edge_dir: Path, box_shape: str, selec
     info = prep_record(edge_dir)
     if info is None:
         return None
-    if info.get("made_from") != edge_made_from(cfg, ligand_a, ligand_b, box_shape, selected=selected):
-        raise WorkflowError(f"the prepared systems in {prep_dir} were made from other inputs or settings; "
-                            "remove the directory of the edge to prepare it again")
     from cufep.rbfe.charge import check_preparation
 
-    check_preparation(prep_dir, info)
+    expected = edge_made_from(cfg, ligand_a, ligand_b, box_shape, selected=selected)
+    effective = check_preparation(prep_dir, info)
+    if effective != expected:
+        if effective != info.get("made_from") and expected.get("charge", {}).get("method") != "mapped_core":
+            raise WorkflowError(f"{prep_dir}: both legs were prepared with mapped_core. "
+                                "Set alchemy.same_charge_balance: mapped_core to reuse them")
+        raise WorkflowError(f"the prepared systems in {prep_dir} were made from other inputs or settings; "
+                            "remove the directory of the edge to prepare it again")
     return info
 
 

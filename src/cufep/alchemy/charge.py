@@ -97,14 +97,18 @@ def check_charge(system) -> None:
         require_charge(dq, what=name)
 
 
-def total_charges(system, states) -> list[float]:
+def total_charges(system, states, *, check_neutrality=True) -> list[float]:
+    """Compute every total from the PME offsets, including the unbalanced interior of an RBFE path."""
     nb = _nb(system)
     base, terms = base_charge(nb), charge_offsets(nb)
     totals = []
     for state in states:
         parameters = state.as_parameters()
         charge = base + math.fsum(parameters[key] * dq for key, dq in terms.items() if dq)
-        require_charge(charge)
+        if check_neutrality:
+            require_charge(charge)
+        elif not math.isfinite(charge):
+            raise AlchemyError("nonfinite PME total charge")
         totals.append(charge)
     return totals
 

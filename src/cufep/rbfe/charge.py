@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 
 import numpy as np
 import openmm as mm
@@ -16,6 +17,7 @@ from cufep.alchemy.charge import (
     charge_reference,
     heavy_solute,
     require_charge,
+    total_charges,
 )
 from cufep.workflow import WorkflowError
 
@@ -152,12 +154,14 @@ def select_sites(a, atoms_a, b, atoms_b, count, minimum, *, water, membrane_info
     return _farthest(xyz, box, reference, candidates, count, minimum, ion_summary)
 
 
-def prepare_charge(plan, a, sa, ia, b, sb, ib, core, forcefield, membrane_info, *, ion_summary=None):
+def prepare_charge(plan, a, sa, ia, b, sb, ib, core, forcefield, membrane_info):
     """Modify only selected B solvent particles. A, B and hybrid have distinct ligand indexing."""
     qa, qb = plan["formal_charges_e"]
     na, nb = _nb(sa), _nb(sb)
     record = dict(plan)
     if qa != qb:
+        if plan["method"] != "water_to_ion":
+            raise WorkflowError("a charge-changing edge requires water_to_ion")
         waters, distances = select_sites(a, ia, b, ib, abs(qa-qb), plan["ion_min_distance_nm"],
                                          water=True, membrane_info=membrane_info)
         ion = _ion_parameters(forcefield, plan["ion"])
@@ -175,18 +179,20 @@ def prepare_charge(plan, a, sa, ia, b, sb, ib, core, forcefield, membrane_info, 
                       sigma_nm_epsilon_kj_mol=lj)
     elif plan["method"] == "solvent_ions":
         species = "Cl-" if qa > 0 else "Na+"
-        if ion_summary is None:
-            ion_summary = {}
-        ion_summary.update(requested_method=plan["method"], candidate_ion=species)
+        record.update(requested_method=plan["method"], candidate_ion=species)
         ions, distances = select_sites(a, ia, b, ib, abs(qa), plan["ion_min_distance_nm"], water=False,
-                                       membrane_info=membrane_info, ion=species, nb=na, ion_summary=ion_summary)
+                                       membrane_info=membrane_info, ion=species, nb=na, ion_summary=record)
         atoms = [i for i, in ions]
-        record.update(ion_summary, atoms=atoms, ion=species, initial_separation_nm=distances,
+        record.update(atoms=atoms, ion=species, initial_separation_nm=distances,
                       sigma_nm_epsilon_kj_mol=[_ion_lj(na.getParticleParameters(i)) for i in atoms])
-    else:
+    elif plan["method"] == "mapped_core":
         record["atoms"] = heavy_solute(a.topology, core)
         if not record["atoms"]:
             raise ChargeSiteError("mapped_core needs a mapped heavy atom")
+    elif plan["method"] == "none":
+        record["atoms"] = []
+    else:
+        raise WorkflowError(f"unknown equal-charge method {plan['method']}")
     for force, ids, formal in ((na, ia, qa), (nb, ib, qb)):
         require_charge(base_charge(force, ids), formal, "ligand partial")
         require_charge(base_charge(force))
@@ -194,20 +200,13 @@ def prepare_charge(plan, a, sa, ia, b, sb, ib, core, forcefield, membrane_info, 
 
 
 def prepare_charges(plan, inputs):
-    """Resolve both legs together, before publishing either prepared system."""
-    if plan["method"] != "solvent_ions":
-        return {leg: prepare_charge(plan, *args) for leg, args in inputs.items()}
-    records, reports, reasons = {}, {}, []
+    """Require the chosen Hamiltonian in both legs before publishing either."""
+    records = {}
     for leg, args in inputs.items():
-        reports[leg] = {}
         try:
-            records[leg] = prepare_charge(plan, *args, ion_summary=reports[leg])
+            records[leg] = prepare_charge(plan, *args)
         except ChargeSiteError as exc:
-            reasons.append(f"{leg}: {exc}")
-    if reasons:
-        for leg, args in inputs.items():
-            records[leg] = prepare_charge(dict(plan, method="mapped_core"), *args)
-            records[leg].update(reports[leg], fallback_reason="; ".join(reasons))
+            raise ChargeSiteError(f"{leg} leg ({plan['method']}): {exc}") from exc
     return records
 
 
@@ -232,16 +231,22 @@ def _matches_plan(record, plan):
     if any(record.get(k) != v for k, v in plan.items() if k != "method") or requested != plan["method"]:
         return False
     if method == requested:
+        if method == "none":
+            return record == dict(plan, atoms=[])
         return "fallback_reason" not in record
-    return requested == "solvent_ions" and method == "mapped_core" and bool(record.get("fallback_reason"))
+    # A historical fallback is usable only as the method both legs actually applied.
+    return (requested == "solvent_ions" and method == "mapped_core" and bool(record.get("atoms"))
+            and bool(record.get("fallback_reason")))
 
 
 def check_preparation(directory, info):
-    plan = (info.get("made_from") or {}).get("charge")
+    """Check the original records and return their effective inputs without rewriting them."""
+    made = info.get("made_from")
+    plan = (made or {}).get("charge")
     if not plan:
         if any(leg.get("charge") for leg in info.get("legs", {}).values()):
             raise WorkflowError("missing charge protocol in the edge preparation")
-        return
+        return made
     identity = None
     for leg in ("solvent", "complex"):
         item = (info.get("legs") or {}).get(leg) or {}
@@ -255,16 +260,56 @@ def check_preparation(directory, info):
         if identity is not None and identity != current:
             raise WorkflowError("compensating sites use different protocols in the two legs")
         identity = current
+    if identity[0] != plan["method"]:
+        # The old solvent ion distance only governed the abandoned search.
+        effective = dict(plan, method="mapped_core")
+        effective.pop("ion_min_distance_nm", None)
+        return dict(made, charge=effective)
+    return made
+
+
+def _endpoint_only(sites, states):
+    """Validate the uncompensated protocol and physical endpoints, including in standalone results."""
+    qa, qb = sites["formal_charges_e"]
+    if (type(qa) is not int or type(qb) is not int or not qa or qa != qb or sites["atoms"] != []
+            or any(k in sites for k in ("ion", "alchemical_waters", "fallback_reason"))):
+        raise ValueError("uncompensated RBFE needs equal nonzero ligand charges and no compensating sites")
+    if len(states) < 2 or states[0][:2] != (0., 1.) or states[-1][:2] != (1., 1.):
+        raise ValueError("missing physical endpoints at lambda 0 and 1 without REST2")
+    for x, scale, q in states:
+        if not (0 <= x <= 1 and 1 <= scale < math.inf and math.isfinite(q)):
+            raise ValueError("invalid hybrid window or nonfinite total charge")
+        if x in (0., 1.) and scale == 1.:
+            require_charge(q)
+
+
+def hybrid_totals(system, states, sites):
+    """Keep uncompensated PME charges for the interior states of an equal-charge edge."""
+    endpoint_only = sites["method"] == "none"
+    totals = total_charges(system, states, check_neutrality=not endpoint_only)
+    if endpoint_only:
+        _endpoint_only(sites, [(s.lambda_hybrid, s.rest2_scale, q) for s, q in zip(states, totals, strict=True)])
+    return totals
+
+
+def check_uncompensated_windows(sites, windows):
+    _endpoint_only(sites, [(w["lambda"], w["rest2_scale"], w["total_charge_e"]) for w in windows])
 
 
 def charge_windows(conditions):
     """Check the mandatory state and total charge records before analysis or combination."""
     states, totals = conditions.get("states"), conditions.get("charge_totals_e")
-    if not states or not totals or len(states) != len(totals):
-        raise WorkflowError("missing or inconsistent hybrid window charges")
-    windows = []
-    for state, q in zip(states, totals, strict=True):
-        require_charge(q)
-        windows.append({"lambda": state["lambda_hybrid"], "rest2_scale": state.get("rest2_scale", 1.),
-                        "total_charge_e": q})
+    try:
+        if not states or not totals or len(states) != len(totals):
+            raise ValueError("missing or inconsistent hybrid window charges")
+        windows = [{"lambda": s["lambda_hybrid"], "rest2_scale": s.get("rest2_scale", 1.), "total_charge_e": q}
+                   for s, q in zip(states, totals, strict=True)]
+        sites = (conditions.get("settings") or {}).get("charge") or {}
+        if sites.get("method") == "none":
+            check_uncompensated_windows(sites, windows)
+        else:
+            for q in totals:
+                require_charge(q)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise WorkflowError(f"inconsistent charged windows in hybrid samples ({exc})") from exc
     return windows

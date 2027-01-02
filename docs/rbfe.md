@@ -84,25 +84,32 @@ of one bonded graph in one force field would share the template of one, with its
 
 ### Charge conservation
 
-Solvation neutralizes state A. On an equal nonzero charge edge, the unique atoms
-change charge on different parts of the path. REST2 may also scale a charged hot
-region. By default `alchemy.same_charge_balance: solvent_ions` distributes the
-opposite of this residual over one added counterion per unit of absolute ligand
-charge. Only independent chloride ions for a positive ligand or sodium ions for
-a negative ligand are eligible. If either leg lacks enough well-separated ions,
-**both legs use `mapped_core`**. This also covers zero added salt when the protein
-and ligand cancel. No extra salt is added. Each leg's `charge` in `prep/prep.json`
-records the requested and actual methods (`requested_method`, `method`), species,
-candidate count, count clearing the solute cutoff, farthest distance and any
-`fallback_reason`. Changing the cutoff requires a fresh preparation.
+Solvation neutralizes state A. On an edge between ligands with the same
+nonzero charge, both physical endpoints must be neutral. Unique atoms can
+change charge at different stages and REST2 can scale a charged hot region.
+Choose the intermediate path with `alchemy.same_charge_balance`.
 
-You can select `mapped_core` directly. It distributes the residual over mapped
-heavy ligand atoms. Ordinary particle charges enter PME. The separate 1–4
-charge products keep the hybrid's interpolation of the endpoint exceptions.
-Both paths preserve the physical endpoints and should give the same free energy
-at equilibrium. Their sampling efficiency and finite-run errors can differ.
-The default keeps the residual off the ligand where possible. Neither path has
-demonstrated better accuracy. Neutral edges retain their existing path.
+- `none` (default) keeps the ordinary hybrid electrostatics. At λ = 0 and 1
+  with REST2 scale 1, the absolute system charge must be below 1e-8 e. Every
+  intermediate total must be finite and is recorded, even when nonzero.
+- `solvent_ions` cancels the residual over one independently added counterion per
+  unit of absolute ligand charge. A positive ligand requires chloride, a negative
+  one requires sodium. If either leg lacks suitable ions, preparation fails with
+  the leg, required count and separation. cuFEP neither adds salt nor changes the
+  path. A protein that neutralizes its ligand may leave no counterions at zero salt.
+- `mapped_core` distributes the residual over mapped heavy ligand atoms.
+  Particle charges enter PME. Separate 1–4 charge products keep the hybrid
+  interpolation of the endpoint exceptions.
+
+The two compensating methods require neutrality at every window. These paths
+share the same physical endpoints. Sampling efficiency and finite-run error
+can differ. Neutral edges retain their existing path.
+
+Both legs record the actual method and any sites in `prep/prep.json`. Changing
+the method or the ion cutoff used in a search requires a fresh preparation.
+An older preparation that automatically selected `mapped_core` for both legs
+can be resumed by explicitly choosing that method. cuFEP checks the original
+records, input identities and both endpoint digests and preserves their history.
 
 For a change in formal charge use `alchemy.charge_change: water_to_ion`. One or two
 added bulk waters become Cl− for an increase, Na+ for a decrease. The oxygen carries
@@ -137,7 +144,7 @@ preparation, window starts, sample conditions and checkpoints bind the calculati
 to its charge protocol. Each leg's `result.json` stores `charge.sites`, the total
 PME charge at every window and, for mobile sites, the minimum, mean, maximum and
 count of the periodic distance to the nearest solute heavy atom and wrapped z in nm.
-The mapped-core method has no separate ion to track. These paths still need physical
+Neither `none` nor `mapped_core` has a separate ion to track. These paths still need physical
 validation. See [the charged benchmark protocols](../benchmarks/README.md).
 
 ### Atom mapping
@@ -636,7 +643,7 @@ mapping:
 alchemy:
   charge_change: none
   ion_min_distance_nm: 0.8
-  same_charge_balance: solvent_ions
+  same_charge_balance: none
   lambda_path: openfe
   softcore_alpha: 0.85
   dummy_bonded_terms: separated   # separated (the terms of Fleck, Wieder and Boresch 2021) | all (every term kept)
@@ -745,7 +752,7 @@ the path, schedule, placement and water method independently.
 | `mapping.*` | Kartograf's defaults | Kartograf (Ries et al. 2024); the defaults of OpenFE's relative protocol (since openfe 1.7) |
 | `alchemy.charge_change` | none | A change of formal charge requires explicit `water_to_ion`. [Mey et al., §7.2.3](https://pmc.ncbi.nlm.nih.gov/articles/PMC8388617/) discuss co-alchemical ions. The water sites and compensation of each PME coefficient are cuFEP choices. |
 | `alchemy.ion_min_distance_nm` | 0.8 nm | cuFEP initial separation for solvent counterions and transforming waters. This construction setting neither restrains the sites nor tests trajectory quality. |
-| `alchemy.same_charge_balance` | solvent_ions | [Petrov et al.](https://pmc.ncbi.nlm.nih.gov/articles/PMC10809403/) discuss avoiding net-charge changes. The two equal-charge paths and the switch of both legs to `mapped_core` on ion shortage are cuFEP choices. |
+| `alchemy.same_charge_balance` | none | For equal charges, keep the standard hybrid path and neutral physical endpoints. [Petrov et al.](https://pmc.ncbi.nlm.nih.gov/articles/PMC10809403/) discuss avoiding net-charge changes. The two optional intermediate compensation methods are cuFEP choices. |
 | `alchemy.softcore_alpha` | 0.85 | Gapsys et al. 2012; OpenFE's `softcore_alpha` |
 | `alchemy.dummy_bonded_terms` | separated | the owner's decision of 2026-11-30 (plan of 2026-11-28, issue #27): the terms of Fleck, Wieder and Boresch 2021 (three nonredundant terms per dummy), with the dihedral that anchors a dummy of a dual or triple junction counted from an atom on its bridge, which is cuFEP's own ("Hybrid topology" above, with what was measured); `all` keeps every bonded term of a dummy, as OpenFE's hybrid topology does, and was the default until then |
 | `network.*` | LOMAP, score 0.4, every ligand in a cycle, paths of at most 6 edges | lomap2's defaults of `generate_lomap_network`, with which the OpenFE benchmark (Baumann et al. 2026) planned its networks |

@@ -65,10 +65,12 @@ covalent contact or a metal ion within 3 A of the ligand, and warned of a metal 
 ### Charged systems
 
 For ABFE use [counterion discharge](configuration.md#charged-ligands-in-abfe) explicitly. For RBFE
-see [constant-charge paths](rbfe.md#charge-conservation). In both methods the physical
-system at the start is neutral. Each global parameter of the PME force has zero net
-charge coefficient, including the independent parameters used for REST2 energy evaluation.
-The sum at every window must also have magnitude below 1e-8 e. An ion remains mobile.
+see [charge treatment](rbfe.md#charge-conservation). For equal nonzero ligand charges
+the default RBFE path requires neutrality at both physical endpoints and records
+the finite charge of each intermediate state. On every compensated path each
+global parameter of the PME force has zero net charge coefficient, including the
+independent parameters used for REST2 energy evaluation. On those paths the total
+charge at every window must have magnitude below 1e-8 e. An ion remains mobile.
 Its distances to the solute and its wrapped z coordinate describe its motion without
 classifying a trajectory as valid or invalid.
 
@@ -81,7 +83,7 @@ Dropping the charge record from a result cannot turn a charged sample into a
 neutral one. A charged result without a manifest can be read on its own.
 Preparation checksums include the endpoint files. The two ABFE legs must agree on
 the ordered ligand charges and Lennard-Jones parameters. When the samples are no
-longer retained, combination still requires a neutral total for every state and
+longer retained, combination still checks the charge rules for every state and
 distance statistics for each mobile compensating site over the analysed iterations.
 ABFE includes the extra states at boosted ends in these diagnostics.
 Distances use receptor and ligand heavy atoms including structural metals and

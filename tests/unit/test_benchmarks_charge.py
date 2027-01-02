@@ -142,7 +142,7 @@ def _results(tmp_path, **settings):
                     for suffix in ("_system.xml", "_topology.json", ".npz"):
                         (edge / "prep" / f"{leg}_{end}{suffix}").write_bytes(b"synthetic")
                 qa, qb = made["charge"]["formal_charges_e"]
-                atoms = list(range(abs(qb - qa) if qa != qb else abs(qa)))
+                atoms = [] if made["charge"]["method"] == "none" else list(range(abs(qb - qa) if qa != qb else abs(qa)))
                 item = {"charge": dict(made["charge"], atoms=atoms), "mapping": {}}
                 item["charge_sha256"] = prep_digest(edge / "prep", leg, item)
                 prepared["legs"][leg] = item
@@ -172,7 +172,7 @@ def _results(tmp_path, **settings):
                     metric = {"min": 1., "mean": 1., "max": 1., "count": used}
                     row = [{"separation_nm": metric, "z_nm": metric} for _ in sites["atoms"]]
                     windows = [{"lambda": i / 11, "rest2_scale": 1., "total_charge_e": 0.} for i in range(12)]
-                    result["charge"] = {"sites": sites, "windows": windows, "distances": [row] * 12}
+                    result["charge"] = {"sites": sites, "windows": windows, "distances": [row] * 12 if row else None}
                 (component / "result.json").write_text(json.dumps(result))
         rows.append(edge_result(edge, a, b, samples.repeats))
     summary = {"ligands": list(table), "edges": rows}
@@ -182,7 +182,8 @@ def _results(tmp_path, **settings):
 
 def test_no_combination_of_damaged_charged_results_without_samples(tmp_path):
     summary = _results(tmp_path)
-    row = next(r for r in summary["edges"] if "charge" in r["repeats"][0]["sampling_diagnostics"]["complex"])
+    row = next(r for r in summary["edges"]
+               if r["repeats"][0]["sampling_diagnostics"]["complex"].get("charge", {}).get("distances"))
     edge = tmp_path / "edges" / row["edge"]
     file = edge / "repeat_0/complex/result.json"
     original = file.read_text()

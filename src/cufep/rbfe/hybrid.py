@@ -89,8 +89,9 @@ the core proper torsions that are not all hot join the improper ones in group 4.
 interval, an exact quadratic in lambda for each power of sqrt(s) up to the second. If the rule finds every
 atom of the ligand, the System is that of the whole-ligand region.
 
-On a charged path, the sum of each independent charge offset is cancelled, including those of
-REST2 and of the separate insertion and deletion stages. On equal-charge edges, the compensating
+An equal-charge edge normally keeps the unmodified charge path, including non-neutral intermediate
+states. When compensation is enabled, the sum of each independent charge offset is cancelled, including
+those of REST2 and of the separate insertion and deletion stages. On equal-charge edges, the compensating
 charge goes on cold salt ions or mapped heavy atoms and vanishes at both physical ends. On a
 charge-changing edge it goes on the oxygens of selected cold waters. Their neutral water charge
 distribution fades linearly with x. Each O becomes an ion at B, retaining its water's masses,
@@ -421,7 +422,7 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
                        core_map: dict[int, int], softcore_alpha: float = SOFTCORE_ALPHA, rest2: bool = False,
                        rest2_atoms=(), dummy_bonded_terms: str = "all", rest2_region: str = "ligand",
                        boundary_torsions: bool = False, ligand_lj_lrc: bool = False,
-                       alchemical_waters=(), balance_atoms=()) -> HybridSystem:
+                       alchemical_waters=(), balance_atoms=(), endpoint_only=False) -> HybridSystem:
     """The hybrid System of two end states.
 
     ``system_a`` and ``system_b`` hold the same environment, atom for atom in the same order, and the
@@ -431,6 +432,7 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     which are those of the hybrid) of the hot region; with ``rest2_region`` "ligand" the whole ligand is in it,
     with "perturbed" the atoms of :func:`perturbed_atoms` and no atom of the environment.
     ``alchemical_waters`` (O, H, H[, M]) or ``balance_atoms`` are also indices of A.
+    ``endpoint_only`` keeps an equal nonzero charge edge uncompensated between the neutral physical ends.
     """
     if rest2_region not in ("ligand", "perturbed"):
         raise AlchemyError(f"rest2_region is ligand or perturbed, not {rest2_region!r}")
@@ -477,6 +479,16 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     waters = tuple(tuple(w) for w in alchemical_waters)
     balance = tuple(balance_atoms)
     sites = {i for w in waters for i in w}
+    if endpoint_only:
+        from cufep.alchemy.charge import require_charge
+
+        if waters or balance:
+            raise AlchemyError("endpoint-only charge treatment cannot have compensating sites")
+        qa = math.fsum(particles_a[i][0] for i in lig_a)
+        qb = math.fsum(particles_b[i][0] for i in lig_b)
+        require_charge(qa, qb, "ligand A versus B")
+        for particles in (particles_a, particles_b):
+            require_charge(math.fsum(p[0] for p in particles))
     if waters or balance:
         charge_a = math.fsum(particles_a[i][0] for i in lig_a)
         charge_b = math.fsum(particles_b[i][0] for i in lig_b)
@@ -1131,10 +1143,11 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
         # without REST2 the core proper torsions are a part of the hybrid group like the impropers
         propers.setForceGroup(HYBRID_GROUP)
 
-    if waters or balance:
+    if waters or balance or endpoint_only:
         from cufep.alchemy.charge import check_charge, install_dispersion
 
-        check_charge(out)
+        if not endpoint_only:
+            check_charge(out)
         install_dispersion(out, alchemical_waters=waters)
 
     pos_a = np.asarray(positions_a, dtype=float)

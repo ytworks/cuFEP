@@ -7310,6 +7310,13 @@ def check_charged_windows(leg_dir: Path, result: dict) -> None:
         boosted = record.get("boosted_states", 0) if counterion else 0
         if not windows or len(windows) != result["n_states"] + boosted:
             raise ValueError("inconsistent window count")
+        if sites["method"] == "none":
+            from cufep.rbfe.charge import check_uncompensated_windows
+
+            if "edge" not in result or record.get("distances") is not None:
+                raise ValueError("only an uncompensated RBFE edge may omit compensation")
+            check_uncompensated_windows(sites, windows)
+            return
         for window in windows:
             require_charge(window["total_charge_e"])
             fields = ("lambda_electrostatics", "ligand_charge_e") if counterion else ("lambda",)

@@ -36,8 +36,7 @@ def _charged_pair(tmp_path, monkeypatch, second):
 @pytest.mark.parametrize("second,reverse", [("[O-]c1ccccc1F", False), ("Oc1ccccc1", False), ("Oc1ccccc1", True),
                                              ("[NH3+]c1ccccc1", False), ("[NH3+]c1ccccc1", True)])
 def test_both_legs_of_an_anion_have_neutral_endpoints(tmp_path, monkeypatch, second, reverse):
-    from cufep.alchemy.charge import total_charges
-    from cufep.rbfe.leg import build_leg
+    from cufep.rbfe.leg import build_leg, hybrid_leg_spec
     from cufep.rbfe.prep import prepare_edge, prepared_edge
     from cufep.rbfe.states import HybridEnergyEvaluator, HybridState
     from cufep.sampling.states import set_state
@@ -68,7 +67,11 @@ def test_both_legs_of_an_anion_have_neutral_endpoints(tmp_path, monkeypatch, sec
                          for i in range(nb.getNumParticles())])
         states = [HybridState(0), HybridState(0.17, 1.2), HybridState(0.5, 1.5), HybridState(0.79, 1.25),
                   HybridState(1)]
-        records = total_charges(built.hybrid.system, states)
+        spec = hybrid_leg_spec(cfg, built, None, leg, leg, [s.to_dict() for s in states], "openmm", 2., 100)
+        records = spec.conditions()["charge_totals_e"]
+        if not delta:
+            assert spec.settings["charge"]["method"] == "none"
+            assert not spec.charge_solute and not built.hybrid.balance_atoms
         evaluator = HybridEnergyEvaluator(ctx, states, 298.15, None)
         fast, _ = evaluator.reduced_potentials()
         for state, row, value in zip(states, records, fast):
@@ -81,17 +84,28 @@ def test_both_legs_of_an_anion_have_neutral_endpoints(tmp_path, monkeypatch, sec
             assert np.isfinite(value)
             assert value == pytest.approx(evaluator.beta * potential(ctx), abs=2e-5)
             assert row == pytest.approx(q.sum(), abs=1e-8)
-            assert q.sum() == pytest.approx(0.0, abs=1e-8)
+            if delta or x in (0, 1):
+                assert q.sum() == pytest.approx(0.0, abs=1e-8)
             if x in (0, 1):
                 assert q[built.prep["ligand"]].sum() == pytest.approx(a.formal_charge + x * delta)
                 if x:
                     for water in waters:
                         assert q[water] == pytest.approx([-np.sign(delta), 0.0, 0.0], abs=1e-8)
         del evaluator, ctx
+    if delta:
+        cfg.alchemy.charge_change = "none"
+        with pytest.raises(WorkflowError, match="water_to_ion"):
+            prepared_edge(cfg, a, b, edge, "cube")
+        assert prepared_edge(cfg, a, b, edge, "cube", selected=False) == info
+        minimum = cfg.alchemy.ion_min_distance_nm
+        cfg.alchemy.ion_min_distance_nm += .1
+        with pytest.raises(WorkflowError, match="other inputs or settings"):
+            prepared_edge(cfg, a, b, edge, "cube", selected=False)
+        cfg.alchemy.ion_min_distance_nm = minimum
     endpoint = edge / "prep" / "complex_b_system.xml"
     endpoint.write_bytes(endpoint.read_bytes() + b" ")
     with pytest.raises(WorkflowError, match="compensating sites"):
-        prepared_edge(cfg, a, b, edge, "cube")
+        prepared_edge(cfg, a, b, edge, "cube", selected=False)
 
 
 def test_only_one_leg_has_a_counterion_at_zero_salt(tmp_path, monkeypatch):
@@ -99,11 +113,14 @@ def test_only_one_leg_has_a_counterion_at_zero_salt(tmp_path, monkeypatch):
 
     import openmm.app as app
 
+    from cufep.alchemy.charge import ChargeSiteError
+    from cufep.rbfe.charge import prep_digest
     from cufep.rbfe.prep import prepare_edge, prepared_edge
     from cufep.workflow import WorkflowError
 
     cfg = _config(tmp_path, tmp_path / "out", "fixed")
     cfg.sampling.gcmc.enabled = False
+    cfg.alchemy.same_charge_balance = "solvent_ions"
     cfg.alchemy.ion_min_distance_nm = .1
     a, b = _charged_pair(tmp_path, monkeypatch, "[O-]c1ccccc1F")
     # A structural Na+ neutralises this complex. The free ligand gets an added Na+.
@@ -112,22 +129,38 @@ def test_only_one_leg_has_a_counterion_at_zero_salt(tmp_path, monkeypatch):
     top.addAtom("NA", app.element.sodium, top.addResidue("NA", top.addChain()))
     protein.positions = [*protein.positions.value_in_unit(u.nanometer), mm.Vec3(.4, .5, .5)] * u.nanometer
     edge = tmp_path / "edge"
+    with pytest.raises(ChargeSiteError, match="complex.*eligible bulk"):
+        prepare_edge(cfg, a, b, protein, edge, "cube")
+    assert not (edge / "prep").exists()
+    cfg.alchemy.same_charge_balance = "mapped_core"
     info = prepare_edge(cfg, a, b, protein, edge, "cube")
     assert info == prepared_edge(cfg, a, b, edge, "cube")
+    # Earlier versions recorded solvent_ions in made_from even when both
+    # Hamiltonians actually used mapped_core. Retain that provenance on disk.
+    info["made_from"]["charge"].update(method="solvent_ions", ion_min_distance_nm=.1)
+    path = edge / "prep/prep.json"
+
+    def save():
+        for leg, item in info["legs"].items():
+            item["charge_sha256"] = prep_digest(edge / "prep", leg, {k: item[k] for k in ("charge", "mapping")})
+        path.write_text(json.dumps(info))
+        return path.read_bytes()
+
     for leg, n in (("complex", 0), ("solvent", 1)):
         record = info["legs"][leg]["charge"]
-        assert record["requested_method"] == "solvent_ions"
-        assert record["method"] == "mapped_core"
-        assert record["candidate_ion"] == "Na+"
-        assert record["ion_candidate_count"] == record["eligible_ion_count"] == n
-        assert "complex" in record["fallback_reason"]
-        assert record["atoms"]
-    cfg.alchemy.ion_min_distance_nm = .8
-    with pytest.raises(WorkflowError, match="other inputs or settings"):
-        prepared_edge(cfg, a, b, edge, "cube")
-    cfg.alchemy.ion_min_distance_nm = .1
-    info["legs"]["solvent"]["charge"]["eligible_ion_count"] = 0
-    (edge / "prep/prep.json").write_text(json.dumps(info))
+        assert record["method"] == "mapped_core" and record["atoms"]
+        record.update(requested_method="solvent_ions", ion_min_distance_nm=.1, candidate_ion="Na+",
+                      ion_candidate_count=n, eligible_ion_count=n, fallback_reason="complex: missing ions")
+    original = save()
+    assert prepared_edge(cfg, a, b, edge, "cube") == info
+    for mode in ("none", "solvent_ions"):
+        cfg.alchemy.same_charge_balance = mode
+        with pytest.raises(WorkflowError, match="mapped_core"):
+            prepared_edge(cfg, a, b, edge, "cube")
+    assert path.read_bytes() == original
+    cfg.alchemy.same_charge_balance = "mapped_core"
+    info["legs"]["solvent"]["charge"]["method"] = "solvent_ions"
+    save()
     with pytest.raises(WorkflowError, match="compensating sites"):
         prepared_edge(cfg, a, b, edge, "cube")
 
@@ -167,17 +200,15 @@ def test_balance_requires_an_independent_opposite_ion_beyond_the_minimum():
         assert sites["initial_separation_nm"] == pytest.approx([distance])
         assert sites["sigma_nm_epsilon_kj_mol"] == [[.31, .42]]
     legs["solvent"] = leg(.7)
-    records = prepare_charges(plan, legs)
-    for record in records.values():
-        assert record["method"] == "mapped_core" and record["atoms"] == [0]
-        assert "solvent" in record["fallback_reason"]
-    assert records["solvent"]["farthest_ion_nm"] == pytest.approx(.7)
+    with pytest.raises(ChargeSiteError, match="solvent.*0.8 nm"):
+        prepare_charges(plan, legs)
     legs["complex"] = leg(1.3, mapped=False)
     with pytest.raises(ChargeSiteError, match="mapped heavy atom"):
-        prepare_charges(plan, legs)
+        prepare_charges(dict(plan, method="mapped_core"), legs)
 
 
-def test_charged_gcmc_samples_restart_and_tamper(tmp_path, monkeypatch):
+@pytest.mark.parametrize("change", [False, True], ids=["uncompensated", "water-to-ion"])
+def test_charged_gcmc_samples_restart_and_tamper(tmp_path, monkeypatch, change):
     from cufep.rbfe import leg
     from cufep.rbfe.prep import prepare_edge
     from cufep.rbfe.run import _check_charge_result
@@ -188,10 +219,14 @@ def test_charged_gcmc_samples_restart_and_tamper(tmp_path, monkeypatch):
     monkeypatch.setattr(leg, "MINIMIZE_STEPS", 100)
     monkeypatch.setattr(leg, "START_MD_PS", 0.1)
     cfg = _config(tmp_path, tmp_path / "out", "fixed")
-    cfg.alchemy.charge_change = "water_to_ion"
+    if change:
+        cfg.alchemy.charge_change = "water_to_ion"
+    else:
+        cfg.sampling.rest2.region = "ligand"
+    cfg.sampling.gcmc.enabled = True
     cfg.sampling.production_ns = 0.002
     cfg.sampling.equilibration_ns = 0.001
-    a, b = _charged_pair(tmp_path, monkeypatch, "Oc1ccccc1")
+    a, b = _charged_pair(tmp_path, monkeypatch, "Oc1ccccc1" if change else "[O-]c1ccccc1F")
     edge = tmp_path / "edges" / "A~B"
     info = prepare_edge(cfg, a, b, _protein(), edge, "cube")
     job = leg.EdgeLegJob(edge=edge.name, leg="complex", repeat=0, edge_dir=str(edge), devices=[None],
@@ -220,12 +255,18 @@ def test_charged_gcmc_samples_restart_and_tamper(tmp_path, monkeypatch):
     leg.check_leg_reuse(cfg, edge, "complex", 0)
     result = leg.run_hybrid_leg_safe(job)
     assert "error" not in result, result
+    assert result["water_moves"]["enabled"]
     record = result["charge"]
     assert record["sites"] == info["legs"]["complex"]["charge"]
-    assert len(record["distances"]) == len(record["windows"]) == 3
-    for window, sites in zip(record["windows"], record["distances"], strict=True):
-        assert abs(window["total_charge_e"]) < 1e-8
-        assert sites[0]["separation_nm"]["min"] > 0.
+    assert len(record["windows"]) == 3
+    totals = [w["total_charge_e"] for w in record["windows"]]
+    assert abs(totals[0]) < 1e-8 and abs(totals[-1]) < 1e-8
+    if change:
+        assert abs(totals[1]) < 1e-8
+        assert len(record["distances"]) == 3
+        assert all(sites[0]["separation_nm"]["min"] > 0. for sites in record["distances"])
+    else:
+        assert abs(totals[1]) > 1e-8 and record["distances"] is None
     leg.check_leg_reuse(cfg, edge, "complex", 0)
     _check_charge_result(info, checkpoint.parents[1], result)
     record["windows"][1]["total_charge_e"] = 0.5
@@ -239,6 +280,48 @@ def test_charged_gcmc_samples_restart_and_tamper(tmp_path, monkeypatch):
     with pytest.raises(ConditionsError, match="charged checkpoint"):
         leg.check_leg_reuse(cfg, edge, "complex", 0)
     assert before == checkpoint.read_bytes()
+
+
+def test_uncompensated_windows_with_and_without_a_retained_manifest(tmp_path):
+    import json
+
+    from cufep.rbfe.run import _check_charge_result
+    from cufep.workflow import WorkflowError
+
+    leg = tmp_path / "complex"
+    sites = {"method": "none", "formal_charges_e": [-1, -1], "atoms": [], "water": "amber14/opc.xml"}
+    prep = {"legs": {"complex": {"charge": sites}}}
+    states = [{"lambda_hybrid": x, "rest2_scale": s} for x, s in [(0., 1.), (.5, 1.5), (1., 1.)]]
+    totals = [0., .26579, 0.]
+    windows = [{"lambda": state["lambda_hybrid"], "rest2_scale": state["rest2_scale"], "total_charge_e": q}
+               for state, q in zip(states, totals, strict=True)]
+    result = {"edge": "A~B", "n_states": 3, "charge": {"sites": sites, "windows": windows, "distances": None}}
+    _check_charge_result(prep, leg, result)
+    for index, key, bad in ((0, "total_charge_e", .1), (-1, "total_charge_e", -.1), (1, "total_charge_e", np.nan),
+                            (-1, "lambda", .9), (0, "rest2_scale", 1.2)):
+        original = windows[index][key]
+        windows[index][key] = bad
+        with pytest.raises(WorkflowError, match="charged windows"):
+            _check_charge_result(prep, leg, result)
+        windows[index][key] = original
+    for key, bad in (("atoms", [7]), ("formal_charges_e", [-1, 0])):
+        original = sites[key]
+        sites[key] = bad
+        with pytest.raises(WorkflowError, match="charged windows"):
+            _check_charge_result(prep, leg, result)
+        sites[key] = original
+    conditions = {"settings": {"charge": sites}, "states": states, "charge_totals_e": totals}
+    (leg / "hrex").mkdir(parents=True)
+    (leg / "hrex/manifest.json").write_text(json.dumps({"parts": [], "attrs": {"conditions": conditions}}))
+    _check_charge_result(prep, leg, result)
+    windows[1]["total_charge_e"] += .1
+    with pytest.raises(WorkflowError, match="charged windows"):
+        _check_charge_result(prep, leg, result)
+    windows[1]["total_charge_e"] = totals[1]
+    totals[-1] = .1
+    (leg / "hrex/manifest.json").write_text(json.dumps({"parts": [], "attrs": {"conditions": conditions}}))
+    with pytest.raises(WorkflowError, match="charged windows"):
+        _check_charge_result(prep, leg, result)
 
 
 def test_reject_before_output(tmp_path, monkeypatch):
