@@ -75,18 +75,22 @@ def open_leg(job, cfg) -> LegRun:
                   notes=recoveries)
 
 
-def pre_equilibrated(run: LegRun, prep: dict, system, barostat: str, membrane_info: dict):
+def pre_equilibrated(run: LegRun, prep: dict, system, barostat: str, membrane_info: dict, *,
+                     timestep_fs: float | None = None, recovery_record: Path | None = None):
     """The pre-equilibration of the leg (``equil.npz``), made if the leg has none, checked against the settings of
     this run: ``(its arrays, whether its file records what it was made with)``."""
-    from cufep.workflow import check_equil_file, kept_time_step, run_pre_equilibration
+    from cufep.workflow import check_equil_file, check_missing_equilibration, kept_time_step, run_pre_equilibration
 
     equil_file = run.leg_dir / "equil.npz"
     leg = run.job.leg
     if not equil_file.exists():
+        check_missing_equilibration(run.cfg, run.leg_dir)
         t0 = time.perf_counter()
         # (a leg that goes on from samples made at the lowered time step is pre-equilibrated at it)
+        if timestep_fs is None:
+            timestep_fs = kept_time_step(run.cfg, run.leg_dir)
         run_pre_equilibration(run.cfg, leg, prep, system, barostat, membrane_info, run.seed, equil_file, run.device0,
-                              run.log, timestep_fs=kept_time_step(run.cfg, run.leg_dir))
+                              run.log, timestep_fs=timestep_fs, recovery_record=recovery_record)
         run.timed("pre_equilibration", t0)
     eq = np.load(equil_file)
     in_membrane = leg == "complex" and barostat == "membrane"
@@ -141,7 +145,7 @@ def leg_context(spec, system, box, positions, velocities, device, seed: int, sta
     import openmm.unit as u
 
     from cufep.sampling.hrex import context_taken
-    from cufep.sampling.worker import backend_of
+    from cufep.sampling.worker import backend_of, integrator_of
 
     backend = backend_of(spec)
     integrator_seed, barostat_seed = leg_seeds(seed, start)
@@ -155,8 +159,7 @@ def leg_context(spec, system, box, positions, velocities, device, seed: int, sta
                                                           seed=barostat_seed))
     def made() -> tuple:
         # an integrator of its own for every attempt: one given to a Context that failed may be bound to it
-        integ = backend.make_integrator(T, spec.friction_per_ps / u.picosecond, spec.timestep_fs * u.femtoseconds,
-                                        seed=integrator_seed)
+        integ = integrator_of(spec, backend, integrator_seed)
         return backend.make_context(prepared, integ, device), integ
 
     ctx, integ = context_taken(made, "the Context of the leg", log)
@@ -173,7 +176,11 @@ def granted_devices(job, n_windows: int, work_per_window: float, what: str) -> l
     if job.control is not None:
         granted = job.control.request_devices(n_windows, n_windows * work_per_window / max(1, job.oversubscription),
                                               pinned=True, what=what)
-        devices = granted or devices
+        if granted:
+            # The next inline Context must use the current grant. On a
+            # return to serial work the scheduler keeps its first GPU.
+            job.devices = granted[:1]
+            devices = granted
     return devices
 
 
@@ -328,36 +335,45 @@ def starts_as_a_precalculation(run: LegRun, pool_spec, ctx, integ, schedule, als
                                      als, decoupled_end=made, **workers)
 
 
-def starts_from(run: LegRun, start_spec, schedule, start: tuple, system, n_atoms: int, minimize_steps: int,
+def starts_from(run: LegRun, start_spec, schedule, start: tuple | list, system, n_atoms: int, minimize_steps: int,
                 md_ps: float) -> list:
-    """The start configurations of windows that a leg does not choose itself, from one configuration ``start``
-    (positions, box, velocities): each minimised in the state of its window (``minimize_steps``) and ``md_ps`` of
-    MD in it, all windows at the same time on the GPUs the leg is granted (in this process one after another
+    """Start each window from a common tuple (positions, box, velocities) or a list in window order.
+    Each window may be minimised (``minimize_steps``) or run MD (``md_ps``) or both. Zero ps means no MD.
+    Run all windows at the same time on the GPUs the leg is granted (in this process one after another
     where it has no workers), on the backend of ``start_spec``. The water moves of the leg are made in that MD
     either way (:func:`cufep.sampling.worker.window_mover_on`), and a configuration of a leg with grand canonical
     moves of water comes with the waters that interact in it."""
     from cufep.alchemy.schedule import run_window
+    from cufep.backends.base import release_runtime_contexts
     from cufep.sampling.hrex import FAILURES_DIR, WindowPool
     from cufep.sampling.worker import window_mover_on
     from cufep.steps import md_steps
     from cufep.workflow import md_work
 
     job = run.job
-    tasks = [{"state": state.to_dict(), "protocol": state.protocol, "config": start, "stages": [], "candidates": 2,
-              "temperature_K": start_spec.temperature_K, "equilibration_steps": md_steps(md_ps, start_spec.timestep_fs),
-              "n_samples": 0, "steps_per_sample": 1, "minimize_steps": minimize_steps} for state in schedule.states]
-    devices = granted_devices(job, len(tasks), md_work(md_ps, n_atoms, run.cfg.sampling.time_per_iteration_ps),
+    configs = start if isinstance(start, list) else [start] * len(schedule.states)
+    steps = md_steps(md_ps, start_spec.timestep_fs, least=0 if md_ps == 0 else 1)
+    tasks = [{"state": state.to_dict(), "protocol": state.protocol, "config": config, "stages": [], "candidates": 2,
+              "temperature_K": start_spec.temperature_K, "equilibration_steps": steps,
+              "n_samples": 0, "steps_per_sample": 1, "minimize_steps": minimize_steps}
+             for state, config in zip(schedule.states, configs, strict=True)]
+    # For scheduling only, count one force evaluation per minimiser iteration as one MD step.
+    # A minimisation without any MD still competes for workers with the other legs.
+    work_ps = md_ps + minimize_steps * start_spec.timestep_fs / 1000.
+    devices = granted_devices(job, len(tasks), md_work(work_ps, n_atoms, run.cfg.sampling.time_per_iteration_ps),
                               f"the start of {len(tasks)} lambda windows")
     if not job.inline and len(devices) >= 2:
         with WindowPool(start_spec, devices[:len(tasks)], run.log,
                         start=start_of_the_process(job), failures_dir=run.leg_dir / FAILURES_DIR) as pool:
             done = pool.run(tasks)
     else:
-        ctx, integ = leg_context(start_spec, system, start[1], start[0], start[2], run.device0, run.seed,
+        positions, box, velocities = configs[0][:3]
+        ctx, integ = leg_context(start_spec, system, box, positions, velocities, run.device0, start_spec.seed,
                                  start=start_of_the_process(job), log=run.log)
         mover, interval_steps = window_mover_on(start_spec, ctx, start=start_of_the_process(job))
         done = [run_window(ctx, integ, task, mover, interval_steps) for task in tasks]
         del ctx, integ, mover
+        release_runtime_contexts(run.log)  # A leg granted one worker can use a pool in the next pass (issue #37).
     return [d["config"] for d in done]
 
 
@@ -716,7 +732,8 @@ def path_result(leg_dir: Path, analysis, run: dict, identity: dict, samples: dic
         notes += [n for n in schedule.notes if n not in notes]
     result["notes"] = notes + quality_warnings(result, a, command)
     # windows that adaptive lambda scheduling added to its start, per stage (None: fixed windows)
-    start = schedule.provenance.get("initial_windows") if schedule is not None and schedule.mode == "adaptive" else None
+    placement = schedule.provenance if schedule is not None and schedule.mode == "adaptive" else {}
+    start = placement.get("als", placement).get("initial_windows")
     result["lambda_windows_added"] = (
         {name: len(values) - int(start[name]) for name, values in schedule.windows().items() if name in start}
         if start else None)

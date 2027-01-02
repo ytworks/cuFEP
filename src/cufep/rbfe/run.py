@@ -19,7 +19,7 @@ import yaml
 
 from cufep import jsonio
 from cufep.files import publish_text, publish_with
-from cufep.rbfe.config import RbfeConfig, RbfeSampling
+from cufep.rbfe.config import RBFE_LRC_METHODS, RbfeConfig, RbfeSampling
 from cufep.rbfe.network import Edge, cycle_closures, edge_ddg, ligand_dg
 from cufep.rbfe.prep import edge_name, prep_record
 from cufep.workflow import (
@@ -141,7 +141,7 @@ def check_windows_of_the_solvent_leg(rcfg: RbfeConfig, out_dir: Path, edges, onl
     started again in a new process, is started by no run of complex legs alone (review of 8913d6d: the complex leg
     was set aside first, and then ended, or waited 89 looks for a start that never came)."""
     from cufep.alchemy.schedule import rest2_scale_differs, scale_named
-    from cufep.rbfe.leg import STAGES, check_rest2_windows
+    from cufep.rbfe.leg import STAGES, check_bar_placement, check_hybrid_path, check_rest2_windows
     from cufep.workflow import _kind_of, _schedule_of_this_leg, leg_state, link_on_the_way
 
     s = rcfg.lambda_schedule
@@ -173,6 +173,8 @@ def check_windows_of_the_solvent_leg(rcfg: RbfeConfig, out_dir: Path, edges, onl
 
                 schedule = _schedule_of_this_leg(solvent / "schedule.yaml", "solvent", STAGES)
                 check_rest2_windows(schedule, solvent / "schedule.yaml")
+                check_hybrid_path(rcfg, schedule, solvent / "schedule.yaml")
+                check_bar_placement(rcfg, schedule, solvent / "schedule.yaml", "solvent")
                 if hasattr(getattr(rcfg, "sampling", None), "gamd"):
                     check_config(schedule, rcfg.sampling.gamd)
             except Exception as exc:  # noqa: BLE001  (what it cannot be read as is said)
@@ -209,7 +211,8 @@ def check_legs_have_their_windows(out_dir: Path, edges, repeats: int, only_legs)
                 check_samples_have_their_windows(leg_dir, states)
 
 
-def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict, only_legs) -> None:
+def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict, only_legs,
+                             reschedule: bool = False) -> None:
     """Before a run moves or writes anything: the pre-equilibration that a leg it runs has is one this run can use
     (:func:`cufep.workflow.check_equil_file` and :func:`cufep.rbfe.leg.check_equil_terms`, the checks the leg makes
     when it begins). Review of PR #21: a
@@ -217,32 +220,75 @@ def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict
     its legs one by one, after the run had replaced ``resolved_config.yaml`` and every leg had set its result
     aside, and the edges that had a ddG had none. The refusal of such a directory says how it is continued as it
     was made."""
-    from cufep.rbfe.leg import check_equil_terms
-    from cufep.workflow import check_equil_file, gcmc_in, leg_seed
+    from cufep.rbfe.bar_sampling import check_bar_step
+    from cufep.rbfe.leg import check_equil_terms, check_switching_step
+    from cufep.workflow import (
+        check_equil_file,
+        check_missing_equilibration,
+        equil_made_with,
+        fatal_gpu_error_record,
+        gcmc_in,
+        kept_time_step,
+        leg_seed,
+        recovery_time_step,
+    )
 
     for a, b in edges:
+        edge_dir = out_dir / "edges" / edge_name(a, b)
         info = infos.get(edge_name(a, b))
-        if info is None:
-            continue                                        # not prepared yet: it has no legs
         for r in range(rcfg.sampling.repeats):
             for leg in ("solvent", "complex"):
-                equil_file = out_dir / "edges" / edge_name(a, b) / f"repeat_{r}" / leg / "equil.npz"
-                if (only_legs and leg not in only_legs) or not equil_file.exists():
+                if only_legs and leg not in only_legs:
                     continue
-                with np.load(equil_file) as eq:
-                    stored = json.loads(str(eq["made_with"])) if "made_with" in eq.files else None
+                path = edge_dir / f"repeat_{r}" / leg
+                equil_file = path / "equil.npz"
+                has_equil = equil_file.exists()
+                # An interrupted leg may already have a fixed cell. Rebuilding the preparation
+                # would bypass the checks on its retained pre-equilibration or windows.
+                if info is None and (has_equil or (not reschedule and (path / "schedule.yaml").exists())):
+                    raise WorkflowError(f"{path} has no record of its prepared systems. "
+                                        f"Restore {edge_dir}/prep/prep.json or run in a new output directory. "
+                                        "Nothing was changed.")
+                schedule = rcfg.lambda_schedule
+                bar = (schedule.adaptive.uses_bar and leg in schedule.precalculated_legs()
+                       and (reschedule or not (path / "schedule.yaml").exists()))
+                in_membrane = leg == "complex" and rcfg.membrane.enabled
+                seed = leg_seed(rcfg, r, leg)
+                step = rcfg.dynamics.timestep_fs
+                if not has_equil:
+                    if not reschedule:
+                        check_missing_equilibration(rcfg, path)
+                    # A process can leave a reduced step before it writes any coordinates or windows.
+                    if bar and not reschedule:
+                        step = kept_time_step(rcfg, path)
+                    record = fatal_gpu_error_record(equil_file)
+                    if record.exists() and (bar or (leg == "complex" and rcfg.sampling.water_switch is not None)):
+                        made = equil_made_with(rcfg, leg, in_membrane, seed)
+                        step = recovery_time_step(record, json.loads(json.dumps(made)), step)
+                        check_switching_step(rcfg, leg, step)
+                else:
                     in_membrane = leg == "complex" and info["legs"][leg].get("barostat") == "membrane"
-                    try:
-                        check_equil_file(eq, equil_file, rcfg, leg, in_membrane, leg_seed(rcfg, r, leg),
-                                         lambda _message: None)
-                    except WorkflowError as exc:
-                        if stored is not None and "gcmc" not in stored and gcmc_in(rcfg, leg):
-                            raise WorkflowError(
-                                f"{exc} This leg was made without grand canonical moves of water, which a relative "
-                                "calculation makes in its complex leg by default: with sampling.gcmc.enabled: false "
-                                "the calculation is continued as it was made.") from exc
-                        raise
-                check_equil_terms(equil_file, rcfg)
+                    with np.load(equil_file) as eq:
+                        stored = json.loads(str(eq["made_with"])) if "made_with" in eq.files else None
+                        try:
+                            check_equil_file(eq, equil_file, rcfg, leg, in_membrane, seed, lambda _message: None)
+                        except WorkflowError as exc:
+                            # GCNCMC introduces ghosts only after pre-equilibration.
+                            # Offer this remedy only if it removes the sole mismatch.
+                            expected = equil_made_with(rcfg, leg, in_membrane, seed)
+                            if "gcmc" in expected and stored == {k: v for k, v in expected.items() if k != "gcmc"}:
+                                raise WorkflowError(
+                                    f"{exc} This leg was made without grand canonical moves of water, which a relative "
+                                    "calculation makes in its complex leg by default: with sampling.gcmc.enabled: "
+                                    "false the calculation is continued as it was made.") from exc
+                            raise
+                        if "timestep_fs" in eq.files:
+                            step = float(eq["timestep_fs"])
+                            check_switching_step(rcfg, leg, step)
+                    check_equil_terms(equil_file, rcfg)
+                if bar:
+                    check_bar_step(rcfg, leg, path, step, seed, in_membrane,
+                                   gcmc_in(rcfg, leg) and rcfg.sampling.water_switch is None)
 
 
 #: how many legs are checked at the same time before a run (:func:`check_legs_reuse`): the hybrid System of a leg
@@ -294,8 +340,7 @@ def read_leg_result(file: Path) -> dict | None:
                             "back, or run the leg again") from exc
     problem = leg_result_problem(result)
     if problem:
-        raise WorkflowError(f"{file} is not the result of a leg ({problem}); it is damaged. Put the file back, or "
-                            "run the leg again")
+        raise WorkflowError(f"{file} is not the result of a leg ({problem}). Check the saved RBFE result.")
     return result
 
 
@@ -311,8 +356,7 @@ def finished_leg_result(leg_dir: Path) -> dict | None:
     if state == "finished":
         problem = leg_result_problem(data)
         if problem:
-            raise WorkflowError(f"{file} is not the result of a leg ({problem}); it is damaged. Put the file back, or "
-                                "run the leg again")
+            raise WorkflowError(f"{file} is not the result of a leg ({problem}). Check the saved RBFE result.")
         return data
     if state == "failed" and data.get("unreadable") == "result.json":
         raise WorkflowError(f"{file} cannot be read ({data['error']}); it is damaged. Put the file back, or run the "
@@ -331,6 +375,8 @@ def leg_result_problem(result) -> str | None:
 
     if not isinstance(result, dict):
         return "it is not a record"
+    if result.get("lrc_method") is not None and result["lrc_method"] not in RBFE_LRC_METHODS:
+        return f"unsupported RBFE dispersion correction {result['lrc_method']!r}"
     for key in ("delta_g", "delta_g_error"):
         if result.get(key) is not None and not number(result[key]):
             return f"{key} is not a number"
@@ -678,7 +724,7 @@ def check_before_writing(rcfg: RbfeConfig, out_dir: Path, ligands, edges, select
     by_name = {lig.name: lig for lig in ligands}
     prepared = {edge_name(a, b): prepared_edge(rcfg, by_name[a], by_name[b], out_dir / "edges" / edge_name(a, b),
                                                rcfg.solvation.box_shape) for a, b in combined}
-    check_pre_equilibrations(rcfg, out_dir, selected, prepared, only_legs)
+    check_pre_equilibrations(rcfg, out_dir, selected, prepared, only_legs, reschedule)
     if not reschedule:
         # (with --reschedule the windows and samples of the legs are set aside: they start anew)
         check_legs_have_their_windows(out_dir, selected, rcfg.sampling.repeats, only_legs)
@@ -983,6 +1029,15 @@ def dummy_terms_of_leg(result: dict, leg_dir: Path) -> str | None:
     return "separated" if hybrid.get("junctions") else DUMMY_TERMS_NOT_NAMED
 
 
+def _sampling_diagnostics(result: dict) -> dict:
+    """Keep the per-window numbers with the edge even when the run's large leg directories are removed."""
+    analysis = result.get("analysis") or {}
+    values = {key: analysis[key] for key in ("round_trips", "swap_acceptance_neighbour") if key in analysis}
+    fields = ("md_ps", "gcmc", "gcmc_site", "water_swap", "water_swap_site", "ncmc", "grandfep_npt")
+    values.update({key: result[key] for key in fields if result.get(key) is not None})
+    return values
+
+
 def edge_result(edge_dir: Path, a: str, b: str, repeats: int, failed_now: dict | None = None) -> dict:
     """ddG of an edge from the results of its legs (kcal/mol); repeats are averaged, their standard deviation
     given (as the ABFE combines repeats).
@@ -1058,6 +1113,7 @@ def edge_result(edge_dir: Path, a: str, b: str, repeats: int, failed_now: dict |
             # the legs with a window below the level of independent samples of the analysis (Mey et al. 2020)
             "few_samples": [leg for leg in legs if legs[leg]["quality"]["samples"].get("ok") is False],
             "water_moves": water_moves_of_leg(c, Path(edge_dir) / f"repeat_{r}" / "complex"),
+            "sampling_diagnostics": {leg: _sampling_diagnostics(result) for leg, result in legs.items()},
             # None: an edge without dummies, which either treatment leaves the same
             "dummy_bonded_terms": terms["complex"] if terms["complex"] is not None else terms["solvent"],
             "backend": {leg: legs[leg].get("backend") for leg in legs},
@@ -1108,6 +1164,9 @@ def edge_result(edge_dir: Path, a: str, b: str, repeats: int, failed_now: dict |
         # with the values of the water from a repeat that records them; and the repeats that do not, which stay
         # named whatever the others record
         merged = {"enabled": bool(moves[0][1].get("enabled"))}
+        for option in ("water_swap", "ncmc"):
+            if option in moves[0][1]:
+                merged[option] = moves[0][1][option]
         for key in WATER_VALUES:
             recorded = [value[key] for _repeat, value in moves if value.get(key) is not None]
             if recorded and merged["enabled"]:

@@ -5,6 +5,11 @@ Everything except CI is executed and tested in the official image, as in
 
 ## The rule
 
+- Use the product workflow for every physical or accuracy calculation, including pilot
+  runs. Select a subset of an RBFE network with `cufep rbfe run CONFIG --edge A~B`.
+  Leave both legs to the run unless the owner asks for one leg. Use `cufep analyze` for
+  reanalysis. Never substitute a script that starts dynamics or invokes the sampler
+  directly. Unit and component tests supply no physical or accuracy results.
 - `cufep` commands, simulations, `pytest`, the scripts in `scripts/` and `spikes/`, the GPU tests
   and the benchmarks run in a container of the official image, through `scripts/in_docker.sh`
   (`spikes/run.sh` calls it; `spikes/run_frozen.sh` runs the code built into an image of a

@@ -527,8 +527,8 @@ def test_the_standard_error_and_the_halves_are_those_of_the_value_with_its_tail_
     kt, kcal = 8.31446261815324e-3 * 298.15, 4.184
     complex_leg = analyze_leg(leg_with_tail(tail=lambda it, rng: np.where(it < 300, 0.0, -8.0)), 298.15,
                               n_equilibration=0, tail="reweight")
-    solvent_leg = analyze_leg(leg_with_tail(tail=lambda it, rng: np.full(it.size, -2.0)), 298.15,
-                              n_equilibration=0, tail="reweight")
+    solvent_samples = leg_with_tail(tail=lambda it, rng: np.full(it.size, -2.0))
+    solvent_leg = analyze_leg(solvent_samples, 298.15, n_equilibration=0, tail="reweight")
     assert complex_leg.delta_g_mbar == pytest.approx(0.0, abs=1e-9) and complex_leg.correction_samples == 150
     whole = -kt * np.log(0.5 + 0.5 * np.exp(8.0 / kt))
     assert complex_leg.correction == pytest.approx(whole) and complex_leg.delta_g == pytest.approx(-whole)
@@ -557,8 +557,13 @@ def test_the_standard_error_and_the_halves_are_those_of_the_value_with_its_tail_
         0.0, abs=1e-9
     )
     assert complex_leg.blocks[-1][2] == pytest.approx(8.0)
-    # a constant correction has no spread: the solvent leg's error is the analytical one of zero
-    assert solvent_leg.delta_g == pytest.approx(2.0) and solvent_leg.delta_g_error == pytest.approx(0.0, abs=1e-9)
+    # A constant correction adds exactly zero uncertainty. For identical Hamiltonians
+    # the singular MBAR covariance gives 4.03e-9 kJ/mol on emulated amd64 and 0 on Linux.
+    uncorrected = analyze_leg(solvent_samples, 298.15, n_equilibration=0, tail="none")
+    assert solvent_leg.delta_g == pytest.approx(2.0)
+    assert solvent_leg.correction_error == pytest.approx(0.0, abs=1e-12)
+    assert solvent_leg.delta_g_error - uncorrected.delta_g_error == pytest.approx(0.0, abs=1e-9)
+    assert max(solvent_leg.delta_g_error_blocks.values()) == pytest.approx(0.0, abs=1e-9)
 
 
 def test_a_part_of_the_production_whose_windows_do_not_overlap_has_no_estimate(monkeypatch):
@@ -1143,6 +1148,60 @@ def test_a_tail_correction_without_observations_in_the_production_is_no_correcti
         leg_result_from_samples(leg, AnalysisConfig(lrc="reweight"), {"leg": "solvent"})
     shown = CliRunner().invoke(main, ["analyze", str(leg)])
     assert shown.exit_code == 1 and "cannot be estimated from the production" in shown.output
+
+
+@pytest.mark.parametrize("hamiltonian", [False, True])
+def test_single_leg_analysis_uses_the_recorded_hybrid_protocol(tmp_path, hamiltonian):
+    """A hybrid transformation has no decoupling or release step, even before its first result exists."""
+    from click.testing import CliRunner
+
+    from cufep.cli import main
+    from cufep.workflow import analyse_leg_directory
+
+    leg = tmp_path / "a~b" / "repeat_0" / "complex"
+    if hamiltonian:
+        leg /= "previous_1"
+    data = leg_with_tail(n=240, tail=lambda it, rng: rng.normal(-4, 1, it.size))
+    settings = {"rbfe": {"alchemy": {"ligand_lj_lrc": hamiltonian}}}
+    storage = LegStorage(leg / "hrex", 3, 3)
+    site = {"center_atom_index": 7, "radius_nm": .85}
+    metadata = {"npt_volumes_nm3": [24., 23., 24.5]}
+    storage.set_meta(temperature_K=298.15, iteration_ps=2.5, leg="a~b/r0/complex",
+                     conditions={"protocol": "hybrid", "settings": settings, "gcmc_site": site})
+    np.savez(leg / "start_configs.npz", made_with=json.dumps({"grandfep_npt": metadata}))
+    # An older hybrid directory can contain endpoint data. Never treat it as an ABFE leg.
+    if not hamiltonian:
+        storage.set_meta(lrc_s6=1., lrc_s12=1., lrc_cutoff_nm=1.)
+    storage.set_plan(8, 240, {"lrc": "none"} if hamiltonian else None)
+    for i in range(240):
+        storage.append(data["u"][i], data["states"][i], np.ones(3))
+        if not hamiltonian and i % 4 == 0:
+            storage.append_record(i, {"lrc_du": data["lrc_du"][i // 4]})
+    storage.close()
+    result = analyse_leg_directory(leg)["result"]
+    assert "delta_g_decouple" not in result and "restraint_release" not in result
+    assert result["edge"] == "a~b" and result["delta_g"] == pytest.approx(0.)
+    assert result["lrc_method"] == ("hamiltonian" if hamiltonian else "none")
+
+    config = tmp_path / "relative.yaml"
+    assert "lrc_reweight" not in result and "lrc_reweight" not in result["analysis"]
+    removed = {"lrc_reweight", "lrc_isotropic", "lrc_long_cutoff_nm"}
+    assert removed.isdisjoint(result) and removed.isdisjoint(result["analysis"])
+    config.write_text("system: {protein: p.pdb, ligands: molecules.sdf}\n")
+    shown = CliRunner().invoke(main, ["analyze", str(leg / "hrex"), "--config", str(config),
+                                      "--equilibration-iterations", "40"])
+    assert shown.exit_code == 0, shown.output
+    answer = json.loads(shown.output)
+    assert answer["n_iterations_used"] == 200
+    assert answer["delta_g"] == pytest.approx(0.)
+    assert "delta_g_decouple" not in answer and removed.isdisjoint(answer)
+    assert answer["lrc_method"] == result["lrc_method"]
+    assert not (leg / "result.json").exists()
+    from cufep.rbfe.run import _sampling_diagnostics
+
+    for record in (answer, _sampling_diagnostics(result)):
+        assert record["gcmc_site"] == site
+        assert record["grandfep_npt"] == metadata
 
 
 def test_every_part_is_the_reported_quantity_and_its_error_agrees_with_the_scatter():

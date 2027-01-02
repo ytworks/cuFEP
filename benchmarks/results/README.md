@@ -1,5 +1,10 @@
 # Recorded benchmark results
 
+The [GrandFEP options](../../docs/rbfe-grandfep-audit.md) are opt-in.
+The tables below use the settings of the recorded commits. They exclude
+the earlier Stage 1a runs on `ad9b6c4`. No accuracy results from the
+[revised protocols](../../docs/plans/2026-12-30-rbfe-grandfep-revision.md) are reported here.
+
 These full absolute and relative runs used the defaults at the recorded commits. All ligands and their original
 values are included. In the absolute records, legs that had no result, and
 one that had a result on the other backend, were run again so that every leg of them is on the plugin (below); in

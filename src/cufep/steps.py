@@ -20,6 +20,9 @@ of PR 1). With a segment of at least ``frequency`` steps every configuration get
 """
 from __future__ import annotations
 
+#: Above this hydrogen mass the System builder requests hydrogen mass repartitioning.
+HMR_THRESHOLD_AMU = 1.01
+
 
 def md_steps(ps: float, timestep_fs: float, least: int = 1) -> int:
     """Whole MD steps of ``timestep_fs`` in ``ps`` picoseconds, at least ``least``."""

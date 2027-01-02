@@ -119,7 +119,7 @@ OUTPUT_ROOT_NAMES = frozenset({
     # their names)
     "not_run.json", "excluded_legs.json",
     # the output of a relative run (cufep.rbfe.run) and of its benchmark report (cufep.benchmarks.relative)
-    "edges", "network.json", "edges.csv", "ligands.csv", "rbfe_report.md", "rbfe_report.png",
+    "edges", "network.json", "edges.csv", "ligands.csv", "rbfe_report.md", "rbfe_report.png", "rbfe_report.json",
     "rbfe_report_edges.csv", "rbfe_report_edges.png", "rbfe_report_ligands.csv",
     # a benchmark set as configuration files (cufep.benchmarks.configs): its files and the timing of its compounds
     "configs", "timing",
@@ -574,12 +574,40 @@ def equil_lengths(eq, cfg: Config, leg: str, in_membrane: bool) -> tuple[float, 
     return float(asked), done, 0.5 * dt * 1.0e-6
 
 
+def check_missing_equilibration(cfg, leg_dir: Path, *, equil_file: Path | None = None,
+                                reschedule: bool = False) -> None:
+    """A new equilibration cannot establish the backend of retained restraints, windows or samples."""
+    from cufep.sampling.storage import stored_conditions
+
+    if cfg.backend.name != "cupotential":
+        return
+    # --reschedule keeps the restraint, including auto/manual restraints that
+    # carry no digest of the configuration used to choose them.
+    if (leg_dir / "restraint.json").exists():
+        raise WorkflowError(f"Missing {leg_dir / 'equil.npz'}: the MD backend of the retained restraint "
+                            "cannot be verified. Restore the file or use a new output.dir.")
+    if reschedule:
+        return
+    starts = (leg_dir / "schedule.yaml").exists() or (leg_dir / "start_configs.npz").exists()
+    hrex = leg_dir / "hrex"
+    if starts or (hrex / "checkpoint.npz").exists() or stored_conditions(hrex)[0]:
+        raise WorkflowError(f"Missing {equil_file or leg_dir / 'equil.npz'}: the MD backend of the retained start "
+                            "cannot be verified. Restore the file or use --reschedule to start anew.")
+
+
 def check_equil_file(eq, equil_file: Path, cfg: Config, leg: str, in_membrane: bool, seed: int, log=print) -> bool:
     """Refuse a stored pre-equilibration this run cannot use (:func:`check_made_from` with its record
     or, for a file without one, :func:`equil_contradictions`), and one that holds less MD than it was
     made for, whatever its record says (:func:`equil_lengths`). Returns whether its origin is recorded."""
     stored = json.loads(str(eq["made_with"])) if "made_with" in eq.files else None
     current = equil_made_with(cfg, leg, in_membrane, seed)
+    # Until PR #102 even a file that says backend=cupotential began on stock.
+    # --reschedule keeps equil.npz, so it cannot change those first MD steps.
+    if "initial_md_backend" in current and (stored is None or (
+            stored.get("backend") != "openmm" and "initial_md_backend" not in stored)):
+        raise WorkflowError(f"The pre-equilibration in {equil_file} predates backend selection for warming, "
+                            "NVT and NPT. Nothing was changed. Use a new output.dir to equilibrate again "
+                            "(--reschedule keeps the pre-equilibration).")
     if stored is not None and "platform" not in stored:
         current.pop("platform")                  # a file of a version that did not record its platform
         log(f"the pre-equilibration in {equil_file} was written by a version that did not record its platform: "
@@ -1166,6 +1194,19 @@ def gcmc_water_values(cfg: Config) -> tuple[float, float]:
     return float(mu), float(volume)
 
 
+def switching_record(switch) -> dict:
+    """Identify the propagation and work convention even for identical input YAML.
+
+    Earlier LFMiddle records omitted the velocity conversions or made them
+    only at the ends of the path. Water-Swap also lacked the bulk correction
+    in the first version. Blocks v1 ran trials on the live backend. Keep
+    those records unmodified on analysis, including the absent backend key.
+    """
+    from cufep.backends.openmm_stock import StockBackend
+
+    return {**switch.model_dump(mode="json"), "protocol": "lfmiddle-blocks-v2", "trial_backend": StockBackend.name}
+
+
 def gcmc_record(cfg: Config) -> dict:
     """What of ``sampling.gcmc`` the files of a leg with the moves depend on, the two numbers of the
     water as they are used (``auto`` resolved), and the rule of the mover where versions differ in it
@@ -1174,10 +1215,17 @@ def gcmc_record(cfg: Config) -> dict:
     from cufep.sampling.gcmc import INSERTED_WATER_VELOCITIES
 
     mu, volume = gcmc_water_values(cfg)
-    return {**cfg.sampling.gcmc.model_dump(mode="json"), "excess_chemical_potential_kcal_per_mol": mu,
+    switch = getattr(cfg.sampling.gcmc, "ncmc", None)
+    moves = cfg.sampling.gcmc.model_dump(mode="json")
+    if switch is not None:
+        moves["ncmc"] = switching_record(switch)
+    return {**moves, "excess_chemical_potential_kcal_per_mol": mu,
             # the pressure at which the cell the leg is fixed in was equilibrated
             "cell_pressure_bar": float(cfg.thermodynamics.pressure_bar),
-            "standard_volume_nm3": volume, WATER_RULE: INSERTED_WATER_VELOCITIES}
+            "standard_volume_nm3": volume,
+            WATER_RULE: ("reverse before NCMC, propagate momenta"
+                         if switch is not None
+                         else INSERTED_WATER_VELOCITIES)}
 
 
 def leg_system(cfg: Config, prep: dict, leg: str):
@@ -1519,6 +1567,8 @@ def check_windows_settings(made: dict, settings: dict, where: Path, log=print) -
     (:func:`windows_settings` for the ABFE; a relative leg has its own)."""
     stored = made.get("settings")
     if stored is None:
+        if "water_swap" in settings or (settings.get("gcmc") or {}).get("ncmc"):
+            raise WorkflowError(f"{where}: no record of the requested water protocol. Use --reschedule.")
         log(f"the lambda windows of this leg and their start configurations: {where} was written by a version that "
             "did not record the settings they were made with; they are used as they are")
         return False
@@ -1879,6 +1929,8 @@ def check_leg_reuse(cfg: Config, lig_dir: Path, leg: str, repeat: int, prep_info
             else:
                 check_start_trajectory(leg_dir, md_made_with, quiet, cfg.lambda_schedule.start_from,
                                        float(cfg.restraints.interactions.discard_ns) * 1000)
+    if not equil_file.exists():
+        check_missing_equilibration(cfg, leg_dir, reschedule=reschedule)
     if reschedule:
         return                           # the windows and samples the leg has are set aside; it starts anew
     rest2_scale = cfg.sampling.rest2.scale if cfg.sampling.rest2.scale > 1.0 else 1.0
@@ -2093,6 +2145,8 @@ def equil_made_with(cfg: Config, leg: str, in_membrane: bool, seed: int) -> dict
            "pre_equilibration": pre.model_dump(mode="json"),
            "membrane_equilibration_ns": cfg.membrane.equilibration_ns if in_membrane else None,
            "backend": cfg.backend.name, "precision": cfg.backend.precision, "seed": int(seed)}
+    if cfg.backend.name != "openmm":
+        out["initial_md_backend"] = cfg.backend.name
     # every version before dynamics.barostat_frequency existed used 25 steps and recorded nothing:
     # a record without the key was made with 25, so only another value is recorded
     if int(cfg.dynamics.barostat_frequency) != BAROSTAT_FREQUENCY_BEFORE_THE_SETTING:
@@ -2124,7 +2178,8 @@ def equil_made_with(cfg: Config, leg: str, in_membrane: bool, seed: int) -> dict
         out["pre_equilibration"] = {key: value for key, value in out["pre_equilibration"].items() if key != "md_ns"}
     # a leg with grand canonical moves of water is pre-equilibrated with its ghost waters switched off (they are
     # chosen from the prepared pose by these settings): a record without the key is of the system with every water
-    if gcmc_in(cfg, leg):
+    # GrandFEP introduces its ghosts only after restrained NPT in the individual windows.
+    if gcmc_in(cfg, leg) and getattr(cfg.sampling.gcmc, "ncmc", None) is None:
         moves = gcmc_record(cfg)
         out["gcmc"] = {key: moves[key] for key in ("ghost_waters", "radius_margin_nm", "standard_volume_nm3")}
     # a leg of a relative calculation is pre-equilibrated in its hybrid System at lambda 0, where the atoms unique
@@ -2138,6 +2193,8 @@ def equil_made_with(cfg: Config, leg: str, in_membrane: bool, seed: int) -> dict
     # (cufep.rbfe.leg.check_equil_terms; second review: a record without the key counted as "all", and a
     # pre-equilibration made with separated terms by such a version was used again by a run with all)
     terms = getattr(getattr(cfg, "alchemy", None), "dummy_bonded_terms", None)
+    if getattr(getattr(cfg, "alchemy", None), "ligand_lj_lrc", False):
+        out["ligand_lj_lrc"] = True
     if terms is not None:
         out["dummy_bonded_terms"] = str(terms)
     return out
@@ -5128,9 +5185,19 @@ def fatal_gpu_error_record(equil_file: Path) -> Path:
     return Path(equil_file).with_name(Path(equil_file).stem + ".fatal_gpu_error.json")
 
 
+def recovery_time_step(record: Path, made_with: dict, first: float) -> float:
+    """Carry a reduced step across processes only for the same pre-equilibration and initial step."""
+    lowered = _read_json(record) if record.exists() else None
+    if (lowered is not None and lowered.get("made_with") == made_with
+            and float(lowered.get("asked_fs", -1.0)) == first
+            and float(lowered.get("timestep_fs", first)) < first):
+        return float(lowered["timestep_fs"])
+    return first
+
+
 def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: str, membrane_info: dict, seed: int,
                           equil_file: Path, device, log=print, what: str = "pre-equilibration",
-                          timestep_fs: float | None = None) -> None:
+                          timestep_fs: float | None = None, *, recovery_record: Path | None = None) -> None:
     """Make the pre-equilibration of a prepared system (:func:`load_prepared`) and write it to
     ``equil_file``: plain MD of the fully interacting system, by the settings of ``leg``
     (:func:`pre_equilibration_parts`, :func:`equil_made_with`).
@@ -5179,15 +5246,12 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
     # the record holds for the same MD alone: the settings and seed it was made from (equil_made_with) and the time
     # step it began with, and it goes when that MD has been made (review of 8309f92: it changed the time step of an
     # MD of other settings)
-    record = fatal_gpu_error_record(equil_file)
+    # Temporary coordinates (the BAR preparation with no ghosts) need a
+    # recovery record outside the temporary directory to survive a restart.
+    record = fatal_gpu_error_record(equil_file) if recovery_record is None else recovery_record
     made_with = json.loads(json.dumps(equil_made_with(cfg, leg, in_membrane, seed)))
-    lowered = _read_json(record) if record.exists() else None
-    lowered_in_a_new_process = (lowered is not None and lowered.get("made_with") == made_with
-                                and float(lowered.get("asked_fs", -1.0)) == first
-                                and float(lowered.get("timestep_fs", first)) < first)
     asked_first = first
-    if lowered_in_a_new_process:
-        first = float(lowered["timestep_fs"])
+    first = recovery_time_step(record, made_with, asked_first)
     settings = plain_md_settings(
         cfg, first, barostat, seed,
         nvt_ns=pre.nvt_ns, npt_ns=2.0 * pre.npt_ns if in_membrane else pre.npt_ns, production_ns=production,
@@ -5216,7 +5280,7 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
         # a fault lowers the time step for the new process without a run at it in this one
         keep_lowered(exc.timestep_fs, exc)
         raise
-    if lowered_in_a_new_process:
+    if first < asked_first:
         eq.notes.append(f"{what} made at {first:g} fs in a new process: the process before ended with an error after "
                         f"which it could not use the GPU again at {asked_first:g} fs ({record.name})")
         log(eq.notes[-1])
@@ -5234,7 +5298,8 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
                 frames=eq.frames[-n_keep:], frame_boxes=eq.frame_boxes[-n_keep:],
                 frame_atoms=np.array(eq.frame_atoms), timestep_fs=eq.timestep_fs, notes=json.dumps(eq.notes),
                 simulated_ns=eq.simulated_ns, simulated_ns_is_integrated=True,
-                backend=eq.backend,               # what ran the unrestrained MD (made_with: what was asked)
+                # Last MD backend. The notes record any fallback, including a change after NPT.
+                backend=eq.backend,
                 backend_precision=precision_that_ran(cfg, eq.backend),
                 pocket_waters=eq.pocket_waters, area_nm2=eq.area_nm2,
                 made_with=json.dumps(equil_made_with(cfg, leg, in_membrane, seed)),
@@ -5242,7 +5307,9 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
                 # the mean cell of the second half of the MD: the cell a leg without a barostat is fixed in
                 # (alchemical_box)
                 **({} if eq.mean_box is None else {"mean_box": np.asarray(eq.mean_box, dtype=float)}))
-    log(f"{what} done in {time.perf_counter() - t0:.0f} s (time step {eq.timestep_fs:g} fs)")
+    log(f"{what} done in {time.perf_counter() - t0:.0f} s (time step {eq.timestep_fs:g} fs, "
+        f"warming, NVT, NPT and any subsequent MD on {eq.backend}/{settings.platform}, "
+        f"{precision_that_ran(cfg, eq.backend)} precision)")
     # the record of a lowered time step of this MD (of a process before, or kept in this one as it was lowered) has
     # done its work: the file made now says how it was made; a record of an MD of other settings is left as it is
     kept = _read_json(record) if record.exists() else None
@@ -5251,7 +5318,7 @@ def run_pre_equilibration(cfg: Config, leg: str, prep: dict, system, barostat: s
 
 
 def sample_leg(spec, hrex_dir: Path, job, configs, n_equil: int, total: int, cfg, log, timing: dict, timed,
-               ckpt_stride: int, unrecorded=None) -> dict:
+               ckpt_stride: int, unrecorded=None, *, failures_dir: Path | None = None) -> dict:
     """The replica exchange of a leg (step 5 of :func:`run_leg`, and of the legs of a relative calculation,
     :mod:`cufep.rbfe.leg`): continue the samples in ``hrex_dir`` or start them from ``configs``, until ``total``
     iterations of which the first ``n_equil`` are the equilibration, on the GPUs the scheduler grants; return
@@ -5263,7 +5330,11 @@ def sample_leg(spec, hrex_dir: Path, job, configs, n_equil: int, total: int, cfg
     n_windows = len(spec.states)
     control = job.control
     # seconds one replica needs per iteration: a guess until the first iterations were timed
-    replica_seconds = [md_work(cfg.sampling.time_per_iteration_ps, spec.n_atoms, cfg.sampling.time_per_iteration_ps)]
+    iteration_ps = cfg.sampling.time_per_iteration_ps
+    interval_ps = iteration_ps
+    if getattr(spec, "bar_precalculation", False):
+        interval_ps = spec.steps_per_iteration * spec.timestep_fs / 1000.
+    replica_seconds = [md_work(interval_ps, spec.n_atoms, iteration_ps)]
 
     def remaining_work(done: int) -> float:
         return n_windows * max(0, total - done) * replica_seconds[0] / max(1, job.oversubscription)
@@ -5275,7 +5346,8 @@ def sample_leg(spec, hrex_dir: Path, job, configs, n_equil: int, total: int, cfg
 
     release_runtime_contexts(log)
     # the method of exchange is the one of the spec (leg_spec: sampling.exchange)
-    with ReplicaExchangeSampler(spec, hrex_dir, devices=job.devices, inline=job.inline, log=log) as sampler:
+    with ReplicaExchangeSampler(spec, hrex_dir, devices=job.devices, inline=job.inline, log=log,
+                                failures_dir=failures_dir) as sampler:
         if sampler.unrecorded:
             if unrecorded is None:
                 raise WorkflowError(f"the samples in {hrex_dir} do not record their conditions")
@@ -6305,16 +6377,23 @@ def production_start(samples: dict, n_equilibration: int, analysis) -> tuple[int
     return int(n_equilibration) + int(found["iterations"]), found
 
 
+def _sample_protocol(samples: dict):
+    conditions = samples["attrs"].get("conditions")
+    return conditions.get("protocol") if isinstance(conditions, dict) else None
+
+
 def analyse_leg_directory(directory, config=None, equilibration_ns: float | None = None,
                           equilibration_iterations: int | None = None) -> dict:
     """The result of the samples in a leg directory (or its hrex/, or an archive previous_<n>/), as
     ``cufep analyze`` gives it and with the settings it uses: those of ``config`` (a whole
-    configuration) if given, else those the leg's result records, else those its run stored with
+    configuration, or a loader taking the protocol of the stored samples) if given, else those
+    the leg's result records, else those its run stored with
     the samples before it began, else those of the result the leg had before, else the defaults.
     Returns {"result", "samples", "n_equilibration", "source", "directory"}. Raises WorkflowError
     (and NoProduction, NoCorrection through it) with the reason. The one way for every tool that
     analyses a leg directory, so that they cannot differ in settings or in the equilibration."""
     from cufep.analysis.mbar import NoProduction
+    from cufep.engine.protocol import HYBRID
     from cufep.sampling.storage import equilibration_boundary, read_samples
 
     if equilibration_ns is not None and equilibration_iterations is not None:
@@ -6366,6 +6445,8 @@ def analyse_leg_directory(directory, config=None, equilibration_ns: float | None
                 continue
     earlier = results.get("result.json") or results.get("result.previous.json")
     of_the_run = attrs.get("analysis_record") if isinstance(attrs.get("analysis_record"), dict) else None
+    if callable(config):
+        config = config(_sample_protocol(samples))
     if config is not None:
         settings, source = config, "the configuration given"
     elif (results.get("result.json") or {}).get("analysis_record"):
@@ -6378,9 +6459,11 @@ def analyse_leg_directory(directory, config=None, equilibration_ns: float | None
         settings = analysis_settings_of(results["result.previous.json"]["analysis_record"], attrs)
         source = "the settings the result records that the leg had before"
     else:
-        tail = "reweight" if "lrc_s6" in attrs else "none"
-        if earlier is not None and earlier.get("lrc_method") in ("reweight", "isotropic", "none"):
-            tail = earlier["lrc_method"]
+        tail = "none"
+        if _sample_protocol(samples) != HYBRID:
+            tail = "reweight" if "lrc_s6" in attrs else "none"
+            if earlier is not None and earlier.get("lrc_method") in ("reweight", "isotropic", "none"):
+                tail = earlier["lrc_method"]
         # the defaults, with the outer radius the samples recorded their tail energies to
         settings = analysis_settings_of({"lrc": tail}, attrs)
         source = "the defaults: the leg has no record of the settings it was analysed with"
@@ -6669,15 +6752,34 @@ def run_record_of(result: dict | None, leg_dir: Path | None = None) -> dict:
 
 def result_from_samples(leg_dir: Path, analysis, run: dict, samples: dict | None = None, schedule=None,
                         n_equilibration: int | None = None) -> dict:
-    """The result of a leg from the samples in its directory, whatever the leg is: a leg of the ABFE
-    (:func:`leg_result_from_samples`), or one that confines the receptor
+    """The result of a leg from the samples in its directory, whatever the leg is: a hybrid transformation
+    (:func:`cufep.rbfe.leg.hybrid_leg_result`), a leg of the ABFE (:func:`leg_result_from_samples`), or
+    one that confines the receptor
     (:func:`cufep.receptor_cycle.receptor_leg_result`; the record of its run, or its directory, names it). The
     one way for a result that is made again and for ``cufep analyze`` (review of 8266aef: both took every leg
     for a leg of the ABFE)."""
+    from cufep.engine.protocol import HYBRID
     from cufep.receptor_cycle import LEGS, receptor_leg_result
+    from cufep.sampling.storage import read_samples
 
-    name = run.get("leg") or Path(leg_dir).name
-    made = receptor_leg_result if name in LEGS else leg_result_from_samples
+    if samples is None:
+        samples = read_samples(leg_dir / "hrex")
+    if _sample_protocol(samples) == HYBRID:
+        from cufep.rbfe.leg import hybrid_leg_result
+
+        # Before a first result use Job.tag from the samples. This also identifies an archived leg.
+        if "edge" not in run:
+            import re
+
+            run = dict(run)
+            run["edge"] = run.pop("ligand", None)
+            tag = re.fullmatch(r"(.+)/r(\d+)/(solvent|complex)", str(samples["attrs"].get("leg", "")))
+            if tag:
+                run.update(edge=tag[1], repeat=int(tag[2]), leg=tag[3])
+        made = hybrid_leg_result
+    else:
+        name = run.get("leg") or Path(leg_dir).name
+        made = receptor_leg_result if name in LEGS else leg_result_from_samples
     return made(leg_dir, analysis, run, samples=samples, schedule=schedule, n_equilibration=n_equilibration)
 
 
@@ -8324,12 +8426,20 @@ def water_moves_of(conditions: dict | None) -> dict | None:
     if not isinstance(conditions, dict):
         return None
     settings = conditions.get("settings") if isinstance(conditions.get("settings"), dict) else {}
+    # Keep the stored protocol from switching_record verbatim. Never assign
+    # today's version to old samples. BAOAB has its own velocity convention.
+    # The nv and stock LFMiddle implementations share the same velocity convention.
+    clock = {"integrator": "baoab"} if conditions.get("integrator") == "baoab" else {}
+    if isinstance(settings.get("water_swap"), dict):
+        return {"enabled": False, "water_swap": {**settings["water_swap"], **clock}}
     moves = settings.get("gcmc")
     if not isinstance(moves, dict):
         return {"enabled": False}
     return {"enabled": True,
             "excess_chemical_potential_kcal_per_mol": float(moves["excess_chemical_potential_kcal_per_mol"]),
             "standard_volume_nm3": float(moves["standard_volume_nm3"]),
+            **({"ncmc": {**moves["ncmc"], **clock, "interval_ps": moves["interval_ps"],
+                         "radius_margin_nm": moves["radius_margin_nm"]}} if moves.get("ncmc") else {}),
             WATER_RULE: moves.get(WATER_RULE)}
 
 
@@ -8393,6 +8503,8 @@ def water_moves_differ(a: dict, b: dict) -> bool:
 
     if bool(a.get("enabled")) != bool(b.get("enabled")):
         return True
+    if any(not _same(a.get(k), b.get(k)) for k in ("water_swap", "ncmc")):
+        return True
     return any(a.get(key) is not None and b.get(key) is not None and not _same(a[key], b[key])
                for key in WATER_VALUES)
 
@@ -8402,12 +8514,15 @@ def any_water_moves_differ(moves: list[dict]) -> bool:
 
 
 def water_moves_text(moves: dict) -> str:
+    if "water_swap" in moves:
+        return f"Water-Swap {moves['water_swap']}"
     if not moves.get("enabled"):
         return "none"
     if not water_values_recorded(moves):
         return "made, the values of the water not recorded"
-    return (f"excess chemical potential {moves['excess_chemical_potential_kcal_per_mol']:g} kcal/mol, standard "
-            f"volume {moves['standard_volume_nm3']:g} nm3")
+    prefix = f"GCNCMC {moves['ncmc']}, " if "ncmc" in moves else ""
+    return (prefix + f"excess chemical potential {moves['excess_chemical_potential_kcal_per_mol']:g} kcal/mol, "
+            f"standard volume {moves['standard_volume_nm3']:g} nm3")
 
 
 def water_moves_differences(legs: list[tuple[str, dict]]) -> tuple[list[str], list[str]]:

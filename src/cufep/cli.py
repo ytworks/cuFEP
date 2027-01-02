@@ -293,14 +293,19 @@ def analyze(directory: str, config, equilibration_ns, equilibration_iterations) 
     The analysis uses the settings of the leg's own run (overlap level, numbers of points and
     blocks, tail correction ...), so that it says what the run said: those its result records,
     for a leg without a result those its run stored with the samples before it began, else
-    those of the result it had before. --config gives others. Temperature and the length of an
+    those of the result it had before. --config takes the YAML of the sampled protocol
+    (an RBFE configuration for a hybrid leg). Temperature and the length of an
     iteration are always those of the samples. Only prints; no result file is written or changed.
     """
     from cufep import jsonio
+    from cufep.engine.protocol import HYBRID
     from cufep.workflow import WorkflowError, analyse_leg_directory
 
+    def load_for_protocol(protocol):
+        return _load_rbfe(config) if protocol == HYBRID else _load(config)
+
     try:
-        done = analyse_leg_directory(directory, _load(config) if config is not None else None, equilibration_ns,
+        done = analyse_leg_directory(directory, load_for_protocol if config is not None else None, equilibration_ns,
                                      equilibration_iterations)
     except WorkflowError as exc:
         raise click.ClickException(str(exc)) from exc
@@ -320,7 +325,8 @@ def analyze(directory: str, config, equilibration_ns, equilibration_iterations) 
         out["n_planned_iterations"] = int(attrs["n_planned_iterations"])
     # the radii of the tail correction that were really used: the outer one the samples recorded
     # their tail energies to, the inner one their interactions were cut off at
-    out.update(lrc_long_cutoff_nm=result.get("lrc_long_cutoff_nm"), lrc_cutoff_nm=attrs.get("lrc_cutoff_nm"))
+    if "edge" not in result:
+        out.update(lrc_long_cutoff_nm=result.get("lrc_long_cutoff_nm"), lrc_cutoff_nm=attrs.get("lrc_cutoff_nm"))
     # (the free energy along the path of the leg: of decoupling in a leg of the ABFE, of switching the restraint on
     # the receptor on in a leg that confines it)
     free_energy = "delta_g_decouple" if "delta_g_decouple" in result else "delta_g"
@@ -330,6 +336,11 @@ def analyze(directory: str, config, equilibration_ns, equilibration_iterations) 
     if result.get("restraint_choice") is not None:
         # what a restraint chosen from interactions rests on, as the result of the leg has it
         out["restraint_choice"] = result["restraint_choice"]
+    if "edge" in result:
+        out.update({k: result[k] for k in ("edge", "leg", "repeat", "water_moves", "water_swap", "water_swap_site",
+                                           "gcmc", "gcmc_site", "grandfep_npt", "ncmc", "terminal_flip",
+                                           "dummy_bonded_terms", "md_ps")
+                    if k in result})
     click.echo(jsonio.dumps(out, indent=1))
 
 
@@ -361,7 +372,23 @@ def rbfe() -> None:
         cufep rbfe plan config.yaml     # ligands, edges and mappings, without simulating
         cufep rbfe run config.yaml      # run (or resume) every edge
         cufep rbfe analyze OUTPUT_DIR   # the ddG and dG from the results the legs have
+        cufep rbfe export-trajectory LEG -o DIR   # one DCD and frame index per window
     """
+
+
+@rbfe.command("export-trajectory")
+@click.argument("leg", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option("-o", "--output", required=True, type=click.Path(file_okay=False, path_type=Path),
+              help="New directory for the hybrid topology, DCDs and per-frame water masks.")
+def export_rbfe_trajectory(leg: Path, output: Path) -> None:
+    """Export the all-window trajectory of one LEG (the complex or solvent directory containing hrex)."""
+    from cufep.sampling.trajectory import export_trajectory
+
+    try:
+        frames, windows = export_trajectory(leg, output)
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"wrote {frames} frames for each of {windows} windows to {output}")
 
 
 def _load_rbfe(config: str):
@@ -394,9 +421,22 @@ def rbfe_plan(config: str) -> None:
         click.echo(f"edge {r['ligand_a']} -> {r['ligand_b']}: {r['mapped']} atoms mapped, {r['unique_a']} unique to "
                    f"{r['ligand_a']}, {r['unique_b']} unique to {r['ligand_b']}; LOMAP score {r['lomap_score']:.2f}")
     ls = rcfg.lambda_schedule
-    click.echo(f"lambda windows: {ls.mode}" + (f" from {ls.adaptive.initial_windows}, overlap threshold "
-                                                 f"{ls.adaptive.overlap_threshold:g} ({ls.adaptive.legs} leg decides)"
-                                                 if ls.mode == "adaptive" else f", {ls.windows_text()}"))
+    if ls.mode == "fixed":
+        click.echo(f"lambda windows: fixed, {ls.windows_text()}")
+    else:
+        a = ls.adaptive
+        if a.uses_bar:
+            count = len(a.initial_windows) if isinstance(a.initial_windows, list) else a.initial_windows
+            lengths = ", ".join(f"{leg} {a.bar_window(leg):g} ps" for leg in ls.precalculated_legs())
+            placement = (f"ALS then continuous BAR, starting with {count} windows, "
+                         f"overlap threshold {a.overlap_threshold:g}, up to {a.max_windows} windows"
+                         if a.uses_als else f"continuous BAR with {count} windows")
+            method = (f"{placement}, up to {a.bar_iterations} NPT exchange rounds "
+                      f"({lengths} per window per round, exchanges every {a.bar_exchange_ps:g} ps), "
+                      f"ratio threshold {a.bar_options.ratio_threshold:g}")
+        else:
+            method = f"from {a.initial_windows}, overlap threshold {a.overlap_threshold:g}"
+        click.echo(f"lambda windows: adaptive {method} ({a.legs} leg decides)")
     exp = experiment_of(rcfg, ligands)
     click.echo(f"per window {rcfg.sampling.equilibration('complex'):g} ns equilibration and "
                f"{rcfg.sampling.production_text()} ns production; dG of every ligand from the edges, relative to the "
@@ -463,7 +503,7 @@ def rbfe_analyze(directory: str, write: bool) -> None:
 
 @main.group()
 def benchmark() -> None:
-    """Built-in benchmarks against experiment and FEP+ (TYK2 kinase, A2A receptor in a bilayer)."""
+    """Built-in benchmarks against experiment and FEP+."""
 
 
 @benchmark.command("list")
@@ -471,14 +511,14 @@ def benchmark_list() -> None:
     """Show the benchmark sets."""
     from cufep.benchmarks.runner import load_registry, read_reference
     for name, entry in load_registry().items():
-        click.echo(
-            f"{name}: {entry['title']} ({len(read_reference(name))} ligands; subset: {', '.join(entry['subset'])})"
-        )
+        detail = ("abfe, rbfe; subset: " + ", ".join(entry["subset"]) if "example" in entry
+                  else "rbfe only, published map")
+        click.echo(f"{name}: {entry['title']} ({len(read_reference(name))} ligands; {detail})")
 
 
 _PROTOCOL = click.option("--protocol", type=click.Choice(["abfe", "rbfe"]), default="abfe", show_default=True,
                          help="abfe: absolute binding free energies of every ligand (`cufep run`); rbfe: relative "
-                              "binding free energies on the LOMAP network of the set (`cufep rbfe`).")
+                              "binding free energies on the network of the set (`cufep rbfe`).")
 
 
 def _rbfe_benchmark_config(name: str, tier: str, output, gpus):
@@ -518,7 +558,7 @@ _TIER = click.option("--tier", type=click.Choice(["smoke", "subset", "full"]), d
                           "every ligand. Default: smoke, or that of the files in the directory.")
 _SET_PROTOCOL = click.option("--protocol", type=click.Choice(["abfe", "rbfe"]), default=None,
                              help="abfe: absolute binding free energies of every ligand (`cufep run`); rbfe: relative "
-                                  "binding free energies on the LOMAP network of the set (`cufep rbfe`). Default: "
+                                  "binding free energies on the network of the set (`cufep rbfe`). Default: "
                                   "abfe, or that of the files in the directory.")
 _OUTPUT = click.option("-o", "--output", help="Directory of the set (default: runs/benchmark_<name>_<tier>, "
                                               "runs/benchmark_rbfe_<name>_<tier> with --protocol rbfe); its "
@@ -604,21 +644,23 @@ def benchmark_configs(name: str, tier, output, settings_file, gpus, repeats, pro
 @click.option("--edge", "edges", multiple=True,
               help="rbfe: run only the configuration file of this edge (A~B); repeat for several. The results of the "
                    "other edges in the directory are combined with it.")
+@click.option("--parallel-edges", is_flag=True,
+              help="rbfe: prepare the selected edges first, then schedule their legs together across the GPUs.")
 @_SET_PROTOCOL
-def benchmark_run(name: str, tier, output, settings_file, gpus, repeats, edges, protocol) -> None:
-    """Run benchmark NAME (resumable): the configuration files of its compounds one after another, each as a run of
-    that compound alone, the next one prepared while one runs, then the results and the report of the set, all inside
-    the lock of its directory. The files are written first if the directory has none (as `cufep benchmark configs`
-    writes them); files that are there are run as they are."""
-    from cufep.benchmarks.configs import run_benchmark
+def benchmark_run(name: str, tier, output, settings_file, gpus, repeats, edges, parallel_edges, protocol) -> None:
+    """Run benchmark NAME and write its report under one directory lock. By default compounds run one after another
+    while the next is prepared. Use --parallel-edges for a shared RBFE job queue. The run resumes from the existing
+    configuration files, or writes them first as `cufep benchmark configs` does."""
+    from cufep.benchmarks.configs import check_parallel_edges, run_benchmark
 
     try:
         tier, protocol, out = _benchmark_set(name, tier, protocol, output)
         if edges and protocol != "rbfe":
             raise click.ClickException("--edge is an option of a relative benchmark (--protocol rbfe)")
+        check_parallel_edges(protocol, parallel_edges)
         settings = _benchmark_settings(name, tier, repeats, gpus, protocol)
         summary, failed, text = run_benchmark(name, protocol, tier, out, settings_file, settings,
-                                              only=list(edges) or None)
+                                              only=list(edges) or None, parallel_edges=parallel_edges)
         click.echo(text)
     except click.ClickException:
         raise

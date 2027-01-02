@@ -89,8 +89,8 @@ def test_bootstrap_interval_brackets_the_estimate():
 @pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
 def test_registry_and_curated_files_are_consistent():
     registry = load_registry()
-    assert set(registry) == {"tyk2", "a2a"}
-    for name, n in (("tyk2", 16), ("a2a", 17)):
+    assert set(registry) == {"tyk2", "a2a", "hsp90_kung", "brd41_ash106"}
+    for name, n in (("tyk2", 16), ("a2a", 17), ("hsp90_kung", 11), ("brd41_ash106", 8)):
         entry, ref = registry[name], read_reference(name)
         assert len(ref) == n
         ligands = load_ligands(data_root() / entry["ligands"])
@@ -100,7 +100,10 @@ def test_registry_and_curated_files_are_consistent():
             assert float(lig.properties["r_exp_dg"]) == pytest.approx(ref[lig.name]["exp"], abs=2e-3)
         with open(data_root() / entry["reference"]) as fh:
             rows = list(csv.DictReader(fh))
-        assert entry["subset"] == evenly_spaced_subset(rows)
+        if "example" in entry:
+            assert entry["subset"] == evenly_spaced_subset(rows)
+        else:
+            assert [compound_id(row["sdf_record"]) for row in rows] == list(ref)
 
 
 def test_compound_names():

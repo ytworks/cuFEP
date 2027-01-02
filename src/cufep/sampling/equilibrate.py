@@ -1,9 +1,8 @@
 """Minimisation and plain MD of the fully interacting system before the alchemical run.
 
 Follows OpenFE's ABFE protocol: minimise, NVT, NPT, then an NPT production run whose
-frames are used for the restraint search. Minimisation, NVT and NPT run on stock OpenMM
-(the cuPotential plugin is reported to fail on unminimised coordinates). The production
-run, which is the long part and cannot be spread over GPUs, runs on the backend of the leg
+frames are used for the restraint search. Only the minimisation needs stock OpenMM
+(the minimiser may switch to CPU). All MD runs on the backend of the leg
 (``md_backend``); if that backend cannot run the system (found before it starts, as constraints the
 integrator of the plugin cannot solve), stock OpenMM runs it and the fact is recorded, unless
 ``backend.fallback`` is ``none``: then nothing else runs it and the leg stops with the reason. A run
@@ -12,7 +11,7 @@ that fails on its backend is not repeated on stock OpenMM (the owner's decision 
 Time step: 4 fs with hydrogen mass repartitioning by default. If the run blows up it is
 repeated once from the minimised structure at 2 fs on the same backend and the fact is recorded.
 
-Every unrestrained MD of the fully interacting system goes through :func:`unrestrained_md` (the
+Every plain MD of the fully interacting system goes through :func:`_md_system` (the
 backend of the leg) and :func:`with_time_step_recovery` (the
 repeat at 2 fs), so that the pre-equilibration and the MD from which a restraint is chosen
 (:mod:`cufep.sampling.restraint_md`) choose their backend and recover by one rule.
@@ -34,7 +33,9 @@ from cufep.backends.base import (
     raised_by_a_backend,
     refused_by_the_mps_server,
     release_runtime_contexts,
+    remove_forces,
 )
+from cufep.sampling.grandfep import disable_com_removal
 
 
 class EquilibrationError(RuntimeError):
@@ -57,9 +58,9 @@ class EquilibrationSettings:
     platform: str = "CUDA"
     precision: str = "mixed"
     seed: int = 0
-    #: backend of the production run (the minimisation, NVT and NPT always use stock OpenMM)
+    #: backend of every MD step, including initial warming, NVT and NPT
     md_backend: str = "openmm"
-    #: what runs the production if ``md_backend`` cannot or fails: openmm | none (backend.fallback)
+    #: what may run the MD if the system is unsupported at preflight (backend.fallback)
     fallback: str = "openmm"
     #: threads of a Context of the CPU platform (resources.cpu_threads_per_worker); None: OpenMM's own number
     cpu_threads: int | None = None
@@ -105,7 +106,7 @@ class EquilibrationResult:
     pocket_waters: np.ndarray | None = None  # waters within 0.6 nm of the ligand per frame
     #: membrane systems: how the bilayer area and the pocket hydration changed at the end (membrane_drift)
     drift: dict | None = None
-    #: the backend that ran the unrestrained MD: the one of the leg, or stock OpenMM after a recovery
+    #: the last MD stage's backend. A fallback after NPT is also recorded in notes.
     backend: str = "openmm"
     #: the whole system at the frames after ``EquilibrationSettings.whole_frames_after_ps``: positions,
     #: velocities, boxes (float32) and time_ps; None where it was not asked for
@@ -128,7 +129,10 @@ def _context(system: mm.System, backend, settings: EquilibrationSettings, dt_fs:
         else:
             prepared.addForce(backend.make_isotropic_barostat(pressure, temperature, settings.barostat_frequency,
                                                               seed=barostat_seed))
-    if restraint_reference is not None and settings.restrained_atoms:
+    held = restraint_reference is not None and bool(settings.restrained_atoms)
+    use_wall = (wall and restraint_reference is not None and bool(settings.wall_atoms)
+                and settings.wall_half_width_nm > 0)
+    if held:
         force = mm.CustomExternalForce("0.5*k_posres*periodicdistance(x,y,z,x0,y0,z0)^2")
         force.addGlobalParameter("k_posres", settings.restraint_k)
         for name in ("x0", "y0", "z0"):
@@ -136,7 +140,7 @@ def _context(system: mm.System, backend, settings: EquilibrationSettings, dt_fs:
         for i in settings.restrained_atoms:
             force.addParticle(int(i), [float(v) for v in restraint_reference[i]])
         prepared.addForce(force)
-    if wall and restraint_reference is not None and settings.wall_atoms and settings.wall_half_width_nm > 0:
+    if use_wall:
         wall = mm.CustomExternalForce(
             "k_wall*step(wall_d-dz)*(wall_d-dz)^2; dz=periodicdistance(x,y,z,x,y,wall_z)")
         wall.addGlobalParameter("k_wall", settings.wall_k)
@@ -147,6 +151,10 @@ def _context(system: mm.System, backend, settings: EquilibrationSettings, dt_fs:
         prepared.addForce(wall)
     integrator = backend.make_integrator(temperature, settings.friction_per_ps / u.picosecond,
                                          dt_fs * u.femtoseconds, seed=seed)
+    if held or use_wall:
+        # The external restraints exchange momentum with the system.
+        remove_forces(prepared, mm.CMMotionRemover)
+        disable_com_removal(integrator)
     return backend.make_context(prepared, integrator, device), integrator
 
 
@@ -165,22 +173,28 @@ def _load(context, positions, box, velocities=None) -> None:
 
 
 def _run_once(system, positions, box, frame_atoms, settings: EquilibrationSettings, dt_fs: float, device, log):
-    backend = get_backend("openmm", precision=settings.precision, platform=settings.platform,
-                          cpu_threads=settings.cpu_threads)
     from cufep.steps import md_steps
 
+    system, backend, notes = _md_system(system, box, settings, device, log, "pre-equilibration MD")
     temperature = settings.temperature_K * u.kelvin
     steps = lambda ns: md_steps(ns * 1000.0, dt_fs, least=0)                  # noqa: E731
 
-    # ---- minimise + NVT -----------------------------------------------------------------
-    ctx, integ = _context(system, backend, settings, dt_fs, device, False, np.asarray(positions), settings.seed)
+    # Keep the original restraint centres and membrane wall in both Contexts.
+    stock = get_backend("openmm", precision=settings.precision, platform=settings.platform,
+                        cpu_threads=settings.cpu_threads)
+    ctx, integ = _context(system, stock, settings, dt_fs, device, False, np.asarray(positions), settings.seed)
     _load(ctx, positions, box)
     mm.LocalEnergyMinimizer.minimize(ctx, 10.0, settings.minimize_iterations)
-    e_min = ctx.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
+    minimum = ctx.getState(getPositions=True, getEnergy=True)
+    e_min = minimum.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
     if not np.isfinite(e_min):
         raise EquilibrationError("energy is not finite after minimisation; check the input structure for clashes")
+    del ctx, integ
+    release_runtime_contexts(log)
+    ctx, integ = _context(system, backend, settings, min(dt_fs, 1.0), device, False, np.asarray(positions),
+                          settings.seed)
+    _load(ctx, minimum.getPositions(), box)
     ctx.setVelocitiesToTemperature(temperature, settings.seed + 11)
-    integ.setStepSize(min(dt_fs, 1.0) * u.femtoseconds)                      # gentle start
     integ.step(5000)
     integ.setStepSize(dt_fs * u.femtoseconds)
     integ.step(steps(settings.nvt_ns))
@@ -196,18 +210,24 @@ def _run_once(system, positions, box, frame_atoms, settings: EquilibrationSettin
     pos, vel, bx = _state_arrays(ctx)
     del ctx, integ
     release_runtime_contexts(log)
+    if not (np.isfinite(pos).all() and np.isfinite(vel).all() and np.isfinite(bx).all()):
+        raise EquilibrationError("non-finite positions, velocities or box after restrained NPT")
 
     if settings.production_ns <= 0:
         # no MD after the NPT: its end is the end of the pre-equilibration, and its one frame
         atoms = [int(i) for i in frame_atoms]
         return EquilibrationResult(
             positions=pos, velocities=vel, box=bx, frames=pos[atoms][None].astype(np.float32),
-            frame_boxes=np.asarray(bx, dtype=float)[None], frame_atoms=atoms, timestep_fs=dt_fs, notes=[],
+            frame_boxes=np.asarray(bx, dtype=float)[None], frame_atoms=atoms, timestep_fs=dt_fs, notes=notes,
             mean_volume_nm3=float(abs(np.linalg.det(bx))), mean_box=np.asarray(bx, dtype=float), simulated_ns=0.0,
-            area_nm2=np.array([float(bx[0][0] * bx[1][1])]), pocket_waters=np.array([]), drift=None, backend="openmm")
+            area_nm2=np.array([float(bx[0][0] * bx[1][1])]), pocket_waters=np.array([]), drift=None,
+            backend=backend.name)
     # ---- production: frames for the restraint search; the solute free, or held where it was given ----
-    return unrestrained_md(system, (pos, vel, bx), frame_atoms, settings, dt_fs, device, log,
-                           held_at=np.asarray(positions) if settings.hold_solute else None)
+    # The NPT cell can have contracted below the plugin's three-cutoff minimum.
+    system, backend, extra = _md_system(system, bx, settings, device, log, "MD after restrained NPT", backend)
+    notes.extend(extra)
+    return _production(system, backend, (pos, vel, bx), frame_atoms, settings, dt_fs, device, log, notes,
+                       held_at=np.asarray(positions) if settings.hold_solute else None)
 
 
 def unrestrained_md(system, start, frame_atoms, settings: EquilibrationSettings, dt_fs: float, device, log,
@@ -224,34 +244,44 @@ def unrestrained_md(system, start, frame_atoms, settings: EquilibrationSettings,
     lines. The backend runs in the precision the alchemical run would give it
     (:func:`~cufep.backends.base.backend_precision`). The result records the backend that ran it.
     """
-    stock = get_backend("openmm", precision=settings.precision, platform=settings.platform,
-                        cpu_threads=settings.cpu_threads)
+    system, backend, notes = _md_system(system, start[2], settings, device, log, what)
+    return _production(system, backend, start, frame_atoms, settings, dt_fs, device, log, notes, seed,
+                       barostat_seed, held_at)
+
+
+def _md_system(system, box, settings, device, log, what, backend=None):
+    """Check the starting cell of each stage. After NPT reuse the private System and the
+    selected backend, including any earlier fallback. Never retry an execution failure on stock."""
     notes: list[str] = []
-    md_backend = stock
     # the System in the box the MD starts in: the backend is asked about that box, and makes its Context of
     # the same System. Asked about the start and given the System of the preparation, whose box can be the
     # smaller one, the plugin refused it after it had been found able, outside the fallback (review of eb6f89f)
-    system = mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(system))
-    system.setDefaultPeriodicBoxVectors(*[mm.Vec3(*row) for row in np.asarray(start[2], dtype=float)])
+    if backend is None:
+        system = mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(system))
+    system.setDefaultPeriodicBoxVectors(*[mm.Vec3(*row) for row in np.asarray(box, dtype=float)])
+    if backend is not None and backend.name == "openmm":
+        return system, backend, notes
     if settings.md_backend != "openmm":
         try:
-            md_backend = get_backend(settings.md_backend, platform=settings.platform,
-                                     precision=backend_precision(settings.md_backend, settings.precision),
-                                     cpu_threads=settings.cpu_threads)
-            if hasattr(md_backend, "check_system"):
-                md_backend.check_system(system, device_index=device)
+            if backend is None:
+                kwargs = {}
+                if settings.barostat == "membrane" and settings.md_backend.lower() in ("cupotential", "cupo", "nv"):
+                    kwargs["box_safety"] = 1.3
+                backend = get_backend(settings.md_backend, platform=settings.platform,
+                                      precision=backend_precision(settings.md_backend, settings.precision),
+                                      cpu_threads=settings.cpu_threads, **kwargs)
+            if hasattr(backend, "check_system"):
+                backend.check_system(system, device_index=device)
+            return system, backend, notes
         except Exception as exc:  # noqa: BLE001 - any reason the backend cannot run this system
             if settings.fallback == "none":
                 raise BackendError(f"the {settings.md_backend} backend cannot run the {what} ({str(exc)[:150]}) and "
                                    "backend.fallback is none") from exc
             log(f"{what} on stock OpenMM ({settings.md_backend} cannot run it: {str(exc)[:150]})")
             notes.append(f"the {what} ran on stock OpenMM: {settings.md_backend} cannot run it ({str(exc)[:150]})")
-            md_backend = stock
-    # a run that fails is not repeated on stock OpenMM (the owner's decision of 2026-12-15: a failure during the
-    # calculation, a NaN above all, is not one of the plugin); with_time_step_recovery repeats it at 2 fs on the
-    # same backend
-    return _production(system, md_backend, start, frame_atoms, settings, dt_fs, device, log, notes, seed,
-                       barostat_seed, held_at)
+    stock = get_backend("openmm", precision=settings.precision, platform=settings.platform,
+                        cpu_threads=settings.cpu_threads)
+    return system, stock, notes
 
 
 #: how the note of earlier versions about a bilayer that had not settled began (a verdict with levels of

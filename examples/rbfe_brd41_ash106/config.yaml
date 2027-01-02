@@ -1,0 +1,10 @@
+# BRD4 (PDB 5I88), protonated Asp106, first edge of the water displacement benchmark.
+# Use cufep benchmark run brd41_ash106 --protocol rbfe --tier full for all 11 edges.
+system:
+  protein: ../../benchmarks/brd41_ash106/inputs/brd41_ASH106_protein.pdb
+  ligands: ../../benchmarks/brd41_ash106/ligands.sdf
+  ligand_names: [cmpd_2, cmpd_5]
+network:
+  edges: [[cmpd_2, cmpd_5]]
+output:
+  dir: runs/rbfe_brd41_ash106

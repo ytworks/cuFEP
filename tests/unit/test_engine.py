@@ -712,7 +712,7 @@ def test_samples_of_an_earlier_version_are_checked_against_the_windows_the_leg_i
     from cufep.alchemy.schedule import schedule_from_windows
     from cufep.config.schema import Config
     from cufep.sampling.storage import ConditionsError, LegStorage
-    from cufep.workflow import check_leg_reuse, planned_iterations
+    from cufep.workflow import WorkflowError, check_leg_reuse, planned_iterations
 
     stages = ["discharge", "vanish"]
     made = schedule_from_windows(stages, {"discharge": 3, "vanish": 3}, {"discharge": 3, "vanish": 3})
@@ -720,10 +720,11 @@ def test_samples_of_an_earlier_version_are_checked_against_the_windows_the_leg_i
     made.save(tmp_path / "same.yaml", leg="solvent")
     other.save(tmp_path / "given.yaml", leg="solvent")
 
-    def config(given: str) -> Config:
+    def config(given: str, backend="openmm") -> Config:
         # the schedules this test stores are of the first path, which the leg is therefore run on (the defaults
         # are `staged` and `rotatable` since 2026-12-17, and a schedule of another path is refused)
         return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
+                                      "backend": {"name": backend},
                                       "alchemy": {"restraint_schedule": "sequential", "torsion_softening": "off"},
                                       "lambda_schedule": {"file": str(tmp_path / given)},
                                       "sampling": {"rest2": {"scale": 1.0}, "equilibration_ns": 0.0025}})
@@ -742,6 +743,9 @@ def test_samples_of_an_earlier_version_are_checked_against_the_windows_the_leg_i
     for _ in range(total):
         storage.append(np.zeros((n, n)), np.arange(n), np.ones(n))
     storage.close()
+    # Only explicit stock can resume these legacy samples with no record of their pre-equilibration.
+    with pytest.raises(WorkflowError, match="equil.npz"):
+        check_leg_reuse(config("same.yaml", "cupotential"), tmp_path / "lig", "solvent", 0, {}, production_ns)
     check_leg_reuse(cfg, tmp_path / "lig", "solvent", 0, {"made_from": {}}, production_ns)    # their own windows
     with pytest.raises(ConditionsError, match="the lambda states"):
         check_leg_reuse(config("given.yaml"), tmp_path / "lig", "solvent", 0, {"made_from": {}}, production_ns)

@@ -67,8 +67,9 @@ only charges; ``docs/plans/2026-11-25-rbfe.md``, ``spikes/m36``):
         cuts the pairs that are not exceptions at the cutoff; the ABFE keeps them all, ``docs/protocol.md``).
     core bonds, angles and improper torsions (group 4), core proper torsions (group 5).
 
-Groups: 0 is an exact quadratic in the charges, so in each half of lambda an exact quadratic in lambda
-(and with REST2 in (lambda sqrt(s), sqrt(s))); 1, 4 and 5 are evaluated per lambda value
+Groups: 0 is an exact quadratic in the charges, so in each linear interval of the charge schedule an exact
+quadratic in lambda (and with REST2 in (lambda sqrt(s), sqrt(s))). The default path has two intervals,
+GrandFEP's path three. Both use the same forces. Groups 1, 4 and 5 are evaluated per lambda value
 (:mod:`cufep.rbfe.states`).
 
 REST2 (Wang, Friesner and Berne 2011) as in the ABFE (``cufep.alchemy.factory``): the hot region is the
@@ -84,8 +85,8 @@ sqrt(s), a pair of two cold atoms 1, and a proper torsion carries s if its four 
 whole-ligand region. The charge of a cold core atom is q_A + ``lambda_electrostatics_core_cold`` (q_B - q_A),
 under a lambda that does not carry sqrt(s); the Lennard-Jones pairs inside the ligand are in three forces
 (two hot atoms: group 5; one: group 6, "cufep_ligand_lj_mixed"; none: group 4, "cufep_ligand_lj_cold"), and
-the core proper torsions that are not all hot join the improper ones in group 4. Group 0 is then, in each half
-of lambda, an exact quadratic in lambda for each power of sqrt(s) up to the second. If the rule finds every
+the core proper torsions that are not all hot join the improper ones in group 4. Group 0 is then, in each
+interval, an exact quadratic in lambda for each power of sqrt(s) up to the second. If the rule finds every
 atom of the ligand, the System is that of the whole-ligand region.
 """
 from __future__ import annotations
@@ -129,6 +130,7 @@ SOFTCORE_ALPHA = 0.85
 HYBRID_GROUP = 4          # core bonds, angles and improper torsions (not scaled by REST2)
 HYBRID_HOT_GROUP = 5      # Lennard-Jones inside the ligand and core proper torsions (times s with REST2)
 HYBRID_MIXED_GROUP = 6    # Lennard-Jones inside the ligand of a hot and a cold atom (times sqrt(s) with REST2)
+BOUNDARY_GROUP = 7        # proper torsions crossing the REST2 boundary, s^(n_hot/4)
 
 HYBRID_LJ_FORCE_NAME = "cufep_hybrid_lj"
 LIGAND_COULOMB_FORCE_NAME = "cufep_ligand_coulomb"
@@ -236,6 +238,7 @@ class HybridSystem:
     rest2: bool = False
     rest2_atoms: tuple[int, ...] = ()
     rest2_torsions: int = 0
+    boundary_terms: int = 0
     #: pairs of bonded atoms of the hybrid System (bonds and constraints of both end states)
     bonds: frozenset = field(default_factory=frozenset)
     #: with dummy_bonded_terms "separated": the junctions of both ends (cufep.rbfe.junctions.Junction.to_dict) and
@@ -334,7 +337,8 @@ def perturbed_atoms(core: set[int], unique: set[int], terms_with_unique, core_te
 
 def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.System, positions_b, ligand_b,
                        core_map: dict[int, int], softcore_alpha: float = SOFTCORE_ALPHA, rest2: bool = False,
-                       rest2_atoms=(), dummy_bonded_terms: str = "all", rest2_region: str = "ligand") -> HybridSystem:
+                       rest2_atoms=(), dummy_bonded_terms: str = "all", rest2_region: str = "ligand",
+                       boundary_torsions: bool = False, ligand_lj_lrc: bool = False) -> HybridSystem:
     """The hybrid System of two end states.
 
     ``system_a`` and ``system_b`` hold the same environment, atom for atom in the same order, and the
@@ -610,6 +614,12 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
 
     # ---- torsions ------------------------------------------------------------------------
     standard_torsions = mm.PeriodicTorsionForce()
+    # Common terms share one force, so both endpoints must use the same imaging rule.
+    periodicities = {f.usesPeriodicBoundaryConditions() for forces in (forces_a, forces_b)
+                     if (f := forces.get("PeriodicTorsionForce")) is not None and f.getNumTorsions()}
+    if len(periodicities) > 1:
+        raise AlchemyError("the torsions of A and B use different periodic boundary conditions")
+    standard_torsions.setUsesPeriodicBoundaryConditions(True in periodicities)
     core_torsions = []           # (atoms, [periodicity1, phase1, K1, periodicity2, phase2, K2])
 
     def torsion_terms(f, to_h, unique: str):
@@ -907,9 +917,8 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     sc.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic)
     sc.setCutoffDistance(nb.getCutoffDistance())
     sc.setUseSwitchingFunction(False)
-    # no correction of the ligand-environment Lennard-Jones beyond the cutoff, as OpenFE's relative protocol
-    # (`use_dispersion_correction: False` for the hybrid; analysis.lrc: none)
-    sc.setUseLongRangeCorrection(False)
+    # Only ligand-environment interaction groups. The environment's own correction is unchanged.
+    sc.setUseLongRangeCorrection(ligand_lj_lrc)
     environment = set(env)
     for group in (core_set, old_set, new_set):
         if group:
@@ -949,19 +958,56 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
                                     else CORE_TORSION_ENERGY)
     propers.setName(CORE_PROPER_TORSION_FORCE_NAME)
     for force in (impropers, propers):
+        force.setUsesPeriodicBoundaryConditions(standard_torsions.usesPeriodicBoundaryConditions())
         for p in ("periodicity1", "phase1", "K1", "periodicity2", "phase2", "K2"):
             force.addPerTorsionParameter(p)
         force.addGlobalParameter(LAMBDA_TORSIONS, 0.0)
     if rest2:
         propers.addGlobalParameter(REST2_DS, 0.0)
+    boundary = None
+    if boundary_torsions:
+        if not rest2:
+            raise AlchemyError("boundary_torsions requires REST2")
+        boundary = mm.CustomTorsionForce(f"(1+rest2_ds)^exponent*U; U = {CORE_TORSION_ENERGY}")
+        boundary.setName("cufep_rest2_boundary")
+        boundary.setUsesPeriodicBoundaryConditions(standard_torsions.usesPeriodicBoundaryConditions())
+        boundary.setForceGroup(BOUNDARY_GROUP)
+        boundary.addGlobalParameter(REST2_DS, 0.0)
+        boundary.addGlobalParameter(LAMBDA_TORSIONS, 0.0)
+        for i in range(propers.getNumPerTorsionParameters()):
+            boundary.addPerTorsionParameter(propers.getPerTorsionParameterName(i))
+        boundary.addPerTorsionParameter("exponent")
+        # A common term has identical parameters at both ends. Remove it from the
+        # unscaled force exactly once. Only bonded chains are proper dihedrals.
+        for i in range(standard_torsions.getNumTorsions()):
+            *atoms, period, phase, k = standard_torsions.getTorsionParameters(i)
+            n = sum(atom in region for atom in atoms)
+            if 0 < n < 4 and proper(atoms) and k.value_in_unit(_KJ):
+                term = [period, phase.value_in_unit(_RAD), k.value_in_unit(_KJ)]
+                boundary.addTorsion(*atoms, term + term + [n / 4])
+                standard_torsions.setTorsionParameters(i, *atoms, period, phase, 0.0)
+    n_hot_core = 0
     for atoms, values in core_torsions:
+        if boundary is not None and proper(atoms):
+            n = sum(atom in region for atom in atoms)
+            if 0 < n < 4 and (values[2] or values[5]):
+                boundary.addTorsion(*atoms, [*values, n / 4])
+                continue
         # a proper torsion carries s if its four atoms are hot, as those of the PeriodicTorsionForce
         # (_move_hot_torsions); the whole ligand is hot unless the region is the perturbed one
-        (propers if proper(atoms) and set(atoms) <= region else impropers).addTorsion(*atoms, values)
+        if proper(atoms) and set(atoms) <= region:
+            propers.addTorsion(*atoms, values)
+            if rest2 and (values[2] or values[5]):
+                n_hot_core += 1
+        else:
+            impropers.addTorsion(*atoms, values)
     impropers.setForceGroup(HYBRID_GROUP)
     propers.setForceGroup(HYBRID_HOT_GROUP)
     out.addForce(impropers)
     out.addForce(propers)
+    n_boundary = boundary.getNumTorsions() if boundary is not None else 0
+    if n_boundary:
+        out.addForce(boundary)
     if "CMMotionRemover" in forces_a:
         out.addForce(mm.CMMotionRemover(forces_a["CMMotionRemover"].getFrequency()))
     n_rest2_torsions = _move_hot_torsions(out, region, bonds_hybrid) if rest2 else 0
@@ -975,7 +1021,9 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     return HybridSystem(system=out, positions=positions, core=tuple(core), unique_old=tuple(unique_old),
                         unique_new=tuple(unique_new), a_to_hybrid=a_to_h, b_to_hybrid=b_to_h,
                         parameters_a=params_a, parameters_b=params_b, softcore_alpha=float(softcore_alpha),
-                        rest2=bool(rest2), rest2_atoms=hot_env, rest2_torsions=n_rest2_torsions,
+                        rest2=bool(rest2), rest2_atoms=hot_env,
+                        rest2_torsions=n_rest2_torsions + n_hot_core + n_boundary,
+                        boundary_terms=n_boundary,
                         bonds=frozenset(bonds_hybrid), junctions=tuple(j.to_dict() for j in junctions),
                         torsions_off_at_an_end=sum(atoms in torsions_off["old"] for atoms, *_rest in old_unique)
                         + sum(atoms in torsions_off["new"] for atoms, *_rest in new_unique),

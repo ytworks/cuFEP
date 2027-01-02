@@ -25,7 +25,7 @@ that can be changed in the configuration.
 | overlap matrix | probability of a sample of one lambda window being found in another; its superdiagonal (first off-diagonal) holds neighbouring windows | |
 | adaptive lambda scheduling | a precalculation that chooses the lambda windows | ALS |
 | oversubscription factor | number of workers that share one GPU at the same time under NVIDIA MPS | SOMD2 |
-| backend | the code that computes the forces: the cuPotential plugin or stock OpenMM. Not a force field | |
+| backend | the implementation of nonbonded forces, integration and pressure control, either the cuPotential plugin or stock OpenMM | |
 
 ## Inputs
 
@@ -62,6 +62,17 @@ covalent contact or a metal ion within 3 A of the ligand, and warned of a metal 
 | ensemble | 298.15 K, 1 bar (isotropic; semi-isotropic with zero surface tension for bilayers) |
 | solvent | 0.15 M NaCl; complex in a rhombic dodecahedron with 1.0 nm padding |
 
+The default backend supplies `nv.NonbondedForce`, `nv.LangevinMiddleIntegrator`
+and, in isotropic NPT, `nv.MonteCarloBarostat`. Membrane NPT uses OpenMM's
+semi-isotropic barostat. Set `backend.name: openmm` to use stock OpenMM for MD.
+With cuPotential available, `cufep check-env` minimises a water box on stock
+OpenMM and runs 1,000 MD steps on cuPotential. It compares the energy and forces
+of both backends at the final coordinates, away from the small forces at the
+minimum. Without the plugin those steps run on stock OpenMM.
+`cufep validate` relaxes each leg and generates comparison frames on the
+selected backend. On a cuPotential run the stock mixed and double precision
+Contexts evaluate the same frames without taking MD steps.
+
 Every height of a box (the distance between opposite faces) is at least 3 x cutoff for the
 cuPotential plugin and 2 x cutoff for stock OpenMM (OpenMM's rule: the cutoff may be at most
 half a height), with a margin of 8 % for the box relaxing under NPT; the padding is raised
@@ -85,8 +96,11 @@ each leaflet, waters in the hydrophobic core away from the protein) are recorded
 `prep/prep.json` without a verdict; earlier versions stopped below 40 lipids, warned of
 leaflets that differ by more than 10 % and of such waters, and refused a prepared system with
 a water or an ion closer than 0.15 nm to another molecule, levels of cuFEP's own that are gone.
-`Modeller.addMembrane` relaxes the lipids with a short MD whose random seed OpenMM does not
-let the caller set, so two preparations of one membrane system are not identical.
+`Modeller.addMembrane` relaxes the lipids with a short MD on stock OpenMM
+(`CutoffPeriodic`). OpenMM does not let the caller set its random seed, so two preparations
+of one membrane system are not identical. When rebuilding missing atoms, PDBFixer may also
+use internal MD on stock OpenMM to resolve clashes. The preparation records these uses
+of temporary non-PME systems separately from the MD of the leg.
 The bilayer is built with 3-site waters whatever its water model is: `Modeller.addMembrane`
 makes a System of its lipid patch, whose waters have 3 sites. Waters that came with the input
 lose their extra sites for the build in every case. With a water model of more sites (OPC,
@@ -287,8 +301,26 @@ configurations of their replicas, replica exchange, fallback to stock OpenMM, an
 the engine of a leg (`src/cufep/engine/`), which `cufep rbfe` shares (`docs/rbfe.md`); the restraint (step 2)
 and the correction for releasing it are the ABFE's.
 
-1. Pre-equilibration: minimise, 0.25 ns NVT and 0.5 ns NPT on stock OpenMM, then 5 ns NPT
-   on the backend of the leg (solvent leg: 0.1, 0.2 and 0.5 ns), with a frame every 20 ps
+The [relative protocol](rbfe.md) defaults to instantaneous GCMC in the
+complex and NPT in solvent. Its independent options include the
+[three-stage λ path and window-index REST2 ladders](rbfe.md#independent-lambda-paths-and-rest2-schedules),
+[Water-Swap in NPT or GCNCMC in a common fixed cell](rbfe-water.md),
+[continuous BAR placement and all-window trajectories](rbfe-windows.md),
+proper torsion scaling at hot-region boundaries and [in-simulation ligand
+dispersion correction](rbfe.md#ligandenvironment-dispersion).
+Both water protocols use LFMiddle for window-specific restrained NPT,
+ordinary MD and switching. The replica's backend evaluates the physical
+endpoints. The worker uses a separate stock OpenMM Context for NCMC trials
+on the replica's device at the same precision.
+[Switching and records](rbfe-water.md#switching-and-records)
+describes how velocities are converted before and after each propagation block.
+The [GrandFEP comparison](rbfe-grandfep-audit.md) records the reference
+implementation and the choices specific to cuFEP.
+
+1. Pre-equilibration starts with minimisation on stock OpenMM. The minimiser can move
+   to the CPU when forces are large. cuFEP closes that Context before the first MD step.
+   The selected backend runs 5,000 warming steps of at most 1 fs, then 0.25 ns NVT,
+   0.5 ns NPT and 5 ns NPT (0.1, 0.2 and 0.5 ns in solvent), with a frame every 20 ps
    and one at the end. A complex leg whose restraint is chosen from interactions
    (`restraints.selection: interactions`, the default) keeps the pose that was given
    instead: the heavy atoms of protein and ligand are held by position restraints through
@@ -298,9 +330,15 @@ and the correction for releasing it are the ABFE's.
    `membrane.equilibration_ns` to close around the protein, with the solute held (the
    owner's decision of 2026-11-21: after 10 ns of free MD two runs of the A2A example had
    the ligand in two states and chose two restraints). The alchemical run starts where the
-   pre-equilibration ends, in every case. If that backend cannot run the system (found before the run, as constraints
-   the integrator of the installed plugin cannot solve), stock OpenMM runs it and the log and the result say so; with
-   `backend.fallback: none` it does not, and the leg stops with the reason. A run that fails on its backend is repeated at 2 fs on the same backend, never on stock OpenMM (the owner's decision of 2026-12-15). This MD and the MD from which a restraint is chosen run in the precision of
+   pre-equilibration ends, in every case. Restraints on positions and the membrane
+   wall disable centre-of-mass motion removal while active. Membrane runs on
+   cuPotential use `box_safety=1.3` during pre-equilibration as in the alchemical leg.
+   The final NPT state must be finite even when the leg ends there. Before further
+   MD, cuFEP checks the relaxed cell against the backend's box limits again.
+   If the system is unsupported at either check, the affected MD runs on stock
+   OpenMM and is recorded in the log and result. With `backend.fallback: none`
+   the leg stops with the reason. A run that fails on its backend is repeated at
+   2 fs on the same backend (the owner's decision of 2026-12-15). This MD and the MD from which a restraint is chosen run in the precision of
    the alchemical run (`backend.precision`), single too; where double is asked, the plugin,
    which does not have it, runs in mixed precision. Versions before 2026-11-21 ran them in
    mixed precision where single was asked, and a pre-equilibration they made with
@@ -1128,8 +1166,9 @@ the rule of the mover for the velocities of an inserted water
 whether they made the moves and in the two numbers of the water before they are combined
 ("Running again in the same output directory", the legs of a ligand).
 
-Not in this version: nonequilibrium insertions (GCNCMC), moves in the whole cell, moves in the
-solvent leg, the moves together with the water relocation moves.
+ABFE uses instantaneous insertions and deletions in the complex-leg sphere.
+It cannot combine these with relocation moves. Whole-cell trials and
+[GCNCMC](rbfe-water.md) are options of the RBFE complex leg only.
 
 ## Checks of the analysis
 
@@ -1576,10 +1615,12 @@ belong together:
   change of GPUs: if one does not start, every worker that was started is stopped before the
   error is raised, and the workers and the GPUs the sampler names agree.
 - A failure during the run of a leg (a replica that became non-finite, a fault of a kernel, a
-  worker that died, hung or did not start) is recovered on the backend of the leg and is never
-  repeated on stock OpenMM (the owner's decision of 2026-12-15, issue #37: the faults of the plugin
-  came with replicas that became non-finite, and stock OpenMM gave "Particle coordinate is NaN"
-  on the same legs). The work of a failed worker is done again from the same configurations on a
+  worker that died, hung or did not start) is recovered on the backend of the leg
+  (the owner's decision of 2026-12-15, issue #37). In that investigation, the plugin
+  faults coincided with replicas becoming non-finite, and stock OpenMM reported
+  "Particle coordinate is NaN" on the same legs. A retry keeps cuPotential for
+  ordinary MD on a cuPotential leg and stock OpenMM for any NCMC trials.
+  The work of a failed worker is done again from the same configurations on a
   new worker of its device with a new random stream, five times in all at most (cuFEP's own
   number); then the leg fails with the reason. A process that met an error after which it cannot use
   the GPU again (CUDA's sticky errors, as 719, which a fault of a kernel of the plugin is) is not
@@ -1782,6 +1823,18 @@ belong together:
 - The number of MD steps of an iteration and the numbers of iterations of the equilibration
   and the production follow one rule for the run and for every check of stored samples
   against a run: 2.5 ps at 3 fs are 833 steps (2.499 ps), and 10 ns are 4000 iterations.
+- For both ABFE and RBFE, a cuPotential run needs an `equil.npz` that records
+  `made_with.initial_md_backend`. Earlier versions used stock OpenMM for warming,
+  NVT and NPT even when the last part of the MD ran on cuPotential. Use a new
+  `output.dir` in that case. `--reschedule` keeps the pre-equilibration. Completed
+  results remain available for analysis. The `backend` field in new pre-equilibration
+  files records the backend of the final MD stage. The notes record any fallback,
+  including one after NPT. Restore a missing pre-equilibration before using a
+  retained schedule, start configurations, checkpoints or samples. With no
+  pre-equilibration on disk, `--reschedule` can set the old windows aside and
+  start afresh only if no retained restraint depends on the missing file.
+  A restraint survives `--reschedule`. Restore its original pre-equilibration
+  or choose a new `output.dir`.
 - The prepared systems, the pre-equilibration, the trajectories from which a restraint is
   chosen and the restraint are used again only if the
   input files and the settings that went into them are the same (a trajectory also only if the
@@ -1910,7 +1963,7 @@ version wrote without a record of what they were made from are treated as follow
 | a schedule and samples without the IDs of their states | read, continued and analysed as that version left them: the windows by position, the stages by the coefficients of the windows, a boosted replica at the one window with its lambda values. Samples in which two windows have the lambda values of a boosted replica are not read, and the message says that the window it was made from is not recorded ("State IDs and the progress of a window") |
 | a checkpoint without the number of its stored rows | not continued from (see "A leg and its own files" above); the run is refused before anything is written |
 | samples that record their conditions with a checksum of the System and without the settings behind it (one version) | before a run, the System is built again from the files of the leg and all recorded conditions are compared, so that a run with another soft-core, restraint or REST2 region is refused before anything is written. If a file needed for that is missing, the run is refused |
-| prepared systems, pre-equilibration, restraint without a record | refused where what the file does hold contradicts the run (bilayer or not, barostat, box shape, ligand; length of the MD, a larger time step than configured; restraint selection and force constants). Otherwise used, and the leg and the ligand result name them (`origin_not_recorded`) |
+| prepared systems, pre-equilibration, restraint without a record | A cuPotential run refuses a pre-equilibration without the initial MD backend recorded. Other files are refused if their contents contradict the run (bilayer, barostat, box shape, ligand, MD length, time step, restraint selection or force constants). Otherwise the leg and ligand results flag their use with `origin_not_recorded`. |
 | prepared systems, pre-equilibration, restraint of an earlier version, with a record | refused, whatever the record says, where the file holds less than it was made for: a box lower than OpenMM's rule for the cutoff, a pre-equilibration of whole 20 ps frame intervals shorter than asked, a manual restraint with the configured force constants under `force_constants: auto` |
 | a result without the version of its analysis | made again from the samples, see above |
 | `summary.json` of an earlier version, read by `cufep benchmark report` | the verdicts of checks that are no longer made (halves, BAR against MBAR, NOT CONVERGED) are not shown; the result has the flag that the checks of this version were not made, which are made when the legs are analysed again |
@@ -1933,14 +1986,17 @@ A job is one leg of one repeat of one ligand. Jobs are independent processes. Wi
 the replicas are independent during an iteration; they meet only when lambda windows are
 exchanged.
 
-- A worker is a process with one OpenMM Context on one GPU. It advances the replicas
-  assigned to it one after another: it loads a replica's coordinates from shared memory,
+- A worker is a process with a live OpenMM Context on one GPU. For Water-Swap or
+  GCNCMC it also holds a stock OpenMM trial Context on that GPU. It advances the replicas
+  assigned to it one after another. It loads a replica's coordinates from shared memory,
   sets its lambda window, runs the MD of one iteration, evaluates the energy at all lambda
   windows and writes the result back.
 - When all workers have finished, the job exchanges lambda windows between replicas and
   commits the iteration. Only energies and window indices pass between processes. If a
-  worker fails, its input is still intact; it is restarted and the iteration repeated, five times in all at
-  most, on cuPotential (never on stock OpenMM). The same holds for a window of the lambda precalculation.
+  worker fails, its input stays intact. A new worker repeats the failed segment
+  from that input with a new random stream, for at most five attempts in all.
+  The leg and its water trials each keep their original backend. The same retry
+  limit applies to a window of the lambda precalculation.
   A worker that the MPS server does not take when it starts (after a fatal GPU error on a
   device the server takes no new client until every client of that device has left) is
   started again after 10 s, 61 starts at most (up to 600 s of waiting, about ten times the
@@ -1969,8 +2025,8 @@ exchanged.
   of the daemon.
 - A process holds no context of the CUDA runtime that it no longer uses. Stock OpenMM's CUDA
   platform leaves the primary context of the runtime on GPU 0 when a process destroys its first
-  Context, and the process of a leg, whose pre-equilibration runs on stock OpenMM, kept it through
-  its production; under MPS that kept GPU 0 from new workers after a fatal GPU error there until
+  Context. A leg used to keep it from pre-equilibration through production. Under MPS
+  that kept GPU 0 from new workers after a fatal GPU error there until
   such processes ended (issue #37). The pre-equilibration releases it after every Context it
   destroys, and the process of a leg before its replica exchange: where no Context of the process
   is alive and CuPy is not loaded, every primary context the process holds is reset, and the log

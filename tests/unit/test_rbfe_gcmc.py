@@ -15,13 +15,13 @@ def edge():
     return build_hybrid_edge(with_topologies=True)
 
 
-def _hybrid(edge, rest2=False):
+def _hybrid(edge, rest2=False, **kwargs):
     from cufep.rbfe.hybrid import make_hybrid_system
     from cufep.rbfe.leg import hybrid_topology
 
     system_a, pos_a, ligand_a, system_b, pos_b, ligand_b, core, box, (top_a, top_b) = edge
     hybrid = make_hybrid_system(system_a, pos_a, ligand_a, system_b, pos_b, ligand_b, core, rest2=rest2,
-                                rest2_atoms=[])
+                                rest2_atoms=[], **kwargs)
     unique_b = sorted(j for j in ligand_b if j not in set(core.values()))
     return hybrid, hybrid_topology(top_a, top_b, unique_b)
 
@@ -42,6 +42,195 @@ def _set(ctx, x, scale=1.0):
     for name, value in HybridState(x, scale).as_parameters().items():
         if name in ctx.getParameters():
             ctx.setParameter(name, value)
+
+
+def test_fixed_cell_tail_matches_openmm_for_each_water_mask_and_state(edge):
+    from cufep.rbfe.dispersion import fixed_cell_correction
+    from cufep.sampling.gcmc import WaterSwitch, ghosts_off
+
+    *_, box, _tops = edge
+    hybrid, topology = _hybrid(edge, True, ligand_lj_lrc=True, rest2_region="perturbed")
+    spec = _spec(edge, hybrid, topology)
+    ghosts_off(hybrid.system, spec.waters[spec.ghosts].ravel())
+    fixed_cell_correction(hybrid, spec, box)
+    ctx = reference_context(hybrid.system, hybrid.positions, box)
+    switch = WaterSwitch(ctx, spec)
+    for n in (4, 0, 15):
+        on = np.arange(len(spec.waters)) >= n
+        switch.apply(on)
+        reference, _ = _hybrid(edge, True, ligand_lj_lrc=True, rest2_region="perturbed")
+        ghosts_off(reference.system, spec.waters[~on].ravel())
+        other = reference_context(reference.system, hybrid.positions, box)
+        for lam, scale in ((0., 1.), (0.26, 1.5), (0.79, 1.2), (1., 1.)):
+            _set(ctx, lam, scale)
+            _set(other, lam, scale)
+            assert potential(ctx) == pytest.approx(potential(other), abs=1e-5)
+        del other
+
+
+def test_fixed_cell_correction_refuses_a_new_volume_for_a_kept_checkpoint(tmp_path):
+    from types import SimpleNamespace
+
+    from cufep.rbfe.leg import fixed_box_system
+    from cufep.workflow import WorkflowError
+
+    (tmp_path / "hrex").mkdir()
+    np.savez(tmp_path / "hrex" / "checkpoint.npz", boxes=[3.2 * np.eye(3)])
+    cfg = SimpleNamespace(alchemy=SimpleNamespace(ligand_lj_lrc=True))
+    with pytest.raises(WorkflowError, match="saved fixed cell"):
+        fixed_box_system(cfg, None, object(), 3.4 * np.eye(3), tmp_path)
+
+
+@pytest.mark.parametrize("starts, checkpoint", [(True, False), (True, True), (False, True)])
+def test_fixed_cell_is_checked_before_resuming_windows_without_samples(tmp_path, starts, checkpoint):
+    from cufep.alchemy.schedule import fixed_schedule
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.leg import STAGES, check_leg_reuse, hybrid_settings
+    from cufep.sampling.storage import LegStorage
+    from cufep.workflow import WorkflowError, publish_windows
+
+    cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"},
+                                     "alchemy": {"ligand_lj_lrc": True},
+                                     "sampling": {"terminal_flip": {"enabled": False}}})
+    leg = tmp_path / "repeat_0" / "complex"
+    leg.mkdir(parents=True)
+    schedule = fixed_schedule(STAGES, {"morph": 2}, rest2_scale=cfg.sampling.rest2.scale)
+    xyz, box = np.zeros((1, 3)), np.eye(3) * 3.2
+    record = {"settings": hybrid_settings(cfg, "complex")}
+    publish_windows(leg, schedule, [(xyz, box, xyz)] * 3, record, leg="complex")
+    if checkpoint:
+        store = LegStorage(leg / "hrex", 3, 3)
+        store.check_conditions(record)
+        np.savez(store.ckpt_path, boxes=[box] * 3)
+    if starts:
+        np.savez(leg / "equil.npz", box=box, timestep_fs=4.)
+        check_leg_reuse(cfg, tmp_path, "complex", 0)
+        np.savez(leg / "equil.npz", box=np.eye(3) * 3.4, timestep_fs=4.)
+    else:
+        (leg / "start_configs.npz").unlink()
+    before = {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
+    with pytest.raises(WorkflowError, match="saved fixed cell.*equil.npz"):
+        check_leg_reuse(cfg, tmp_path, "complex", 0)
+    assert before == {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("checkpoint", [True, False])
+def test_instantaneous_gcmc_checks_every_retained_cell_and_reports_damaged_files(tmp_path, checkpoint):
+    from cufep.alchemy.schedule import fixed_schedule
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.leg import STAGES, hybrid_settings, leg_reuse_problem
+    from cufep.workflow import publish_windows
+
+    cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"},
+                                     "alchemy": {"ligand_lj_lrc": True},
+                                     "sampling": {"terminal_flip": {"enabled": False}}})
+    leg = tmp_path / "repeat_0" / "complex"
+    (leg / "hrex").mkdir(parents=True)
+    schedule = fixed_schedule(STAGES, {"morph": 2}, rest2_scale=cfg.sampling.rest2.scale)
+    xyz, box = np.zeros((1, 3)), np.eye(3) * 3.
+    boxes = [box, box * 1.1, box]
+    record = {"settings": hybrid_settings(cfg, "complex")}
+    publish_windows(leg, schedule, [(xyz, box if checkpoint else b, xyz) for b in boxes], record, leg="complex")
+    np.savez(leg / "equil.npz", box=box, timestep_fs=4.)
+    file = leg / "start_configs.npz"
+    if checkpoint:
+        file = leg / "hrex" / "checkpoint.npz"
+        np.savez(file, boxes=boxes)
+    for damaged in (False, True):
+        if damaged:
+            file.write_bytes(b"PK\x03\x04truncated")
+        before = {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
+        problem = leg_reuse_problem(cfg.model_dump(mode="json"), str(tmp_path), "complex", 0)
+        assert problem and file.name in problem
+        assert before == {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
+
+
+def test_water_result_reports_a_damaged_start_record(tmp_path, monkeypatch):
+    from cufep.engine import leg
+    from cufep.rbfe.leg import hybrid_leg_result
+    from cufep.workflow import WorkflowError
+
+    (tmp_path / "start_configs.npz").write_bytes(b"broken")
+    data = {"conditions": {"gcmc_site": {"centre": 0}}, "samples": {}, "first": 0}
+    monkeypatch.setattr(leg, "path_result", lambda *a, **k: ({"analysis": {}}, data))
+    with pytest.raises(WorkflowError, match="start_configs.npz"):
+        hybrid_leg_result(tmp_path, {}, {})
+    np.savez(tmp_path / "start_configs.npz", made_with='{"grandfep_npt": ["bad record"]}')
+    with pytest.raises(WorkflowError, match="start_configs.npz"):
+        hybrid_leg_result(tmp_path, {}, {})
+
+
+@pytest.mark.parametrize("damage", ["missing", "cell", "baoab", "no clock", "backend", "no backend"])
+def test_ncmc_saved_samples_require_the_original_window_starts(tmp_path, monkeypatch, damage):
+    from types import SimpleNamespace
+
+    from cufep.alchemy.schedule import fixed_schedule
+    from cufep.rbfe import water_start as ws
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.leg import STAGES, check_leg_reuse, hybrid_settings
+    from cufep.sampling.storage import LegStorage
+    from cufep.workflow import WorkflowError, publish_windows
+
+    cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"},
+                                     "backend": {"name": "openmm"},
+                                     "alchemy": {"ligand_lj_lrc": True},
+                                     "sampling": {"terminal_flip": {"enabled": False}, "gcmc": {"ncmc": {}}}})
+    leg = tmp_path / "repeat_0" / "complex"
+    leg.mkdir(parents=True)
+    schedule = fixed_schedule(STAGES, {"morph": 2}, rest2_scale=cfg.sampling.rest2.scale)
+    xyz, box = np.zeros((1, 3)), np.eye(3) * 3.2
+    cfgs = [(xyz, box, xyz, np.array([True, False]))] * 3
+    digest = ws._digest(np.stack(c) for c in zip(*cfgs, strict=True))
+    record = {"settings": hybrid_settings(cfg, "complex"), "states": [s.to_dict() for s in schedule.states],
+              "grandfep_npt": dict(integrator="lfmiddle", ps_per_window=ws.NPT_PS, spring_kj_mol_nm2=ws.SPRING_K,
+                                   backend="openmm", box_scale=ws.BOX_SCALE, starts_sha256=digest)}
+    if damage == "baoab":
+        record["grandfep_npt"]["integrator"] = "baoab"
+    elif damage == "no clock":
+        del record["grandfep_npt"]["integrator"]
+    elif damage == "backend":
+        record["grandfep_npt"]["backend"] = "cupotential"
+    elif damage == "no backend":
+        del record["grandfep_npt"]["backend"]
+    publish_windows(leg, schedule, cfgs, record, leg="complex")
+    store = LegStorage(leg / "hrex", 3, 3)
+    store.check_conditions(record)
+    store.close()
+    np.savez(leg / "equil.npz", box=box * 1.05, timestep_fs=4.)
+    if damage == "missing":
+        (leg / "start_configs.npz").unlink()
+    elif damage == "cell":
+        np.savez(store.ckpt_path, boxes=[box] * 3)
+        check_leg_reuse(cfg, tmp_path, "complex", 0)
+        # A requested plugin can also have selected stock for this leg before its first sample.
+        cfg.backend.name, cfg.backend.platform = "cupotential", "CPU"
+        built = SimpleNamespace(hybrid=SimpleNamespace(system=mm.System()))
+        monkeypatch.setattr("cufep.rbfe.leg.build_leg", lambda *args: built)
+        check_leg_reuse(cfg, tmp_path, "complex", 0)
+        np.savez(store.ckpt_path, boxes=[box, box * 1.05, box])
+    before = {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
+    with pytest.raises(WorkflowError, match="start_configs.npz" if damage in ("missing", "cell") else "reschedule"):
+        check_leg_reuse(cfg, tmp_path, "complex", 0)
+    assert before == {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
+
+
+def test_interrupted_leg_without_its_preparation_cannot_bypass_restart_checks(tmp_path):
+    from types import SimpleNamespace
+
+    from cufep.alchemy.schedule import fixed_schedule
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.run import check_before_writing
+    from cufep.workflow import WorkflowError
+
+    cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"},
+                                     "alchemy": {"ligand_lj_lrc": True}})
+    leg = tmp_path / "edges" / "a~b" / "repeat_0" / "complex"
+    leg.mkdir(parents=True)
+    fixed_schedule(["morph"], {"morph": 2}, rest2_scale=1.5).save(leg / "schedule.yaml")
+    ligands = [SimpleNamespace(name=name) for name in ("a", "b")]
+    edges = [("a", "b")]
+    with pytest.raises(WorkflowError, match="prep/prep.json"):
+        check_before_writing(cfg, tmp_path, ligands, edges, edges, ["complex"], False, print)
 
 
 def _without_water(edge, water: list[int]):

@@ -107,6 +107,8 @@ The rules of the HybridTopologyFactory of OpenFE's relative protocol (openfe 1.1
   at the other, as OpenFE's hybrid;
 - a bonded term that a System has twice counts twice (OpenFE keeps one of them); the bonds, angles and torsions
   of the environment are those of A, and an edge whose B has other ones is refused.
+  If both endpoints have torsions, they must agree on whether these terms use
+  periodic boundary conditions. All hybrid torsion forces retain that convention.
 
 Junctions (`alchemy.dummy_bonded_terms`, default `separated` since 2026-11-30 by the owner's decision; until then
 `all`, every bonded term of a dummy kept, as OpenFE's hybrid topology keeps them; `src/cufep/rbfe/junctions.py`): at
@@ -199,6 +201,10 @@ explicitly, without cutoff, as the ABFE computes them (`docs/protocol.md`, "Inte
 
 ### Lambda windows
 
+See [BAR placement and water trajectories](rbfe-windows.md) for redistribution
+of the initial windows (`bar`) or the windows chosen by ALS (`als_then_bar`),
+and for optional all-window recording and export.
+
 Omit `lambda_schedule` to start both the complex and solvent legs with 12 adaptive windows.
 Rounding 12 evenly spaced points to the nearest of 101 candidates gives the initial λ values
 `[0, 0.09, 0.18, 0.27, 0.36, 0.45, 0.55, 0.64, 0.73, 0.82, 0.91, 1]`.
@@ -233,11 +239,11 @@ The fixed grid reaches about 1.4545 at λ = 5/11 and 6/11. On resume, cuFEP chec
 scales of the saved windows, including windows taken from the solvent leg. It reuses valid
 windows. Use `--reschedule` to replace a schedule and start the leg again.
 
-Windows that a leg does not choose itself all start from the end of its pre-equilibration, minimised
-in their own state (OpenFE minimises every replica, 5000 steps) and 10 ps of MD in it, all at the same time on
-the GPUs of the leg; the equilibration of the replica exchange then relaxes them further. (At lambda 0 the atoms
-unique to B do not interact, so water can move where they are; a window in which they interact must not start
-from that without a minimisation: cuFEP's first version did, and those windows went to NaN.)
+By default, windows that a leg does not choose itself start from the end of its pre-equilibration.
+At λ = 0 the atoms unique to B do not interact, so water can occupy their positions. To remove
+clashes, cuFEP minimises each window in its own state on stock OpenMM (up to 5,000 iterations,
+as in OpenFE). Each window then runs 10 ps of MD on the backend of the leg. The start record
+names this backend in `start_backend`. Replica exchange equilibration relaxes the windows further.
 
 With `lambda_schedule.start_configurations: precalculation` such windows start as a precalculation of adaptive
 lambda scheduling starts the windows of its first iteration instead: a walk through the windows in order from the
@@ -253,18 +259,29 @@ record of the start configurations does not tell what made the windows (a leg th
 number is not given. The start is that of a precalculation that walks (`adaptive.start_configurations: walk`, the
 default); with `sequential` the setting is refused. The MD of a window made so is held to the interval of the
 barostat as that of a window of a precalculation is (it must hold a move of the barostat), in every leg that gets it
-and has a barostat: the complex leg with grand canonical moves of water has none in its alchemical run, and a
-window of any length is one it can run.
+and has a barostat. The complex leg with instantaneous GCMC uses fixed volume during
+alchemical sampling. GCNCMC first prepares the windows in restrained NPT and then
+fixes a common box. BAR placement always uses NPT.
 
 ### Sampling
 
-The pre-equilibration of the hybrid System at lambda 0 (ligand A, the unique atoms of B dummies): in the
-solvent leg NVT, NPT and 0.5 ns of MD; in the complex leg the solute held in its pose through NVT and NPT (and
-through `membrane.equilibration_ns` of a new bilayer), without free MD, as OpenFE starts its relative legs from
-the minimised input pose (the settings of `sampling.pre_equilibration` of the ABFE). Then
-Hamiltonian replica exchange with REST2 on the atoms of the hybrid ligand that the transformation changes (the
-scale is that of `sampling.rest2` of the ABFE): 1 ns of equilibration and 5 ns of production per window, the
-defaults of OpenFE's relative protocol. One calculation per edge (`sampling.repeats: 1`).
+The hybrid system starts at λ = 0 with ligand A and the atoms unique to B as dummies.
+After minimisation, [pre-equilibration](protocol.md#steps-of-one-leg) uses the selected
+backend from the first warming step through NVT and NPT. The solvent leg has a further
+0.5 ns of MD. The complex leg holds the solute in its pose throughout, including
+`membrane.equilibration_ns` for a new bilayer, as OpenFE starts its relative legs
+from the minimised input pose. Both legs use the ABFE `sampling.pre_equilibration` settings.
+For cuPotential, use a fresh `output.dir` if an older `equil.npz` lacks the initial MD
+backend record. `--reschedule` retains that file.
+
+For [Water-Swap and GCNCMC](rbfe-water.md#one-switching-path), only the
+NCMC trial uses a separate stock OpenMM Context on the replica's device.
+The leg's backend still runs ordinary MD and evaluates both physical endpoints.
+
+Hamiltonian replica exchange applies REST2 to the atoms of the hybrid ligand that the
+transformation changes, using the scale from the ABFE `sampling.rest2` settings. Each
+window runs 1 ns of equilibration and 5 ns of production, the defaults of OpenFE's
+relative protocol. Each edge gets one calculation (`sampling.repeats: 1`).
 
 REST2 on the atoms that a transformation changes (`sampling.rest2.region: perturbed`, the default since 2026-11-30
 by the owner's decision; item 4 of the plan of 2026-11-28, issue #27; until then the default was `pocket`, that of
@@ -300,6 +317,23 @@ carries s if its four atoms are hot; the first and the last window are not scale
 the ligand, the System is that of `region: ligand`. If it finds no atoms with REST2 enabled,
 the leg stops before sampling. Set `sampling.rest2.region: ligand` to heat the entire ligand.
 
+With `sampling.rest2.boundary_torsions: true`, every region scales a proper
+torsion by `s^(n/4)` for n hot atoms. This includes the protein boundary of
+`region: pocket` and of `region: ligand` with explicit `residues`. The peak
+temperature scale must exceed 1. Here s is its reciprocal at that window. This applies to the complete interpolated energy and to terms common to the two
+ligands. Improper torsions keep their energy, including terms unique to either ligand
+that [GrandFEP scales](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/relative.py#L4507-L4572).
+With `region: ligand`, boundary scaling requires explicit protein residues because
+no covalent bond connects the ligand to its environment. The two endpoints always have s = 1.
+See [the source of the rule](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/relative.py#L3456-L3473).
+The default is false. In the leg result, `rest2.torsion_terms_scaled` counts
+nonzero scaled proper terms, including interpolated core terms. The subset
+with one to three hot atoms is reported as `rest2.boundary_torsions_scaled`.
+
+The [water sampling settings](rbfe-water.md) cover NPT water transfer and fixed-cell
+grand canonical insertion and deletion. The [window and trajectory settings](rbfe-windows.md)
+cover BAR placement and export of water coordinates.
+
 To use [selective dihedral GaMD](protocol.md#selective-dihedral-gamd), set `sampling.rest2.scale: 1`
 and `sampling.gamd.enabled: true`. Each leg boosts the proper torsions of the entire hybrid ligand as
 one region. The energy includes the terms specific to A and B with their coefficients at that lambda,
@@ -319,7 +353,7 @@ evaluated with a stand-in energy in which each atom of the hybrid ligand has its
 lambda of the window; the one that passes is tested with the full potential of the replica. The solvent leg has no
 moves. The windows a leg does not choose itself make the moves in the MD of their start too, on workers and in the
 process of the leg alike. `auto` gives the excess chemical potential and the standard volume of the water only at
-the conditions they were determined at (298.15 K, 1 bar, a cutoff of 0.9 nm; `docs/configuration.md`): a run under
+the conditions they were determined at (298.15 K, 1 bar, 0.15 M ionic strength and a cutoff of 0.9 nm). A run under
 others gives its own numbers or switches the moves off. A directory of a version before the moves, run again with
 its YAML, is refused before anything is written (the pre-equilibration of its complex legs was made without
 ghosts), and says that `sampling.gcmc.enabled: false` continues it as it was made.
@@ -333,8 +367,12 @@ position, a ring atom of another element) is rarely turned by MD in a pocket; th
 orientation directly. The method is terminal flip Monte Carlo as SOMD2 implements it (OpenBioSim/somd2,
 `runner/_samplers/_terminal_flip.py`: an anchor outside rings, a ring atom as pivot, everything beyond the pivot
 turned by a multiple of 360/n degrees taken from the ring, the Metropolis criterion on the potential energy of the
-Context, one attempt per cycle; its papers, doi:10.1021/acs.jctc.6c00177 and doi:10.1021/acs.jctc.6c00593, were
-not read). cuFEP's rule is narrower, and where it differs it is cuFEP's own (the first scope of issue #27):
+Context, one attempt per cycle). GrandFEP's
+[TerminalFlipMC](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/sampler/base.py#L2175)
+accepts manually specified rotations and redraws velocities. Its
+[`scale_dihe`](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/Script/hybrid.py#L106)
+treats dummy torsions by periodicity, retaining periodicity two and impropers.
+cuFEP retains its separated dummy bonded terms and automatic half-turn rule (issue #27):
 
 - the axis is a bond in no ring and the pivot an atom of an aromatic ring (the anchor may be an atom of another
   ring, as in a biaryl);
@@ -441,16 +479,27 @@ lipid patch and given the water of the run afterwards, as in the ABFE.
 
 ## Benchmarks
 
-`cufep benchmark run tyk2|a2a --protocol rbfe --tier smoke|full` runs a built-in benchmark set (`benchmarks/`) by
-relative calculations: the settings of the set's relative example (`examples/rbfe_tyk2`,
-`examples/rbfe_a2a_membrane`), the protein and every compound of the set (TYK2 16, A2A 17 in the bilayer) on the
-LOMAP network above (the edges of the example are not used), and the experimental values of the set's table;
-`smoke` runs the first edge of the example with shortened sampling. Each edge has a configuration file of its own
-(`<directory>/configs/<edge>.yaml`: its two ligands and that edge), run one after another as a run of that edge alone;
-then the network of the set is put together from the results of its edges (`cufep benchmark configs` writes the
-files without running them; `--settings FILE` puts settings on top of those of the example). `cufep benchmark plan NAME` shows the network
-before anything runs: for TYK2 the 22 edges with which the OpenFE benchmark (IndustryBenchmarks2024, Baumann et
-al.) computed this set, in the same directions. `cufep benchmark report NAME DIR --protocol rbfe` compares a run
+`cufep benchmark run NAME --protocol rbfe --tier full` runs the complete network with the settings
+of the set's relative example. `--tier smoke` runs the first example edge with shorter sampling.
+Use `cufep benchmark plan NAME` to inspect the network and atom mappings before simulation.
+
+| NAME | Compounds | Directed edges | Network |
+|---|---:|---:|---|
+| `tyk2` | 16 | 22 | LOMAP, in the same directions as OpenFE (IndustryBenchmarks2024, Baumann et al.) |
+| `a2a` | 17 | 21 | LOMAP, receptor in a POPC bilayer |
+| `hsp90_kung` | 11 | 19 | Published water displacement map, starting with `cmpd_16~cmpd_13` |
+| `brd41_ash106` | 8 | 11 | Published water displacement map, starting with `cmpd_2~cmpd_5` |
+
+The two water displacement sets support RBFE only. Their directed edges come from the input maps
+with the compound names translated via `ligands.csv`. The original files, including the coordinates
+of the input waters and the proton on BRD4 Asp106, are included in the image.
+
+`cufep benchmark configs` writes one file per edge in `<directory>/configs/<edge>.yaml` without
+running it. `--settings FILE` applies settings on top of those of the example. The runner executes
+each file in order and combines the edge results to estimate the network. For a partial run,
+select the desired edges with `--edge A~B` and use the same directory to continue the network.
+
+`cufep benchmark report NAME DIR --protocol rbfe` compares a run
 with experiment and the published results (`rbfe_report.md`, `rbfe_report_ligands.csv`, `rbfe_report_edges.csv`,
 two figures): the dG of the compounds and the ddG of the edges of every method on the same compounds and edges,
 with 95 % bootstrap intervals (for the dG, each method centred on the compounds compared, in every resample), and
@@ -461,13 +510,49 @@ version the legs with few independent samples are those the analysis noted in th
 its notes, the numbers of the legs against the level of the run), and "not recorded" is said of a leg for which
 the summary gives neither. A
 directory that is not a run of the set named is refused before anything is written (`benchmarks/README.md`).
+The machine-readable `rbfe_report.json` includes the comparison rows, centred dG and direct ddG metrics,
+and sampling diagnostics by edge, repeat and leg. The latter include round trips, exchange acceptance
+per neighbouring window pair and counts of water moves when the analysis recorded them.
+
+## Ligand–environment dispersion
+
+The default truncates the hybrid interaction at the real-space cutoff.
+The environment keeps its own correction. RBFE requires `analysis.lrc: none`.
+Remove the obsolete `sampling.record_lrc` key from any old input, even if it
+was false. Previously saved results that report a post-sampling correction
+are excluded from RBFE network analysis and benchmark scoring.
+
+Set `alchemy.ligand_lj_lrc: true` to include the homogeneous OpenMM long-range
+correction of the hybrid LJ interaction groups at each lambda, including volume
+changes, exchanges and physical endpoints of water moves. This follows the
+[hybrid force option](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/relative.py#L3745-L3752)
+with cuFEP's soft core. The leg records `lrc_method: hamiltonian`.
+
+In a fixed cell with grand canonical water moves, cuFEP integrates the
+homogeneous correction analytically. OpenMM 8.6.1 can abort during numerical
+integration after a ghost mask changes on CUDA. For each ligand–environment
+pair the term is 16π ε [σ¹²/(9 r_c⁹) − σ⁶/(3 r_c³)] N/[(N+1)V], with
+OpenMM's interaction-group normalization for N particles in volume V.
+The interpolated pair parameters and REST2 factor are the same as for
+the short-range potential. The analytic form requires the soft core to
+end before the cutoff. The sum over identical waters scales with the number
+currently interacting, including at both endpoints of insertion or deletion.
+The pre-equilibration and NPT legs use OpenMM's volume-dependent integral.
+With instantaneous GCMC, the box in `equil.npz` must match the checkpoint
+or, in its absence, the starts of the retained windows. With GCNCMC the
+fixed cell comes from the restrained window starts in `start_configs.npz`.
+This file is required whenever samples or a checkpoint exist. The original
+NPT box in `equil.npz` cannot replace the compressed cell.
+This check precedes replacement of the run records even if sampling has yet
+to start. Restore the matching file or use `--reschedule` to replace the windows.
+
+For a single leg, `cufep analyze LEG_DIR` prints the A-to-B `delta_g` in kJ/mol
+and leaves the run files unchanged. The recorded protocol determines whether
+the Hamiltonian included the correction.
 
 ## Not in this version
 
 - An edge that changes the net charge (refused before anything is written).
-- A correction of the Lennard-Jones of the ligand with its surroundings beyond the cutoff: none, as OpenFE's
-  relative protocol (`use_dispersion_correction: False` for the hybrid); the NonbondedForce of the
-  environment keeps its own long-range correction.
 - Water relocation moves (`sampling.relocation_mc`) and `membrane.complex_leg: water`, which are of the ABFE.
 
 ## All settings and their defaults
@@ -488,13 +573,20 @@ mapping:
   allow_partial_fused_rings: true
   allow_bond_breaks: false
 alchemy:
+  lambda_path: openfe
   softcore_alpha: 0.85
   dummy_bonded_terms: separated   # separated (the terms of Fleck, Wieder and Boresch 2021) | all (every term kept)
+  ligand_lj_lrc: false
 lambda_schedule:
   mode: adaptive
   windows: 12
   start_configurations: pre_equilibration
   adaptive:
+    placement: overlap
+    bar_iterations: 5
+    bar_exchange_ps: 0.8
+    bar_window_ps: 1000.0
+    bar_options: {ratio_threshold: 1.4, damping: 0.8, max_shift: 0.08, max_relative_shift: 0.8}
     overlap_threshold: 0.04
     overlap_matrix: stage
     candidates: 101
@@ -511,10 +603,20 @@ lambda_schedule:
     max_windows: 100
     legs: each
 sampling:
+  pre_equilibration:
+    complex: {nvt_ns: 0.25, npt_ns: 0.5, md_ns: 5.0}
+    solvent: {nvt_ns: 0.1, npt_ns: 0.2, md_ns: 0.5}
+  exchange: hrex
+  time_per_iteration_ps: 2.5
+  seed: 20261118
+  checkpoint_interval_ps: 250.0
+  trajectory_interval_ps: null
   production_ns: 5.0
   equilibration_ns: 1.0
   repeats: 1                      # one calculation per edge (the ABFE runs three)
   rest2:
+    schedule: lambda_linear
+    boundary_torsions: false
     scale: 1.5
     region: perturbed             # perturbed (the atoms of the ligand the transformation changes) | ligand | pocket
     pocket_cutoff_nm: 0.4
@@ -524,8 +626,13 @@ sampling:
     sigma0_kcal_per_mol: 6.0
     calibration_ns: 1.0
     pocket_cutoff_nm: 0.4         # used only by the ABFE complex leg
+  water_swap:
+    enabled: false
+    radius_nm: 0.85
+    ligand_atom: null
   gcmc:
     enabled: true
+    ncmc: null                    # {} selects GCNCMC (radius_nm: 0.85, ligand_atom: null)
     interval_ps: 4.0
     attempts: 2500
     batch_size: 1000
@@ -543,10 +650,34 @@ output:
   dir: runs/cufep_rbfe
 ```
 
+## Independent lambda paths and REST2 schedules
+
+`alchemy.lambda_path: openfe` uses the original two-stage path. With `grandfep`,
+unique A charges vanish in the first third, steric interactions switch in the
+middle third, and unique B charges appear in the last third. Core interactions
+and bonded terms still interpolate over the entire path.
+
+`sampling.rest2.schedule: lambda_linear` keeps the temperature a function of
+lambda. For `index_square_h` and `index_linear_h`, let u be the window index
+divided by the last index. The weights are u(1−u) and min(u, 1−u), respectively.
+Divide by the largest weight and interpolate the energy multiplier from 1
+to the reciprocal of the requested peak temperature scale. This normalisation
+puts the requested peak at the central window for an odd count and at both
+central windows for an even count. Index schedules require a scale above one.
+After insertion, adaptive placement samples the updated ladder again.
+With `placement: als_then_bar`, BAR then redistributes the final ALS windows. Select
+the path, schedule, placement and water method independently.
+
 ## Basis of the recommended values
 
 | settings | recommended value | basis |
 |---|---|---|
+| `alchemy.lambda_path`, `sampling.rest2.schedule` | `openfe`, `lambda_linear` | Original cuFEP path and temperature scale. The three-stage and window-index alternatives follow [GrandFEP LambdaOpt](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/mdrun/lambda_opt.py#L104-L159). |
+| `lambda_schedule.adaptive.placement`, `bar_*` | overlap. For BAR, 5 rounds, 1000 ps per window and 0.8 ps between exchanges | [LambdaOpt](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/mdrun/lambda_opt.py) with ratio 1.4, damping 0.8 and limits 0.08 absolute and 0.8 relative. cuFEP uses full precision and directly fills missing errors across all pairs. |
+| `sampling.water_swap`, `sampling.gcmc.ncmc` | disabled and null | [Hui and de Groot 2026](https://doi.org/10.1021/acs.jctc.6c00593), [switching protocols](rbfe-water.md). Follow the public implementation for 79 interior intervals and the endpoint crossing test. cuFEP uses the cube root of the volume ratio, restrained solute heavy atoms and distinct ghosts. |
+| `sampling.rest2.boundary_torsions` | false | [GrandFEP relative.py](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/relative.py#L3456-L3473). Apply the exponent n/4 to proper torsions only, with any cuFEP hot region. |
+| `alchemy.ligand_lj_lrc` | false | [GrandFEP hybrid force](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/relative.py#L3745-L3752). OpenMM integral in NPT and the equivalent analytic term for a changing water mask at constant volume. |
+| `sampling.trajectory_interval_ps` | null | [GrandFEP base.py](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/sampler/base.py#L1912) wraps molecules. cuFEP stores compressed snapshots and exports per-window DCD and JSONL on demand. |
 | `mapping.*` | Kartograf's defaults | Kartograf (Ries et al. 2024); the defaults of OpenFE's relative protocol (since openfe 1.7) |
 | `alchemy.softcore_alpha` | 0.85 | Gapsys et al. 2012; OpenFE's `softcore_alpha` |
 | `alchemy.dummy_bonded_terms` | separated | the owner's decision of 2026-11-30 (plan of 2026-11-28, issue #27): the terms of Fleck, Wieder and Boresch 2021 (three nonredundant terms per dummy), with the dihedral that anchors a dummy of a dual or triple junction counted from an atom on its bridge, which is cuFEP's own ("Hybrid topology" above, with what was measured); `all` keeps every bonded term of a dummy, as OpenFE's hybrid topology does, and was the default until then |

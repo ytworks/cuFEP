@@ -1,0 +1,10 @@
+# HSP90 Kung (PDB 3RLP), first edge of the water displacement benchmark.
+# Use cufep benchmark run hsp90_kung --protocol rbfe --tier full for all 19 edges.
+system:
+  protein: ../../benchmarks/hsp90_kung/inputs/hsp90_kung_protein.pdb
+  ligands: ../../benchmarks/hsp90_kung/ligands.sdf
+  ligand_names: [cmpd_16, cmpd_13]
+network:
+  edges: [[cmpd_16, cmpd_13]]
+output:
+  dir: runs/rbfe_hsp90_kung

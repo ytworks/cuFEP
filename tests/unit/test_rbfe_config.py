@@ -17,11 +17,20 @@ def test_documented_defaults_are_the_defaults_of_the_code(repo):
     """docs/rbfe.md gives the defaults of the sections of a relative run; they are those of the code."""
     text = (repo / "docs" / "rbfe.md").read_text()
     block = yaml.safe_load(re.search(r"```yaml\n(.*?)```", text, re.S).group(1))
-    defaults = RbfeConfig.model_validate(_minimal()).model_dump(mode="json")
+    cfg = RbfeConfig.model_validate(_minimal())
+    defaults = cfg.model_dump(mode="json")
+    # Disabled switches are omitted from old-compatible dumps. Document their inactive values too.
+    sampling = defaults["sampling"]
+    swap = cfg.sampling.water_swap
+    sampling["water_swap"] = {**swap.model_dump(mode="json"), "ligand_atom": swap.ligand_atom}
+    sampling["gcmc"]["ncmc"] = cfg.sampling.gcmc.ncmc
+    for name in ("relocation_mc", "record_every_window", "record_torsions", "record_whole_system_frames",
+                 "boosted_end_replicas"):
+        sampling.pop(name)  # ABFE only
     for section, values in block.items():
         for key, value in values.items():
             assert defaults[section][key] == value, f"{section}.{key}"
-    for section in ("network", "mapping", "alchemy", "lambda_schedule"):
+    for section in ("network", "mapping", "alchemy", "lambda_schedule", "sampling"):
         assert block[section] == defaults[section], section
 
 
@@ -35,7 +44,13 @@ def test_documented_defaults_are_the_defaults_of_the_code(repo):
     ({"membrane": {"enabled": True, "complex_leg": "water"}}, "complex_leg"),
     ({"network": {"edges": [["a", "a"]]}}, "to itself"),
     ({"network": {"edges": [["a", "b"], ["b", "a"]]}}, "twice"),
+    ({"analysis": {"lrc": "isotropic"}}, "lrc"),
     ({"analysis": {"lrc": "reweight"}}, "lrc"),
+    ({"sampling": {"record_lrc": True}}, "record_lrc"),
+    ({"sampling": {"rest2": {"scale": 1, "boundary_torsions": True}}}, "boundary_torsions"),
+    ({"sampling": {"rest2": {"region": "ligand", "boundary_torsions": True}}}, "boundary_torsions"),
+    ({"sampling": {"rest2": {"scale": 1, "schedule": "index_linear_h"}}}, "rest2.schedule"),
+    ({"sampling": {"rest2": {"scale": 1, "schedule": "index_square_h"}}}, "rest2.schedule"),
     # Explicit starts must fit both limits.
     ({"lambda_schedule": {"adaptive": {"initial_windows": 12, "candidates": 11}}},
      "12 windows do not fit on 11 candidates"),
@@ -49,6 +64,16 @@ def test_documented_defaults_are_the_defaults_of_the_code(repo):
 def test_settings_a_relative_run_cannot_take_are_refused_when_read(more, message):
     with pytest.raises(ValueError, match=message):
         RbfeConfig.model_validate(_minimal(**more))
+
+
+def test_disabled_ncmc_keeps_instantaneous_settings():
+    def sampling(**gcmc):
+        return RbfeConfig.model_validate(_minimal(sampling={"gcmc": gcmc})).sampling
+
+    assert sampling(ncmc={"enabled": False}) == sampling()
+    assert sampling(attempts=12, batch_size=6, ncmc={"enabled": False}) == sampling(attempts=12, batch_size=6)
+    with pytest.raises(ValueError, match="ncmc"):
+        sampling(ncmc={"enabled": False, "radius_nm": 0.5})
 
 
 @pytest.mark.parametrize("settings, start", [
@@ -199,8 +224,8 @@ def test_a_relative_run_makes_grand_canonical_moves_of_water_in_the_complex_leg_
     assert not gcmc_in(off, "complex")
     # the values of the water that auto gives are those of 298.15 K, 1 bar and a cutoff of 0.9 nm (review of PR #21):
     # a relative run under other conditions, whose moves are on by default, is told what it can do
-    with pytest.raises(ValueError, match="were determined at 298.15 K, 1 bar and a cutoff of 0.9 nm; this run has "
-                                         "thermodynamics.temperature_K = 310") as refused:
+    with pytest.raises(ValueError, match="were determined at 298.15 K, 1 bar, 0.15 M and a cutoff of 0.9 nm; "
+                                         "this run has thermodynamics.temperature_K = 310") as refused:
         RbfeConfig.model_validate(_minimal(thermodynamics={"temperature_K": 310.0}))
     assert "give the numbers of these conditions" in str(refused.value)
     assert "sampling.gcmc.enabled: false" in str(refused.value)
@@ -306,7 +331,9 @@ def test_the_defaults_of_a_relative_run_are_the_perturbed_region_of_rest2_and_th
     from cufep.config.schema import Rest2Config
 
     default = RbfeConfig.model_validate(_minimal()).sampling
-    assert default.rest2.model_dump(mode="json") == {**Rest2Config().model_dump(mode="json"), "region": "perturbed"}
+    assert default.rest2.model_dump(mode="json") == {
+        **Rest2Config().model_dump(mode="json"), "region": "perturbed",
+        "boundary_torsions": False, "schedule": "lambda_linear"}
     assert default.terminal_flip.model_dump(mode="json") == {
         "enabled": True, "interval_ps": 2.5, "opposite_substituent_stays": True}
     for region in ("pocket", "ligand"):

@@ -5,8 +5,7 @@ Older Change Log entries: `docs/progress/archive/change-log.md`.
 
 ## Product
 
-**Goal** (plan `docs/plans/2026-11-18-abfe-engine.md`): absolute binding free energies (ABFE) on
-OpenMM, on all GPUs of a machine, from two files.
+**Goal** (plan `docs/plans/2026-11-18-abfe-engine.md`): ABFE on OpenMM, from two files, on all GPUs.
 
 - Inputs: a protein PDB and a ligand SDF with the ligand placed in the pocket. Every other
   setting has a recommended default with its basis and can be set in YAML.
@@ -24,26 +23,27 @@ OpenMM, on all GPUs of a machine, from two files.
 - Speed is a requirement: replicas spread over all GPUs in proportion to the work, several
   workers per GPU through NVIDIA MPS.
 - Benchmarks against experiment and the FEP+ predictions of the Schrödinger public binding free
-  energy benchmark (MIT licence): TYK2 (kinase) and A2A (GPCR in a bilayer).
+  energy benchmark (MIT licence): TYK2 and A2A, plus HSP90 Kung and BRD4 ASH106 for RBFE.
 - Version 0.1: neutral ligands only, no cofactors.
 - Distribution: a Docker image built from `docker/Dockerfile`; an image with the plugin is not
   published before the licence question is settled (`docs/LICENSING.md`).
 
 ## Current Status
 
-Snapshot date: 2026-12-26. Main fff3759 includes the staged v2 restraint (#39), OpenMM 8.6.1 (#41) and opt-in GaMD (#42).
-Analysis version 10. The accuracy pages and benchmark records (#32) predate those changes.
+Snapshot date: 2027-01-01. OpenMM 8.6.1, staged v2 restraint, opt-in GaMD. Only in-run LRC for RBFE.
+PR #102 plans in docs/plans/: 2026-12-30-rbfe-grandfep-revision.md and 2026-12-30-rbfe-review-8217466921.md done.
+Default ABFE and RBFE matched d2fe912 in 30 synthetic checks of systems, windows, states, records and analysis v10. No Context or MD ran in these checks.
+2026-12-30-cupotential-lfmiddle.md and 2026-12-30-lfmiddle-review.md implemented. cuPotential from warming by default. NCMC trials use stock OpenMM on the replica device (blocks v2). Stage 2 must distinguish 0b0cbec stock warming and NPT.
+2026-12-30-rbfe-accuracy-4e2ae5b.md: 61 archived pairs verified. Stage 2 in progress. Retry bias and Water-Swap stationarity remain open.
+2027-01-01-rbfe-als-then-bar.md: opt-in ALS followed by continuous BAR. Stage 1 started with one TYK2 edge before review fixes. The 43-edge comparison is pending.
 REST2 stays the default. PR #42 compared REST2 and GaMD on TYK2 (22 edges) and A2A (21).
 Full ABFE is paused. A saved GaMD calibration requires its original start configurations.
-PR #43: each new RBFE leg defaults to 12 initial adaptive windows or 12 fixed windows.
-The comparison stopped on request after 67 new calculations. TYK2 is complete. A2A is complete
-at 9 and 12 windows, with only two pilot edges at 16. No GPU jobs remain from this comparison.
-Plan: docs/plans/2026-12-25-rbfe-initial-windows.md.
+PR #43 (docs/plans/2026-12-25-rbfe-initial-windows.md): 12 initial adaptive windows or 12 fixed windows per new RBFE leg. Stopped on request after 67 calculations.
 
 | item | status |
 |---|---|
-| Unit tests (CPU) | PR #42 at 11e8d7c: 1,646 passed in CI. |
-| GPU tests | PR #42: 138 passed in the official image (136 in groups on single GPUs and 2 on two GPUs). PR #41: 134 passed on two GPUs at 11036e0. |
+| Unit tests (CPU) | 1,976 passed in 16 groups before review. The expanded suite collects 1,987. All 59 BAR and RBFE GaMD cases passed after the fixes. Full post-review suite pending in CI. |
+| GPU tests | 162 passed in the official image, including POPC pre-equilibration, 81 points on each water path, live endpoint differences, a reversible interacting path, recovery after a nonfinite proposal and shared GPUs under MPS. |
 | CI | `unit` (CPU tests on the packages of `docker/conda-linux-64.lock`, those of the image); `harness` (PROGRESS.md budget, README pair, names of commercial products, the lock against the environment files, ruff) |
 | TYK2 example (ejm_31, experiment -9.54 kcal/mol) | `config.yaml` sets 5 ns of production per window (PR #4; the default stays 10 ns). With `selection: auto` in the full TYK2 run: -9.84 ± 0.33 kcal/mol; one earlier calculation: -8.94 ± 0.77. With the default `interactions` and the MD for the restraint from the pose that was given, four calculations of the same YAML and seed (4 GPUs each, PR #6): -12.16 ± 0.32 (image of 720cdb1), -12.23 ± 0.64, -8.84 ± 0.91 and -8.33 ± 0.74 (image of 1b770da, the same code of the sampling); mean -10.39, standard deviation 2.09 kcal/mol. Complex leg 42.95, 42.91, 40.19, 39.34 (standard deviation 1.86); solvent leg 20.23, 20.13, 20.77, 20.44 (0.29); release of the restraint -10.55 to -10.57. The four chose the same six anchors (backbone of VAL 981, its hydrogen bond in 764 to 771 of 800 frames) with the same reference angles. Overlap criterion met in every leg (lowest 0.131); a window with fewer than 50 independent samples in five of the eight legs (fewest 6, a solvent leg). The 1 ns blocks of one complex leg range from 38.1 to 43.2 kcal/mol. The first version of the selection (MD for the restraint after 5 ns of free MD), four runs: -10.85, -11.99, -5.83, -9.77, standard deviation 2.7. In the full TYK2 run with the defaults of 2026-11-22 (e77a6c5, PR #8): -10.08 ± 0.37 (complex leg 40.43, solvent leg 19.79; 33 and 18 windows; lowest overlap 0.154 and 0.189; a window with fewer than 50 independent samples in the complex leg). In the full TYK2 run with three calculations and the defaults of 2026-12-17 (502b183 and the two images before it, the record of `benchmarks/results/`): -10.61 ± 0.69 (calculations -9.82, -11.01, -11.01); with the defaults until then (8465a80): -9.96 ± 0.33 (-10.31, -9.65, -9.92) |
 | Starts of the complex leg (plan `docs/plans/2026-11-21-als-initial-window-design.md`, PR #7) | A is the default since 2026-11-22 (the owner's choice), so its three runs are runs of the TYK2 example as it is now. TYK2 example, three starts of the complex leg, three calculations each with the same YAML and seed (image of 5e2cf33, 4 GPUs each; the overlap of a pair alone, threshold 0.30; solvent leg as the default), kcal/mol. A (30 windows, those of mode fixed): -9.36 ± 0.56, -9.63 ± 0.37, -9.33 ± 0.51; mean -9.44, standard deviation 0.17. B (30 windows, denser at vanish 0.7 to 0.9): -10.01 ± 0.34, -9.64 ± 0.52, -11.71 ± 0.53; -10.45, 1.11. C (59 windows placed as B): -11.43 ± 0.46, -6.41 ± 0.59, -7.64 ± 0.43; -8.50, 2.62. The four runs of the row above: -10.39, 2.09. Complex leg, standard deviation: 0.20, 1.23, 2.20 (1.86). Lowest overlap 0.141 to 0.153 (A), 0.128 to 0.129 (B), 0.081 to 0.085 (C); a window with fewer than 50 independent samples in the complex leg of 2, 1 and 1 of the three runs; 0 or 1 round trip in the complex leg of every run. Three runs give a standard deviation only roughly. Tables: the plan (`spikes/m19_window_runs.py`) |
@@ -110,47 +110,68 @@ Open items:
 
 ## Change Log
 
-### 2026-12-26 — [amendment] Resolve RBFE lambda defaults for both legs after overrides
-- What: use 12 windows in both modes. An implicit adaptive start respects the candidate count
-  and maximum. Benchmark files record the count. REST2 requires a heated window and a nonempty region.
-- Why: an omitted start failed with smaller grids, and fixed mode still produced 11 windows.
-  Endpoints alone leave REST2 inactive. New default lambda values and scales matched all 86 legs
-  of the adaptive 12-window runs. Fixed grids tested on CPU only. ABFE and REST2 defaults unchanged.
-- Refs: PR #43, docs/rbfe.md, docs/configuration.md, docs/plans/2026-12-25-rbfe-initial-windows.md
+### 2027-01-01 — [design] Let ALS choose the number of windows before BAR
+- What: Add RBFE placement `als_then_bar`. Keep the final ALS positions for the first BAR round,
+  record both histories, check them on restart and count both stages in the MD total.
+- Why: Let overlap measurements determine the count even when BAR redistributes the windows.
+  The default stays overlap. Production still uses MBAR.
+- Review: Check recovered time steps before ALS, return pinned workers before wet NPT and
+  verify time steps, overlap measurements and separate GaMD calibrations on restart.
+- Checks: Reproduced seven placement failures and two GaMD history failures, then passed 59
+  focused tests. The pre-review GPU suite passed with two multi-device cases run separately.
+- Refs: PR #102 comment 8259497195, docs/plans/2027-01-01-rbfe-als-then-bar.md, docs/rbfe-windows.md
 
-### 2026-12-26 — [amendment] Stop the comparison and start adaptive RBFE from 12 windows
-- What: retained 67 completed calculations. A2A at 16 stopped during 4a → 4q, leaving 19 edges
-  incomplete. At 5 ns/window, one run, A2A ΔG RMSE over 17 ligands was 1.551 (9) and 1.521 (12)
-  kcal/mol, paired change −0.030 [−0.119, +0.067] (95% bootstrap). All 163 focused CPU tests passed.
-- Why: the owner selected 12 for RBFE only. The paired intervals include zero for both targets.
-  ABFE, REST2, explicit grids and saved schedules are unchanged.
-- Refs: PR #43, docs/rbfe.md, docs/plans/2026-12-25-rbfe-initial-windows.md,
-  runs/rbfe_initial_3c78d37f317e/full_dg.csv
+### 2026-12-31 — [amendment] Isolate water trials from the cuPotential replica
+- What: Use stock OpenMM for Water-Swap and GCNCMC trials. Preserve the 79 LFMiddle blocks,
+  both live endpoint energies and the ordinary MD backend. Keep blocks v1 and v2 separate on
+  restart and analysis. The same saved leg results gave identical network files on both versions.
+- Why: CUDA 719 affected four workers in each A2A pilot. A NaN in a stock CUDA trial rejected
+  that proposal and the next proposal ran. The cause of the two original faults remains unknown.
+- Refs: PR #102 comment 8225344882, docs/plans/2026-12-30-rbfe-accuracy-4e2ae5b.md,
+  docs/rbfe-water.md, tests/gpu/test_gpu.py
 
-### 2026-12-26 — [progress] TYK2 at all three initial window counts
-- What: 22 paired edges, each 5 ns/window, one run each. ΔΔG RMSE in kcal/mol at 9, 12 and
-  16 initial windows was 0.746, 0.652 and 0.806. The paired difference (12 minus 9) was −0.093
-  [−0.345, +0.121] (95% bootstrap). Excluding ejm_55 → ejm_54 changes the sign of the difference.
-  One low-overlap edge at 9 and one edge with few samples at 12 were included. A2A is in progress.
-- Refs: PR #43, docs/plans/2026-12-25-rbfe-initial-windows.md, runs/rbfe_initial_3c78d37f317e/full.json
+### 2026-12-30 — [progress] Verify the 4e2ae5b RBFE protocol on eight GPUs
+- What: Fixed the image and analysis v10. Stage 0 ran alongside CI at the owner's request. Verified
+  61 edge pairs, 1,159 preparation files, 30 planned comparisons and six water sites. All eight
+  devices passed check-env. The owner then approved Stage 1a. Launched four water pilots and queued
+  18 non-water edges. No new accuracy results yet. Each water method needs approval to continue.
+- Why: The new preparation and switching rules supersede the earlier pilots. Reuse only completed
+  compatible estimates, keeping the initial MD history visible. Keep the holdout closed until selection.
+- Refs: PR #102 comment 8222165932, docs/plans/2026-12-30-rbfe-accuracy-4e2ae5b.md
+  and runs/pr102-4e2ae5b0c91c/stage0/stage0.md (untracked).
 
-### 2026-12-26 — [progress] Four directed RBFE edges at all three counts
-- What: checked all 16 new legs at 5 ns/window. A2A 4o → 4e ΔΔG was −4.603 ± 0.079 (12)
-  and −4.091 ± 0.056 (16) kcal/mol vs −0.717 experimental. One run each, errors are SE.
-  The first two results were preserved at the transition to explicit GPU selection.
-  All 78 remaining calculations were authorised and the first batch has started. CI passed.
-- Refs: PR #43, docs/plans/2026-12-25-rbfe-initial-windows.md, runs/rbfe_initial_3c78d37f317e/pilot.json
+### 2026-12-30 — [amendment] Convert water velocities at each change of force
+- What: Convert and constrain velocities around all 79 propagation blocks. Identify the switching
+  protocol in samples and results. Recheck the cell after NPT and verify the origin of retained starts.
+  Use the granted GPU for inline work and release it before the next pass. Compare forces after MD.
+- Why: The endpoint conversions of 6221ef9 left an impulse at interior perturbations. A compressed
+  membrane cell could bypass fallback, and older water results could enter a new network.
+- Refs: PR #102 comment 8221509267, docs/plans/2026-12-30-lfmiddle-review.md, docs/rbfe-grandfep-audit.md
 
-### 2026-12-25 — [progress] REST2 window comparison started
-- What: checked the 43 historical estimates against 86 legs. Started TYK2 at 12 initial windows
-  on devices 0–7. Run the same devices for both targets and both new counts. No new results yet.
-  The runner checks each batch. The report pairs directed edges and reconstructs ligand estimates
-  only for complete networks. All 21 focused CPU tests passed in the stock image.
-- Refs: PR #43, docs/plans/2026-12-25-rbfe-initial-windows.md, runs/rbfe_initial_3c78d37f317e/
+### 2026-12-30 — [amendment] Run LFMiddle on the selected backend from warming through water trials
+- What: Supersede “Use BAOAB throughout the RBFE water protocols”. Convert half-step velocities at switching
+  boundaries, split minimisation from MD in window starts and run diagnostic MD on the selected backend.
+  Keep completed runs readable. A new cuPotential run needs a record covering the initial MD.
+- Why: Stock MD in warming, NPT, BAR and water moves bypassed the chosen backend. The two integrators also
+  stored velocities at different times. Keep the original work, acceptance and exchange rules.
+- Verified in Docker with 1,934 CPU tests, 158 GPU tests, 48 CLI plans and short two-leg TYK2 runs.
+- Refs: PR #102 comment 8219427595, docs/plans/2026-12-30-cupotential-lfmiddle.md, docs/rbfe-water.md
 
-### 2026-12-25 — [design] RBFE accuracy by initial window count
-- What: compare nine (reuse), twelve and sixteen initial adaptive windows with REST2. The owner
-  approved all 86 new calculations on eight GPUs, with output checks after the first eight.
-  Keep the two historical seven-GPU results in the main analysis and check sensitivity to them.
-- Why: measure the change in accuracy at the same 5 ns per window. No defaults change.
-- Refs: docs/plans/2026-12-25-rbfe-initial-windows.md, PR #42
+### 2026-12-30 — [amendment] Check RBFE states and export stored frames consistently
+- What: Guard REST2 settings, saved states and frame times. Keep virtual sites with legacy four-site waters.
+  Check protein boundary torsions with the fixed-cell ligand correction on CPU and cuPotential.
+- Why: Invalid windows could reach analysis, and legacy images and nearly half-cell tilts could corrupt a DCD.
+- Refs: PR #102 comment 8217466921, docs/rbfe-grandfep-audit.md, tests/unit/test_rbfe_trajectory.py.
+
+### 2026-12-30 — [amendment] Use BAOAB throughout the RBFE water protocols
+- What: Use BAOAB for restrained NPT, ordinary sampling and switching in Water-Swap and GCNCMC.
+  Keep bulk dispersion in the trial and verify endpoints. Separate old velocities and results on restart and analysis.
+- Why: Leapfrog velocities are half a step behind. Pressure moves need the bulk correction at the trial volume.
+  The owner retained both Water-Swap reversals from the public code. Stationarity remains unverified.
+- Refs: PR #102 comment 8217466921, docs/rbfe-water.md, tests/unit/test_grandfep_switching.py.
+
+### 2026-12-30 — [amendment] Preserve BAR recovery across NPT restarts
+- What: Keep the wet preparation record and worker diagnostics outside the temporary directories.
+  Check the effective step against both exchange and barostat intervals. Use eligible pairs for the BAR median.
+- Why: A restart could lose the reduced step. Missing overlaps could end redistribution early.
+- Refs: PR #102 comment 8217466921, docs/plans/2026-12-30-rbfe-review-8217466921.md, docs/rbfe-windows.md.

@@ -59,8 +59,9 @@ analysis ([Relative binding free energies](#relative-binding-free-energies)).
   work, several per GPU through NVIDIA MPS. One GPU works too.
 - **Resumable.** A run can be stopped and continued; a single leg can be run again, longer or
   with more lambda windows, while the rest keeps its results.
-- **Benchmarks** on a kinase (TYK2) and a GPCR in a bilayer (A2A) from the Schrödinger public
-  binding free energy benchmark, against experiment and the FEP+ predictions published with it.
+- **Benchmarks** compare with experiment and the FEP+ predictions published in the Schrödinger
+  public binding free energy benchmark. TYK2 and A2A support ABFE and RBFE. HSP90 Kung and
+  BRD4 ASH106 support RBFE on the published water displacement networks.
 
 ## How it works
 
@@ -216,6 +217,10 @@ input its files were made with; a run with another temperature, another input fi
 settings of the preparation stops and asks for a new `output.dir`
 ([protocol: Running again in the same output directory](docs/protocol.md#running-again-in-the-same-output-directory)).
 
+For supported ABFE and RBFE systems, cuPotential now runs the MD from the first warming step by default.
+If an older `equil.npz` lacks the initial MD backend record, use a new `output.dir`
+for a cuPotential run. `--reschedule` keeps that file. You can still analyse completed runs.
+
 ## Configuration
 
 The smallest configuration:
@@ -297,6 +302,8 @@ are given, else to the mean of the network.
 |---|---|---|
 | [examples/rbfe_tyk2](examples/rbfe_tyk2) | TYK2 kinase (PDB 4GIH), in water | ejm_31 -9.54, ejm_46 -11.31, ejm_49 -7.75 |
 | [examples/rbfe_a2a_membrane](examples/rbfe_a2a_membrane) | adenosine A2A receptor (PDB 5OLZ), in a POPC bilayer | 4e -12.07, 4b -9.96, 4o -11.36 |
+| [examples/rbfe_hsp90_kung](examples/rbfe_hsp90_kung) | HSP90 Kung (PDB 3RLP), in water | cmpd_16 -10.33, cmpd_13 -10.15 |
+| [examples/rbfe_brd41_ash106](examples/rbfe_brd41_ash106) | BRD4 (PDB 5I88), protonated Asp106 | cmpd_2 -9.59, cmpd_5 -7.64 |
 
 ```bash
 cufep rbfe plan examples/rbfe_tyk2/config.yaml
@@ -314,6 +321,8 @@ cufep benchmark run tyk2 --tier subset    # five ligands
 cufep benchmark run a2a --tier full       # every ligand
 cufep benchmark report tyk2 runs/benchmark_tyk2_subset
 cufep benchmark configs tyk2 --tier full --settings settings.yaml -o runs/tyk2_openff230   # the files only
+cufep benchmark plan hsp90_kung --protocol rbfe
+cufep benchmark run brd41_ash106 --protocol rbfe --tier smoke
 ```
 
 A benchmark is a configuration file for each compound of the set (a ligand; with `--protocol rbfe` an edge of its
@@ -323,17 +332,22 @@ bilayer, its charges), then writes the results and the report of the set. `--set
 puts the settings of a YAML (e.g. `forcefield: {ligand: openff-2.3.0}`) on top of those of the set's example; `configs`
 writes the files without running anything, and `run` runs files that are there as they are: the same command again continues a set that stopped, and other settings are refused with what differs.
 
-| set | target | ligands |
-|---|---|---|
-| `tyk2` | TYK2 kinase (PDB 4GIH) | 16 |
-| `a2a` | adenosine A2A receptor (PDB 5OLZ), in a bilayer | 17 compounds (29 states) |
+| set | target | ligands | RBFE edges | protocols |
+|---|---|---:|---:|---|
+| `tyk2` | TYK2 kinase (PDB 4GIH) | 16 | 22 | ABFE, RBFE |
+| `a2a` | adenosine A2A receptor (PDB 5OLZ), in a bilayer | 17 compounds (29 states) | 21 | ABFE, RBFE |
+| `hsp90_kung` | HSP90 Kung (PDB 3RLP) | 11 | 19 | RBFE |
+| `brd41_ash106` | BRD4 ASH106 (PDB 5I88) | 8 | 11 | RBFE |
 
-A set runs with the settings of its example (`examples/kinase_tyk2/config.yaml`,
+An absolute set runs with the settings of its example (`examples/kinase_tyk2/config.yaml`,
 `examples/membrane_a2a/config.yaml`: 5 ns of production per lambda window, every other setting
 the default); without `--settings`, `--repeats` or `--gpus` only the input files, the choice of ligands and the
 output directory differ (the smoke tier also shortens the sampling and runs one calculation), and the example's
 ligand is one of the set's. Three calculations per ligand are run (the default); `--repeats` sets another number.
 A relative set (`--protocol rbfe`) runs with the settings of the set's relative example, one calculation per edge.
+Use `--tier smoke` for a short run of one edge or `--tier full` for every edge. TYK2 and A2A use LOMAP.
+HSP90 and BRD4 use the original directed maps. The report includes `rbfe_report.json` with the
+rank correlations, errors and recorded exchange and water statistics.
 The inputs come from the
 [Schrödinger public binding free energy benchmark](https://github.com/schrodinger/public_binding_free_energy_benchmark)
 (Ross et al. 2023, MIT licence; [benchmarks/README.md](benchmarks/README.md)). The report

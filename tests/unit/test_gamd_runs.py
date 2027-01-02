@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from copy import deepcopy
 
 import numpy as np
 import pytest
@@ -108,7 +109,8 @@ def test_abfe_adaptive_solvent_leg(tmp_path, prepared_ligand, monkeypatch):
 
 
 @pytest.mark.needs("kartograf", "lomap", "cinnabar")
-def test_rbfe_fixed_solvent_leg(tmp_path, monkeypatch):
+@pytest.mark.parametrize("placement", ["fixed", "als_then_bar"])
+def test_rbfe_solvent_leg(tmp_path, monkeypatch, placement):
     from cufep.rbfe import leg
     from cufep.rbfe.config import RbfeConfig
     from cufep.rbfe.prep import prepare_edge
@@ -117,9 +119,16 @@ def test_rbfe_fixed_solvent_leg(tmp_path, monkeypatch):
     monkeypatch.setattr(leg, "START_MD_PS", 0.2)
     out = tmp_path / "run"
     a, b = test_rbfe_run._ligands(tmp_path, out)
-    cfg = test_rbfe_run._config(tmp_path, out, "fixed", windows=5)
+    cfg = test_rbfe_run._config(tmp_path, out, "fixed" if placement == "fixed" else "adaptive", windows=5)
     cfg.sampling.rest2.scale = 1.0
     cfg.sampling.gamd.enabled = True
+    if placement == "als_then_bar":
+        adaptive = cfg.lambda_schedule.adaptive
+        adaptive.placement = placement
+        adaptive.legs = "solvent"
+        adaptive.bar_iterations = 1
+        adaptive.bar_exchange_ps = 0.1
+        adaptive.bar_window_ps = 1.2
     edge = out / "edges" / "toluene~phenol"
     prepare_edge(cfg, a, b, test_rbfe_run._protein(), edge, "cube", print)
     job = leg.EdgeLegJob(edge=edge.name, leg="solvent", repeat=0, edge_dir=str(edge), devices=[None], inline=True,
@@ -129,3 +138,56 @@ def test_rbfe_fixed_solvent_leg(tmp_path, monkeypatch):
         leg.check_leg_reuse(RbfeConfig.model_validate(job.config), edge, job.leg, 0)
 
     _check_run_and_restart(job, preflight, monkeypatch)
+    if placement == "als_then_bar":
+        _check_als_calibration(cfg, job.leg_dir)
+
+
+def _check_als_calibration(cfg, leg_dir):
+    from cufep.alchemy.gamd_schedule import _digest, without_calibration
+    from cufep.rbfe.leg import check_bar_placement, md_of_leg
+
+    schedule = Schedule.load(leg_dir / "schedule.yaml")
+    placement = schedule.provenance
+    als = placement["als"]
+    calibration = als["gamd"]
+    assert calibration["n_calibrated"] == als["windows_simulated"] - 2
+    assert calibration["settings"] == placement["gamd"]["settings"]
+    assert calibration["sha256"] != placement["gamd"]["sha256"]
+    n = len(schedule.states)
+    # ALS walk and recording, BAR starts and single NPT round, production starts and both calibrations.
+    expected = (5 * .2 + als["windows_simulated"] * .5 + n * (.2 + 1.2 + .2)
+                + (als["windows_simulated"] - 2 + n - 2) * calibration["calibration_ps"])
+    assert md_of_leg(leg_dir, schedule, read_samples(leg_dir / "hrex"))["lambda_windows"] == pytest.approx(expected)
+    for damaged in ("sha256", "missing", "settings", "region", "n_calibrated", "calibration_ps", "windows"):
+        other = deepcopy(schedule)
+        record = other.provenance["als"]["gamd"]
+        if damaged == "missing":
+            del other.provenance["als"]["gamd"]
+        elif damaged == "sha256":
+            record["sha256"] = "broken"
+        else:
+            # A self-consistent checksum still needs the right settings, windows and integrated MD.
+            if damaged == "settings":
+                record["settings"]["config"]["sigma0_kcal_per_mol"] += 1
+            elif damaged == "region":
+                record["settings"]["system"] = {**record["settings"]["system"], "sha256": "another region"}
+            elif damaged == "windows":
+                record["windows"][1]["state"]["lambda_hybrid"] = 0.
+            else:
+                record[damaged] += 1
+            del record["sha256"]
+            record["sha256"] = _digest(record)
+        with pytest.raises(WorkflowError, match="--reschedule"):
+            check_bar_placement(cfg, other, "damaged ALS calibration", "solvent")
+        if damaged in ("missing", "calibration_ps"):
+            other.save(leg_dir / "damaged.yaml", leg="solvent")
+            with pytest.raises(ValueError, match="GaMD"):
+                Schedule.load(leg_dir / "damaged.yaml")
+
+    copied = without_calibration(schedule)
+    assert "gamd" not in copied.provenance and "gamd" not in copied.provenance["als"]
+    assert "gamd" in placement and "gamd" in als
+    assert all(state.gamd is None for state in copied.states)
+    check_bar_placement(cfg, copied, "copied placement", "complex")
+    with pytest.raises(WorkflowError, match="--reschedule"):
+        check_bar_placement(cfg, schedule, "leaked solvent calibration", "complex")

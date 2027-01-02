@@ -242,14 +242,31 @@ def check_before_a_run(cfg, ligand, lig_dir: Path, repeats, membrane: bool, box_
     two legs that confine the receptor have, must be usable by it (WorkflowError otherwise). With
     ``reschedule`` the windows and samples are set aside and are not asked about."""
     from cufep.sampling.storage import stored_conditions
-    from cufep.workflow import WorkflowError, settings_differences, stored_windows
+    from cufep.workflow import (
+        WorkflowError,
+        check_equil_file,
+        check_missing_equilibration,
+        leg_seed,
+        settings_differences,
+        stored_windows,
+    )
 
     if cfg.receptor_reorganization.mode == "off":
         return
     quiet = lambda message: None                                    # noqa: E731
-    check_apo(cfg, ligand, lig_dir, membrane, box_shape, quiet)
+    apo = check_apo(cfg, ligand, lig_dir, membrane, box_shape, quiet)
     for repeat in repeats:
         complex_dir = Path(lig_dir) / f"repeat_{repeat}" / "complex"
+        apo_dir = complex_dir.parent / APO
+        equil = apo_dir / "equil.npz"
+        if equil.exists():
+            in_membrane = apo["barostat"] == "membrane" if apo is not None else membrane
+            with np.load(equil) as eq:
+                check_equil_file(eq, equil, cfg, "complex", in_membrane, leg_seed(cfg, repeat, APO), quiet)
+        elif not reschedule:
+            check_missing_equilibration(cfg, apo_dir)
+        if not reschedule and not (complex_dir / "equil.npz").exists():
+            check_missing_equilibration(cfg, complex_dir.parent / HOLO, equil_file=complex_dir / "equil.npz")
         if reschedule or not (complex_dir / RESTRAINT_FILE).exists():
             continue                    # (the restraint itself is held to the run by cufep.workflow.check_leg_reuse)
         settings = leg_settings(cfg, stored_restraint(complex_dir)[1])
@@ -292,6 +309,8 @@ def run_receptor_leg(job: ReceptorLegJob) -> dict:
         _precision,
         _schedule_of_this_leg,
         check_equil_file,
+        check_missing_equilibration,
+        leg_seed,
         load_prepared,
         planned_iterations,
         publish_windows,
@@ -318,20 +337,22 @@ def run_receptor_leg(job: ReceptorLegJob) -> dict:
         if not equil_file.exists():
             raise WorkflowError(f"{equil_file} is not there: this leg starts from the end of the pre-equilibration "
                                 "of the complex leg of its repeat")
-        eq = np.load(equil_file)
+        equil_seed = leg_seed(cfg, job.repeat, "complex")
     else:
         apo_info = json.loads((lig_dir / "prep" / "apo.json").read_text())
         prep, barostat = load_prepared(lig_dir / "prep", APO_SYSTEM), apo_info["barostat"]
         restraint = restraint.in_system(receptor_atom_map(complex_prep, prep))
         equil_file = leg_dir / "equil.npz"
         if not equil_file.exists():
+            check_missing_equilibration(cfg, leg_dir)
             t0 = time.perf_counter()
             run_pre_equilibration(cfg, "complex", prep, None, barostat, apo_info.get("membrane_info") or {}, seed,
                                   equil_file, run.device0, log,
                                   what="pre-equilibration of the receptor without the ligand")
             run.timed("pre_equilibration", t0)
-        eq = np.load(equil_file)
-        check_equil_file(eq, equil_file, cfg, "complex", barostat == "membrane", seed, log)
+        equil_seed = seed
+    eq = np.load(equil_file)
+    check_equil_file(eq, equil_file, cfg, "complex", barostat == "membrane", equil_seed, log)
     system = mm.XmlSerializer.deserialize(prep["system_xml"])
     system.setDefaultPeriodicBoxVectors(*[mm.Vec3(*row) for row in np.asarray(eq["box"], dtype=float)])
     system.addForce(restraint.create_force(group=RECEPTOR_GROUP))

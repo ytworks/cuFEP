@@ -134,6 +134,8 @@ class GcmcSpec:
     #: a hybrid ligand (a leg of a relative calculation): per atom of ``ligand``, its charge, sigma and epsilon
     #: in A and in B and what it is (``kind``: 0 mapped, 1 unique to A, 2 unique to B); None otherwise
     hybrid: dict | None = None
+    ncmc: dict | None = None
+    centre: int | None = None  # common ligand atom in a GrandFEP site
 
     @property
     def adams(self) -> float:
@@ -207,10 +209,18 @@ def every_water_on(system, spec: GcmcSpec) -> None:
     (the tail correction, which leaves out the ghosts of each configuration itself)."""
     import openmm as mm
 
+    from cufep.alchemy.factory import SOFTCORE_FORCE_NAME
+
     force = next(f for f in system.getForces() if isinstance(f, mm.NonbondedForce))
     hybrid, columns = hybrid_lj_force(system)
+    soft = next((f for f in system.getForces() if f.getName() == SOFTCORE_FORCE_NAME), None)
+    if soft is not None:
+        names = [soft.getPerParticleParameterName(k) for k in range(soft.getNumPerParticleParameters())]
+        column = names.index("epsilon")
     for i in (int(a) for a in np.asarray(spec.waters).reshape(-1)):
         force.setParticleParameters(i, float(spec.charge[i]), float(spec.sigma[i]), float(spec.epsilon[i]))
+        if soft is not None:
+            _set_hybrid_epsilon(soft, (column,), i, float(spec.epsilon[i]))
         if hybrid is not None:
             _set_hybrid_epsilon(hybrid, columns, i, float(spec.epsilon[i]))
 
@@ -233,7 +243,7 @@ def hybrid_parameters(hybrid, ligand: np.ndarray) -> dict:
     return out
 
 
-def hybrid_ligand_parameters(spec: GcmcSpec, x: float) -> tuple:
+def hybrid_ligand_parameters(spec: GcmcSpec, x: float, *, three_stage: bool = False) -> tuple:
     """(charge, sigma, epsilon, soft-core term, factor of the Lennard-Jones) of every atom of the hybrid ligand at
     lambda ``x``, for the stand-in: the charges and Lennard-Jones of the hybrid topology at that lambda (mapped
     atoms interpolated, a unique atom of A losing its charge, then its Lennard-Jones, one of B gaining its
@@ -248,7 +258,7 @@ def hybrid_ligand_parameters(spec: GcmcSpec, x: float) -> tuple:
     )
     from cufep.rbfe.states import lambda_functions
 
-    h, lf = spec.hybrid, lambda_functions(float(x))
+    h, lf = spec.hybrid, lambda_functions(float(x), three_stage=three_stage)
     kind = np.asarray(h["kind"])
     core, old = kind == 0, kind == 1                         # the others (2) are unique to B
     qa, qb = np.asarray(h["charge_a"], dtype=float), np.asarray(h["charge_b"], dtype=float)
@@ -267,7 +277,8 @@ def hybrid_ligand_parameters(spec: GcmcSpec, x: float) -> tuple:
 def gcmc_spec(system, topology, positions: np.ndarray, box: np.ndarray, ligand, cutoff_nm: float,
               softcore_alpha: float, softcore_b: int, temperature_K: float, interval_ps: float, attempts: int,
               batch_size: int, radius_margin_nm: float, excess_chemical_potential_kcal_per_mol: float,
-              standard_volume_nm3: float, ghost_waters: int | None) -> GcmcSpec:
+              standard_volume_nm3: float, ghost_waters: int | None, *,
+              ncmc_radius_nm: float | None = None) -> GcmcSpec:
     """What a mover needs, from the ``system`` of a leg with every water interacting, its
     ``topology`` and the pose that was prepared. The waters and the sphere are found as for the
     water relocation moves (:func:`cufep.sampling.relocation_mc.relocation_spec`, with its
@@ -276,7 +287,7 @@ def gcmc_spec(system, topology, positions: np.ndarray, box: np.ndarray, ligand, 
     50 and no rule). Raises GcmcError where the moves cannot be made."""
     try:
         base = relocation_spec(system, topology, positions, box, ligand, cutoff_nm, softcore_alpha, softcore_b,
-                               temperature_K, 1, None, interval_ps, radius_margin_nm)
+                               temperature_K, 1, None, interval_ps, radius_margin_nm, fixed_radius_nm=ncmc_radius_nm)
     except GcmcError:
         raise
     except RelocationError as exc:
@@ -285,18 +296,22 @@ def gcmc_spec(system, topology, positions: np.ndarray, box: np.ndarray, ligand, 
         raise GcmcError("attempts and batch_size are at least 1")
     if not float(standard_volume_nm3) > 0.0:
         raise GcmcError("the standard volume is a positive number")
-    if ghost_waters is None:
-        ghost_waters = int(np.ceil(4.0 / 3.0 * np.pi * base.radius_nm ** 3 / float(standard_volume_nm3)))
-    if int(ghost_waters) < 1:
-        raise GcmcError("at least one ghost water is needed")
-    ghosts = farthest_waters(base.waters, positions, box, base.ligand_heavy, int(ghost_waters))
-    inside = np.linalg.norm(
-        nearest_image(np.asarray(positions, dtype=float)[base.waters[ghosts, 0]]
-                      - _centre(np.asarray(positions, dtype=float), np.asarray(box, dtype=float), base.ligand_heavy),
-                      np.asarray(box, dtype=float)), axis=1) < base.radius_nm
-    if inside.any():
-        raise GcmcError(f"{int(ghost_waters)} ghost waters would take waters of the sphere itself")
-    return GcmcSpec(waters=base.waters, ligand=base.ligand, ligand_heavy=base.ligand_heavy, radius_nm=base.radius_nm,
+    if ncmc_radius_nm is not None:
+        # All waters are real in restrained NPT. Each window supplies a mask after box reduction.
+        ghosts = np.empty(0, dtype=np.int64)
+    else:
+        if ghost_waters is None:
+            ghost_waters = int(np.ceil(4.0 / 3.0 * np.pi * base.radius_nm ** 3 / float(standard_volume_nm3)))
+        if int(ghost_waters) < 1:
+            raise GcmcError("at least one ghost water is needed")
+        ghosts = farthest_waters(base.waters, positions, box, base.ligand_heavy, int(ghost_waters))
+        x, cell = np.asarray(positions, dtype=float), np.asarray(box, dtype=float)
+        inside = np.linalg.norm(nearest_image(x[base.waters[ghosts, 0]] - _centre(x, cell, base.ligand_heavy),
+                                              cell), axis=1) < base.radius_nm
+        if inside.any():
+            raise GcmcError(f"{int(ghost_waters)} ghost waters would take waters of the sphere itself")
+    return GcmcSpec(waters=base.waters, ligand=base.ligand, ligand_heavy=base.ligand_heavy,
+                    radius_nm=base.radius_nm,
                     charge=base.charge, sigma=base.sigma, epsilon=base.epsilon, mass=base.mass,
                     cutoff_nm=base.cutoff_nm, softcore_alpha=base.softcore_alpha, softcore_b=base.softcore_b,
                     temperature_K=base.temperature_K, interval_ps=float(interval_ps), attempts=int(attempts),
@@ -336,6 +351,13 @@ class WaterSwitch:
         self.softcore = soft[0] if soft else None
         # the Lennard-Jones of a hybrid ligand with its environment (a leg of a relative calculation)
         self.hybrid, self.hybrid_columns = hybrid_lj_force(system)
+        self.water_count = None
+        if self.hybrid is not None:
+            from cufep.rbfe.dispersion import ACTIVE_WATERS
+
+            if ACTIVE_WATERS in context.getParameters():
+                self.water_count = ACTIVE_WATERS
+        self.switching_lj = next((f for f in forces if f.getName() == "cufep_switching_water_lj"), None)
         self.charge, self.sigma, self.epsilon = (np.asarray(v, dtype=float) for v in
                                                  (spec.charge, spec.sigma, spec.epsilon))
         self.soft_epsilon = None
@@ -362,11 +384,17 @@ class WaterSwitch:
                     self.softcore.setParticleParameters(i, values)
                 if self.hybrid is not None:
                     _set_hybrid_epsilon(self.hybrid, self.hybrid_columns, i, keep * self.epsilon[i])
+                if self.switching_lj is not None:
+                    _set_hybrid_epsilon(self.switching_lj, (1,), i, keep * self.epsilon[i])
         self.nonbonded.updateParametersInContext(self.context)
         if self.softcore is not None:
             self.softcore.updateParametersInContext(self.context)
         if self.hybrid is not None:
             self.hybrid.updateParametersInContext(self.context)
+        if self.water_count is not None:
+            self.context.setParameter(self.water_count, int(on.sum()))
+        if self.switching_lj is not None:
+            self.switching_lj.updateParametersInContext(self.context)
         self.on = on.copy()
         return len(changed)
 
@@ -426,6 +454,8 @@ class GcmcMover:
 
     # -- the configuration -------------------------------------------------------------------------
     def centre(self, x: np.ndarray, box: np.ndarray) -> np.ndarray:
+        if self.spec.centre is not None:
+            return x[self.spec.centre]
         return _centre(x, box, self.spec.ligand_heavy)
 
     def in_sphere(self, x: np.ndarray, box: np.ndarray, on: np.ndarray | None = None) -> np.ndarray:
@@ -443,10 +473,11 @@ class GcmcMover:
         active = np.ones(len(self.spec.charge), dtype=bool)
         active[self.waters[~on].reshape(-1)] = False
         if self.spec.hybrid is not None:                        # a state of a hybrid ligand: lambda_hybrid
-            ligand = hybrid_ligand_parameters(self.spec, state.lambda_hybrid)
+            ligand = hybrid_ligand_parameters(self.spec, state.lambda_hybrid, three_stage=state.three_stage)
             if self.gpu is not None:
-                return self.gpu.load(x, box, 1.0, 1.0, active=active, ligand=ligand,
-                                     state_key=round(float(state.lambda_hybrid), 12))
+                lam = float(state.lambda_hybrid)
+                key = ("three_stage", lam) if state.three_stage else round(lam, 12)
+                return self.gpu.load(x, box, 1.0, 1.0, active=active, ligand=ligand, state_key=key)
             return StandIn(self.spec, x, box, 1.0, 1.0, active=active, ligand=ligand)
         if self.gpu is not None:
             return self.gpu.load(x, box, state.lambda_electrostatics, state.lambda_sterics, active=active)

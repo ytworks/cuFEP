@@ -499,6 +499,10 @@ def tail_series(samples: dict, method: str, n_equilibration: int, n: int, temper
     empty = np.zeros(0)
     if method == "none":
         return TailSeries("none", empty, empty, temperature_K)
+    # A legacy hybrid run may hold endpoint data. Never use it as a decoupling leg.
+    conditions = attrs.get("conditions")
+    if isinstance(conditions, dict) and conditions.get("protocol") == "hybrid":
+        raise NoCorrection("post-sampling dispersion corrections are unavailable for RBFE")
     if method == "reweight":
         iterations = np.asarray(samples.get("lrc_iter", empty), dtype=int)
         values = np.asarray(samples.get("lrc_du", empty), dtype=float)

@@ -1,6 +1,7 @@
-"""Replica workers: processes with one OpenMM Context each, one or several per GPU.
+"""Replica workers: one or several processes per GPU.
 
-A worker time-slices the replicas assigned to it through its single Context. Replica
+A worker time-slices the replicas assigned to it through its live Context.
+For NCMC water moves it also holds a trial Context on the same device. Replica
 coordinates, velocities and boxes live in shared memory owned by the controller and are
 double-buffered: a worker reads buffer ``cur`` and writes buffer ``1 - cur``, and the
 controller flips ``cur`` only when every worker has reported. A crashed worker therefore
@@ -19,7 +20,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from cufep.engine.protocol import ABFE, state_from_dict
+from cufep.engine.protocol import ABFE, HYBRID, state_from_dict
+from cufep.sampling.grandfep_clock import Segment, check_clock
 
 
 @dataclass
@@ -35,7 +37,7 @@ class LegSpec:
     backend: str = "cupotential"
     precision: str = "mixed"
     platform: str = "CUDA"
-    integrator: str = "nv"               # cuPotential backend only: nv | stock
+    integrator: str = "nv"               # nv | stock (LangevinMiddleIntegrator)
     temperature_K: float = 298.15
     pressure_bar: float | None = 1.0     # None -> constant volume
     barostat: str = "isotropic"          # isotropic | membrane | none
@@ -64,7 +66,7 @@ class LegSpec:
     #: grand canonical moves of water (:class:`cufep.sampling.gcmc.GcmcSpec`), or None. The System of such a
     #: leg has the ghosts of the start switched off, and the leg has no barostat
     gcmc: object | None = None
-    #: water relocation moves (:class:`cufep.sampling.relocation_mc.RelocationSpec`), or None
+    #: water relocation moves (RelocationSpec or WaterSwapSpec), or None
     relocation: object | None = None
     #: terminal flip moves of the ligand (:class:`cufep.sampling.terminal_flip.FlipSpec`), or None
     flip: object | None = None
@@ -90,9 +92,24 @@ class LegSpec:
     #: (:meth:`cufep.alchemy.schedule.Schedule.stage_state_ids`), or None. A record for the analysis, not a
     #: condition of the samples
     stage_state_ids: dict | None = None
+    #: All-window recording specification, used by the controller only.
+    trajectory: object | None = None
+    #: At this ordinary MD step a GrandFEP leg changes from equilibration to production water proposals.
+    grandfep_equilibration_steps: int | None = None
+    #: One GrandFEP BAR placement round. NPT, adjacent exchanges, potential energies without pV.
+    bar_precalculation: bool = False
+    #: Restrained NPT omits the System's CMMotionRemover and also disables the plugin's internal one.
+    remove_com: bool = True
 
     def __post_init__(self) -> None:
         self.check_segment(self.steps_per_iteration, "the MD of one replica in one iteration")
+        if self.bar_precalculation and (
+                self.protocol != HYBRID or not self.has_barostat or self.exchange != "hrex"
+                or self.gcmc is not None or self.relocation is not None or self.flip is not None
+                or self.grandfep_equilibration_steps is not None):
+            raise ValueError("BAR placement requires hybrid NPT replica exchange without MC moves")
+        if self.grandfep_equilibration_steps is not None:
+            check_clock(self)
         for name, ids in (("state_ids", self.state_ids), ("parent_state_ids", self.parent_state_ids)):
             if ids is not None and len(ids) != len(self.states):
                 raise ValueError(f"{name}: {len(ids)} for {len(self.states)} states")
@@ -138,6 +155,20 @@ class LegSpec:
         """
         import hashlib
 
+        from cufep.sampling.swap_spec import WaterSwapSpec
+
+        # Resolved site geometry belongs to this leg. Different edges of the
+        # same protocol may follow different atoms and have different boxes.
+        site = {}
+        if isinstance(self.relocation, WaterSwapSpec):
+            site["water_swap_site"] = {"center_atom_index": int(self.relocation.centre),
+                                       "reference_volume_nm3": float(self.relocation.reference_volume_nm3)}
+        if getattr(self.gcmc, "centre", None) is not None:
+            site["gcmc_site"] = {"center_atom_index": int(self.gcmc.centre), "radius_nm": float(self.gcmc.radius_nm)}
+        if self.grandfep_equilibration_steps is not None:
+            site["grandfep_equilibration_steps"] = int(self.grandfep_equilibration_steps)
+        if self.bar_precalculation:
+            site["bar_precalculation"] = True
         return {"states": [dict(s) for s in self.states], "temperature_K": float(self.temperature_K),
                 "pressure_bar": None if self.pressure_bar is None else float(self.pressure_bar),
                 "barostat": self.barostat, "barostat_frequency": int(self.barostat_frequency),
@@ -147,7 +178,7 @@ class LegSpec:
                 "precision": self.precision, "integrator": self.integrator, "n_atoms": int(self.n_atoms),
                 "system_sha256": hashlib.sha256(self.system_xml.encode()).hexdigest(),
                 "lrc": None if self.lrc is None else tail_summary(self.lrc),
-                **({"settings": dict(self.settings)} if self.settings else {}),
+                **site, **({"settings": dict(self.settings)} if self.settings else {}),
                 # (only where there are boosted replicas: the conditions of every other leg are as they were)
                 **({"boosted_states": int(self.boosted_states)} if self.boosted_states else {}),
                 # the IDs of the states, and of a leg with boosted replicas the window each was made from: a leg
@@ -157,6 +188,7 @@ class LegSpec:
                 **({"parent_state_ids": [None if p is None else int(p) for p in self.parent_state_ids]}
                    if self.parent_state_ids is not None and any(p is not None for p in self.parent_state_ids)
                    else {}),
+                **({"trajectory": self.trajectory.conditions()} if self.trajectory is not None else {}),
                 # the protocol of a leg that is not of the ABFE (the conditions of the ABFE name none)
                 **({"protocol": self.protocol} if self.protocol != ABFE else {})}
 
@@ -259,26 +291,32 @@ class SharedArrays:
     FIELDS = ("pos", "vel", "box", "u", "vol", "won")
 
     def __init__(self, n_replicas: int, n_atoms: int, n_states: int, names: dict | None = None,
-                 fallback_dir: str | None = None, n_waters: int = 0) -> None:
+                 fallback_dir: str | None = None, n_waters: int = 0, trajectory: bool = False) -> None:
         self.shapes = {"pos": (2, n_replicas, n_atoms, 3), "vel": (2, n_replicas, n_atoms, 3),
                        "box": (2, n_replicas, 3, 3), "u": (n_replicas, n_states), "vol": (n_replicas,),
                        "won": (2, n_replicas, max(1, int(n_waters)))}
         self.owner = names is None
+        # Only the coordinates for output need a third, single-precision buffer. A single
+        # copy suffices: the controller takes its snapshot before advancing any replica.
+        if trajectory or (names is not None and "wrapped" in names):
+            self.shapes["wrapped"] = (n_replicas, n_atoms, 3)
+        dtypes = {k: np.dtype("f4" if k == "wrapped" else "f8") for k in self.shapes}
         self._owner_lock = None
         if self.owner:
-            total = sum(int(np.prod(s)) * 8 for s in self.shapes.values())
+            total = sum(int(np.prod(s)) * dtypes[k].itemsize for k, s in self.shapes.items())
             base = _shared_directory(total, fallback_dir)
             os.makedirs(base, exist_ok=True)
             remove_orphaned_arrays(base)
             self.directory, self._owner_lock = owned_directory(base)
-            self._paths = {k: os.path.join(self.directory, f"{k}.f8") for k in self.FIELDS}
+            self._paths = {k: os.path.join(self.directory, f"{k}.f{dt.itemsize}") for k, dt in dtypes.items()}
             mode = "w+"
         else:
             self.directory = None
             self._paths = dict(names)
             mode = "r+"
-        self._maps = {k: np.memmap(self._paths[k], dtype=np.float64, mode=mode, shape=self.shapes[k])
-                      for k in self.FIELDS}
+        self._maps = {k: np.memmap(self._paths[k], dtype=dt, mode=mode, shape=self.shapes[k])
+                      for k, dt in dtypes.items()}
+        self.wrapped = self._maps.get("wrapped")
         self.pos, self.vel, self.box, self.u, self.vol, self.won = (self._maps[k] for k in self.FIELDS)
         if self.owner:
             self.vel[:] = np.nan          # NaN velocities = "draw from Maxwell-Boltzmann"
@@ -293,7 +331,7 @@ class SharedArrays:
         return os.path.dirname(self._paths["pos"])
 
     def close(self) -> None:
-        self.pos = self.vel = self.box = self.u = self.vol = self.won = None
+        self.pos = self.vel = self.box = self.u = self.vol = self.won = self.wrapped = None
         self._maps = {}
         if self.owner and self.directory:
             shutil.rmtree(self.directory, ignore_errors=True)
@@ -314,10 +352,10 @@ def tail_summary(lrc: dict) -> dict:
 
 
 #: what a random stream of a worker is for
-INTEGRATOR_STREAM, BAROSTAT_STREAM, RELOCATION_STREAM, GCMC_STREAM, FLIP_STREAM = 0, 1, 2, 3, 4
+INTEGRATOR_STREAM, BAROSTAT_STREAM, RELOCATION_STREAM, GCMC_STREAM, FLIP_STREAM, BAR_STREAM = 0, 1, 2, 3, 4, 5
 
 
-def water_movers(spec, context, start: int = 0, worker_id: int = 0) -> tuple:
+def water_movers(spec, context, start: int = 0, worker_id: int = 0, *, backend=None, device=None) -> tuple:
     """The water moves of a leg on one Context: ``(mover of the water relocation moves, MD steps of a replica for
     which one move is attempted, mover of the grand canonical moves of water, its MD steps)``, None and 0 for moves
     the leg does not make. Each mover has a random stream of its own (``start`` and ``worker_id`` as for
@@ -329,13 +367,26 @@ def water_movers(spec, context, start: int = 0, worker_id: int = 0) -> tuple:
     mover, relocation_steps, gcmc, gcmc_steps = None, 0, None, 0
     if spec.relocation is not None:
         from cufep.sampling.relocation_mc import RelocationMover
+        from cufep.sampling.swap_spec import SwapAdapter, WaterSwapSpec
 
-        mover = RelocationMover(spec.relocation, context, stream_seed(spec.seed, start, worker_id, RELOCATION_STREAM))
+        seed = stream_seed(spec.seed, start, worker_id, RELOCATION_STREAM)
+        if isinstance(spec.relocation, WaterSwapSpec):
+            mover = SwapAdapter(spec, context, seed, backend=backend, device=device)
+        else:
+            mover = RelocationMover(spec.relocation, context, seed)
         relocation_steps = md_steps(spec.relocation.interval_ps, spec.timestep_fs)
     if spec.gcmc is not None:
         from cufep.sampling.gcmc import GcmcMover
 
-        gcmc = GcmcMover(spec.gcmc, context, stream_seed(spec.seed, start, worker_id, GCMC_STREAM))
+        seed = stream_seed(spec.seed, start, worker_id, GCMC_STREAM)
+        if spec.gcmc.ncmc is not None:
+            from cufep.sampling.gcncmc import GrandCanonicalMover
+
+            gcmc = GrandCanonicalMover(spec.gcmc, context, seed, spec.system_xml, spec.timestep_fs,
+                                       friction_per_ps=spec.friction_per_ps,
+                                       backend=backend_of(spec) if backend is None else backend, device=device)
+        else:
+            gcmc = GcmcMover(spec.gcmc, context, seed)
         gcmc_steps = md_steps(spec.gcmc.interval_ps, spec.timestep_fs)
     return mover, relocation_steps, gcmc, gcmc_steps
 
@@ -411,13 +462,26 @@ def backend_of(spec: LegSpec):
     from cufep.backends import get_backend
 
     kwargs = dict(precision=spec.precision, platform=spec.platform, cpu_threads=spec.cpu_threads)
-    if spec.backend in ("cupotential", "cupo"):
+    if spec.backend in ("cupotential", "cupo", "nv"):
         kwargs.update(integrator=spec.integrator, box_safety=spec.box_safety)
     return get_backend(spec.backend, **kwargs)
 
 
+def integrator_of(spec: LegSpec, backend, seed):
+    """Use the same velocity convention in pool workers and inline windows."""
+    import openmm.unit as u
+
+    integrator = backend.make_integrator(spec.temperature_K * u.kelvin, spec.friction_per_ps / u.picosecond,
+                                         spec.timestep_fs * u.femtosecond, seed=seed)
+    if not spec.remove_com:
+        from cufep.sampling.grandfep import disable_com_removal
+
+        disable_com_removal(integrator)
+    return integrator
+
+
 class ReplicaWorker:
-    """Owns one Context and advances replicas on request."""
+    """Advance replicas on the selected backend, with separate stock OpenMM trials for NCMC."""
 
     def __init__(self, spec: LegSpec, device: int | None, arrays: SharedArrays, worker_id: int = 0,
                  start: int = 0) -> None:
@@ -444,11 +508,12 @@ class ReplicaWorker:
             else:
                 system.addForce(self.backend.make_isotropic_barostat(pressure, temperature,
                                                                      spec.barostat_frequency, seed=barostat_seed))
-        self.integrator = self.backend.make_integrator(temperature, spec.friction_per_ps / u.picosecond,
-                                                       spec.timestep_fs * u.femtoseconds, seed=seed)
+        self.integrator = integrator_of(spec, self.backend, seed)
         self.context = self.backend.make_context(system, self.integrator, device)
         self.states = spec.lambda_states()
-        pressure_for_u = spec.pressure_bar if spec.barostat != "none" else None
+        # GrandFEP detects equilibration from U/kT in each window. The pV term cancels in
+        # exchanges but would change that time series. The barostat itself remains active.
+        pressure_for_u = spec.pressure_bar if spec.has_barostat and not spec.bar_precalculation else None
         self.evaluator = make_state_evaluator(self.context, self.states, spec.temperature_K, pressure_for_u)
         self.temperature = temperature
         self.lrc = None
@@ -456,8 +521,8 @@ class ReplicaWorker:
             from cufep.alchemy.lrc import TailEnergy
             self.lrc = TailEnergy.from_dict(spec.lrc)
         # the water moves of the leg on this Context (water_movers)
-        self.mover, self.relocation_steps, self.gcmc, self.gcmc_steps = water_movers(spec, self.context, start,
-                                                                                     worker_id)
+        self.mover, self.relocation_steps, self.gcmc, self.gcmc_steps = water_movers(
+            spec, self.context, start, worker_id, backend=self.backend, device=device)
         # and its terminal flip moves (flip_mover)
         self.flip, self.flip_steps = flip_mover(spec, self.context, start, worker_id)
         # the restraint between groups whose six coordinates are recorded for every configuration
@@ -488,16 +553,19 @@ class ReplicaWorker:
         return f"{self.spec.backend}/{platform.getName()} on {device} (index {index}){moves}"
 
     def run(self, cur: int, assignments: list[tuple[int, int]], iteration: int, record: bool,
-            steps: int | None = None) -> dict:
-        """Advance replicas ``[(replica, state_index), ...]`` by one iteration."""
+            steps: int | Segment | None = None, capture: bool = False) -> dict:
+        """Advance replicas by one iteration, or to the next exchange/sample in the GrandFEP protocol."""
         from cufep.sampling.relocation_mc import attempts_due
         from cufep.sampling.states import set_state
 
         u = self._u
         t_start = time.perf_counter()
         arrays, nxt = self.arrays, 1 - cur
-        n_steps = self.spec.steps_per_iteration if steps is None else int(steps)
+        segment = steps if isinstance(steps, Segment) else None
+        n_steps = self.spec.steps_per_iteration if steps is None else (segment.steps if segment else int(steps))
         self.spec.check_segment(n_steps)            # the sampler checks it first; this is the last line
+        before = segment.water_at if segment and segment.water_at is not None else n_steps
+        proposal = {"equilibration": segment.equilibration} if segment else {}
         out: dict = {"recorded": None}
         for replica, state_index in assignments:
             self.doing = f"replica {replica} (state {state_index}), loading it"
@@ -516,25 +584,37 @@ class ReplicaWorker:
                 self.gcmc.set_on(arrays.won[cur, replica] > 0.5)
             if n_steps > 0:
                 self.doing = f"replica {replica} (state {state_index}), the MD of the iteration"
-                self.integrator.step(n_steps)
+                self.integrator.step(before)
             self.doing = f"replica {replica} (state {state_index}), the moves after the MD"
             if self.mover is not None and n_steps > 0:
                 # the water relocation moves in the state the replica is simulated in, before the
                 # energies of this iteration are taken (cufep.sampling.relocation_mc)
-                for _ in range(attempts_due(iteration, n_steps, self.relocation_steps)):
-                    move = self.mover.attempt(state)
+                tries = int(segment.water_at is not None) if segment else attempts_due(
+                    iteration, n_steps, self.relocation_steps)
+                for _ in range(tries):
+                    move = self.mover.attempt(state, **proposal)
                     out.setdefault("relocation", []).append(
                         (int(state_index), move["direction"], bool(move["accepted"])))
+                    if "trial" in move:
+                        out.setdefault("ncmc", []).append((int(state_index), move["trial"]))
             if self.gcmc is not None and n_steps > 0:
                 # the grand canonical moves in the state the replica is simulated in (cufep.sampling.gcmc)
                 from cufep.sampling.gcmc import COUNTS
 
-                for _ in range(attempts_due(iteration, n_steps, self.gcmc_steps)):
-                    counts = self.gcmc.attempt(state)
+                tries = int(segment.water_at is not None) if segment else attempts_due(
+                    iteration, n_steps, self.gcmc_steps)
+                for _ in range(tries):
+                    counts = self.gcmc.attempt(state, **proposal)
                     out.setdefault("gcmc", []).append((int(state_index), [int(counts[key]) for key in COUNTS]))
-            if self.flip is not None and n_steps > 0:
+                    if "trial" in counts:
+                        out.setdefault("ncmc", []).append((int(state_index), counts["trial"]))
+            if before < n_steps:
+                self.doing = f"replica {replica} (state {state_index}), the MD after the water proposal"
+                self.integrator.step(n_steps - before)
+            if self.flip is not None and n_steps > 0 and (not segment or segment.sample):
                 # the terminal flip moves in the state the replica is simulated in (cufep.sampling.terminal_flip)
-                for _ in range(attempts_due(iteration, n_steps, self.flip_steps)):
+                flip_period = self.spec.steps_per_iteration if segment else n_steps
+                for _ in range(attempts_due(iteration, flip_period, self.flip_steps)):
                     move = self.flip.attempt(state)
                     out.setdefault("flip", []).append((int(state_index), int(move["group"]), bool(move["accepted"])))
             self.doing = f"replica {replica} (state {state_index}), its configuration and the energies of every state"
@@ -559,6 +639,13 @@ class ReplicaWorker:
                 on = self.gcmc.on
                 arrays.won[nxt, replica] = on
                 off = self.gcmc.waters[~on].reshape(-1)
+            if segment and not segment.sample:
+                continue
+            if capture:
+                # Keep the unwrapped positions above for MD and checkpointing. Let OpenMM
+                # translate whole molecules before reducing the output precision.
+                frame = self.context.getState(getPositions=True, enforcePeriodicBox=True)
+                arrays.wrapped[replica] = frame.getPositions(asNumpy=True).value_in_unit(u.nanometer)
             if self.spec.site is not None:
                 # the numbers of the binding site of this configuration, by the state it was simulated in
                 from cufep.sampling.site import site_numbers
@@ -586,6 +673,8 @@ class ReplicaWorker:
         return out
 
     def close(self) -> None:
+        # The water movers hold the live Context and, for NCMC, a second one.
+        self.mover = self.gcmc = None
         del self.context
         del self.integrator
 
@@ -626,8 +715,7 @@ def worker_main(conn, spec: LegSpec, device: int | None, shm_names: dict, worker
             if msg[0] == "stop":
                 break
             if msg[0] == "run":
-                _cmd, cur, assignments, iteration, record, steps = msg
-                result = worker.run(cur, assignments, iteration, record, steps)
+                result = worker.run(*msg[1:])
                 conn.send(("done", result))
             elif msg[0] == "window":                     # one window of the adaptive precalculation
                 from cufep.alchemy.schedule import run_window

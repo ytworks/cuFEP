@@ -1,0 +1,12 @@
+compound,sdf_record,formal_charge,exp_dg_kcal_mol,fepplus_dg_kcal_mol,selection_rule
+cmpd_16,cmpd 16,0,-10.330,-10.100,only record of the compound (neutral)
+cmpd_9,cmpd 9,0,-7.920,-8.310,only record of the compound (neutral)
+cmpd_13,cmpd 13,0,-10.150,-11.440,only record of the compound (neutral)
+cmpd_14,cmpd 14,0,-7.820,-7.350,only record of the compound (neutral)
+cmpd_15,cmpd 15,0,-9.610,-9.430,only record of the compound (neutral)
+cmpd_7,cmpd 7,0,-9.410,-7.070,only record of the compound (neutral)
+cmpd_17,cmpd 17,0,-10.740,-11.190,only record of the compound (neutral)
+cmpd_11,cmpd 11,0,-9.190,-9.670,only record of the compound (neutral)
+cmpd_12,cmpd 12,0,-9.190,-10.530,only record of the compound (neutral)
+cmpd_10,cmpd 10,0,-9.190,-10.300,only record of the compound (neutral)
+cmpd_8,cmpd 8,0,-6.860,-5.040,only record of the compound (neutral)

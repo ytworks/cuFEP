@@ -1,4 +1,4 @@
-"""A benchmark set as configuration files, run one compound after another, the next one prepared meanwhile.
+"""A benchmark set as configuration files, run one compound after another or as one parallel RBFE network.
 
 Every compound of the set (an absolute benchmark: a ligand; a relative benchmark: an edge of its network) gets a
 configuration file of its own, an ordinary configuration of ``cufep run`` or ``cufep rbfe run``: the inputs of the set,
@@ -20,6 +20,9 @@ preparation is hidden):
   water completely, a compound in a bilayer its charges (and the rest at its turn, where the relaxation of the bilayer
   in ``Modeller.addMembrane`` runs on the GPU as it does in a run alone). A compound whose preparation failed is not
   given to the GPUs; the reason is kept and the next goes on.
+
+With ``--parallel-edges`` the checked configuration of the set goes to the RBFE scheduler as a single network.
+All selected edges are prepared before the scheduler starts. The network shares one MPS daemon and one job queue.
 """
 from __future__ import annotations
 
@@ -31,6 +34,8 @@ import time
 from pathlib import Path
 
 import yaml
+
+from cufep.benchmarks.runner import benchmark_entry
 
 #: the directory of the configuration files under the directory of the set, and its index
 CONFIG_DIR = "configs"
@@ -89,15 +94,28 @@ def settings_differences(written: dict, given: dict) -> list[str]:
     setting (``name: written -> given``); empty when they are the same."""
     a, b = _flat(written), _flat(given)
     return [f"{key}: {a.get(key, 'not set')} (the files) -> {b.get(key, 'not set')} (this command)"
-            for key in sorted(set(a) | set(b)) if a.get(key) != b.get(key)]
+            for key in sorted(set(a) | set(b)) if key not in a or key not in b or a[key] != b[key]]
 
 
-def merged(base: dict, top: dict) -> dict:
+def merged(base: dict, top: dict, *, _path=()) -> dict:
     """``base`` with the settings of ``top`` in place of its own (sections merged, other values replaced)."""
     out = copy.deepcopy(base)
+    # Dumped examples carry instantaneous GCMC defaults. A switch of mover gets
+    # the same defaults as a direct RBFE YAML, retaining explicit overrides.
+    if _path == ("sampling", "gcmc") and top.get("ncmc") is not None:
+        from cufep.rbfe.config import disabled_ncmc
+
+        if disabled_ncmc(top["ncmc"]):
+            top = {**top, "ncmc": None}
+        elif base.get("ncmc") is None:
+            for key in ("attempts", "batch_size", "interval_ps"):
+                out.pop(key, None)
+    if (_path == ("sampling",) and isinstance(top.get("water_swap"), dict)
+            and top["water_swap"].get("enabled") and "gcmc" not in top):
+        out.pop("gcmc", None)
     for key, value in top.items():
         if isinstance(value, dict) and isinstance(out.get(key), dict):
-            out[key] = merged(out[key], value)
+            out[key] = merged(out[key], value, _path=(*_path, key))
         else:
             out[key] = copy.deepcopy(value)
     return out
@@ -127,13 +145,16 @@ def set_configuration(name: str, protocol: str, tier: str, out_dir, settings: di
         data = absolute_input_paths(data, input_paths(protocol), Path.cwd())
         Config.model_validate(data)
         return data
-    from cufep.benchmarks.relative import benchmark_rbfe_data
-    from cufep.rbfe.config import RbfeConfig
+    from cufep.benchmarks.relative import benchmark_rbfe_data, validate_benchmark_rbfe
 
-    data = merged(benchmark_rbfe_data(name, tier, out_dir), settings)
+    base = benchmark_rbfe_data(name, tier, out_dir)
+    data = merged(base, settings)
     data = absolute_input_paths(data, input_paths(protocol), Path.cwd())
-    config = RbfeConfig.model_validate(data)
+    config = validate_benchmark_rbfe(data, tier)
+    if benchmark_entry(name, protocol).get("rbfe_edges") and data["network"]["edges"] != base["network"]["edges"]:
+        raise BenchmarkFilesError(f"{name}: network.edges is fixed by the published benchmark map")
     data["lambda_schedule"]["adaptive"].setdefault("initial_windows", config.lambda_schedule.adaptive.initial_windows)
+    data["lambda_schedule"]["adaptive"].setdefault("bar_window_ps", config.lambda_schedule.adaptive.bar_window_ps)
     return data
 
 
@@ -184,6 +205,7 @@ def write_files(name: str, protocol: str, tier: str, out_dir, settings_file=None
     the set is absolute in every file. Refused if the index is there: those files are run as they are."""
     from cufep.run import lock_output_directory
 
+    benchmark_entry(name, protocol)
     out_dir = Path(out_dir).resolve()
     given = _given(protocol, settings_file, settings)  # a settings file is refused before anything is made
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -256,15 +278,7 @@ def _compounds_of_the_set(protocol: str, whole) -> list[str]:
     return [edge_name(*e) for e in (whole.network.edges or [])]
 
 
-def _flat(data: dict, path: str = "") -> dict:
-    out = {}
-    for key, value in data.items():
-        name = f"{path}.{key}" if path else key
-        out.update(_flat(value, name) if isinstance(value, dict) else {name: value})
-    return out
-
-
-def load_files(out_dir, index: dict) -> tuple[object, list[tuple[str, object]], dict[str, str]]:
+def load_files(out_dir, index: dict, *, selected=None) -> tuple[object, list[tuple[str, object]], dict[str, str]]:
     """(the configuration of the set, (name, configuration) of every compound whose file can be read, the reason for
     every compound whose file cannot), read as ``cufep run`` or ``cufep rbfe run`` reads a file. Refused before
     anything runs where the files are not those of one set (reviews of 4b40bcb and be20e03): the compounds of the
@@ -296,6 +310,8 @@ def load_files(out_dir, index: dict) -> tuple[object, list[tuple[str, object]], 
     selection = {".".join(key) for key in SELECTION[protocol]}
     problems, compounds, unreadable = [], [], {}
     for entry in index["compounds"]:
+        if selected is not None and entry["name"] not in selected:
+            continue
         try:
             cfg = load(folder / entry["file"])
         except Exception as exc:  # noqa: BLE001  that compound fails, the others run
@@ -550,14 +566,22 @@ RUN_COMPOUND = _run_compound
 STOPPED_IN_ITS_RUN = "its run in the set began and did not end (the set was stopped)"
 
 
+def check_parallel_edges(protocol: str, parallel_edges: bool) -> None:
+    if parallel_edges and protocol != "rbfe":
+        raise BenchmarkFilesError("--parallel-edges requires --protocol rbfe")
+
+
 def run_benchmark(name: str, protocol: str, tier: str, out_dir, settings_file=None, settings: dict | None = None,
-                  only=None, log=None) -> tuple[object, list[str], str]:
+                  only=None, log=None, *, parallel_edges: bool = False) -> tuple[object, list[str], str]:
     """`cufep benchmark run`: inside one lock of the directory of the set, the configuration files written if the
     directory has none (or the index there checked against ``name``, ``protocol`` and ``tier``), run, the results of the
     set put together and the report written from them (review of be20e03: the files were written before the lock and
-    the report after it). Returns (the summary of the set, what failed, the report)."""
+    the report after it).
+    Returns (the summary of the set, what failed, the report)."""
     from cufep.run import _Log, lock_output_directory
 
+    check_parallel_edges(protocol, parallel_edges)
+    benchmark_entry(name, protocol)
     out_dir = Path(out_dir).resolve()
     given = _given(protocol, settings_file, settings)  # a settings file is refused before anything is made
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -579,7 +603,8 @@ def run_benchmark(name: str, protocol: str, tier: str, out_dir, settings_file=No
         if wrong:
             raise BenchmarkFilesError(f"{config_dir(out_dir)} holds the configuration files of another set: "
                                       + ", ".join(wrong))
-        summary, failed = _run_files(out_dir, index, only, log or _Log(out_dir / "cufep.log"))
+        options = {"parallel_edges": True} if parallel_edges else {}
+        summary, failed = _run_files(out_dir, index, only, log or _Log(out_dir / "cufep.log"), **options)
         if protocol == "rbfe":
             from cufep.benchmarks.relative import report
         else:
@@ -602,7 +627,7 @@ def run_files(out_dir, only=None, log=None) -> tuple[object, list[str]]:
         lock.close()
 
 
-def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]]:
+def _run_files(out_dir: Path, index: dict, only, log, *, parallel_edges=False) -> tuple[object, list[str]]:
     """The run of a set inside its lock: the files read and checked, the auto settings resolved once, the checks a run
     makes before it writes made for every compound, the records of the set written; then the compounds in the order of
     the set, each prepared ahead by the worker process while the one before it runs (nothing of one that is prepared
@@ -621,12 +646,28 @@ def _run_files(out_dir: Path, index: dict, only, log) -> tuple[object, list[str]
     # (the files of the set read from its own configs/, never through a link: review of 97b74b9)
     refuse_links_on_the_way(out_dir, [config_dir(out_dir)])
     protocol = index["protocol"]
-    whole, compounds, unreadable = load_files(out_dir, index)
     listed = [entry["name"] for entry in index["compounds"]]
     unknown = sorted(set(only or []) - set(listed))
     if unknown:
         raise BenchmarkFilesError(f"not compounds of the benchmark in {config_dir(out_dir)}: {', '.join(unknown)}")
     chosen = [n for n in listed if not only or n in only]
+    if parallel_edges and only:
+        whole, compounds, unreadable = load_files(out_dir, index, selected=set(chosen))
+    else:
+        whole, compounds, unreadable = load_files(out_dir, index)
+    if parallel_edges:
+        from cufep.benchmarks.relative import experiment
+        from cufep.rbfe.run import _run
+
+        # load_files established that each file differs from the set only by the selection.
+        # Do not silently run a missing or unreadable edge from the set's configuration.
+        if unreadable:
+            raise BenchmarkFilesError("; ".join(unreadable.values()))
+        # The network driver checks both selected legs and results it combines, records interruptions,
+        # and resumes samples. The caller holds the lock through the benchmark report.
+        summary = _run(whole, out_dir, False, log, only_edges=chosen if only else None,
+                       experiment=experiment(index["benchmark"]))
+        return summary, summary["failed_in_this_run"]
     t0 = time.time()
     resolved, report, protein, ligands = _resolved(protocol, whole, out_dir, log)
     # the checks before anything is written, of the compounds that are to run: one whose file cannot be read does not

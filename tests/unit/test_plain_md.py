@@ -15,17 +15,152 @@ def settings(**changes):
     return equilibrate.EquilibrationSettings(**values)
 
 
-def test_the_unrestrained_md_runs_on_the_backend_of_the_leg(other_backend):
-    """Minimisation, NVT and NPT run on stock OpenMM; the unrestrained MD, and only it, on the backend
-    that the configuration names."""
+@pytest.mark.parametrize("production", [0., .0004])
+def test_all_pre_equilibration_steps_run_on_the_backend_of_the_leg(other_backend, monkeypatch, production):
+    """A held complex can finish at NPT. The stock minimiser must advance neither kind of leg."""
+    from cufep.backends.openmm_stock import StockBackend
+
+    steps = []
+    make = StockBackend.make_integrator
+
+    def instrument(self, *args, **kwargs):
+        integrator = make(self, *args, **kwargs)
+        advance = integrator.step
+
+        def counted(n):
+            steps.append((self.name, n, integrator.getStepSize().value_in_unit(unit.femtosecond)))
+            advance(n)
+
+        integrator.step = counted
+        return integrator
+
+    monkeypatch.setattr(StockBackend, "make_integrator", instrument)
     system, positions, box = lj_particles()
     lines = []
-    result = equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(), None, lines.append)
-    assert other_backend.contexts == 1                       # the Context of the unrestrained MD
+    result = equilibrate.pre_equilibrate(system, positions, box, list(range(8)),
+                                         settings(production_ns=production), None, lines.append)
+    assert steps == [("cupotential", 5000, 1.)] + [("cupotential", 25, 4.)] * (6 if production else 2)
+    assert result.backend == "cupotential"
     assert set(other_backend.asked) == {"openmm", "cupotential"}
     assert result.notes == [] and result.timestep_fs == 4.0
-    assert result.frames.shape == (4, 8, 3) and result.simulated_ns == pytest.approx(0.0004)
+    assert result.frames.shape == (4 if production else 1, 8, 3) and result.simulated_ns == pytest.approx(production)
     assert not [line for line in lines if "stock OpenMM" in line]
+
+
+@pytest.mark.parametrize("leg,filename", [("solvent", "equil.npz"), ("complex", "restraint_equil.npz")])
+def test_missing_preparation_cannot_hide_an_old_abfe_equilibration(tmp_path, leg, filename):
+    from types import SimpleNamespace
+
+    from cufep.config.schema import Config
+    from cufep.run import check_before_writing
+    from cufep.workflow import WorkflowError
+
+    cfg = Config.model_validate({"system": {"protein": "protein.pdb", "ligand": "ligand.sdf"},
+                                 "membrane": {"enabled": True, "complex_leg": "water"}})
+    path = tmp_path / "lig" / "repeat_0" / leg / filename
+    path.parent.mkdir(parents=True)
+    np.savez(path, backend="cupotential")
+    with pytest.raises(WorkflowError, match="prep/prep.json"):
+        check_before_writing(cfg, [SimpleNamespace(name="lig")], [("lig", 0, leg)], tmp_path, True, print)
+    assert not (tmp_path / "resolved_config.yaml").exists()
+
+
+def test_retained_abfe_restraint_needs_its_original_equilibration_even_on_reschedule(tmp_path):
+    from types import SimpleNamespace
+
+    from cufep.config.schema import Config
+    from cufep.run import check_before_writing
+    from cufep.workflow import WorkflowError
+
+    cfg = Config.model_validate({"system": {"protein": "protein.pdb", "ligand": "ligand.sdf"},
+                                 "restraints": {"selection": "auto"}})
+    path = tmp_path / "lig" / "repeat_0" / "complex" / "restraint.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("{}")
+    for reschedule in (False, True):
+        with pytest.raises(WorkflowError, match="equil.npz.*new output.dir"):
+            check_before_writing(cfg, [SimpleNamespace(name="lig")], [("lig", 0, "complex")], tmp_path,
+                                 reschedule, print)
+    assert path.read_text() == "{}" and not (tmp_path / "resolved_config.yaml").exists()
+
+
+def test_explicit_stock_pre_equilibration_reports_the_backend_change(tmp_path):
+    import json
+
+    from cufep.config.schema import Config
+    from cufep.workflow import WorkflowError, check_equil_file, equil_made_with
+
+    data = {"system": {"protein": "p", "ligand": "l"}}
+    stock = Config.model_validate({**data, "backend": {"name": "openmm"}})
+    path = tmp_path / "equil.npz"
+    np.savez(path, made_with=json.dumps(equil_made_with(stock, "solvent", False, 7)))
+    with np.load(path) as eq, pytest.raises(WorkflowError, match="backend: openmm -> cupotential"):
+        check_equil_file(eq, path, Config.model_validate(data), "solvent", False, 7)
+
+
+def test_initial_md_rejection_of_gcncmc_does_not_advise_disabling_gcmc(tmp_path):
+    import json
+
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.run import check_pre_equilibrations
+    from cufep.workflow import WorkflowError, equil_made_with, leg_seed
+
+    cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"},
+                                     "sampling": {"gcmc": {"ncmc": {}}}})
+    path = tmp_path / "edges" / "a~b" / "repeat_0" / "complex" / "equil.npz"
+    path.parent.mkdir(parents=True)
+    made = equil_made_with(cfg, "complex", False, leg_seed(cfg, 0, "complex"))
+    del made["initial_md_backend"]
+    np.savez(path, made_with=json.dumps(made))
+    info = {"legs": {"complex": {"barostat": "isotropic"}}}
+    with pytest.raises(WorkflowError, match="predates backend") as error:
+        check_pre_equilibrations(cfg, tmp_path, [("a", "b")], {"a~b": info}, ["complex"])
+    assert "sampling.gcmc.enabled" not in str(error.value)
+
+
+def test_old_stock_nvt_cannot_seed_a_new_plugin_run(tmp_path):
+    import json
+
+    from cufep.config.schema import Config
+    from cufep.workflow import WorkflowError, check_equil_file, equil_made_with
+
+    cfg = Config.model_validate({"system": {"protein": "protein.pdb", "ligand": "ligand.sdf"}})
+    original = equil_made_with(cfg, "solvent", False, 7)
+    original.pop("initial_md_backend", None)
+    path = tmp_path / "equil.npz"
+    # Older versions only identified the backend of the MD *after* NPT.
+    np.savez(path, made_with=json.dumps(original), backend="cupotential")
+    before = path.read_bytes()
+    with np.load(path) as eq, pytest.raises(WorkflowError, match="new output.dir"):
+        check_equil_file(eq, path, cfg, "solvent", False, 7)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("keep", [None, "schedule.yaml", "start_configs.npz"])
+def test_removing_old_equilibration_cannot_admit_its_stock_window_starts(tmp_path, keep):
+    from cufep.alchemy.schedule import fixed_schedule
+    from cufep.rbfe.config import RbfeConfig
+    from cufep.rbfe.leg import STAGES, hybrid_settings
+    from cufep.rbfe.run import check_pre_equilibrations
+    from cufep.workflow import WorkflowError, publish_windows
+
+    cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"}})
+    leg = tmp_path / "edges" / "a~b" / "repeat_0" / "solvent"
+    leg.mkdir(parents=True)
+    schedule = fixed_schedule(STAGES, {"morph": 2}, rest2_scale=cfg.sampling.rest2.scale)
+    xyz = np.zeros((1, 3))
+    record = {"settings": hybrid_settings(cfg, "solvent"), "start_backend": "openmm"}
+    publish_windows(leg, schedule, [(xyz, 3 * np.eye(3), xyz)] * len(schedule.states), record, leg="solvent")
+    if keep:
+        for name in ("schedule.yaml", "start_configs.npz"):
+            if name != keep:
+                (leg / name).unlink()
+    args = (cfg, tmp_path, [("a", "b")], {"a~b": {}}, ["solvent"])
+    before = {p.name: p.read_bytes() for p in leg.iterdir()}
+    with pytest.raises(WorkflowError, match=r"equil.npz.*--reschedule"):
+        check_pre_equilibrations(*args)
+    check_pre_equilibrations(*args, reschedule=True)
+    assert {p.name: p.read_bytes() for p in leg.iterdir()} == before
 
 
 def test_a_backend_that_cannot_run_the_system_leaves_the_md_to_stock_openmm(other_backend):
@@ -146,6 +281,94 @@ def test_the_plain_md_runs_the_backend_in_the_precision_of_the_alchemical_run(ot
     assert [backend_precision("openmm", p) for p in ("mixed", "single", "double")] == ["mixed", "single", "double"]
 
 
+@pytest.mark.parametrize("fallback", ["openmm", "none"])
+def test_the_box_after_restrained_npt_can_require_a_new_fallback(other_backend, monkeypatch, fallback):
+    """The 1 nm cutoff fits at 3.01 nm. A contraction to 2.99 nm still fits stock OpenMM."""
+    system, positions, box = lj_particles(edge=3.01)
+    state_arrays = equilibrate._state_arrays
+    prepare = other_backend.prepare_system
+
+    def shrink(ctx):
+        x, v, cell = state_arrays(ctx)
+        if other_backend.contexts == 2:  # NPT
+            cell[2, 2] = 2.99
+        return x, v, cell
+
+    def check(self, system, device_index=None):
+        if system.getDefaultPeriodicBoxVectors()[2][2].value_in_unit(unit.nanometer) < 3.:
+            raise BackendError("box below 3 x cutoff")
+
+    def checked(self, system, device_index=None):
+        self.check_system(system, device_index=device_index)  # as the plugin does again at Context creation
+        return prepare(self, system, device_index)
+
+    monkeypatch.setattr(equilibrate, "_state_arrays", shrink)
+    monkeypatch.setattr(other_backend, "check_system", check)
+    monkeypatch.setattr(other_backend, "prepare_system", checked)
+    lines = []
+    args = (system, positions, box, [0], settings(fallback=fallback, barostat_frequency=1000), None, lines.append)
+    if fallback == "none":
+        with pytest.raises(BackendError, match="box below 3 x cutoff.*backend.fallback is none"):
+            equilibrate.pre_equilibrate(*args)
+        assert not lines
+    else:
+        result = equilibrate.pre_equilibrate(*args)
+        assert result.backend == "openmm" and result.frame_boxes[0, 2, 2] == pytest.approx(2.99)
+        assert "box below 3 x cutoff" in lines[0] and "box below 3 x cutoff" in result.notes[0]
+    assert other_backend.contexts == 2
+
+
+@pytest.mark.parametrize("part", ["positions", "velocities", "box"])
+def test_a_nonfinite_npt_state_cannot_be_the_only_frame_of_equilibration(monkeypatch, part):
+    system, positions, box = lj_particles()
+    state_arrays = equilibrate._state_arrays
+
+    def corrupt(ctx):
+        import openmm as mm
+
+        x, v, cell = state_arrays(ctx)
+        if any(isinstance(f, mm.MonteCarloBarostat) for f in ctx.getSystem().getForces()):
+            dict(positions=x, velocities=v, box=cell)[part][0, 0] = np.nan
+        return x, v, cell
+
+    monkeypatch.setattr(equilibrate, "_state_arrays", corrupt)
+    with pytest.raises(equilibrate.EquilibrationError, match="non-finite.*NPT"):
+        equilibrate.pre_equilibrate(system, positions, box, [0],
+                                    settings(md_backend="openmm", production_ns=0., timestep_fs=2.))
+
+
+@pytest.mark.parametrize("restraints", [dict(restrained_atoms=[0]), dict(wall_atoms=[1], wall_half_width_nm=.2)])
+def test_membrane_contexts_reserve_box_space_and_only_free_md_removes_com(other_backend, monkeypatch, restraints):
+    import openmm as mm
+
+    system, positions, box = lj_particles()
+    system.addForce(mm.CMMotionRemover())
+    make, init = other_backend.make_context, other_backend.__init__
+    integrate = other_backend.make_integrator
+    seen = []
+
+    def plugin(self, box_safety=None, **kwargs):
+        init(self, **kwargs)
+        self.box_safety = box_safety
+
+    def integrator(self, *args, **kwargs):
+        obj = integrate(self, *args, **kwargs)
+        obj.frequency = []
+        obj.setComFrequency = obj.frequency.append
+        return obj
+
+    def context(self, system, integrator, device_index=None):
+        remover = any(isinstance(f, mm.CMMotionRemover) for f in system.getForces())
+        seen.append((self.box_safety, remover, integrator.frequency))
+        return make(self, system, integrator, device_index)
+
+    monkeypatch.setattr(other_backend, "__init__", plugin)
+    monkeypatch.setattr(other_backend, "make_integrator", integrator)
+    monkeypatch.setattr(other_backend, "make_context", context)
+    equilibrate.pre_equilibrate(system, positions, box, [0], settings(barostat="membrane", **restraints))
+    assert seen == [(1.3, False, [0]), (1.3, False, [0]), (1.3, True, [])]
+
+
 def test_the_backend_is_asked_about_the_box_the_md_starts_in_and_gets_the_system_in_that_box(other_backend,
                                                                                             monkeypatch):
     """Review of eb6f89f (P2). The backend was asked whether it can run a copy of the System in the box the MD
@@ -243,7 +466,7 @@ def test_a_pre_equilibration_can_hold_the_solute_where_it_was_given(monkeypatch)
     ends = equilibrate.pre_equilibrate(system, positions, box, list(range(8)),
                                        settings(md_backend="openmm", production_ns=0.0, hold_solute=True,
                                                 restrained_atoms=held_atoms), None, lambda line: None)
-    assert made == [(False, True, True), (True, True, True)]                  # NVT and NPT, both with the solute held
+    assert made == [(False, True, True), (False, True, True), (True, True, True)]  # minimisation, NVT, NPT
     assert ends.simulated_ns == 0.0 and ends.frames.shape == (1, 8, 3) and ends.backend == "openmm"
     assert np.allclose(ends.frames[0], ends.positions[list(range(8))], atol=1e-6) and ends.notes == []
     moved = np.linalg.norm(ends.positions - np.asarray(positions), axis=1)
@@ -565,7 +788,7 @@ def test_the_pre_equilibration_releases_the_cuda_runtime_after_every_context_it_
     system, positions, box = lj_particles()
     equilibrate.pre_equilibrate(system, positions, box, list(range(8)), settings(md_backend="openmm"), None,
                                 lambda line: None)
-    assert alive == [0, 0, 0]
+    assert alive == [0, 0, 0, 0]  # after minimisation, NVT, NPT and final MD
 
 
 def test_only_what_a_process_of_cufep_made_is_released(monkeypatch, tmp_path):

@@ -4,6 +4,10 @@
 [Overview](https://github.com/ytworks/cuFEP/wiki/Accuracy) ·
 [ABFE](https://github.com/ytworks/cuFEP/wiki/Accuracy-ABFE)
 
+The HSP90 Kung and BRD4 ASH106 benchmarks use the published directed maps.
+The [GrandFEP implementation](https://github.com/ytworks/cuFEP/pull/102#issuecomment-8215859773)
+is tracked separately. The tables below exclude smoke runs and interrupted calculations.
+
 Relative binding free energies (`cufep rbfe`) on the LOMAP network of each set used the defaults at the
 recorded commits, with 9 initial windows per leg and 5 ns of
 production per lambda window, one calculation per edge: TYK2 commit 172ef9f, A2A commit 773cb0f. dG of the compounds

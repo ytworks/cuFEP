@@ -93,6 +93,9 @@ class MappingConfig(_Section):
 
 
 class HybridAlchemyConfig(_Section):
+    lambda_path: Literal["openfe", "grandfep"] = "openfe"
+    #: Apply the homogeneous ligand-environment correction in the Hamiltonian, including MC and NPT.
+    ligand_lj_lrc: bool = False
     #: alpha of the soft-core Lennard-Jones of Gapsys et al. 2012 (OpenFE's softcore_alpha)
     softcore_alpha: float = Field(default=0.85, gt=0.0, le=1.0)
     #: the bonded terms between the atoms that are dummies at an end and the physical atoms. separated (the default;
@@ -103,6 +106,16 @@ class HybridAlchemyConfig(_Section):
 
 
 DEFAULT_RBFE_WINDOWS = 12
+BAR_PLACEMENTS = ("bar", "als_then_bar")
+
+
+class BarOptions(_Section):
+    """Bounds on one redistribution in stage lambda and as a fraction of the adjacent interval."""
+
+    ratio_threshold: float = Field(default=1.4, ge=1.0, strict=True, allow_inf_nan=False)
+    damping: float = Field(default=0.8, gt=0, le=1, strict=True)
+    max_shift: float = Field(default=0.08, gt=0, lt=1, strict=True)
+    max_relative_shift: float = Field(default=0.8, gt=0, lt=1, strict=True)
 
 
 class HybridAdaptiveConfig(_Section):
@@ -111,6 +124,11 @@ class HybridAdaptiveConfig(_Section):
     By default each leg starts from up to 12 windows and adapts independently (docs/rbfe.md).
     """
 
+    placement: Literal["overlap", "bar", "als_then_bar"] = "overlap"
+    bar_iterations: int = Field(default=5, ge=1, strict=True)
+    bar_exchange_ps: float = Field(default=0.8, gt=0.0, allow_inf_nan=False)
+    bar_window_ps: float | PrecalculationLengths = 1000.0
+    bar_options: BarOptions = Field(default_factory=BarOptions)
     overlap_threshold: float = Field(default=0.04, gt=0.0, lt=0.5)
     overlap_matrix: Literal["stage", "pair"] = "stage"
     candidates: int = Field(default=101, ge=3)
@@ -132,12 +150,67 @@ class HybridAdaptiveConfig(_Section):
     #: the precalculation of the solvent leg decides the windows of both legs (the paper's)
     legs: Literal["solvent", "each"] = "each"
 
+    @property
+    def uses_als(self) -> bool:
+        return self.placement in ("overlap", "als_then_bar")
+
+    @property
+    def uses_bar(self) -> bool:
+        return self.placement in BAR_PLACEMENTS
+
     @model_validator(mode="after")
     def _fit_default_start_to_limits(self):
+        if not self.uses_bar and (self.bar_iterations != 5 or self.bar_options != BarOptions()
+                                  or self.bar_exchange_ps != 0.8 or self.bar_window_ps != 1000.0):
+            raise ValueError("BAR options require lambda_schedule.adaptive.placement: bar or als_then_bar")
         if "initial_windows" not in self.model_fields_set:
-            # Keep this implicit so later overrides of either limit can also raise the count again.
-            self.__dict__["initial_windows"] = min(DEFAULT_RBFE_WINDOWS, self.candidates, self.max_windows)
+            # Direct BAR has no candidate grid. A preceding ALS pass still needs one.
+            limit = min(DEFAULT_RBFE_WINDOWS, self.max_windows)
+            self.__dict__["initial_windows"] = min(limit, self.candidates) if self.uses_als else limit
+        if self.uses_bar:
+            for leg in ("solvent", "complex"):
+                length = self.bar_window(leg)
+                if not math.isfinite(length) or length <= 0:
+                    raise ValueError(f"bar_window_ps must be positive and finite for the {leg} leg")
         return self
+
+    def bar_window(self, leg: str) -> float:
+        return float(_of_leg(self.bar_window_ps, leg))
+
+    def bar_steps(self, leg: str, timestep_fs: float, *, barostat_frequency: int | None = None) -> tuple[int, int]:
+        """Count complete exchanges and MD steps. Never shorten or extend a requested BAR round."""
+        if not math.isfinite(timestep_fs) or timestep_fs <= 0:
+            raise ValueError("BAR requires a positive finite timestep_fs")
+        exchanges = self.bar_window(leg) / self.bar_exchange_ps
+        if (not math.isfinite(exchanges) or round(exchanges) < 2
+                or not math.isclose(exchanges, round(exchanges), rel_tol=0., abs_tol=1e-9)):
+            raise ValueError(f"bar_window_ps for {leg} must be an integer multiple of bar_exchange_ps "
+                             "with at least two exchanges")
+        steps = 1000. * self.bar_exchange_ps / timestep_fs
+        if (not math.isfinite(steps) or round(steps) < 1
+                or not math.isclose(steps, round(steps), rel_tol=0., abs_tol=1e-9)):
+            raise ValueError(f"bar_exchange_ps must span a whole number of MD steps at {timestep_fs:g} fs")
+        if barostat_frequency is not None:
+            from cufep.steps import barostat_segment_problem
+
+            problem = barostat_segment_problem(round(steps), barostat_frequency,
+                                               "lambda_schedule.adaptive.bar_exchange_ps")
+            if problem:
+                raise ValueError(problem)
+        return round(exchanges), round(steps)
+
+    def bar_initial_lambda(self) -> list[float]:
+        """The first continuous BAR schedule, with no rounding to ALS candidates."""
+        values = self.initial_windows
+        n = values if isinstance(values, int) else len(values)
+        if n < 2 or n > self.max_windows:
+            raise ValueError(f"initial_windows must have at least two windows and at most max_windows "
+                             f"({self.max_windows}), got {n}")
+        if isinstance(values, int):
+            return [i / (n - 1) for i in range(n)]
+        if values[0] != 0 or values[-1] != 1 or not all(x < y for x, y in zip(values, values[1:])):
+            raise ValueError("initial_windows must increase strictly from 0 to 1")
+        return list(values)
 
     def window(self, leg: str) -> float:
         return float(_of_leg(self.window_ps, leg))
@@ -191,7 +264,7 @@ class HybridLambdaSchedule(_Section):
         keeps) start with that MD."""
         if self.start_configurations == "precalculation":
             return ["complex", "solvent"]
-        return self.precalculated_legs()
+        return self.precalculated_legs() if self.adaptive.uses_als else []
 
     def windows_of(self, leg: str) -> int | list[float]:
         """The windows of ``leg`` in fixed mode."""
@@ -211,22 +284,29 @@ class HybridLambdaSchedule(_Section):
         return v if isinstance(v, LegWindows) else _check_stage(v)
 
 
-def initial_window_problems(schedule: HybridLambdaSchedule, gamd: bool = False, rest2_scale: float = 1.0) -> list[str]:
+def initial_window_problems(schedule: HybridLambdaSchedule, gamd: bool = False, rest2_scale: float = 1.0,
+                            rest2_schedule: str = "lambda_linear") -> list[str]:
     """REST2 and GaMD need an interior window on the single morph stage of each leg, including the first
     placement of an adaptive schedule. Why adaptive lambda scheduling could not start from
     ``initial_windows`` (review of PR #17: nine windows to
     start with and ``max_windows: 2`` were accepted, and the precalculation ran nine): the windows must be
-    candidates, and no more than ``max_windows``. The rule of the ABFE
+    candidates for overlap placement, and no more than ``max_windows``. The rule of the ABFE
     (:func:`cufep.config.schema.initial_window_problems`)."""
     from cufep.alchemy.candidates import initial_window_indices
     from cufep.engine.protocol import rest2_scale_along_leg
 
     def heated(values):
+        if rest2_schedule != "lambda_linear":
+            # The middle window(s) reach the peak independently of their lambda values.
+            return any(True for _ in values)
         # A point so close to an endpoint that the scale rounds to 1 does not heat the replica.
         return any(rest2_scale_along_leg(["morph"], "morph", x, rest2_scale) > 1 for x in values)
 
     if schedule.mode != "adaptive":
         problems = []
+        if schedule.adaptive.uses_bar:
+            problems.append(f"lambda_schedule.adaptive.placement: {schedule.adaptive.placement} "
+                            "needs lambda_schedule.mode: adaptive")
         for leg in ("complex", "solvent"):
             windows = schedule.windows_of(leg)
             n = windows if isinstance(windows, int) else len(windows)
@@ -238,22 +318,45 @@ def initial_window_problems(schedule: HybridLambdaSchedule, gamd: bool = False, 
                                 "Give lambda_schedule.windows at least 3 windows including both endpoints")
         return problems
     a = schedule.adaptive
-    try:
-        indices = initial_window_indices(a.initial_windows, a.candidates)
-    except ValueError as exc:
-        return [f"lambda_schedule.adaptive.initial_windows: {exc} (lambda_schedule.adaptive.candidates = "
-                f"{a.candidates})"]
-    n = len(indices)
+    if not a.uses_als:
+        try:
+            values = a.bar_initial_lambda()
+        except ValueError as exc:
+            return [f"lambda_schedule.adaptive.{exc}"]
+    else:
+        try:
+            indices = initial_window_indices(a.initial_windows, a.candidates)
+        except ValueError as exc:
+            return [f"lambda_schedule.adaptive.initial_windows: {exc} (lambda_schedule.adaptive.candidates = "
+                    f"{a.candidates})"]
+        values = [i / (a.candidates - 1) for i in indices]
+    n = len(values)
     if n > a.max_windows:
         return [f"lambda_schedule.adaptive.initial_windows gives {n} lambda windows to start with, more than "
                 f"lambda_schedule.adaptive.max_windows = {a.max_windows}"]
     if gamd and n < 3:
         return ["sampling.gamd.enabled needs an intermediate window in lambda_schedule.adaptive.initial_windows. "
                 "The boost is zero at both ends"]
-    if rest2_scale > 1 and not heated(i / (a.candidates - 1) for i in indices[1:-1]):
+    if rest2_scale > 1 and not heated(values[1:-1]):
         return ["REST2 needs an intermediate window with scale above 1 in lambda_schedule.adaptive.initial_windows. "
                 "Use at least 3 windows and set max_windows to at least 3"]
     return []
+
+
+class GcmcNcmcConfig(_Section):
+    """GrandFEP GCNCMC. Presence of this section enables the protocol."""
+
+    ligand_atom: int | None = Field(default=None, ge=0, strict=True, exclude_if=lambda v: v is None)
+    radius_nm: float = Field(default=0.85, gt=0.0, allow_inf_nan=False)
+
+
+class WaterSwapConfig(GcmcNcmcConfig):
+    enabled: bool = False
+
+
+def disabled_ncmc(settings) -> bool:
+    """The explicit off switch is equivalent to null, with no ignored protocol options."""
+    return isinstance(settings, dict) and len(settings) == 1 and settings.get("enabled") is False
 
 
 class RbfeGcmcConfig(GcmcConfig):
@@ -262,6 +365,19 @@ class RbfeGcmcConfig(GcmcConfig):
     are those of the ABFE (docs/configuration.md), where they are off by default."""
 
     enabled: bool = True
+    ncmc: GcmcNcmcConfig | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _single_trial(cls, data):
+        if isinstance(data, dict) and data.get("ncmc") is not None:
+            settings = data["ncmc"]
+            if disabled_ncmc(settings):
+                return {**data, "ncmc": None}
+            if isinstance(settings, dict) and settings.get("enabled") is True:
+                data = {**data, "ncmc": {k: v for k, v in settings.items() if k != "enabled"}}
+            return {"attempts": 1, "batch_size": 1, "interval_ps": 25.6, **data}
+        return data
 
 
 class TerminalFlipConfig(_Section):
@@ -289,6 +405,8 @@ class RbfeRest2Config(Rest2Config):
     of a relative run until 2026-11-30) also the residues around it in the complex leg."""
 
     region: Literal["ligand", "pocket", "perturbed"] = "perturbed"
+    schedule: Literal["lambda_linear", "index_square_h", "index_linear_h"] = "lambda_linear"
+    boundary_torsions: bool = False
 
     @field_validator("scale")
     @classmethod
@@ -299,6 +417,8 @@ class RbfeRest2Config(Rest2Config):
 
 
 class RbfeSampling(SamplingConfig):
+    #: All windows, all atoms (independent of the sparse state-0 solute frames).
+    trajectory_interval_ps: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     #: per lambda window, used for the estimate: 5 ns, the default of OpenFE's relative protocol; one number or
     #: {complex: ..., solvent: ...}
     production_ns: float | LegLengths = 5.0
@@ -307,15 +427,52 @@ class RbfeSampling(SamplingConfig):
     repeats: int = Field(default=1, ge=1)
     rest2: RbfeRest2Config = Field(default_factory=RbfeRest2Config)
     gcmc: RbfeGcmcConfig = Field(default_factory=RbfeGcmcConfig)
+    water_swap: WaterSwapConfig = Field(default_factory=WaterSwapConfig, exclude_if=lambda v: v == WaterSwapConfig())
     terminal_flip: TerminalFlipConfig = Field(default_factory=TerminalFlipConfig)
 
+    @property
+    def water_switch(self) -> GcmcNcmcConfig | None:
+        """The one active switching protocol of the complex leg, if any."""
+        return self.water_swap if self.water_swap.enabled else self.gcmc.ncmc
+
     @model_validator(mode="after")
-    def _no_water_moves(self):
+    def _relative_sampling(self):
+        if self.water_swap.enabled and "gcmc" not in self.model_fields_set:
+            self.gcmc.enabled = False
+        if self.water_swap.enabled and self.gcmc.enabled:
+            raise ValueError("sampling.water_swap requires sampling.gcmc.enabled: false")
+        if self.gcmc.ncmc is not None and (
+                self.gcmc.interval_ps != 25.6 or self.gcmc.ghost_waters != "auto" or self.gcmc.radius_margin_nm != 0.3):
+            raise ValueError("grandfep gcmc requires interval_ps: 25.6, automatic ghosts and no radius margin override")
+        if self.gcmc.ncmc is not None and (not self.gcmc.enabled or self.gcmc.attempts != 1
+                                           or self.gcmc.batch_size != 1 or not math.isfinite(self.gcmc.interval_ps)):
+            raise ValueError("sampling.gcmc.ncmc requires enabled, one attempt, batch_size: 1 and a finite interval")
+        if self.trajectory_interval_ps is not None:
+            steps = self.trajectory_interval_ps / self.time_per_iteration_ps
+            if not math.isfinite(steps) or round(steps) < 1 or not math.isclose(steps, round(steps), rel_tol=1e-12):
+                raise ValueError("sampling.trajectory_interval_ps must be a positive multiple of "
+                                 "sampling.time_per_iteration_ps")
         if self.relocation_mc.enabled:
             raise ValueError("sampling.relocation_mc is a move of the ABFE; a relative calculation does not have it "
                              "(it has sampling.gcmc)")
         if not isinstance(self.equilibration_ns, (int, float)):
             raise ValueError("sampling.equilibration_ns is one value for both legs")
+        if self.water_switch is not None:
+            from cufep.sampling.grandfep_clock import SLOT_STEPS
+
+            eq_steps = 1e6 * self.equilibration("complex") / 4
+            if not math.isfinite(eq_steps) or not math.isclose(eq_steps, round(eq_steps), rel_tol=1e-12) or (
+                    round(eq_steps) % SLOT_STEPS):
+                raise ValueError("GrandFEP equilibration must end on a 200-step (0.8 ps) slot boundary")
+            step_count = self.time_per_iteration_ps * 1000 / 4
+            if not math.isfinite(step_count) or not math.isclose(step_count, round(step_count), rel_tol=1e-12):
+                raise ValueError("GrandFEP sampling.time_per_iteration_ps must be an integer number of MD steps")
+            if self.exchange != "hrex":
+                raise ValueError("grandfep requires sampling.exchange: hrex")
+            for length in (self.equilibration("complex"), self.production("complex")):
+                rows = 1000 * length / self.time_per_iteration_ps
+                if not math.isfinite(rows) or not math.isclose(rows, round(rows), rel_tol=1e-12):
+                    raise ValueError("grandfep complex lengths must be multiples of sampling.time_per_iteration_ps")
         if self.record_every_window:
             raise ValueError("sampling.record_every_window is a record of the complex leg of the ABFE; a relative "
                              "calculation does not make it")
@@ -337,9 +494,12 @@ class RbfeSampling(SamplingConfig):
         return f"{float(self.production_ns):g}"
 
 
+#: Methods a stored RBFE result can report. Older releases may omit the method.
+RBFE_LRC_METHODS = ("none", "hamiltonian")
+
+
 class RbfeAnalysis(AnalysisConfig):
-    #: the Lennard-Jones of the ligand with its surroundings beyond the cutoff is not corrected (OpenFE's
-    #: use_dispersion_correction: False for the hybrid; the NonbondedForce of the environment keeps its own)
+    #: The optional ligand LJ correction is part of the Hamiltonian (alchemy.ligand_lj_lrc).
     lrc: Literal["none"] = "none"
 
 
@@ -368,12 +528,32 @@ class RbfeConfig(CommonConfig):
             problems.append("membrane.complex_leg: water is a setting of the ABFE; a relative calculation runs the "
                             "complex leg in the bilayer")
         rest2 = self.sampling.rest2
+        if rest2.boundary_torsions and rest2.scale <= 1:
+            problems.append("sampling.rest2.boundary_torsions requires sampling.rest2.scale > 1")
+        if rest2.boundary_torsions and rest2.region == "ligand" and not rest2.residues:
+            problems.append("sampling.rest2.boundary_torsions requires residues for region: ligand. "
+                            "The whole ligand has no covalent boundary with the environment")
+        if rest2.schedule != "lambda_linear" and rest2.scale <= 1:
+            problems.append("an index-based sampling.rest2.schedule requires sampling.rest2.scale > 1")
         problems += initial_window_problems(self.lambda_schedule, gamd=self.sampling.gamd.enabled,
-                                            rest2_scale=rest2.scale)
+                                            rest2_scale=rest2.scale, rest2_schedule=rest2.schedule)
         if self.lambda_schedule.mode == "fixed":
             for leg in ("complex", "solvent"):
-                problems += self.sampling.gamd.window_problems(leg, [self.lambda_schedule.windows_of(leg)])
+                windows = self.lambda_schedule.windows_of(leg)
+                independent = self.alchemy.lambda_path != "openfe" or rest2.schedule != "lambda_linear"
+                if independent and isinstance(windows, list):
+                    if windows[0] != 0 or windows[-1] != 1 or not all(map(math.isfinite, windows)):
+                        problems.append(f"{leg} needs finite lambda windows with exact endpoints 0 and 1")
+                problems += self.sampling.gamd.window_problems(leg, [windows])
         schedule = self.lambda_schedule
+        if schedule.adaptive.uses_bar:
+            # BAR uses NPT even for a leg with fixed-volume grand canonical production.
+            try:
+                for leg in ("complex", "solvent"):
+                    schedule.adaptive.bar_steps(leg, self.dynamics.timestep_fs,
+                                                barostat_frequency=self.dynamics.barostat_frequency)
+            except ValueError as exc:
+                problems.append(str(exc))
         if schedule.start_configurations == "precalculation" and schedule.adaptive.start_configurations != "walk":
             # (review of 3367749: such windows were started by the walk whatever the precalculation was set to)
             problems.append("lambda_schedule.start_configurations: precalculation starts the windows as a "
@@ -381,6 +561,25 @@ class RbfeConfig(CommonConfig):
                             f"its first windows; with {schedule.adaptive.start_configurations} there is no such "
                             "start for given windows")
         problems += gcmc_problems(self)
+        switch = self.sampling.water_switch
+        if switch is not None:
+            from cufep.sampling.grandfep_clock import SLOT_STEPS
+            from cufep.steps import HMR_THRESHOLD_AMU, barostat_segment_problem
+
+            if self.sampling.water_swap.enabled:
+                steps = round(self.sampling.time_per_iteration_ps * 1000 / 4)
+                problem = barostat_segment_problem(math.gcd(steps, SLOT_STEPS), self.dynamics.barostat_frequency,
+                                                   "the shortest MD segment between exchanges and samples")
+                if problem:
+                    problems.append(problem)
+
+            if self.forcefield.water != "amber14/tip3p.xml":
+                problems.append("sampling.water_swap and sampling.gcmc.ncmc support amber14/tip3p.xml only")
+            if self.dynamics.timestep_fs != 4 or self.sampling.gamd.enabled:
+                problems.append("sampling.water_swap and sampling.gcmc.ncmc require 4 fs without GaMD")
+            if self.dynamics.constraints != "hbonds" or not self.dynamics.hmr_mass_amu > HMR_THRESHOLD_AMU:
+                problems.append("4 fs water switching requires dynamics.constraints: hbonds and hydrogen "
+                                f"mass repartitioning (dynamics.hmr_mass_amu > {HMR_THRESHOLD_AMU:g})")
         if rest2.region == "perturbed" and rest2.residues:
             problems.append("sampling.rest2.region: perturbed heats atoms of the ligand only, and "
                             f"sampling.rest2.residues names {len(rest2.residues)} residue(s) of the protein; "

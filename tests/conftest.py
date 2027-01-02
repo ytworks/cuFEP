@@ -13,6 +13,16 @@ REPO = Path(__file__).resolve().parents[1]
 PREPARATION = ("openff.toolkit", "rdkit", "pdbfixer")
 
 
+def record_equilibration(leg_dir, cfg):
+    """Give a retained test schedule its original MD settings for repeat zero."""
+    import json
+
+    from cufep.workflow import equil_made_with, leg_seed
+
+    made = equil_made_with(cfg, leg_dir.name, False, leg_seed(cfg, 0, leg_dir.name))
+    np.savez(leg_dir / "equil.npz", made_with=json.dumps(made))
+
+
 def _missing(packages) -> list[str]:
     import importlib.util
 
@@ -481,3 +491,137 @@ def build_hybrid_edge(smiles_b: str = PHENOL, core_b: dict | None = None, box_nm
         return system_a, pos_a, ligand_a, system_b, pos_b, ligand_b, core, box, (modeller.topology,
                                                                                modeller_b.topology)
     return system_a, pos_a, ligand_a, system_b, pos_b, ligand_b, core, box
+
+
+def check_hot_protein_and_tail(make_context, tolerance):
+    """Seven protein sites, two waters and a ligand with a changing LJ well.
+
+    Compare the fixed-cell correction and all-state evaluator with a separate,
+    static System per mask using OpenMM's native ligand tail. The ordered
+    protein chains have 4, 3, 2 and 1 hot atoms. The fifth torsion is improper.
+    """
+    from types import SimpleNamespace
+
+    import openmm as mm
+    import openmm.unit as u
+
+    from cufep.alchemy.schedule import fixed_schedule
+    from cufep.rbfe.dispersion import fixed_cell_correction
+    from cufep.rbfe.hybrid import make_hybrid_system
+    from cufep.rbfe.states import HybridEnergyEvaluator
+    from cufep.sampling.gcmc import WaterSwitch, ghosts_off
+    from cufep.sampling.states import set_state
+
+    box = np.eye(3) * 3.2
+    xyz = [[.3 + i * .35, .7 + .12 * (i % 2), .6 + .07 * (i % 3)] for i in range(7)]
+    for x in (.6, 1.7):
+        xyz.extend([[x, 1.6, .6], [x+.09, 1.6, .6], [x, 1.69, .6]])
+    xyz = np.array([*xyz, [1., 1.2, .55]])
+    waters = np.arange(7, 13).reshape(2, 3)
+    epsilon = np.array([.27] * 7 + [.62, 0., 0.] * 2 + [.45])
+    spec = SimpleNamespace(waters=waters, sigma=np.full(14, .31), epsilon=epsilon, charge=np.zeros(14),
+                           cutoff_nm=.9, initial_on=lambda: np.ones(2, dtype=bool))
+
+    def end(depth):
+        system = mm.System()
+        system.setDefaultPeriodicBoxVectors(*box)
+        nb = mm.NonbondedForce()
+        nb.setNonbondedMethod(mm.NonbondedForce.PME)
+        nb.setUseDispersionCorrection(False)
+        nb.setCutoffDistance(.9)
+        bonds, terms = mm.HarmonicBondForce(), mm.PeriodicTorsionForce()
+        for i, eps in enumerate(epsilon):
+            system.addParticle(12.)
+            nb.addParticle(0., .31, depth if i == 13 else eps)
+        for i in range(6):
+            bonds.addBond(i, i+1, .36, 50.)
+        for i in range(4):
+            terms.addTorsion(i, i+1, i+2, i+3, 3, .4, 5.)
+        terms.addTorsion(0, 2, 1, 3, 2, .2, 7.)
+        for force in (nb, bonds, terms):
+            system.addForce(force)
+        return system
+
+    hybrid = make_hybrid_system(end(.45), xyz, [13], end(.21), xyz, [13], {13: 13}, rest2=True,
+                                rest2_atoms=range(4), boundary_torsions=True, ligand_lj_lrc=True)
+    assert (hybrid.rest2_torsions, hybrid.boundary_terms) == (4, 3)
+    native = mm.XmlSerializer.clone(hybrid.system)
+    fixed_cell_correction(hybrid, spec, box)
+    ctx = make_context(hybrid.system, xyz, box)
+    switch = WaterSwitch(ctx, spec)
+    states = fixed_schedule(["morph"], {"morph": 6}, rest2_scale=2.).states
+    evaluator = HybridEnergyEvaluator(ctx, states, 300., None)
+    for mask in ([True, False], [True, True]):
+        switch.apply(mask)
+        reference = mm.XmlSerializer.clone(native)
+        ghosts_off(reference, waters[~np.array(mask)].ravel())
+        other = make_context(reference, xyz, box)
+        reduced, _ = evaluator.reduced_potentials()
+        for state, value in zip(states, reduced, strict=True):
+            set_state(ctx, state)
+            set_state(other, state)
+            assert value == pytest.approx(evaluator.beta * potential(other), abs=tolerance)
+            forces = [c.getState(getForces=True).getForces(asNumpy=True).value_in_unit_system(u.md_unit_system)
+                      for c in (ctx, other)]
+            np.testing.assert_allclose(*forces, rtol=0., atol=tolerance)
+        del other
+
+
+def check_ncmc_round_trip(backend, *, position_tol, velocity_tol, work_tol):
+    """Displace a harmonic bond (reduced mass 3 Da) at all 80 water perturbations.
+
+    The water is ideal so the only force changing with lambda is the bond. With
+    zero friction and a fixed cell we can reverse the entire interacting path.
+    """
+    import openmm as mm
+    import openmm.unit as u
+
+    from cufep.sampling.gcncmc import _WaterPath
+
+    box = np.eye(3) * 3.2
+    system = mm.System()
+    system.setDefaultPeriodicBoxVectors(*box)
+    nb = mm.NonbondedForce()
+    nb.setNonbondedMethod(nb.PME if backend.name == "cupotential" else nb.CutoffPeriodic)
+    nb.setEwaldErrorTolerance(5e-4)
+    nb.setCutoffDistance(.9)
+    nb.setUseDispersionCorrection(False)
+    x = np.array([[.5, .5, .5], [1.04, .5, .5], [2., 2., 2.], [2.096, 2., 2.], [2., 2.096, 2.]])
+    v = np.zeros_like(x)
+    v[:2, 0] = [-.25, .25]
+    for mass in (6., 6., 16., 1., 1.):
+        system.addParticle(mass)
+        nb.addParticle(0., .3, 0.)
+    for i, j in ((2, 3), (2, 4), (3, 4)):
+        system.addConstraint(i, j, np.linalg.norm(x[i] - x[j]))
+        nb.addException(i, j, 0., 1., 0.)
+    system.addForce(nb)
+    md = backend.make_integrator(300 * u.kelvin, 0 / u.picosecond, 4 * u.femtosecond, seed=3)
+    live = backend.make_context(backend.prepare_system(system, 0), md, 0)
+    # A period close to 40 steps makes missed half kicks accumulate coherently.
+    spring = mm.CustomBondForce("0.5*4650*(r-0.5-0.12*(ws_old_lj+ws_old_q))^2")
+    spring.addGlobalParameter("ws_old_lj", 1.)
+    spring.addGlobalParameter("ws_old_q", 1.)
+    spring.addBond(0, 1, [])
+    system.addForce(spring)
+    path = _WaterPath(live, [[2, 3, 4]], 0, 300., 7, grand=True, friction_per_ps=0.,
+                      trial_source=system, trial_backend=backend, device=0)
+
+    def run(positions, velocities, insert):
+        path._start(box, positions, velocities, insert)  # reverses on-step velocities
+        steps, work = path._protocol_work()
+        assert steps == 3160
+        state = path.trial.getState(getPositions=True, getVelocities=True)
+        return (state.getPositions(asNumpy=True).value_in_unit(u.nanometer),
+                state.getVelocities(asNumpy=True).value_in_unit(u.nanometer / u.picosecond), work)
+
+    y, end, forward = run(x, -v, True)
+    returned, reversed_v, reverse = run(y, end, False)
+    assert abs(forward) > 0.1
+    # With kicks only at the two path endpoints, Reference missed the start
+    # by 0.0121 nm and 0.425 nm/ps and the two works summed to -7.05 kJ/mol.
+    print(f"NCMC round trip: {np.max(abs(returned[:2] - x[:2])):.3g} nm, "
+          f"{np.max(abs(reversed_v[:2] + v[:2])):.3g} nm/ps, {forward + reverse:.3g} kJ/mol")
+    np.testing.assert_allclose(returned[:2], x[:2], rtol=0., atol=position_tol)
+    np.testing.assert_allclose(reversed_v[:2], -v[:2], rtol=0., atol=velocity_tol)
+    assert forward + reverse == pytest.approx(0., abs=work_tol)

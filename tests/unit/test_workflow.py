@@ -1334,7 +1334,7 @@ def test_a_run_that_is_refused_leaves_the_record_of_the_directory_as_it_was(tmp_
 
     def config(**sections):
         return Config.model_validate({"system": {"protein": str(tmp_path / "p.pdb"), "ligand": "l.sdf"},
-        "alchemy": FIRST_PATH,
+                                      "alchemy": FIRST_PATH, "backend": {"name": "openmm"},  # no equil.npz
                                       "output": {"dir": str(out)}, "resources": {"gpus": []},
                                       "solvation": {"box_shape": "dodecahedron"}, **sections})
 
@@ -1494,7 +1494,7 @@ def test_the_checkpoint_of_a_start_is_held_to_the_run_before_it_writes_where_the
 
     def config(**sections):
         return Config.model_validate({"system": {"protein": str(tmp_path / "p.pdb"), "ligand": "l.sdf"},
-        "alchemy": FIRST_PATH,
+                                      "alchemy": FIRST_PATH, "backend": {"name": "openmm"},  # no equil.npz
                                       "output": {"dir": str(out)}, "resources": {"gpus": []},
                                       "solvation": {"box_shape": "dodecahedron"}, **sections})
 
@@ -2047,7 +2047,14 @@ def test_a_leg_is_not_continued_from_a_checkpoint_that_does_not_record_its_rows(
     still to be continued; a leg that holds all its iterations is analysed as it is."""
     from cufep.config.schema import Config
     from cufep.sampling.storage import ConditionsError, LegStorage
-    from cufep.workflow import check_leg_reuse, old_checkpoint_refusal, prep_made_from, samples_settings
+    from cufep.workflow import (
+        check_leg_reuse,
+        equil_made_with,
+        leg_seed,
+        old_checkpoint_refusal,
+        prep_made_from,
+        samples_settings,
+    )
 
     cfg = Config.model_validate({"system": {"protein": str(tmp_path / "p.pdb"), "ligand": "l.sdf"},
     "alchemy": FIRST_PATH,
@@ -2072,6 +2079,8 @@ def test_a_leg_is_not_continued_from_a_checkpoint_that_does_not_record_its_rows(
         _schedule_of_the_samples(hrex.parent, cfg.sampling.rest2.scale)
 
     leg(3, {"start": 0})                       # 2 + 4 iterations are planned: it would be continued
+    made = equil_made_with(cfg, "solvent", False, leg_seed(cfg, 0, "solvent"))
+    np.savez(hrex.parent / "equil.npz", made_with=json.dumps(made), timestep_fs=cfg.dynamics.timestep_fs)
     assert "does not record how many of its iterations were stored" in old_checkpoint_refusal(hrex)
     with pytest.raises(
         ConditionsError,
@@ -2763,7 +2772,8 @@ def test_a_new_result_replaces_the_old_one_only_when_it_is_complete(tmp_path, mo
     (leg / "hrex" / "samples.h5").write_text("")
     old = {"analysis_record": {"version": 0}, "delta_g_decouple": 1.0}
     (leg / "result.json").write_text(json.dumps(old))
-    monkeypatch.setattr(workflow, "leg_result_from_samples", lambda *args, **kwargs: {"delta_g_decouple": 2.0})
+    # Stub the protocol dispatch as well as the analysis. The empty samples file stands for a finished leg.
+    monkeypatch.setattr(workflow, "result_from_samples", lambda *args, **kwargs: {"delta_g_decouple": 2.0})
     monkeypatch.setattr(workflow, "run_record_of", lambda *args, **kwargs: {})
     real = workflow._write_json
 
@@ -3128,7 +3138,7 @@ def test_lambda_windows_are_taken_over_only_with_the_system_and_the_windows_they
 
     def config(**sections):
         return Config.model_validate({"system": {"protein": "p.pdb", "ligand": "l.sdf"},
-        "alchemy": FIRST_PATH, **sections})
+                                      "alchemy": FIRST_PATH, "backend": {"name": "openmm"}, **sections})
 
     default, stages, log = config(), ["discharge", "vanish"], []
     lig = tmp_path / "lig"

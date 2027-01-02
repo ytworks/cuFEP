@@ -5,6 +5,106 @@ Frozen history: entries are inserted at the marker and never edited or deleted.
 
 <!-- ARCHIVE-INSERT-POINT -->
 
+### 2026-12-30 — [amendment] Export wrapped RBFE trajectories and retain water diagnostics
+- What: Record molecule images, MD timing, coupling terms and site details. Reject inconsistent restarts.
+- Why: Trajectory timing and the GCNCMC common cell must match the simulation that generated the samples.
+- Refs: PR #102 comment 8215859773, docs/rbfe-grandfep-audit.md, docs/rbfe-windows.md.
+
+### 2026-12-30 — [amendment] Apply REST2 boundary scaling to protein regions
+- What: Scale proper torsions at the hot boundary and check for missing NCMC starts before cell reuse.
+- Why: The same fractional exponent applies to protein and ligand. The preparation cell cannot replace the GC cell.
+- Refs: PR #102 comment 8215859773, docs/rbfe.md, tests/unit/test_rbfe_hybrid.py, tests/unit/test_rbfe_gcmc.py.
+
+### 2026-12-30 — [amendment] Run continuous BAR placement in RBFE
+- What: Sample each placement anew in wet NPT with alternating exchanges and decorrelated BAR errors.
+- Why: The final redistribution can be used without another round. A saved history must reproduce the same path.
+- Refs: PR #102 comment 8215859773, docs/rbfe-windows.md, tests/unit/test_bar_method.py.
+
+### 2026-12-30 — [amendment] Align water moves and starts with GrandFEP
+- What: Use 79 interior propagation intervals, endpoint checks, NPT Swap and fixed-cell GCNCMC.
+- Why: Both switching methods need the specified velocities, volumes, water clock and restart conditions.
+- Refs: PR #102 comment 8215859773, docs/rbfe-water.md, tests/unit/test_grandfep_switching.py.
+
+### 2026-12-30 — [amendment] Separate the RBFE path from the temperature ladder
+- What: Add independent three-stage couplings and index-based REST2. Keep the original defaults.
+- Why: An inserted window changes the index ladder, including states at unchanged lambda.
+- Refs: PR #102 comment 8215859773, docs/rbfe.md, tests/unit/test_grandfep_path.py.
+
+### 2026-12-30 — [amendment] Limit RBFE dispersion corrections to sampling
+- What: Remove endpoint collection, estimation, old study drivers and their packaging. Keep ABFE,
+  in-run LRC, the score calculation and the product CLI. Read old hybrid legs without a tail.
+- Why: The owner restricted PR #102 to the agreed GrandFEP features. Separate arms run both legs.
+- Refs: docs/plans/2026-12-30-rbfe-grandfep-revision.md, PR #102 comment 8215859773.
+
+### 2026-12-30 — [progress] Run the six Stage 1a edges with each water method
+- What: Checked all 43 archived w12 controls. After Stage 1a on 0b0cbec, ran both water methods
+  on six edges each using the product CLI, fresh legs, common ligand centres and 4 fs switches.
+  Only the original uncorrected estimates count. These runs predate the revised water protocol.
+- Why: The owner authorised the remaining four edges for each method after two initial edges.
+- Refs: ad9b6c4, runs/stage1a_water/reports_main/, docs/plans/2026-12-30-rbfe-grandfep-water-bar5.md.
+
+### 2026-12-29 — [amendment] Check RBFE restarts and water moves before sampling
+- What: Validate retained cells, Water-Swap centres and trial steps, including recovery at 2 fs.
+  Keep trajectory metadata in the controller and check the equilibration boundary on export.
+  Validate parallel edges, describe BAR placement and retain periodicity when scaling torsions.
+  The four-edge proposal in “Compare water moves and alchemical paths in RBFE” was withdrawn.
+- Why: Refuse inconsistent restarts before replacing results and preserve endpoint energies.
+  The owner will decide each stage of accuracy testing. No new accuracy runs or default changes.
+- Checks: 38 focused CPU regressions passed on the final code, including the seven review findings.
+- Refs: PR #102, docs/rbfe.md, docs/rbfe-water.md, docs/rbfe-windows.md, docs/configuration.md
+
+### 2026-12-29 — [progress] Compare water moves and alchemical paths in RBFE
+- What: Added two fixed benchmark maps, Water-Swap, GCNCMC, fixed-count BAR placement,
+  boundary proper torsions, paired and in-run dispersion corrections and all-window trajectories.
+  The proposed pilot reuses four historical controls and keeps full simulation lengths. No pilot jobs started.
+- Why: Compare compound ranking under identical preparation and keep the new targets out of selection.
+- Refs: docs/plans/2026-12-29-rbfe-grandfep-accuracy.md, docs/rbfe.md, docs/rbfe-water.md, docs/rbfe-windows.md
+
+### 2026-12-26 — [amendment] Resolve RBFE lambda defaults for both legs after overrides
+- What: use 12 windows in both modes. An implicit adaptive start respects the candidate count
+  and maximum. Benchmark files record the count. REST2 requires a heated window and a nonempty region.
+- Why: an omitted start failed with smaller grids, and fixed mode still produced 11 windows.
+  Endpoints alone leave REST2 inactive. New default lambda values and scales matched all 86 legs
+  of the adaptive 12-window runs. Fixed grids tested on CPU only. ABFE and REST2 defaults unchanged.
+- Refs: PR #43, docs/rbfe.md, docs/configuration.md, docs/plans/2026-12-25-rbfe-initial-windows.md
+
+### 2026-12-26 — [amendment] Stop the comparison and start adaptive RBFE from 12 windows
+- What: retained 67 completed calculations. A2A at 16 stopped during 4a → 4q, leaving 19 edges
+  incomplete. At 5 ns/window, one run, A2A ΔG RMSE over 17 ligands was 1.551 (9) and 1.521 (12)
+  kcal/mol, paired change −0.030 [−0.119, +0.067] (95% bootstrap). All 163 focused CPU tests passed.
+- Why: the owner selected 12 for RBFE only. The paired intervals include zero for both targets.
+  ABFE, REST2, explicit grids and saved schedules are unchanged.
+- Refs: PR #43, docs/rbfe.md, docs/plans/2026-12-25-rbfe-initial-windows.md,
+  runs/rbfe_initial_3c78d37f317e/full_dg.csv
+
+### 2026-12-26 — [progress] TYK2 at all three initial window counts
+- What: 22 paired edges, each 5 ns/window, one run each. ΔΔG RMSE in kcal/mol at 9, 12 and
+  16 initial windows was 0.746, 0.652 and 0.806. The paired difference (12 minus 9) was −0.093
+  [−0.345, +0.121] (95% bootstrap). Excluding ejm_55 → ejm_54 changes the sign of the difference.
+  One low-overlap edge at 9 and one edge with few samples at 12 were included. A2A is in progress.
+- Refs: PR #43, docs/plans/2026-12-25-rbfe-initial-windows.md, runs/rbfe_initial_3c78d37f317e/full.json
+
+### 2026-12-26 — [progress] Four directed RBFE edges at all three counts
+- What: checked all 16 new legs at 5 ns/window. A2A 4o → 4e ΔΔG was −4.603 ± 0.079 (12)
+  and −4.091 ± 0.056 (16) kcal/mol vs −0.717 experimental. One run each, errors are SE.
+  The first two results were preserved at the transition to explicit GPU selection.
+  All 78 remaining calculations were authorised and the first batch has started. CI passed.
+- Refs: PR #43, docs/plans/2026-12-25-rbfe-initial-windows.md, runs/rbfe_initial_3c78d37f317e/pilot.json
+
+### 2026-12-25 — [progress] REST2 window comparison started
+- What: checked the 43 historical estimates against 86 legs. Started TYK2 at 12 initial windows
+  on devices 0–7. Run the same devices for both targets and both new counts. No new results yet.
+  The runner checks each batch. The report pairs directed edges and reconstructs ligand estimates
+  only for complete networks. All 21 focused CPU tests passed in the stock image.
+- Refs: PR #43, docs/plans/2026-12-25-rbfe-initial-windows.md, runs/rbfe_initial_3c78d37f317e/
+
+### 2026-12-25 — [design] RBFE accuracy by initial window count
+- What: compare nine (reuse), twelve and sixteen initial adaptive windows with REST2. The owner
+  approved all 86 new calculations on eight GPUs, with output checks after the first eight.
+  Keep the two historical seven-GPU results in the main analysis and check sensitivity to them.
+- Why: measure the change in accuracy at the same 5 ns per window. No defaults change.
+- Refs: docs/plans/2026-12-25-rbfe-initial-windows.md, PR #42
+
 ### 2026-12-25 — [amendment] Keep a GaMD calibration with its original starts
 - What: refuse a saved GaMD schedule without start_configs.npz at preflight and at reuse.
   Both three-window cases (absolute and relative) failed the regression test before the fix.

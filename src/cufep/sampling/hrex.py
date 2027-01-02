@@ -2,13 +2,14 @@
 
 One controller per leg. It owns the shared replica state, starts one worker process per
 entry of its device list (a GPU listed n times gets n workers, which run concurrently under
-NVIDIA MPS), and treats every iteration as a transaction: workers read buffer ``cur`` and write
-buffer ``1 - cur``; only when all of them report does the controller flip the buffer,
-mix the states, append the energies and (periodically) write a checkpoint.
+NVIDIA MPS). Workers read buffer ``cur`` and write buffer ``1 - cur``. Only when all of
+them report does the controller flip the buffer and mix the states. GrandFEP may
+exchange several times per sample. Energies and checkpoints are written only for
+complete samples.
 
 Exchanges permute thermodynamic-state indices among replicas, so no coordinates move
-between GPUs. The random numbers for mixing depend only on (seed, iteration), never on
-how replicas are spread over workers.
+between GPUs. The random numbers for mixing depend only on the seed and iteration
+(exchange sweep for GrandFEP), independently of how replicas are spread over workers.
 """
 from __future__ import annotations
 
@@ -16,12 +17,13 @@ import json
 import multiprocessing as mp
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
 
 from cufep.backends.base import GIVEN_UP, MPS_NOT_READY, refused_by_the_mps_server  # noqa: F401  (MPS_NOT_READY too)
+from cufep.sampling.grandfep_clock import Segment, exchange_neighbours, segments
 from cufep.sampling.storage import LegStorage, StorageError
 from cufep.sampling.worker import LegSpec, ReplicaWorker, SharedArrays, worker_main
 
@@ -104,10 +106,16 @@ def mix_replicas(
     return np.array(s, dtype=int), accepted, attempted
 
 
+def _worker_spec(spec: LegSpec) -> LegSpec:
+    """Only the controller snapshots shared arrays and needs the trajectory topology."""
+    return replace(spec, trajectory=None) if spec.trajectory is not None else spec
+
+
 class _Process:
     """A worker in its own process."""
 
     def __init__(self, ctx, spec: LegSpec, device, shm_names: dict, worker_id: int, start: int = 0) -> None:
+        spec = _worker_spec(spec)
         self.parent, child = ctx.Pipe()
         self.proc = ctx.Process(target=worker_main, args=(child, spec, device, shm_names, worker_id, start,
                                                           os.getpid()), daemon=True)
@@ -662,7 +670,7 @@ class _Inline:
     """A worker in the controller's own process (tests, CPU platforms)."""
 
     def __init__(self, spec: LegSpec, device, arrays: SharedArrays, worker_id: int, start: int = 0) -> None:
-        self.worker = ReplicaWorker(spec, device, arrays, worker_id, start)
+        self.worker = ReplicaWorker(_worker_spec(spec), device, arrays, worker_id, start)
         self.device, self.worker_id, self.start = device, worker_id, start
         self._pending = None
 
@@ -684,17 +692,23 @@ class ReplicaExchangeSampler:
     """Replica exchange over the states of ``spec`` (one replica per state)."""
 
     def __init__(self, spec: LegSpec, storage_dir, devices: list[int | None] | None = None,
-                 inline: bool = False, exchange: bool | None = None, log=print) -> None:
+                 inline: bool = False, exchange: bool | None = None, log=print, *, failures_dir=None) -> None:
         # the method of exchange is decided here, once: ``exchange`` (if given) replaces the one of
         # ``spec``, and the same value runs the leg, is stored with its samples and is compared when
         # the leg is continued (review of PR 1: exchange=False ran independent windows whose samples
         # were recorded as replica exchange, from the default of the spec)
         if exchange is not None:
-            from dataclasses import replace
-
             spec = replace(spec, exchange="hrex" if exchange else "none")
         if spec.exchange not in ("hrex", "none"):
             raise ValueError(f"exchange {spec.exchange!r} of the leg: 'hrex' or 'none'")
+        from cufep.sampling.swap_spec import WaterSwapSpec
+
+        swap = isinstance(spec.relocation, WaterSwapSpec)
+        gc = getattr(spec.gcmc, "ncmc", None) is not None
+        if swap or gc or spec.grandfep_equilibration_steps is not None:
+            if (swap == gc or spec.grandfep_equilibration_steps is None or spec.exchange != "hrex"
+                    or (spec.gcmc is not None and spec.relocation is not None)):
+                raise ValueError("GrandFEP requires HREX, one GrandFEP mover and its equilibration length")
         self.spec = spec
         self.k = spec.n_states
         self.exchange = spec.exchange == "hrex"
@@ -704,6 +718,7 @@ class ReplicaExchangeSampler:
         self.cur = 0
         self.state_of_replica = np.arange(self.k)
         self.iteration = 0
+        self._partial_sample = False
         self.storage = LegStorage(storage_dir, self.k, self.k, len(spec.frame_atoms))
         try:
             # before anything is written: samples are continued only under the conditions they
@@ -713,7 +728,7 @@ class ReplicaExchangeSampler:
             self.storage.close()
             raise
         self.arrays = SharedArrays(self.k, spec.n_atoms, self.k, fallback_dir=str(self.storage.dir),
-                                   n_waters=spec.n_switched_waters)
+                                   n_waters=spec.n_switched_waters, trajectory=spec.trajectory is not None)
         #: the storage holds samples of an earlier version whose conditions are not recorded: they
         #: are not continued, and nothing is written to their file
         self.unrecorded = self.conditions_of_storage == "unrecorded"
@@ -734,7 +749,7 @@ class ReplicaExchangeSampler:
         self.accepted = self.attempted = 0
         self.restarts = 0
         #: where what a worker that failed was given is kept (:func:`keep_failure`): beside the samples, in the leg
-        self.failures_dir = Path(storage_dir).parent / FAILURES_DIR
+        self.failures_dir = Path(storage_dir).parent / FAILURES_DIR if failures_dir is None else Path(failures_dir)
 
     # -- life cycle -------------------------------------------------------------------
     def start(self) -> None:
@@ -750,9 +765,10 @@ class ReplicaExchangeSampler:
             factories = [lambda w=w: _Process(ctx, self.spec, self.devices[w], self.arrays.names, w, self.start_number)
                          for w in range(n)]
         self.workers, ready = start_workers(factories, log=lambda text: self.log(f"[{self.spec.name}] {text}"))
-        described = ready[-1]
+        # Keep the trial engine reported after the device index, once per distinct device description.
+        described = "; ".join(dict.fromkeys(ready))
         self._next_worker_id = n
-        self.log(f"[{self.spec.name}] {n} worker(s) on {self._device_summary()}: {described.split(' (index')[0]}")
+        self.log(f"[{self.spec.name}] {n} worker(s) on {self._device_summary()}: {described}")
         self.device_history.append((self.iteration, list(self.devices)))
         if not self.arrays.location.startswith("/dev/shm"):
             self.log(f"[{self.spec.name}] note: replica arrays are on disk ({self.arrays.location}) because "
@@ -995,6 +1011,11 @@ class ReplicaExchangeSampler:
             return False
         if ckpt["positions"].shape != self.arrays.pos[0].shape:
             raise SamplerError("the checkpoint does not match this leg (different size or number of states)")
+        states = ckpt["state_of_replica"]
+        if self.spec.trajectory is not None and (
+                states.dtype.kind not in "iu" or states.shape != (self.k,)
+                or not np.array_equal(np.sort(states), np.arange(self.k))):
+            raise SamplerError("the checkpoint has an invalid window permutation for the trajectory")
         self.arrays.pos[self.cur] = ckpt["positions"]
         self.arrays.vel[self.cur] = ckpt["velocities"]
         self.arrays.box[self.cur] = ckpt["boxes"]
@@ -1021,7 +1042,7 @@ class ReplicaExchangeSampler:
                 f"{rows} that its checkpoint names: the samples were changed after the checkpoint was written. "
                 "Nothing was changed; the samples can be analysed (cufep analyze), and --reschedule starts the leg anew"
             )
-        self.state_of_replica = ckpt["state_of_replica"].astype(int)
+        self.state_of_replica = states.astype(int)
         self.iteration = ckpt["iteration"]
         self.last_checkpoint = int(ckpt["iteration"])
         # one more start of this leg: its workers get random streams that no earlier start used
@@ -1043,6 +1064,8 @@ class ReplicaExchangeSampler:
         checkpoint and the samples up to it are kept, and running the leg again resumes from there
         on the same backend. ``must`` (the start and the end of a run) is kept for the callers.
         """
+        if self._partial_sample:
+            raise SamplerError("Interrupted within a GrandFEP sample. Resume from the last complete checkpoint.")
         self.storage.write_checkpoint(
             self.arrays.pos[self.cur], self.arrays.vel[self.cur], self.arrays.box[self.cur], self.state_of_replica,
             self.iteration, extra={"start": self.start_number, "rows": self.storage.n_iterations},
@@ -1073,10 +1096,10 @@ class ReplicaExchangeSampler:
         return np.array([[self.start_number, ids[r % n]] for r in range(self.k)], dtype="i4")
 
     def _records_what_replicas_sample(self) -> bool:
-        """Whether the replicas of this leg record numbers of the configurations they sample (those of the binding
-        site and the torsions of the ligand, the six coordinates of a restraint between groups): then every row
+        """Whether replicas record the binding site, restraint coordinates or water density. Then every row
         also says which structure they are of (:data:`cufep.sampling.storage.RECORD_ROWS`)."""
-        return self.spec.site is not None or self.spec.group_restraint is not None
+        return (self.spec.site is not None or self.spec.group_restraint is not None
+                or self.spec.grandfep_equilibration_steps is not None)
 
     def _restart_worker(self, w: int) -> set[int]:
         """Replace worker ``w`` by a new process on its device. Returns the workers that were replaced: ``w``,
@@ -1117,8 +1140,8 @@ class ReplicaExchangeSampler:
         self.log(f"[{self.spec.name}] iteration {self.iteration}: worker {worker.worker_id} (device {worker.device}, "
                  f"process {process}) failed with replica(s) {replicas} in state(s) {states}; {kept}")
 
-    def _advance(self, record: bool, steps: int | None) -> list[dict]:
-        """One iteration on every worker.
+    def _advance(self, record: bool, steps: int | Segment | None, *, capture=False) -> list[dict]:
+        """One iteration or exchange segment on every worker.
 
         Workers read buffer ``cur`` and write the other one, so a worker that fails (a replica that
         became non-finite, a fault of a kernel, a process that died or hung) leaves the iteration's
@@ -1128,7 +1151,7 @@ class ReplicaExchangeSampler:
         OpenMM (the owner's decision of 2026-12-15).
         """
         for w, worker in enumerate(self.workers):
-            worker.submit(self.cur, self._assignments(w), self.iteration, record, steps)
+            worker.submit(self.cur, self._assignments(w), self.iteration, record, steps, capture)
         timeout = self._timeout()
         results: list[dict | None] = [None] * len(self.workers)
         # the worker that gave each result, fixed when it gave it: a worker that gave its result can be replaced
@@ -1158,7 +1181,7 @@ class ReplicaExchangeSampler:
                 if not new:
                     replaced |= self._restart_worker(w)
                 new = False
-                self.workers[w].submit(self.cur, self._assignments(w), self.iteration, record, steps)
+                self.workers[w].submit(self.cur, self._assignments(w), self.iteration, record, steps, capture)
                 try:
                     results[w], ran_by[w] = self.workers[w].result(timeout), self.workers[w].worker_id
                     break
@@ -1171,6 +1194,37 @@ class ReplicaExchangeSampler:
         self._ran_by = ran_by
         return results
 
+    def _advance_grandfep(self, record, swaps, *, capture):
+        """Run a whole sample interval, preserving the clock across samples and restarts.
+
+        Only the final state assignment and energy matrix are a sample. Accumulate
+        proposals in order, each tagged with the state at the instant of the move.
+        A worker retry stays within its segment. Between segments the controller
+        must never checkpoint a partial row under the previous iteration number.
+        """
+        self._partial_sample = True
+        initial = self.state_of_replica
+        history = []
+        elapsed = np.zeros(len(self.workers))
+        spec = self.spec
+        for segment in segments(self.iteration, spec.steps_per_iteration, spec.grandfep_equilibration_steps,
+                                spec.gcmc is not None):
+            batch = self._advance(record and segment.sample, segment, capture=capture and segment.sample)
+            self.cur = 1 - self.cur
+            sampled_states = self.state_of_replica
+            if self.exchange and segment.exchange is not None:
+                self.state_of_replica = exchange_neighbours(self.arrays.u, sampled_states, segment.exchange,
+                                                           spec.seed, swaps)
+            for w, res in enumerate(batch):
+                elapsed[w] += res.get("seconds", 0.)
+                if segment.sample:
+                    res["seconds"] = float(elapsed[w])
+                elif "ncmc" in res:
+                    history.append({k: res[k] for k in ("relocation", "gcmc", "ncmc") if k in res})
+        self.attempted += int(swaps[:, 0].sum())
+        self.accepted += int(swaps[:, 1].sum())
+        return history + batch, sampled_states, self.state_of_replica, float(np.mean(initial != self.state_of_replica))
+
     def run(self, n_iterations: int, record_stride: int = 4, checkpoint_stride: int = 100,
             store: bool = True, steps: int | None = None, progress_every: int = 0,
             on_iteration=None) -> list[IterationStats]:
@@ -1179,6 +1233,14 @@ class ReplicaExchangeSampler:
         ``on_iteration(sampler, stats)`` is called after every iteration; it may call
         :meth:`set_devices`.
         """
+        if self._partial_sample:
+            raise SamplerError("Interrupted within a GrandFEP sample. Resume from the last complete checkpoint.")
+        grandfep = self.spec.grandfep_equilibration_steps is not None
+        if steps is not None and int(steps) != self.spec.steps_per_iteration:
+            if grandfep:
+                raise ValueError("A GrandFEP sample must have the configured number of MD steps")
+            if self.spec.trajectory is not None:
+                raise ValueError("A trajectory sample must have the configured number of MD steps")
         if self.unrecorded and store:
             self.storage.refuse_unrecorded()
         if steps is not None:                        # in this process: never a WorkerError
@@ -1188,21 +1250,30 @@ class ReplicaExchangeSampler:
         for _ in range(int(n_iterations)):
             t0 = time.perf_counter()
             record = store and record_stride > 0 and self.iteration % record_stride == 0
-            results = self._advance(record, steps)
-            # ---- commit ---------------------------------------------------------------
-            self.cur = 1 - self.cur
-            u = self.arrays.u.copy()
-            sampled_states = self.state_of_replica.copy()
-            # the exchange proposed on the configurations of this iteration, counted with its row
-            swaps = np.zeros((max(0, len(sampled_states) - 1), 2), dtype="i8")
-            frac = 0.0
-            new = sampled_states
-            if self.exchange:
-                rng = np.random.default_rng([int(self.spec.seed) & 0x7FFFFFFF, self.iteration, 0x5EED])
-                new, acc, att = mix_replicas(u, self.state_of_replica, rng, neighbour_counts=swaps)
-                frac = float(np.mean(new != self.state_of_replica))
-                self.accepted += acc
-                self.attempted += att
+            trajectory = self.spec.trajectory
+            capture = store and trajectory is not None and trajectory.due(self.storage.n_iterations)
+            swaps = np.zeros((max(0, self.k - 1), 2), dtype="i8")
+            if grandfep:
+                results, sampled_states, new, frac = self._advance_grandfep(record, swaps, capture=capture)
+                u = self.arrays.u.copy()
+            else:
+                results = self._advance(record, steps, capture=capture)
+                self.cur = 1 - self.cur
+                u = self.arrays.u.copy()
+                sampled_states = self.state_of_replica.copy()
+                frac = 0.0
+                new = sampled_states
+                if self.spec.bar_precalculation:
+                    new = exchange_neighbours(u, sampled_states, self.iteration, self.spec.seed, swaps)
+                    self.accepted += int(swaps[:, 1].sum())
+                    self.attempted += int(swaps[:, 0].sum())
+                    frac = float(np.mean(new != sampled_states))
+                elif self.exchange:
+                    rng = np.random.default_rng([int(self.spec.seed) & 0x7FFFFFFF, self.iteration, 0x5EED])
+                    new, acc, att = mix_replicas(u, self.state_of_replica, rng, neighbour_counts=swaps)
+                    frac = float(np.mean(new != self.state_of_replica))
+                    self.accepted += acc
+                    self.attempted += att
             if store:
                 # the water relocation moves of this iteration, by the state they were made in:
                 # attempted into the sphere, accepted, attempted out of it, accepted
@@ -1258,12 +1329,27 @@ class ReplicaExchangeSampler:
                 if self._records_what_replicas_sample():
                     followed = {"box": self.arrays.box[self.cur].copy(), "workers": self._workers_of_replicas(),
                                 "states_after": new}
+                if grandfep:
+                    # Several exchanges can separate samples. Use each replica's mask at the
+                    # sample, since summing state-wise acceptances would mix different replicas.
+                    followed["active_waters"] = (np.count_nonzero(self.arrays.won[self.cur], axis=1)
+                                                 if self.spec.gcmc is not None
+                                                 else np.full(self.k, len(self.spec.relocation.waters)))
+                if self.spec.relocation is not None or self.spec.gcmc is not None:
+                    from cufep.sampling.swap_spec import trial_row
+
+                    trials = trial_row(self.spec, results)
+                    if trials is not None:
+                        followed["ncmc"] = trials
                 boosts = [entry for res in results for entry in (res or {}).get("gamd_boost", ())]
                 if boosts:
                     by_state = np.full((len(sampled_states), len(boosts[0][1])), np.nan)
                     for state_index, values in boosts:
                         by_state[state_index] = values
                     followed["gamd_boost"] = by_state
+                if capture:
+                    followed["trajectory"] = trajectory.snapshot(
+                        self.storage.n_iterations, self.arrays, self.cur, self.spec.gcmc is not None)
                 row = self.storage.append(u, sampled_states, self.arrays.vol.copy(), swaps=swaps,
                                           relocations=relocations, gcmc=gcmc, flips=flips, site=site,
                                           restraint=restraint, **followed)
@@ -1272,6 +1358,7 @@ class ReplicaExchangeSampler:
                         self.storage.append_record(row, res["recorded"])
             self.state_of_replica = new
             self.iteration += 1
+            self._partial_sample = False
             if store and checkpoint_stride > 0 and self.iteration % checkpoint_stride == 0:
                 self.checkpoint()
             dt = time.perf_counter() - t0

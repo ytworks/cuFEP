@@ -28,6 +28,25 @@ def _config(**sections) -> Config:
 ON = {"receptor_reorganization": {"mode": "confine_release"}}
 
 
+def test_holo_rechecks_the_complex_equilibration_before_building_its_system(tmp_path, monkeypatch):
+    from cufep import receptor_cycle, workflow
+    from cufep.receptor_cycle import ReceptorLegJob, run_receptor_leg
+
+    cfg = _config(**ON)
+    job = ReceptorLegJob(ligand="lig", lig_dir=str(tmp_path), repeat=1, leg=HOLO, production_ns=1.,
+                         config=cfg.model_dump(mode="json"), devices=[])
+    (tmp_path / "prep").mkdir()
+    (tmp_path / "prep" / "prep.json").write_text(json.dumps({"complex_barostat": "isotropic"}))
+    path = tmp_path / "repeat_1" / "complex" / "equil.npz"
+    path.parent.mkdir(parents=True)
+    monkeypatch.setattr(receptor_cycle, "stored_restraint", lambda directory: (None, {}))
+    monkeypatch.setattr(workflow, "load_prepared", lambda *args: {})
+    made = workflow.equil_made_with(cfg, "complex", False, workflow.leg_seed(cfg, 1, HOLO))
+    np.savez(path, made_with=json.dumps(made))
+    with pytest.raises(workflow.WorkflowError, match=r"complex/equil.npz.*seed"):
+        run_receptor_leg(job)
+
+
 def test_the_cycle_is_a_setting_that_needs_the_md_its_region_is_taken_from():
     from pydantic import ValidationError
 
@@ -392,6 +411,19 @@ def test_what_the_receptor_cycle_has_is_held_to_a_run_before_the_run_writes(tmp_
         (lig_dir / "repeat_0" / name).mkdir()
     publish_windows(lig_dir / "repeat_0" / HOLO, schedule, [start] * 8, record, leg=HOLO)
     ligand = type("Ligand", (), {"name": "lig", "digest": lambda self: "d"})()
+    with pytest.raises(WorkflowError, match="complex/equil.npz"):
+        check_before_a_run(more, ligand, lig_dir, [0], False, "cube", False)
+    from cufep.workflow import equil_made_with, leg_seed
+
+    for name in ("complex", APO):
+        equil = lig_dir / "repeat_0" / name / "equil.npz"
+        made = equil_made_with(cfg, "complex", False, leg_seed(cfg, 0, name))
+        if name == APO:
+            old = {k: v for k, v in made.items() if k != "initial_md_backend"}
+            np.savez(equil, made_with=json.dumps(old))
+            with pytest.raises(WorkflowError, match="new output.dir"):
+                check_before_a_run(cfg, ligand, lig_dir, [0], False, "cube", True)
+        np.savez(equil, made_with=json.dumps(made))
     check_before_a_run(more, ligand, lig_dir, [0], False, "cube", False)
     # windows of another restraint are refused before the run writes, and not asked about with --reschedule
     other = dict(stored, restraint=dict(stored["restraint"], k=1.0))

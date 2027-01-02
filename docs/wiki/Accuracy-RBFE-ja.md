@@ -4,6 +4,9 @@
 [概要](https://github.com/ytworks/cuFEP/wiki/Accuracy-ja) ·
 [ABFE](https://github.com/ytworks/cuFEP/wiki/Accuracy-ABFE-ja)
 
+HSP90 Kung と BRD4 ASH106 のベンチマークでは、公開マップの辺と方向を固定しています。
+[GrandFEP機能の実装](https://github.com/ytworks/cuFEP/pull/102#issuecomment-8215859773)は別途記録しています。以下の精度表に短縮試験や中断した計算は含めていません。
+
 相対結合自由エネルギー (`cufep rbfe`) は各セットの LOMAP ネットワーク上で、計算当時の既定値で
 求めました。各 leg の初期窓数は 9、lambda window あたり 5 ns の
 production、edge ごとに 1 回の計算: TYK2 はコミット 172ef9f、A2A はコミット 773cb0f。化合物の dG はネットワークから求めた
