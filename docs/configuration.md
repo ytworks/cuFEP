@@ -85,6 +85,7 @@ restraints:
     fallback_frame_fraction: 0.15       # without anchors from interactions: the backbone nearest to the ligand
     fallback_cutoff_nm: 1.0
 alchemy:
+  charge_change: none              # none | counterion (for nonzero ligand charge)
   softcore_alpha: 0.5
   softcore_b: 1                   # 1 | 2: the power of (1 - lambda) in the soft-core radius
   annihilate_electrostatics: false  # true: the electrostatics inside the ligand are switched off with its charges
@@ -337,6 +338,55 @@ lambda_schedule:
 A leg keeps the `schedule.yaml` it has: after a change of these settings the precalculation of
 a leg that was already scheduled runs again only with `cufep run --reschedule`.
 
+### Modified residues in charged benchmark inputs
+
+The following optional settings are absent from the default record.
+
+- `forcefield.phosphorylated: true` selects the paired Amber ff14SB and phosaa14SB
+  XML files shipped with openmmforcefields. It requires the default protein force
+  field. An internal phosphorylated residue must match its named template, including
+  its heavy atoms and peptide junctions. This preserves CDK2 TPO.
+- `forcefield.cofactor_chains: ['I']` retains the specified noncovalent peptide as
+  one OpenFF molecule with the receptor. Explicit hydrogens, formal charges and
+  CONECT bonds with orders for nonstandard chemistry are required. Standard peptide
+  bonds and bond orders can be recovered from named OpenMM and RDKit templates.
+  Water with the same chain ID remains separate. The Ross Thrombin and Chen holo
+  structures keep their distinct TYS protonation states. The prepared peptide is a
+  single residue named X01, so the original individual residue numbers cannot be
+  used for explicit REST2 selections within it.
+- `forcefield.cofactor_charges` accepts `am1bcc` or `am1bcc-nagl` and otherwise
+  follows `forcefield.ligand_charges`. The two Thrombin peptide protocols specify
+  NAGL for the intact peptide. Ligand partial charges keep their normal default.
+
+### Charged ligands in ABFE
+
+`alchemy.charge_change: none` keeps the neutral protocol and rejects a charged ligand.
+Use `alchemy.charge_change: counterion` for nonzero charges. Neutral molecules in the same
+SDF keep the ordinary path. Both legs must have the same water model, ion species, count
+and ion Lennard-Jones parameters. Solvation must supply one mobile chloride per positive
+unit of ligand charge or one mobile sodium per negative unit. The calculation never adds
+extra salt to meet this requirement. It selects ions successively by the greatest minimum
+periodic distance to the solute heavy atoms and previously selected ions. It excludes ions
+in the input protein. In a bilayer, solvation places these ions in the bulk water.
+
+[Mey et al.](https://pmc.ncbi.nlm.nih.gov/articles/PMC8388617/) describe compensating a
+change of ligand charge by changing the charge of an ion. The following path and its
+selection rule are cuFEP's choices. With `a = 1/sqrt(rest2_scale)`, the ligand charge
+multiplier is `g = a * lambda_electrostatics`. Each of the `n` selected ions of charge
+`q` has charge `g*q - (a-1)*Q/n`, where `Q` is the unscaled net charge of the protein
+atoms heated by REST2. The ion mass and Lennard-Jones terms stay fixed. At both physical
+endpoints `a = 1`. The ions are mobile, including as neutral particles at the decoupled
+end. Their discharge free energy is assumed to cancel between legs. Association with the
+solute or different solvent environments can bias this approximation. Accuracy remains
+to be established for these protocols.
+
+`prep/prep.json` and the sample conditions identify the selected atoms (numbered from
+zero). Each leg's `result.json` gives `charge.sites`, `charge.windows` in units of
+elementary charge and `charge.distances` by window and ion. Diagnostics include boosted
+replicas. The distance records give the count, minimum, mean and
+maximum of the closest periodic separation from the solute heavy atoms and the wrapped
+z coordinate in nm over the production iterations analysed.
+
 ### Paths
 
 A lambda window has, beside what is left of the charges (q) and of the Lennard-Jones interactions
@@ -455,6 +505,8 @@ region. This is a probe of backend agreement only. Production uses the calibrati
 
 | settings | recommended value | basis |
 |---|---|---|
+| `alchemy.charge_change` | none | Charged ABFE requires explicit `counterion`. [Mey et al., §7.2.3](https://pmc.ncbi.nlm.nih.gov/articles/PMC8388617/) describe co-alchemical ions. [Site selection, REST2 compensation and matched discharge in the two legs](#charged-ligands-in-abfe) are cuFEP choices. |
+| `forcefield.phosphorylated`, `cofactor_chains`, `cofactor_charges` | off, no chains, follow ligand charges | [Input-specific options](#modified-residues-in-charged-benchmark-inputs) preserve CDK2 TPO with phosaa14SB and the TYS-containing peptide of Thrombin with OpenFF. The two benchmark protocols choose NAGL for that peptide. |
 | force fields, AM1-BCC charges, 4 fs with hydrogen mass repartitioning, 0.9 nm cutoff, 298.15 K, 1 bar, 0.15 M | as listed | defaults of OpenFE's ABFE protocol |
 | `sampling.pre_equilibration`, `equilibration_ns`, `time_per_iteration_ps`, `exchange` | 0.25 + 0.5 + 5 ns; 1 ns; 2.5 ps; replica exchange | defaults of OpenFE's ABFE protocol. With 1 ns of MD instead of 5 ns (as SOMD2 uses) TYK2 ejm_31 gave -11.2 ± 1.5 kcal/mol over three repeats against -10.6 ± 1.9, the same within the spread; 5 ns is kept |
 | `sampling.production_ns` | 10 ns per lambda window | default of OpenFE's ABFE protocol. A3FE and Boltz-ABFE use 5 ns. With 5 ns the lambda window with the fewest independent samples of a TYK2 complex leg held about 29 (11 of 55 legs reached the 50 that Mey et al. 2020 recommend for MBAR); see protocol.md, "Checks of the analysis". The two examples and the benchmark sets set 5 ns (the owner's choice, 2026-11-20); a set runs with the settings of its example (`src/cufep/benchmarks/registry.yaml`) |

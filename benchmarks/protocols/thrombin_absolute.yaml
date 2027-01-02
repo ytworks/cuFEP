@@ -1,0 +1,11 @@
+system:
+  protein: ../../runs/benchmark_inputs/thrombin_abfep_holo/protein.pdb
+  ligand: ../../runs/benchmark_inputs/thrombin_abfep_holo/ligands.sdf
+forcefield:
+  cofactor_chains: ['I']
+  cofactor_charges: am1bcc-nagl
+alchemy:
+  charge_change: counterion
+sampling:
+  production_ns: 10
+  repeats: 3

@@ -278,8 +278,8 @@ def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict
                             expected = equil_made_with(rcfg, leg, in_membrane, seed)
                             if "gcmc" in expected and stored == {k: v for k, v in expected.items() if k != "gcmc"}:
                                 raise WorkflowError(
-                                    f"{exc} This leg was made without grand canonical moves of water, which a relative "
-                                    "calculation makes in its complex leg by default: with sampling.gcmc.enabled: "
+                                    f"{exc} This leg was made without grand canonical moves of water, "
+                                    "so with sampling.gcmc.enabled: "
                                     "false the calculation is continued as it was made.") from exc
                             raise
                         if "timestep_fs" in eq.files:
@@ -552,6 +552,33 @@ def leg_being_run(leg_dir: Path) -> bool:
                                            *failure_records(leg_dir)))
 
 
+def _check_charge_result(prepared, leg_dir, result):
+    """Check each leg against its own prepared sites and retained sampling record."""
+    from cufep.sampling.storage import StorageError, recorded_conditions
+
+    expected = ((prepared or {}).get("legs", {}).get(leg_dir.name, {}) or {}).get("charge")
+    recorded = (result.get("charge") or {}).get("sites")
+    if recorded != expected:
+        raise WorkflowError(f"{leg_dir}: charge treatment does not match the preparation")
+    hrex = leg_dir / "hrex"
+    try:
+        conditions = recorded_conditions(hrex, require_if_present=True) if expected else recorded_conditions(hrex)
+    except StorageError as exc:
+        raise WorkflowError(f"{leg_dir}: cannot check the hybrid charge conditions ({exc})") from exc
+    if conditions is not None and ((conditions.get("settings") or {}).get("charge") != expected
+                                   or ("charge_totals_e" in conditions and not expected)):
+        raise WorkflowError(f"{leg_dir}: charge treatment does not match the samples")
+    if expected:
+        from cufep.workflow import check_charged_windows
+
+        check_charged_windows(leg_dir, result)
+    if expected and conditions is not None:
+        from cufep.rbfe.charge import charge_windows
+
+        if charge_windows(conditions) != result["charge"].get("windows"):
+            raise WorkflowError(f"{leg_dir}: charged windows do not match the samples")
+
+
 def check_results_combined(out_dir: Path, edges, selected, only_legs, repeats: int,
                            left_out: dict[str, str] | None = None) -> None:
     """Before a run writes anything: the results it will combine at its end without sampling them must still be
@@ -644,6 +671,7 @@ def check_results_combined(out_dir: Path, edges, selected, only_legs, repeats: i
                 if problem:
                     files.append(f"repeat_{repeat}/{leg}/result.json (it is not the result of a leg: {problem})")
                     continue
+                _check_charge_result(prep_record(edge_dir), leg_dir, result)
                 if leg == "complex" and entry is not None:
                     read = water_moves_of_leg(result, leg_dir)
                     if water_moves_lost(water.get(repeat), read):
@@ -669,6 +697,9 @@ def run_rbfe(rcfg: RbfeConfig, reschedule: bool = False, log=None, only_edges=No
     the place of ``system.experiment`` and the tags of the SDF: a benchmark gives the values of its table."""
     from cufep.run import lock_output_directory
 
+    # A Python caller may have edited the charge protocol since loading the
+    # model. Resolve omitted water settings before serializing it for workers.
+    rcfg = RbfeConfig.model_validate(rcfg)
     out_dir = Path(rcfg.output.dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     lock = lock_output_directory(out_dir)
@@ -723,7 +754,8 @@ def check_before_writing(rcfg: RbfeConfig, out_dir: Path, ligands, edges, select
                             units=units, repeats=repeats)
     by_name = {lig.name: lig for lig in ligands}
     prepared = {edge_name(a, b): prepared_edge(rcfg, by_name[a], by_name[b], out_dir / "edges" / edge_name(a, b),
-                                               rcfg.solvation.box_shape) for a, b in combined}
+                                               rcfg.solvation.box_shape, edge_name(a, b) in chosen)
+                for a, b in combined}
     check_pre_equilibrations(rcfg, out_dir, selected, prepared, only_legs, reschedule)
     if not reschedule:
         # (with --reschedule the windows and samples of the legs are set aside: they start anew)
@@ -765,6 +797,18 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
     ligands = ligands_of(rcfg)
     if len(ligands) < 2:
         raise WorkflowError("a relative calculation needs at least two ligands")
+    from cufep.rbfe.charge import edge_charge
+
+    # Planning a network does not commit to a charge protocol for every edge.
+    edges, how = edges_of(rcfg, ligands, log)
+    names = [edge_name(a, b) for a, b in edges]
+    selected = [e for e, name in zip(edges, names) if not only_edges or name in only_edges]
+    unknown = sorted(set(only_edges or []) - set(names))
+    if unknown:
+        raise WorkflowError(f"--edge: {', '.join(unknown)} is not an edge of the run (edges: {', '.join(names)})")
+    by_name = {lig.name: lig for lig in ligands}
+    for a, b in selected:
+        edge_charge(rcfg, by_name[a], by_name[b])
     # the edges left out before this run (the record of the units not run as the set found it for an edge of a set,
     # which writes the edge there ahead of its run; else as this run finds it, before it writes anything): only these
     # have the legs this run does not run kept out leg by leg (review of a75d8a3)
@@ -785,14 +829,7 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
         log(f"auto: {key} = {value} ({reason})")
     for w in report.warnings:
         log(f"WARNING: {w}")
-    edges, how = edges_of(rcfg, ligands, log)
-    names = [edge_name(a, b) for a, b in edges]
-    selected = [e for e, name in zip(edges, names) if not only_edges or name in only_edges]
-    unknown = sorted(set(only_edges or []) - set(names))
-    if unknown:
-        raise WorkflowError(f"--edge: {', '.join(unknown)} is not an edge of the run (edges: {', '.join(names)})")
     check_windows_of_the_solvent_leg(rcfg, out_dir, selected, only_legs)
-    by_name = {lig.name: lig for lig in ligands}
     box_shape = rcfg.solvation.box_shape
     check_before_writing(rcfg, out_dir, ligands, edges, selected, only_legs, reschedule, log, left_out=left_out,
                          left_legs=base.legs)
@@ -804,8 +841,12 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
         protein.write_pdb(out_dir / "protein_prepared.pdb")
     infos = {}
     for a, b in selected:
-        infos[edge_name(a, b)] = prepare_edge(rcfg, by_name[a], by_name[b], protein,
-                                              out_dir / "edges" / edge_name(a, b), box_shape, log)
+        name = edge_name(a, b)
+        try:
+            infos[name] = prepare_edge(rcfg, by_name[a], by_name[b], protein, out_dir / "edges" / name, box_shape, log)
+        except Exception as exc:
+            log(f"{name}: preparation failed: {exc}")
+            raise
     cfg_dict = rcfg.model_dump(mode="json")
     repeats = rcfg.sampling.repeats
     jobs = [EdgeLegJob(edge=edge_name(a, b), leg=leg, repeat=r, edge_dir=str(out_dir / "edges" / edge_name(a, b)),
@@ -1033,7 +1074,7 @@ def _sampling_diagnostics(result: dict) -> dict:
     """Keep the per-window numbers with the edge even when the run's large leg directories are removed."""
     analysis = result.get("analysis") or {}
     values = {key: analysis[key] for key in ("round_trips", "swap_acceptance_neighbour") if key in analysis}
-    fields = ("md_ps", "gcmc", "gcmc_site", "water_swap", "water_swap_site", "ncmc", "grandfep_npt")
+    fields = ("md_ps", "gcmc", "gcmc_site", "water_swap", "water_swap_site", "ncmc", "grandfep_npt", "charge")
     values.update({key: result[key] for key in fields if result.get(key) is not None})
     return values
 
@@ -1081,6 +1122,8 @@ def edge_result(edge_dir: Path, a: str, b: str, repeats: int, failed_now: dict |
             out["repeats"].append({"repeat": r, "missing": [leg for leg in legs if not legs[leg]
                                                              or legs[leg].get("delta_g") is None]})
             continue
+        for leg, result in legs.items():
+            _check_charge_result(prepared, edge_dir / f"repeat_{r}" / leg, result)
         no_error = [leg for leg in legs if legs[leg].get("delta_g_error") is None]
         if no_error:
             out["repeats"].append({"repeat": r, "no_standard_error": no_error})

@@ -1,0 +1,13 @@
+system:
+  protein: ../cdk2_charge/inputs/cdk2_protein.pdb
+  ligands: ../cdk2_charge/ligands.sdf
+thermodynamics:
+  ph: 7.5
+alchemy:
+  charge_change: water_to_ion
+sampling:
+  gcmc: {enabled: false}
+lambda_schedule:
+  adaptive: {initial_windows: 24}
+forcefield:
+  phosphorylated: true

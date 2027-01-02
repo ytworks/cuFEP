@@ -153,6 +153,8 @@ def build_leg(rcfg, edge_dir: Path, leg: str, log=None) -> HybridLeg:
 
     end = load_end_states(edge_dir, leg)
     a, b, info = end["a"], end["b"], end["info"]
+    charge = info["legs"][leg].get("charge", {})
+    waters = charge.get("alchemical_waters", ())
     rest2 = rcfg.sampling.rest2
     rest2_on = rest2.scale > 1.0
     hot_atoms, hot_residues = [], []
@@ -162,6 +164,8 @@ def build_leg(rcfg, edge_dir: Path, leg: str, log=None) -> HybridLeg:
     hybrid = make_hybrid_system(mm.XmlSerializer.deserialize(a["system_xml"]), a["positions"], a["ligand"],
                                 mm.XmlSerializer.deserialize(b["system_xml"]), b["positions"], b["ligand"],
                                 end["core_map"], softcore_alpha=rcfg.alchemy.softcore_alpha, rest2=rest2_on,
+                                alchemical_waters=waters, balance_atoms=() if waters else charge.get("atoms", ()),
+                                endpoint_only=charge.get("method") == "none",
                                 rest2_atoms=hot_atoms, dummy_bonded_terms=rcfg.alchemy.dummy_bonded_terms,
                                 boundary_torsions=rest2.boundary_torsions, ligand_lj_lrc=rcfg.alchemy.ligand_lj_lrc,
                                 rest2_region="perturbed" if rest2.region == "perturbed" else "ligand")
@@ -177,6 +181,8 @@ def build_leg(rcfg, edge_dir: Path, leg: str, log=None) -> HybridLeg:
     prep = {"input_chains": info.get("input_chains"), "system_xml": xml, "topology": topology,
             "positions": hybrid.positions, "box": a["box"], "ligand": list(hybrid.ligand_atoms),
             "solute": sorted(set(a["solute"]) | set(hybrid.unique_new)), "protein": list(a["protein"])}
+    if waters:
+        prep["alchemical_waters"] = waters
     leg_info = info["legs"][leg]
     built = HybridLeg(hybrid=hybrid, xml=xml, prep=prep, hot_atoms=hot_atoms, hot_residues=hot_residues,
                      barostat=leg_info["barostat"], membrane_info=leg_info.get("membrane_info") or {}, info=info,
@@ -294,7 +300,10 @@ def hybrid_settings(rcfg, leg: str | None = None, edge_dir: Path | None = None) 
     those of their defaults."""
     from cufep.workflow import gcmc_in, gcmc_record, switching_record
 
-    alchemy = rcfg.alchemy.model_dump(mode="json")
+    # Per-edge charge choices live with the actual sites. A neutral member of a
+    # mixed map has no transformation of solvent particles.
+    alchemy = rcfg.alchemy.model_dump(mode="json", exclude={"charge_change", "same_charge_balance",
+                                                           "ion_min_distance_nm"})
     if alchemy.get("lambda_path") == "openfe":
         del alchemy["lambda_path"]
     if not alchemy.get("ligand_lj_lrc"):
@@ -317,6 +326,18 @@ def hybrid_settings(rcfg, leg: str | None = None, edge_dir: Path | None = None) 
     flips = flip_settings(rcfg, edge_dir, leg)
     if flips is not None:
         settings["terminal_flip"] = flips
+    if edge_dir is not None and leg is not None:
+        from cufep.rbfe.prep import prep_record
+
+        record = (prep_record(edge_dir) or {}).get("legs", {}).get(leg, {}).get("charge")
+        if record:
+            settings["charge"] = record
+    return settings
+
+
+def _window_settings(cfg, leg, edge_dir):
+    settings = hybrid_settings(cfg, leg, edge_dir)
+    settings.pop("terminal_flip", None)
     return settings
 
 
@@ -346,10 +367,17 @@ def hybrid_gcmc(rcfg, built: HybridLeg, leg: str, log=print):
                          prep["ligand"], rcfg.dynamics.cutoff_nm, stand_in.softcore_alpha, stand_in.softcore_b,
                          rcfg.thermodynamics.temperature_K, g.interval_ps, g.attempts, g.batch_size,
                          g.radius_margin_nm, mu, volume, None if g.ghost_waters == "auto" else int(g.ghost_waters),
-                         ncmc_radius_nm=g.ncmc.radius_nm if grand else None)
+                         ncmc_radius_nm=g.ncmc.radius_nm if grand else None,
+                         excluded_waters=prep.get("alchemical_waters", ()))
     except GcmcError as exc:
         raise WorkflowError(f"sampling.gcmc cannot be used with this system: {exc}") from exc
     spec.hybrid = hybrid_parameters(built.hybrid, spec.ligand)
+    if built.info["legs"][leg].get("charge"):
+        from cufep.alchemy.charge import install_dispersion
+
+        install_dispersion(built.hybrid.system, prep.get("alchemical_waters", ()), mobile=spec)
+        built.xml = mm.XmlSerializer.serialize(built.hybrid.system)
+        built.prep["system_xml"] = built.xml
     spec.ncmc = g.ncmc.model_dump() if g.ncmc is not None else None
     if grand:
         from cufep.sampling.swap_spec import grandfep_centre
@@ -469,6 +497,16 @@ def hybrid_leg_spec(rcfg, built: HybridLeg, gcmc, leg: str, name: str, states: l
         s = rcfg.sampling
         plan = planned_iterations(s.time_per_iteration_ps, timestep_fs, s.equilibration(leg), s.production(leg))
         more["grandfep_equilibration_steps"] = plan.n_equilibration * plan.steps_per_iteration
+    settings = hybrid_settings(rcfg, leg, built.edge_dir)
+    if "charge" in settings:
+        from cufep.alchemy.charge import charge_solute
+        from cufep.rbfe.charge import hybrid_totals
+        from cufep.rbfe.states import PROTOCOL
+
+        more["charge_totals"] = hybrid_totals(built.hybrid.system, [PROTOCOL.state_from_dict(s) for s in states],
+                                              settings["charge"])
+        if settings["charge"]["method"] in ("solvent_ions", "water_to_ion"):
+            more["charge_solute"] = charge_solute(built.prep["topology"], built.prep["ligand"])
     return LegSpec(name=name, system_xml=built.xml, states=states, n_atoms=built.hybrid.system.getNumParticles(),
                    protocol=HYBRID, backend=backend, precision=_precision(rcfg, backend),
                    platform=rcfg.backend.platform, temperature_K=rcfg.thermodynamics.temperature_K,
@@ -478,7 +516,7 @@ def hybrid_leg_spec(rcfg, built: HybridLeg, gcmc, leg: str, name: str, states: l
                    friction_per_ps=rcfg.dynamics.friction_per_ps, timestep_fs=timestep_fs,
                    steps_per_iteration=steps_per_iteration, cpu_threads=rcfg.resources.cpu_threads_per_worker,
                    box_safety=1.3 if barostat == "membrane" and gcmc is None else None,
-                   settings=hybrid_settings(rcfg, leg, built.edge_dir), gcmc=gcmc, relocation=swap, flip=built.flip,
+                   settings=settings, gcmc=gcmc, relocation=swap, flip=built.flip,
                    **more)
 
 
@@ -674,6 +712,14 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
     check_hybrid_path(rcfg, schedule, sched_file)
     check_bar_placement(rcfg, schedule, sched_file, leg)
     n_stored, conditions = stored_conditions(hrex)
+    if settings.get("charge") and (hrex / "checkpoint.npz").exists():
+        from cufep.alchemy.charge import check_charge_checkpoint
+        from cufep.sampling.storage import recorded_conditions
+
+        saved = conditions or recorded_conditions(hrex) or {}
+        if (saved.get("settings") or {}).get("charge") != settings["charge"]:
+            raise WorkflowError(f"{hrex}: charge treatment of the checkpoint changed")
+        check_charge_checkpoint(hrex, saved)
 
     def backend_of_leg(built=None):
         # As in chosen_backend, keep the backend of existing samples. A retained set of starts
@@ -695,14 +741,14 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
         from cufep.workflow import stored_windows
 
         with _reading_window_file(start_file):
-            stored = stored_windows(leg_dir, leg, STAGES, hybrid_settings(rcfg, leg), quiet)
+            stored = stored_windows(leg_dir, leg, STAGES, _window_settings(rcfg, leg, edge_dir), quiet)
         if stored is not None:
             check_starts(stored[1], stored[2], gcmc_in(rcfg, leg), backend_of_leg())
             if rcfg.alchemy.ligand_lj_lrc and gcmc_in(rcfg, leg):
                 _check_fixed_cell(leg_dir, stored[1][1][0], common_cell=True)
         else:
             _require_water_starts(hrex)
-    if "gamd" in schedule.provenance:
+    if "gamd" in schedule.provenance or settings.get("charge"):
         with _reading_window_file(start_file):
             has_starts_of(leg_dir, schedule)
     if start_file.exists():
@@ -711,7 +757,7 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
         if starts_are_of(made, schedule):                  # start configurations of other windows are made again
             # (the windows and their start configurations are made without terminal flip moves: their record
             # holds the settings without them)
-            check_windows_settings(made, hybrid_settings(rcfg, leg), start_file, quiet)
+            check_windows_settings(made, _window_settings(rcfg, leg, edge_dir), start_file, quiet)
     equil_file = leg_dir / "equil.npz"
     if n_stored == 0:
         # check_pre_equilibrations checks an existing file. Without one, even a checkpoint
@@ -733,7 +779,9 @@ def check_leg_reuse(rcfg, edge_dir: Path, leg: str, repeat: int) -> None:
         # had replaced resolved_config.yaml). With its start configurations the replica exchange takes the
         # conditions of this run for a leg without samples (LegStorage.check_conditions)
         with _reading_window_file(start_file):
-            if not (hrex / "checkpoint.npz").exists() or has_starts_of(leg_dir, schedule):
+            if not (hrex / "checkpoint.npz").exists():
+                return
+            if not settings.get("charge") and has_starts_of(leg_dir, schedule):
                 return
         conditions = start_conditions(leg_dir)
     if conditions is None:
@@ -983,7 +1031,7 @@ def run_hybrid_leg(job: EdgeLegJob) -> dict:
     # the settings the samples and the windows of the leg depend on beyond its System
     # (the terminal flip moves are not among them: the windows and their start configurations are made without
     # the moves, and a leg keeps them when the setting changes; the samples record the moves, hybrid_leg_spec)
-    settings = hybrid_settings(rcfg, job.leg)
+    settings = _window_settings(rcfg, job.leg, built.edge_dir)
     path_options = {"lambda_path": rcfg.alchemy.lambda_path, "rest2_schedule": rest2.schedule}
     ends = [st.to_dict() for st in hybrid_states_from_lambdas([0.0, 1.0], 1.0, **path_options)]
     trajectory = None
@@ -1412,7 +1460,7 @@ def hybrid_leg_result(leg_dir: Path, analysis, run_record: dict, built: HybridLe
     free energy along the path (``delta_g``) is that of transforming A into B in the leg, and what the hybrid
     topology is made of."""
     from cufep.engine.leg import path_result
-    from cufep.workflow import gcmc_numbers, water_moves_of
+    from cufep.workflow import check_charged_windows, gcmc_numbers, water_moves_of
 
     result, of = path_result(leg_dir, analysis, run_record, {"edge": run_record.get("edge")}, samples=samples,
                              schedule=schedule, command=RBFE_COMMAND, n_equilibration=n_equilibration)
@@ -1423,6 +1471,18 @@ def hybrid_leg_result(leg_dir: Path, analysis, run_record: dict, built: HybridLe
     alchemy = ((of["conditions"] or {}).get("settings") or {}).get("rbfe", {}).get("alchemy", {})
     if alchemy.get("ligand_lj_lrc"):
         result["lrc_method"] = "hamiltonian"
+    conditions = of["conditions"] or {}
+    charge = (conditions.get("settings") or {}).get("charge")
+    if not charge and ("charge_totals_e" in conditions or "ion_distances" in of["samples"]):
+        raise WorkflowError("the charge protocol is missing from the hybrid samples")
+    if charge:
+        from cufep.alchemy.charge import distance_statistics
+        from cufep.rbfe.charge import charge_windows
+
+        windows = charge_windows(conditions)
+        distances = distance_statistics(of["samples"], of["first"])
+        result["charge"] = {"sites": charge, "windows": windows, "distances": distances}
+        check_charged_windows(leg_dir, result)
     # the grand canonical moves of water of the production that is analysed, by lambda window (None: none)
     result["gcmc"] = gcmc_numbers(of["samples"], of["first"])
     if "gcmc_site" in (of["conditions"] or {}):

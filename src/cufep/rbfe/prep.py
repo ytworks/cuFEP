@@ -70,8 +70,9 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
     from cufep.prep.forcefield import ForceFieldSpec, SystemSpec, create_system, make_forcefield
     from cufep.prep.ligand import assign_partial_charges
     from cufep.prep.solvate import SolvationSpec, combine, ligand_atom_indices, min_box_height_nm, solvate
+    from cufep.rbfe.charge import prep_digest, prepare_charges
     from cufep.rbfe.mapping import constrained_bond_rule, kartograf_mapping, lomap_score
-    from cufep.workflow import WorkflowError, _check_box, _remove_clashing_waters, check_ligand
+    from cufep.workflow import _check_box, _remove_clashing_waters
 
     prep_dir = Path(edge_dir) / "prep"
     done = prep_dir / "prep.json"
@@ -79,23 +80,18 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
     info = prepared_edge(cfg, ligand_a, ligand_b, edge_dir, box_shape)
     if info is not None:
         return info
-    prep_dir.mkdir(parents=True, exist_ok=True)
     for lig in (ligand_a, ligand_b):
-        check_ligand(lig)
         assign_partial_charges(lig, cfg.forcefield.ligand_charges, cache_dir=Path(cfg.output.dir) / "cache")
-    if ligand_a.formal_charge != ligand_b.formal_charge:
-        raise WorkflowError(f"{ligand_a.name} -> {ligand_b.name} changes the net charge; this version has no "
-                            "treatment of a charge change")
     mapping = kartograf_mapping(ligand_a, ligand_b, cfg.mapping.settings())
     score = lomap_score(ligand_a, ligand_b, mapping)
-    ffspec = ForceFieldSpec(protein=cfg.forcefield.protein, water=cfg.forcefield.water, lipid=cfg.forcefield.lipid,
-                            ligand=cfg.forcefield.ligand)
+    ffspec = ForceFieldSpec.from_config(cfg.forcefield)
+    cofactors = getattr(protein, "cofactors", ())
     membrane = bool(cfg.membrane.enabled)
     # each end state with its own ligand alone: with both in one force field OpenMM matches a ligand of the same
     # bonded graph (E/Z isomers, another pose of one molecule) to the template of the other, and its System gets
     # the charges of the other (review of PR #17). The system is built (solvent, bilayer) with ligand A
-    forcefield = make_forcefield(ffspec, [ligand_a], include_lipid=membrane)
-    forcefield_b = make_forcefield(ffspec, [ligand_b], include_lipid=membrane)
+    forcefield = make_forcefield(ffspec, [ligand_a, *cofactors], include_lipid=membrane)
+    forcefield_b = make_forcefield(ffspec, [ligand_b, *cofactors], include_lipid=membrane)
     sysspec = SystemSpec(cutoff_nm=cfg.dynamics.cutoff_nm, hydrogen_mass_amu=cfg.dynamics.hmr_mass_amu,
                          constraints="hbonds" if cfg.dynamics.constraints in ("auto", "hbonds") else "none")
     plugin = cfg.backend.name == "cupotential"
@@ -121,7 +117,8 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
                 # in a force field that add_membrane asks for (review of PR #17: none was given, TypeError)
                 membrane_info = add_membrane(
                     modeller, forcefield, cfg, log, water=cfg.forcefield.water,
-                    forcefield_with_water=lambda file: make_forcefield(replace(ffspec, water=file), [ligand_a],
+                    forcefield_with_water=lambda file: make_forcefield(replace(ffspec, water=file),
+                                                                       [ligand_a, *cofactors],
                                                                        include_lipid=True))
                 notes.extend(f"membrane: {w}" for w in membrane_info.pop("warnings", []))
             else:
@@ -142,7 +139,7 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
     info = {"ligand_a": ligand_a.name, "ligand_b": ligand_b.name, "lomap_score": score, "made_from": made_from,
             "membrane": membrane, "box_shape": box_shape, "solvent_box_shape": solvent_shape,
             "box_built_for_backend": cfg.backend.name, "input_chains": dict(protein.input_chains)}
-    legs = {}
+    legs, pending, charge_inputs = {}, {}, {}
     for leg, with_protein in (("complex", True), ("solvent", False)):
         modeller_a, system_a, modeller_b, system_b, membrane_info = build(with_protein)
         atoms_a, atoms_b = ligand_atom_indices(modeller_a.topology), ligand_atom_indices(modeller_b.topology)
@@ -150,16 +147,29 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
         hydrogens_b = {i for i, a in enumerate(ligand_b.offmol.atoms) if a.atomic_number == 1}
         kept = constrained_bond_rule(mapping, system_a, system_b, dict(enumerate(atoms_a)), dict(enumerate(atoms_b)),
                                      hydrogens_a, hydrogens_b)
-        _write_end_state(prep_dir, f"{leg}_a", modeller_a, system_a, atoms_a)
-        _write_end_state(prep_dir, f"{leg}_b", modeller_b, system_b, atoms_b)
+        pending[leg] = ((modeller_a, system_a, atoms_a), (modeller_b, system_b, atoms_b))
         legs[leg] = {"n_atoms_a": system_a.getNumParticles(), "n_atoms_b": system_b.getNumParticles(),
                      "core_atoms": len(kept), "mapping": {str(i): j for i, j in sorted(kept.items())},
                      "barostat": "membrane" if (with_protein and membrane) else "isotropic",
                      "membrane_info": membrane_info}
+        if "charge" in made_from:
+            charge_inputs[leg] = (*pending[leg][0], *pending[leg][1], system_mapping(kept, atoms_a, atoms_b),
+                                  forcefield, membrane_info)
         removed = sorted(set(mapping) - set(kept))
         if removed:
             notes.append(f"{leg} leg: {len(removed)} hydrogen(s) left the mapping because a constrained bond changes "
                          "(OpenFE's rule)")
+    if charge_inputs:
+        charges = prepare_charges(made_from["charge"], charge_inputs)
+        for leg, charge in charges.items():
+            legs[leg]["charge"] = charge
+    prep_dir.mkdir(parents=True, exist_ok=True)
+    for leg, (a, b) in pending.items():
+        _write_end_state(prep_dir, f"{leg}_a", *a)
+        _write_end_state(prep_dir, f"{leg}_b", *b)
+        if "charge" in made_from:
+            legs[leg]["charge_sha256"] = prep_digest(
+                prep_dir, leg, {key: legs[leg][key] for key in ("charge", "mapping")})
     info["legs"] = legs
     info["mapping_kartograf"] = {str(i): j for i, j in sorted(mapping.items())}
     info["notes"] = notes
@@ -172,7 +182,7 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
     return info
 
 
-def prepared_edge(cfg, ligand_a, ligand_b, edge_dir: Path, box_shape: str) -> dict | None:
+def prepared_edge(cfg, ligand_a, ligand_b, edge_dir: Path, box_shape: str, selected=True) -> dict | None:
     """The record of the prepared systems of an edge if they exist and this run can take them, None if there are
     none yet; WorkflowError if they were made from other inputs or settings. Writes nothing: a run checks every edge
     it runs with it before it writes anything (review of PR #17)."""
@@ -182,7 +192,18 @@ def prepared_edge(cfg, ligand_a, ligand_b, edge_dir: Path, box_shape: str) -> di
     info = prep_record(edge_dir)
     if info is None:
         return None
-    if info.get("made_from") != edge_made_from(cfg, ligand_a, ligand_b, box_shape):
+    from cufep.rbfe.charge import check_preparation
+
+    effective = check_preparation(prep_dir, info)
+    # A mixed historical network may contain different equal-charge paths.
+    # Only the method comes from the retained edge. Check all current inputs,
+    # including the cutoff when a solvent site was used.
+    retained = None if selected else ((effective or {}).get("charge") or {}).get("method")
+    expected = edge_made_from(cfg, ligand_a, ligand_b, box_shape, retained_method=retained)
+    if effective != expected:
+        if effective != info.get("made_from") and expected.get("charge", {}).get("method") != "mapped_core":
+            raise WorkflowError(f"{prep_dir}: both legs were prepared with mapped_core. "
+                                "Set alchemy.same_charge_balance: mapped_core to reuse them")
         raise WorkflowError(f"the prepared systems in {prep_dir} were made from other inputs or settings; "
                             "remove the directory of the edge to prepare it again")
     return info
@@ -208,12 +229,16 @@ def prep_record(edge_dir: Path) -> dict | None:
     return info
 
 
-def edge_made_from(cfg, ligand_a, ligand_b, box_shape: str) -> dict:
+def edge_made_from(cfg, ligand_a, ligand_b, box_shape: str, *, retained_method=None) -> dict:
     """What the prepared systems of an edge are made from: the inputs (digests) and the settings that enter."""
     import hashlib
 
+    from cufep.rbfe.charge import edge_charge
+
     digest = hashlib.sha256(Path(cfg.system.protein).read_bytes()).hexdigest()
+    charge = edge_charge(cfg, ligand_a, ligand_b, retained_method=retained_method)
     return {"protein_sha256": digest, "ligand_a": ligand_a.digest(), "ligand_b": ligand_b.digest(),
+            **({"charge": charge} if charge else {}),
             "forcefield": cfg.forcefield.model_dump(mode="json"), "membrane": cfg.membrane.model_dump(mode="json"),
             "solvation": cfg.solvation.model_dump(mode="json"), "box_shape": box_shape,
             "mapping": cfg.mapping.model_dump(mode="json"), "backend": cfg.backend.name,

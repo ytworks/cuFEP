@@ -66,8 +66,11 @@ directory, its record of the configuration and the results of its legs then stay
 - Experimental values (optional): `system.experiment` (a CSV with the columns `ligand` and `dg`, kcal/mol)
   or the SDF tags `r_exp_dg` or `exp_dg`. They set the one constant of the dG that the edges leave, and are
   given next to the results.
-- Neutral ligands; an edge that changes the net charge is refused before anything is written (this version
-  has no treatment of a charge change).
+- Equal formal charges are supported by default. For a change of ±1 or ±2 e, explicitly set
+  `alchemy.charge_change: water_to_ion`. The same choice applies to both legs.
+  `cufep rbfe plan` shows the whole network even when this option is off.
+  A run checks the requested transformations after applying `--edge`. An edge
+  outside that selection can still contribute its previously verified results.
 
 ## The calculation of an edge
 
@@ -78,6 +81,78 @@ conditions (temperature, pressure, prepared systems, correction of the dispersio
 and each must have its standard error; otherwise the edge has no ddG, says why, and the network is made from the
 other edges. The end states A and B are each built in a force field that holds its own ligand alone (two ligands
 of one bonded graph in one force field would share the template of one, with its charges).
+
+### Charge conservation
+
+Solvation neutralizes state A. On an edge between ligands with the same
+nonzero charge, both physical endpoints must be neutral. Unique atoms can
+change charge at different stages and REST2 can scale a charged hot region.
+Choose the intermediate path with `alchemy.same_charge_balance`.
+
+- `none` (default) keeps the ordinary hybrid electrostatics. At λ = 0 and 1
+  with REST2 scale 1, the absolute system charge must be below 1e-8 e. Every
+  intermediate total must be finite and is recorded, even when nonzero.
+- `solvent_ions` cancels the residual over one independently added counterion per
+  unit of absolute ligand charge. A positive ligand requires chloride, a negative
+  one requires sodium. If either leg lacks suitable ions, preparation fails with
+  the leg, required count and separation. cuFEP neither adds salt nor changes the
+  path. A protein that neutralizes its ligand may leave no counterions at zero salt.
+- `mapped_core` distributes the residual over mapped heavy ligand atoms.
+  Particle charges enter PME. Separate 1–4 charge products keep the hybrid
+  interpolation of the endpoint exceptions.
+
+The two compensating methods require neutrality at every window. These paths
+share the same physical endpoints. Sampling efficiency and finite-run error
+can differ. Neutral edges retain their existing path.
+
+Both legs record the actual method and any sites in `prep/prep.json`. Changing
+the method or the ion cutoff used in a search requires a fresh preparation.
+An older preparation that automatically selected `mapped_core` for both legs
+can be resumed by explicitly choosing that method. cuFEP checks the original
+records, input identities and both endpoint digests and preserves their history.
+When resuming a network that used different paths, select the edges that used
+the requested method with `--edge`. The other edges keep their recorded methods
+for analysis. Their inputs, applicable distance settings and files are still checked.
+
+For a change in formal charge use `alchemy.charge_change: water_to_ion`. One or two
+added bulk waters become Cl− for an increase, Na+ for a decrease. The oxygen carries
+the ion parameters at B. The other sites lose all nonbonded interactions while the
+water masses, constraints and any virtual site stay in place. The chosen water remains
+cold. Its original charge distribution fades with the unscaled core coordinate and
+its oxygen balances every PME charge coefficient. This compensates even the unique
+atoms and hot environment on intermediate windows. Its changing LJ interactions
+are in the hybrid soft-core force. The force field of the chosen water supplies
+the ion parameters.
+
+Each selected water or ion must initially be at least `alchemy.ion_min_distance_nm`
+(default 0.8 nm) from receptor heavy atoms including structural metals and ions,
+both ligand poses and the other selections under periodic boundaries. Each leg
+tries the farthest site first and backtracks if that would block a valid set.
+Only added solvent is eligible. In POPC every site of a selected molecule must
+lie beyond the bulk boundary in absolute wrapped z. A water may straddle the
+periodic boundary. No restraint holds it there. Site indices belong to A.
+A lack of suitable waters fails that edge. There is no change of method for
+`water_to_ion`.
+
+When `alchemy.charge_change: water_to_ion` is set, GCMC defaults to **off**
+for the entire network, including neutral edges and `--edge` runs. To opt in,
+set `sampling.gcmc.enabled: true` for instantaneous moves or supply an active
+`sampling.gcmc.ncmc` section for GCNCMC. Water-Swap remains a separate opt-in.
+To continue an earlier run that used GCMC, set the flag explicitly. A change
+of ensemble requires a new run. GCMC, GCNCMC and Water-Swap exclude transforming
+waters from their ghost and move pools. The screening potential
+uses the starting water charges and omits the soft-core oxygen LJ interaction.
+The full-energy Metropolis correction accounts for the difference. Efficiency
+near a mobile ion and GPU stability still need measurement.
+
+The fixed 24-window schedule uses `lambda_schedule: {mode: fixed, windows: 24}`.
+Adaptive overlap, BAR and ALS followed by BAR use the same Hamiltonian. The
+preparation, window starts, sample conditions and checkpoints bind the calculation
+to its charge protocol. Each leg's `result.json` stores `charge.sites`, the total
+PME charge at every window and, for mobile sites, the minimum, mean, maximum and
+count of the periodic distance to the nearest solute heavy atom and wrapped z in nm.
+Neither `none` nor `mapped_core` has a separate ion to track. These paths still need physical
+validation. See [the charged benchmark protocols](../benchmarks/README.md).
 
 ### Atom mapping
 
@@ -342,8 +417,9 @@ atoms here. The two ends have zero boost. Each leg therefore needs at least thre
 the initial placement of an adaptive schedule. Even if the complex takes the solvent leg's windows,
 the two legs calibrate the boost separately. The default water and terminal flip moves remain enabled.
 
-Grand canonical moves of water (`sampling.gcmc`, on by default in the complex leg; the owner's decision of
-2026-11-28): the moves of the ABFE (`docs/protocol.md`, `src/cufep/sampling/gcmc.py`), water inserted into and
+The complex leg uses grand canonical moves of water (`sampling.gcmc`) by default
+except in `water_to_ion` networks. As in the ABFE (`docs/protocol.md`,
+`src/cufep/sampling/gcmc.py`), water is inserted into and
 deleted from a sphere around the heavy atoms of the hybrid ligand (those of A and of B, so that the sphere is one
 whichever way the edge is run), in equilibrium with bulk water. The waters farthest from the ligand are ghosts from
 the start; the pre-equilibration, with its barostat, settles the cell without them, and the windows and the replica
@@ -552,7 +628,7 @@ the Hamiltonian included the correction.
 
 ## Not in this version
 
-- An edge that changes the net charge (refused before anything is written).
+- Changes exceeding two elementary charges or changes without an explicit water-to-ion protocol.
 - Water relocation moves (`sampling.relocation_mc`) and `membrane.complex_leg: water`, which are of the ABFE.
 
 ## All settings and their defaults
@@ -573,6 +649,9 @@ mapping:
   allow_partial_fused_rings: true
   allow_bond_breaks: false
 alchemy:
+  charge_change: none
+  ion_min_distance_nm: 0.8
+  same_charge_balance: none
   lambda_path: openfe
   softcore_alpha: 0.85
   dummy_bonded_terms: separated   # separated (the terms of Fleck, Wieder and Boresch 2021) | all (every term kept)
@@ -679,6 +758,9 @@ the path, schedule, placement and water method independently.
 | `alchemy.ligand_lj_lrc` | false | [GrandFEP hybrid force](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/relative.py#L3745-L3752). OpenMM integral in NPT and the equivalent analytic term for a changing water mask at constant volume. |
 | `sampling.trajectory_interval_ps` | null | [GrandFEP base.py](https://github.com/deGrootLab/GrandFEP/blob/5e94f82/grandfep/sampler/base.py#L1912) wraps molecules. cuFEP stores compressed snapshots and exports per-window DCD and JSONL on demand. |
 | `mapping.*` | Kartograf's defaults | Kartograf (Ries et al. 2024); the defaults of OpenFE's relative protocol (since openfe 1.7) |
+| `alchemy.charge_change` | none | A change of formal charge requires explicit `water_to_ion`. [Mey et al., §7.2.3](https://pmc.ncbi.nlm.nih.gov/articles/PMC8388617/) discuss co-alchemical ions. The water sites and compensation of each PME coefficient are cuFEP choices. |
+| `alchemy.ion_min_distance_nm` | 0.8 nm | cuFEP initial separation for solvent counterions and transforming waters. This construction setting neither restrains the sites nor tests trajectory quality. |
+| `alchemy.same_charge_balance` | none | For equal charges, keep the standard hybrid path and neutral physical endpoints. [Petrov et al.](https://pmc.ncbi.nlm.nih.gov/articles/PMC10809403/) discuss avoiding net-charge changes. The two optional intermediate compensation methods are cuFEP choices. |
 | `alchemy.softcore_alpha` | 0.85 | Gapsys et al. 2012; OpenFE's `softcore_alpha` |
 | `alchemy.dummy_bonded_terms` | separated | the owner's decision of 2026-11-30 (plan of 2026-11-28, issue #27): the terms of Fleck, Wieder and Boresch 2021 (three nonredundant terms per dummy), with the dihedral that anchors a dummy of a dual or triple junction counted from an atom on its bridge, which is cuFEP's own ("Hybrid topology" above, with what was measured); `all` keeps every bonded term of a dummy, as OpenFE's hybrid topology does, and was the default until then |
 | `network.*` | LOMAP, score 0.4, every ligand in a cycle, paths of at most 6 edges | lomap2's defaults of `generate_lomap_network`, with which the OpenFE benchmark (Baumann et al. 2026) planned its networks |
@@ -690,7 +772,7 @@ the path, schedule, placement and water method independently.
 | `lambda_schedule.start_configurations` | pre_equilibration | windows a leg does not choose start from the end of its pre-equilibration, minimised in their own state, as OpenFE minimises every replica; `precalculation` (the start of the windows of the first iteration of adaptive lambda scheduling, Midgley et al. 2025, for given windows) is cuFEP's own, for comparisons of given windows with chosen ones |
 | `sampling.production_ns`, `equilibration_ns` | 5 ns, 1 ns per window | OpenFE's relative protocol |
 | `sampling.repeats` | 1 | the owner's decision of 2026-12-05: the absolute calculation runs three by default, a relative one one calculation per edge |
-| `sampling.gcmc.enabled` | true (the complex leg) | the owner's decision of 2026-11-28; the moves and their other settings are those of the ABFE, with their basis (`docs/configuration.md`), where they are off by default |
+| `sampling.gcmc.enabled` | true in the complex leg, false for `water_to_ion` | The original RBFE default follows the owner's decision of 2026-11-28. The charged protocols use explicit opt-in pending GPU validation of transforming waters with moves (PR #108). Other settings follow the ABFE water model in `docs/configuration.md`. |
 | `sampling.terminal_flip.enabled`, `interval_ps` | true; 2.5 ps | the owner's decision of 2026-11-30 (plan of 2026-11-28, issue #27): over the 21 A2A edges, 13 of which have a group the moves turn, the root mean square difference from experiment was 1.66 kcal/mol without the moves and 1.56 with them, one calculation each (two calculations with the moves on an edge that ends in an asymmetric ring differed by 0.5 to 0.6); one attempt per replica and iteration of the default length, as SOMD2 attempts one move per cycle of its replica exchange |
 | `sampling.terminal_flip.opposite_substituent_stays` | true | the owner's decision of 2026-11-30; cuFEP's own second move ("Sampling" above), for rings whose substituent opposite the pivot has a hydrogen off the axis: with it the complex leg of 4o -> 4e accepted 31 moves where it had accepted none, and moved by +0.42 kcal/mol (kT ln 2 is 0.41) |
 | `sampling.rest2` | 1.5 at λ = 0.5 (1.45 on the default initial grid), region `perturbed` | REST2 (Wang, Friesner and Berne 2011) for relative binding free energies: Wang, Berne and Friesner, PNAS 2012, 109, 1937; the scale is that of the ABFE (`docs/configuration.md`). The region `perturbed` (the atoms of the ligand that the transformation changes; the rule is cuFEP's own, "Sampling" above, with what was measured) is the owner's decision of 2026-11-30; `pocket`, the default of the ABFE, was that of a relative run until then, and the benchmark records of commit 957a9cf (in the tree of commit 773cb0f) are of it; those in `benchmarks/results/` are of `perturbed` |

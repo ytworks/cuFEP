@@ -89,7 +89,8 @@ def test_bootstrap_interval_brackets_the_estimate():
 @pytest.mark.needs("openff.toolkit", "rdkit", "pdbfixer")
 def test_registry_and_curated_files_are_consistent():
     registry = load_registry()
-    assert set(registry) == {"tyk2", "a2a", "hsp90_kung", "brd41_ash106"}
+    assert {k for k, entry in registry.items() if "states" not in entry} == {
+        "tyk2", "a2a", "hsp90_kung", "brd41_ash106"}
     for name, n in (("tyk2", 16), ("a2a", 17), ("hsp90_kung", 11), ("brd41_ash106", 8)):
         entry, ref = registry[name], read_reference(name)
         assert len(ref) == n
@@ -590,6 +591,40 @@ def _subset_files(tmp_path, settings: str | None = None):
         (tmp_path / "settings.yaml").write_text(settings)
         args += ["--settings", str(tmp_path / "settings.yaml")]
     return CliRunner().invoke(cli.main, args)
+
+
+@pytest.mark.needs("openff.toolkit", "rdkit")
+@pytest.mark.parametrize("sampling,enabled", [
+    ({}, False), ({"gcmc": {"enabled": True}}, True), ({"gcmc": {"ncmc": {}}}, True),
+    ({"water_swap": {"enabled": True}}, False),
+])
+def test_water_to_ion_benchmark_writes_the_same_moves_for_neutral_and_charged_edges(tmp_path, sampling, enabled):
+    import yaml
+
+    from cufep.benchmarks import configs
+
+    folder = configs.write_files("jnk1_charge", "rbfe", "full", tmp_path, settings={"sampling": sampling})
+    index = configs.read_index(tmp_path)
+    whole, parts, errors = configs.load_files(tmp_path, index)
+    assert not errors and len(parts) == 8
+    assert whole.sampling.gcmc.enabled is enabled
+    assert (whole.sampling.gcmc.ncmc is not None) == ("ncmc" in sampling.get("gcmc", {}))
+    assert whole.sampling.water_swap.enabled == ("water_swap" in sampling)
+    assert all(part.sampling == whole.sampling for _, part in parts)
+    for file in [index["set"], *(item["file"] for item in index["compounds"])]:
+        assert yaml.safe_load((folder / file).read_text())["sampling"]["gcmc"]["enabled"] is enabled
+
+
+def test_water_to_ion_overlay_recomputes_only_implicit_gcmc(tmp_path):
+    from cufep.benchmarks.configs import set_configuration
+
+    def enabled(**settings):
+        data = set_configuration("tyk2", "rbfe", "full", tmp_path, settings)
+        return data["sampling"]["gcmc"]["enabled"]
+
+    assert enabled()
+    assert not enabled(alchemy={"charge_change": "water_to_ion"})
+    assert enabled(alchemy={"charge_change": "water_to_ion"}, sampling={"gcmc": {"enabled": True}})
 
 
 @pytest.mark.needs("openff.toolkit", "rdkit")

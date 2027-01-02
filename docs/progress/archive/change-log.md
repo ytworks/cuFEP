@@ -5,6 +5,42 @@ Frozen history: entries are inserted at the marker and never edited or deleted.
 
 <!-- ARCHIVE-INSERT-POINT -->
 
+### 2026-12-30 — [amendment] Convert water velocities at each change of force
+- What: Convert and constrain velocities around all 79 propagation blocks. Identify the switching
+  protocol in samples and results. Recheck the cell after NPT and verify the origin of retained starts.
+  Use the granted GPU for inline work and release it before the next pass. Compare forces after MD.
+- Why: The endpoint conversions of 6221ef9 left an impulse at interior perturbations. A compressed
+  membrane cell could bypass fallback, and older water results could enter a new network.
+- Refs: PR #102 comment 8221509267, docs/plans/2026-12-30-lfmiddle-review.md, docs/rbfe-grandfep-audit.md
+
+### 2026-12-30 — [amendment] Run LFMiddle on the selected backend from warming through water trials
+- What: Supersede “Use BAOAB throughout the RBFE water protocols”. Convert half-step velocities at switching
+  boundaries, split minimisation from MD in window starts and run diagnostic MD on the selected backend.
+  Keep completed runs readable. A new cuPotential run needs a record covering the initial MD.
+- Why: Stock MD in warming, NPT, BAR and water moves bypassed the chosen backend. The two integrators also
+  stored velocities at different times. Keep the original work, acceptance and exchange rules.
+- Verified in Docker with 1,934 CPU tests, 158 GPU tests, 48 CLI plans and short two-leg TYK2 runs.
+- Refs: PR #102 comment 8219427595, docs/plans/2026-12-30-cupotential-lfmiddle.md, docs/rbfe-water.md
+
+### 2026-12-30 — [amendment] Check RBFE states and export stored frames consistently
+- What: Guard REST2 settings, saved states and frame times. Keep virtual sites with legacy four-site waters.
+  Check protein boundary torsions with the fixed-cell ligand correction on CPU and cuPotential.
+- Why: Invalid windows could reach analysis, and legacy images and nearly half-cell tilts could corrupt a DCD.
+- Refs: PR #102 comment 8217466921, docs/rbfe-grandfep-audit.md, tests/unit/test_rbfe_trajectory.py.
+
+### 2026-12-30 — [amendment] Use BAOAB throughout the RBFE water protocols
+- What: Use BAOAB for restrained NPT, ordinary sampling and switching in Water-Swap and GCNCMC.
+  Keep bulk dispersion in the trial and verify endpoints. Separate old velocities and results on restart and analysis.
+- Why: Leapfrog velocities are half a step behind. Pressure moves need the bulk correction at the trial volume.
+  The owner retained both Water-Swap reversals from the public code. Stationarity remains unverified.
+- Refs: PR #102 comment 8217466921, docs/rbfe-water.md, tests/unit/test_grandfep_switching.py.
+
+### 2026-12-30 — [amendment] Preserve BAR recovery across NPT restarts
+- What: Keep the wet preparation record and worker diagnostics outside the temporary directories.
+  Check the effective step against both exchange and barostat intervals. Use eligible pairs for the BAR median.
+- Why: A restart could lose the reduced step. Missing overlaps could end redistribution early.
+- Refs: PR #102 comment 8217466921, docs/plans/2026-12-30-rbfe-review-8217466921.md, docs/rbfe-windows.md.
+
 ### 2026-12-30 — [amendment] Export wrapped RBFE trajectories and retain water diagnostics
 - What: Record molecule images, MD timing, coupling terms and site details. Reject inconsistent restarts.
 - Why: Trajectory timing and the GCNCMC common cell must match the simulation that generated the samples.

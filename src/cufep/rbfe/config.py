@@ -93,6 +93,9 @@ class MappingConfig(_Section):
 
 
 class HybridAlchemyConfig(_Section):
+    charge_change: Literal["none", "water_to_ion"] = "none"
+    ion_min_distance_nm: float = Field(default=0.8, gt=0, allow_inf_nan=False)
+    same_charge_balance: Literal["none", "solvent_ions", "mapped_core"] = "none"
     lambda_path: Literal["openfe", "grandfep"] = "openfe"
     #: Apply the homogeneous ligand-environment correction in the Hamiltonian, including MC and NPT.
     ligand_lj_lrc: bool = False
@@ -360,9 +363,8 @@ def disabled_ncmc(settings) -> bool:
 
 
 class RbfeGcmcConfig(GcmcConfig):
-    """Grand canonical moves of water in the complex leg, on by default in a relative calculation (the owner's
-    decision of 2026-11-28), also where the YAML gives only some of their settings; the settings and their basis
-    are those of the ABFE (docs/configuration.md), where they are off by default."""
+    """Grand canonical moves in the complex leg. The ordinary RBFE default is on, even
+    with partial settings. RbfeConfig resolves the water_to_ion default for the whole map."""
 
     enabled: bool = True
     ncmc: GcmcNcmcConfig | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -523,6 +525,15 @@ class RbfeConfig(CommonConfig):
 
     @model_validator(mode="after")
     def _agree(self):
+        # Use one ensemble for the whole network, including neutral edges selected
+        # from a charge-changing map. A GCNCMC section is itself an explicit opt-in.
+        # Keep inferred values out of model_fields_set until the settings are saved.
+        gcmc = self.sampling.gcmc
+        enabled = self.alchemy.charge_change != "water_to_ion" or gcmc.ncmc is not None
+        if "enabled" not in gcmc.model_fields_set and enabled != gcmc.enabled:
+            # A caller can reuse the same sampling instance for another network.
+            self.__dict__["sampling"] = self.sampling.model_copy(deep=True)
+            self.sampling.gcmc.__dict__["enabled"] = enabled
         problems = common_problems(self)
         if self.membrane.enabled and self.membrane.complex_leg != "bilayer":
             problems.append("membrane.complex_leg: water is a setting of the ABFE; a relative calculation runs the "

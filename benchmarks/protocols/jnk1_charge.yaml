@@ -1,0 +1,11 @@
+system:
+  protein: ../jnk1_charge/inputs/jnk1_protein.pdb
+  ligands: ../jnk1_charge/ligands.sdf
+thermodynamics:
+  ph: 7.2
+alchemy:
+  charge_change: water_to_ion
+sampling:
+  gcmc: {enabled: false}
+lambda_schedule:
+  adaptive: {initial_windows: 24}

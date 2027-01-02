@@ -1,0 +1,5 @@
+system:
+  protein: ../../runs/benchmark_inputs/thrombin_grandfep/protein.pdb
+  ligands: ../../runs/benchmark_inputs/thrombin_grandfep/ligands.sdf
+sampling:
+  gcmc: {enabled: false}

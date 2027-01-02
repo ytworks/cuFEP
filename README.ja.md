@@ -16,7 +16,8 @@ exchange をマシンの全 GPU で行い、結合自由エネルギーを標準
 2 つ目のバックエンドとしていつでも使えます。`cufep rbfe` は、同じバックエンド、サンプリング、解析で、
 リガンドのネットワークの**相対結合自由エネルギー (RBFE)** を計算します ([相対結合自由エネルギー](#相対結合自由エネルギー))。
 
-> **状態: バージョン 0.1、開発中。** 中性のリガンドのみ対応し、補因子にはまだ対応していません。
+> **状態: バージョン 0.1、開発中。** 荷電リガンドの計算は試験的な機能です。
+> 計算手法の物理的な妥当性と精度はまだ検証していません。
 > インターフェースと既定値は今後変わることがあります。現在の状態は [PROGRESS.md](PROGRESS.md)
 > (英語)、制限は [制限](#制限) を参照してください。
 
@@ -329,15 +330,25 @@ cufep benchmark run brd41_ash106 --protocol rbfe --tier smoke
 | `a2a` | アデノシン A2A 受容体 (PDB 5OLZ)、二重膜中 | 17 化合物 (29 状態) | 21 | ABFE、RBFE |
 | `hsp90_kung` | HSP90 Kung (PDB 3RLP) | 11 | 19 | RBFE |
 | `brd41_ash106` | BRD4 ASH106 (PDB 5I88) | 8 | 11 | RBFE |
+| `thrombin_core` | トロンビン (Ross) | 11 | 14 | ABFE、RBFE |
+| `thrombin_grandfep` | トロンビン (GrandFEP、ローカルに取り込み) | 21 | 21 | RBFE |
+| `thrombin_abfep_holo` | トロンビン (Chen、ローカルに取り込み) | 11 | — | ABFE |
+| `jnk1_charge` | JNK1 | 3 化合物 (5 状態) | 8 | RBFE |
+| `cdk2_charge` | CDK2 | 3 化合物 (4 状態) | 6 | RBFE |
+| `a2a_charge_4o`、`a2a_charge_4f`、`a2a_charge_4e` | 二重膜中の A2A | 各 2 状態 | 各 1 | RBFE 予備計算 |
 
-絶対計算のセットは、その example の設定 (`examples/kinase_tyk2/config.yaml`、`examples/membrane_a2a/config.yaml`:
+トロンビンの各データの出典、取り込み方法、計算条件は[荷電リガンドのベンチマーク手順](benchmarks/README.md#charged-ligands)
+を参照してください。JNK1 と CDK2 では、各プロトン化状態の結合定数を溶液中の存在比で重み付けしてから、
+化合物ごとに実験値と比較します。A2A の予備計算では、各化合物のプロトン化状態の変化を 1 辺ずつ確認します。
+
+TYK2 と A2A の絶対計算は、それぞれの example の設定 (`examples/kinase_tyk2/config.yaml`、`examples/membrane_a2a/config.yaml`:
 lambda window あたり 5 ns の production、それ以外は既定値) で動きます。`--settings`、`--repeats`、`--gpus` が
 なければ、違うのは入力ファイル、計算するリガンドの選び方と出力先だけで (smoke はさらにサンプリングを短くし、計算は
 1 回)、example のリガンドはセットのリガンドの 1 つです。リガンドごとに 3 回計算します (既定値)。`--repeats` で回数を
 変えられます。相対計算のセット (`--protocol rbfe`) は、そのセットの相対計算の example の設定で、edge ごとに 1 回
 計算します。`--tier smoke` は 1 辺の短縮計算、`--tier full` は全辺の計算です。TYK2 と A2A は LOMAP を
 使います。HSP90 と BRD4 は公開された変換マップの辺と向きを保ちます。レポートの `rbfe_report.json` には
-順位相関、誤差、記録されたレプリカ交換と水移動の統計が入ります。入力は
+順位相関、誤差、記録されたレプリカ交換と水移動の統計が入ります。TYK2、A2A、HSP90、BRD4 の入力は
 [Schrödinger の公開結合自由エネルギーベンチマーク](https://github.com/schrodinger/public_binding_free_energy_benchmark)
 (Ross ら 2023、MIT ライセンス。[benchmarks/README.md](benchmarks/README.md)) のものです。レポートは
 cuFEP を、実験値と、セットとともに公開されている FEP+ の予測値と比較します。FEP+ の値は相対計算を
@@ -374,11 +385,18 @@ TYK2 は 16 リガンドすべて、A2A は 17 化合物すべてに結果があ
 
 バージョン 0.1:
 
-- 中性のリガンドのみ (正味の電荷を持つリガンドはメッセージを出して止まる)。補因子は未対応。
+- `alchemy.charge_change` の既定値は `none` です。正味の電荷が等しいリガンド間の RBFE は既定値のまま
+  計算できます。同じ非ゼロ電荷の RBFE は `alchemy.same_charge_balance` の既定値 `none` で
+  中間窓の総電荷を記録します。電荷が ±1 または ±2 e 変わる RBFE には `water_to_ion`、荷電リガンドの ABFE には
+  `counterion` を指定します。荷電ベンチマークでは `sampling.gcmc.enabled` を `false` にしています。
+  上記の精度は従来の中性リガンドのベンチマークで得たものです。
+- 特殊な残基として CDK2 のリン酸化スレオニン (`forcefield.phosphorylated: true`) と、Ross と Chen の
+  トロンビンの硫酸化ペプチド (`forcefield.cofactor_chains: ['I']`) に対応します。任意の補因子には未対応です。
 - 対称性の補正はしない。リガンドのグラフの対称数は報告する。ポケットの中で裏返る小さな対称な
   リガンドでは、restraint のない window の overlap がなくなり、そのことが結果に出る。
 - 対称な POPC 型の二重膜のみ。grand canonical による水のサンプリングは複合体レグのみ
-  (`sampling.gcmc`: `cufep run` では既定で off、`cufep rbfe` では on)。
+  (`sampling.gcmc` は `cufep run` と `water_to_ion` のネットワークで既定 off、
+  その他の `cufep rbfe` では既定 on)。
 - REST2 はリガンドとそこから 0.4 nm 以内の残基にかかる (`cufep rbfe` では変換で変わる原子)。それより遠い
   遅い再配置は、その残基を指定したときだけ速くサンプリングされる (`sampling.rest2.residues`)。
 

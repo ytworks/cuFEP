@@ -278,7 +278,7 @@ def gcmc_spec(system, topology, positions: np.ndarray, box: np.ndarray, ligand, 
               softcore_alpha: float, softcore_b: int, temperature_K: float, interval_ps: float, attempts: int,
               batch_size: int, radius_margin_nm: float, excess_chemical_potential_kcal_per_mol: float,
               standard_volume_nm3: float, ghost_waters: int | None, *,
-              ncmc_radius_nm: float | None = None) -> GcmcSpec:
+              ncmc_radius_nm: float | None = None, excluded_waters=()) -> GcmcSpec:
     """What a mover needs, from the ``system`` of a leg with every water interacting, its
     ``topology`` and the pose that was prepared. The waters and the sphere are found as for the
     water relocation moves (:func:`cufep.sampling.relocation_mc.relocation_spec`, with its
@@ -287,7 +287,8 @@ def gcmc_spec(system, topology, positions: np.ndarray, box: np.ndarray, ligand, 
     50 and no rule). Raises GcmcError where the moves cannot be made."""
     try:
         base = relocation_spec(system, topology, positions, box, ligand, cutoff_nm, softcore_alpha, softcore_b,
-                               temperature_K, 1, None, interval_ps, radius_margin_nm, fixed_radius_nm=ncmc_radius_nm)
+                               temperature_K, 1, None, interval_ps, radius_margin_nm, fixed_radius_nm=ncmc_radius_nm,
+                               excluded_waters=excluded_waters)
     except GcmcError:
         raise
     except RelocationError as exc:
@@ -352,6 +353,9 @@ class WaterSwitch:
         # the Lennard-Jones of a hybrid ligand with its environment (a leg of a relative calculation)
         self.hybrid, self.hybrid_columns = hybrid_lj_force(system)
         self.water_count = None
+        from cufep.alchemy.charge import WATER_COUNT
+
+        self.charge_count = WATER_COUNT if WATER_COUNT in context.getParameters() else None
         if self.hybrid is not None:
             from cufep.rbfe.dispersion import ACTIVE_WATERS
 
@@ -393,6 +397,8 @@ class WaterSwitch:
             self.hybrid.updateParametersInContext(self.context)
         if self.water_count is not None:
             self.context.setParameter(self.water_count, int(on.sum()))
+        if self.charge_count is not None:
+            self.context.setParameter(self.charge_count, int(on.sum()))
         if self.switching_lj is not None:
             self.switching_lj.updateParametersInContext(self.context)
         self.on = on.copy()

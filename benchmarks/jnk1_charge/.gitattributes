@@ -1,0 +1,3 @@
+# Preserve the upstream checksums and fixed-width PDB records.
+inputs/* -text
+inputs/*.pdb whitespace=-blank-at-eol

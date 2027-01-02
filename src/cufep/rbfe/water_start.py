@@ -193,12 +193,22 @@ def check_starts(configs, record, gc, backend):
 
 def prepare_starts(run, built, wet, schedule, configs, gcmc):
     """Prepare both protocols with identical all-water NPT. Only GC fixes a cell."""
+    from cufep.sampling.relocation_mc import RelocationError, check_cell, exchangeable_waters
+
+    # HOH labels persist even at the ion endpoint. Keep the same mobile inventory
+    # for both protocols, density reports and the common-cell masks.
+    excluded = built.prep.get("alchemical_waters", ())
+    try:
+        count = len(exchangeable_waters(built.prep["topology"], excluded))
+    except RelocationError as exc:
+        raise WorkflowError(str(exc)) from exc
+    if gcmc is not None and (count != len(gcmc.waters) or np.isin(gcmc.waters, excluded).any()):
+        raise WorkflowError("Restrained NPT and GCNCMC differ in their exchangeable waters")
     prepared, n_heavy = _restrained_npt(run, built, wet, schedule, configs)
     boxes = np.array([c[1] for c in prepared])
     volumes = np.linalg.det(boxes)
     if not np.isfinite(volumes).all() or (volumes <= 0).any():
         raise WorkflowError("Invalid cell after per-window NPT")
-    count = sum(r.name == "HOH" for r in built.prep["topology"].residues())
     area = np.linalg.norm(np.cross(boxes[:, 0], boxes[:, 1]), axis=1)
     metadata = dict(integrator="lfmiddle", backend=wet.backend, ps_per_window=NPT_PS,
                     spring_kj_mol_nm2=SPRING_K, heavy_atoms=n_heavy,
@@ -209,10 +219,6 @@ def prepare_starts(run, built, wet, schedule, configs, gcmc):
                     active_waters=[count] * len(boxes), ghost_waters=[0] * len(boxes),
                     initial_water_number_density_nm3=(count / volumes).tolist())
     if gcmc is not None:
-        if count != len(gcmc.waters):
-            raise WorkflowError("Restrained NPT and GCNCMC differ in the number of waters")
-        from cufep.sampling.relocation_mc import RelocationError, check_cell
-
         cell, masks = common_cell(boxes, count, gcmc.standard_volume_nm3, wet.seed)
         try:
             check_cell(cell, gcmc.radius_nm, gcmc.cutoff_nm)

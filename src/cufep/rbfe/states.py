@@ -31,6 +31,9 @@ With the perturbed region of REST2 (``cufep.rbfe.hybrid``) the ligand has cold a
 of x without sqrt(s): G0 is then a quadratic in x for each of the powers 0, 1 and 2 of a = sqrt(s), nine numbers per
 half from three values of x at three of a; G1 is C(x) + a A(x) (no hot atom in the environment); and the
 Lennard-Jones inside the ligand of a hot and a cold atom, G6, carries a: U(x) gains a G6(x).
+
+Co-alchemical waters also use unscaled x, so the nine-term quadratic applies. When REST2
+heats the pocket, group 1 then has cold-cold, cold-hot and hot-hot pairs, C(x) + a A(x) + s B(x).
 """
 from __future__ import annotations
 
@@ -238,12 +241,9 @@ class HybridEnergyEvaluator:
         self.rest2_active = bool(np.any(np.abs(self._s - 1.0) > 1e-12))
         if self.rest2_active and not self.has_rest2:
             raise ValueError("states with a REST2 scale need a System built with REST2")
-        #: cold atoms in the ligand (the perturbed region of REST2): the System has a lambda for their charges
-        self._cold_ligand = LAMBDA_ELECTROSTATICS_CORE_COLD in params
+        #: The unscaled core lambda belongs to cold ligand atoms or to co-alchemical waters.
+        self._cold_core = LAMBDA_ELECTROSTATICS_CORE_COLD in params
         self._hot_environment = self.rest2_active and self._has_hot_environment()
-        if self._cold_ligand and self._hot_environment:
-            raise ValueError("a hybrid System with cold atoms in the ligand and hot atoms in the environment "
-                             "is not one that cufep.rbfe.hybrid builds")
         groups = {f.getForceGroup() for f in context.getSystem().getForces()}
         self._has = {g: g in groups for g in (SOFTCORE_GROUP, REST2_GROUP, HYBRID_GROUP, HYBRID_HOT_GROUP,
                                               HYBRID_MIXED_GROUP, BOUNDARY_GROUP)}
@@ -264,7 +264,7 @@ class HybridEnergyEvaluator:
 
     def _set(self, values: dict[str, float]) -> None:
         for name, value in values.items():
-            if name != LAMBDA_ELECTROSTATICS_CORE_COLD or self._cold_ligand:
+            if name != LAMBDA_ELECTROSTATICS_CORE_COLD or self._cold_core:
                 self.context.setParameter(name, float(value))
 
     def _set_rest2(self, a: float) -> None:
@@ -289,7 +289,7 @@ class HybridEnergyEvaluator:
         for half, members in enumerate(halves):
             if not np.any(members):
                 continue
-            if self.rest2_active and self._cold_ligand:
+            if self.rest2_active and self._cold_core:
                 xs = (0.0, 0.25, 0.5) if half == 0 else (0.5, 0.75, 1.0)
                 values = np.empty((3, 3))
                 for i, x in enumerate(xs):
@@ -338,12 +338,18 @@ class HybridEnergyEvaluator:
         full = self._per_x(SOFTCORE_GROUP)                       # at a = 1: A + B
         if not self.rest2_active:
             return full
-        if not self._hot_environment and not self._cold_ligand:  # every pair carries a
+        if not self._hot_environment and not self._cold_core:  # every pair carries a
             return self._a * full
         half = self._per_x(SOFTCORE_GROUP, 0.5)
+        if self._cold_core and self._hot_environment:
+            # Evaluate only LJ at a=0 to isolate the cold oxygen-environment pairs.
+            cold = self._per_x(SOFTCORE_GROUP, 0.0)
+            self._set_rest2(1.0)
+            both_hot = 2.0 * (full - 2.0 * half + cold)
+            return cold + self._a * (full - cold - both_hot) + self._s * both_hot
         self._set_rest2(1.0)
-        if self._cold_ligand:
-            # the pairs of a cold ligand atom carry nothing, those of a hot one a: half = C + A/2
+        if self._cold_core:
+            # Only cold-cold and hot-cold pairs: half = C + A/2.
             one_hot = 2.0 * (full - half)
             return (full - one_hot) + self._a * one_hot
         cold = 4.0 * half - full                                 # hot environment: half = A/2 + B/4

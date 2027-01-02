@@ -6,9 +6,8 @@ For each set this writes ``ligands.sdf`` (one record per compound, named by comp
 TYK2: every compound has one neutral record; nothing to choose.
 
 A2A: the source SDF holds 29 records for 17 compounds (rotamers "U"/"D", enantiomers
-"R"/"S", deprotonated forms). cuFEP 0.1 handles neutral ligands only, and FEP+ reports one
-record per compound in its results file. The rule is therefore: take the record that the
-FEP+ results file reports, which is neutral for every compound.
+"R"/"S", deprotonated forms). The original absolute and relative sets retain the first
+neutral record reported for each compound. Separate pilots use three protonation pairs.
 
 HSP90 Kung and BRD4 ASH106: one neutral record per compound. Preserve the number in
 the source name ("cmpd 2 (methyl)" becomes "cmpd_2"), and keep the original name for
@@ -99,8 +98,56 @@ def evenly_spaced_subset(rows: list[dict], n: int = 5) -> list[str]:
     return [ranked[i]["compound"] for i in idx]
 
 
+def charged_inputs(bench: Path) -> None:
+    """Keep all selected states and their precise titles. Only parents have measured affinities."""
+    from cufep.files import publish_text, publish_with
+
+    def prepare(folder, source, result, parents=None):
+        records = dict(read_sdf(source))
+        predictions = {s: (exp, pred) for s, exp, pred in read_fepplus(result)}
+        rows, sdf = [], []
+        for state in records if parents is None else parents:
+            record = records[state]
+            exp, pred = predictions[state]
+            if abs(float(tag(record, "r_exp_dg")) - exp) > 0.01:
+                raise ValueError(f"{source}: experimental values disagree for {state}")
+            if parents is not None:
+                # Preserve the geometry, bond orders, formal charge and explicit hydrogens
+                # without attaching a compound's assay to each of its individual states.
+                record = record.split("M  END\n")[0] + "M  END\n"
+            sdf.append(record + "$$$$\n")
+            rows.append((state, state, formal_charge(record), exp, pred, parents[state] if parents else state))
+
+        def table(fh):
+            writer = csv.writer(fh, lineterminator="\n")
+            writer.writerow(("compound", "sdf_record", "formal_charge", "exp_dg_kcal_mol",
+                             "fepplus_dg_kcal_mol", "parent"))
+            writer.writerows(rows)
+
+        folder.mkdir(parents=True, exist_ok=True)
+        publish_with(folder / "ligands.csv", table, newline="")
+        if parents is not None:
+            publish_text(folder / "ligands.sdf", "".join(sdf))
+
+    for prefix, parents in (
+        ("jnk1", {"6a": "6a", "19a_neu": "19a", "19b_neu": "19b", "19a_charg": "19a", "19b_charg": "19b"}),
+        ("cdk2", {"39neu": "39", "39charg": "39", "34": "34", "25": "25"}),
+    ):
+        folder = bench / f"{prefix}_charge"
+        prepare(folder, folder / f"inputs/{prefix}_ligands.sdf", folder / f"inputs/{prefix}_pkacorr_out.csv", parents)
+    folder = bench / "thrombin_core"
+    prepare(folder, folder / "inputs/thrombin_core_ligands.sdf", folder / "inputs/thrombin_core_out.csv")
+    inputs = bench / "a2a/inputs"
+    for key, a, b in (("4o", "4o", "4o deprotonated"), ("4f", "4f", "4f deprotonated"),
+                      ("4e", "4e D", "4eD deprotonated")):
+        folder = bench / "a2a_charge" / key
+        prepare(folder, inputs / "a2a_hip278_ligands.sdf", inputs / "a2a_hip278_sbpkacorr_out.csv", {a: key, b: key})
+        publish_text(folder / "edges.csv", f"Ligand 1,Ligand 2,ddG (kcal/mol)\n{a},{b},\n")
+
+
 def main(root: Path = Path(".")) -> None:
     bench = root / "benchmarks"
+    charged_inputs(bench)
     tyk2 = curate(bench / "tyk2", "tyk2_ligands.sdf", "tyk2_out.csv", "only record of the compound (neutral)")
     a2a = curate(bench / "a2a", "a2a_hip278_ligands.sdf", "a2a_hip278_sbpkacorr_out.csv",
                  "neutral record reported in the FEP+ results file")

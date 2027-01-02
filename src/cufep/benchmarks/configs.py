@@ -108,7 +108,7 @@ def merged(base: dict, top: dict, *, _path=()) -> dict:
         if disabled_ncmc(top["ncmc"]):
             top = {**top, "ncmc": None}
         elif base.get("ncmc") is None:
-            for key in ("attempts", "batch_size", "interval_ps"):
+            for key in ("enabled", "attempts", "batch_size", "interval_ps"):
                 out.pop(key, None)
     if (_path == ("sampling",) and isinstance(top.get("water_swap"), dict)
             and top["water_swap"].get("enabled") and "gcmc" not in top):
@@ -135,7 +135,10 @@ def set_configuration(name: str, protocol: str, tier: str, out_dir, settings: di
     with ``settings`` on top, checked as ``cufep run`` or ``cufep rbfe run`` checks it. Every input path is absolute
     (one still relative is read against the working directory, as on the command line), so that the files written
     from it name the same inputs wherever they are read from (review of cd337cf)."""
+    from cufep.benchmarks.published import check_settings
     from cufep.config.schema import absolute_input_paths
+
+    entry = benchmark_entry(name, protocol)
 
     if protocol == "abfe":
         from cufep.benchmarks.runner import benchmark_config
@@ -143,7 +146,9 @@ def set_configuration(name: str, protocol: str, tier: str, out_dir, settings: di
 
         data = merged(benchmark_config(name, tier, out_dir).model_dump(mode="json"), settings)
         data = absolute_input_paths(data, input_paths(protocol), Path.cwd())
-        Config.model_validate(data)
+        config = Config.model_validate(data)
+        if "states" in entry:
+            check_settings(entry, config, protocol)
         return data
     from cufep.benchmarks.relative import benchmark_rbfe_data, validate_benchmark_rbfe
 
@@ -151,10 +156,14 @@ def set_configuration(name: str, protocol: str, tier: str, out_dir, settings: di
     data = merged(base, settings)
     data = absolute_input_paths(data, input_paths(protocol), Path.cwd())
     config = validate_benchmark_rbfe(data, tier)
-    if benchmark_entry(name, protocol).get("rbfe_edges") and data["network"]["edges"] != base["network"]["edges"]:
+    if "states" in entry:
+        check_settings(entry, config, protocol)
+    if entry.get("rbfe_edges") and data["network"]["edges"] != base["network"]["edges"]:
         raise BenchmarkFilesError(f"{name}: network.edges is fixed by the published benchmark map")
     data["lambda_schedule"]["adaptive"].setdefault("initial_windows", config.lambda_schedule.adaptive.initial_windows)
     data["lambda_schedule"]["adaptive"].setdefault("bar_window_ps", config.lambda_schedule.adaptive.bar_window_ps)
+    # Freeze the resolved water protocol in the set and every independently runnable edge.
+    data["sampling"]["gcmc"] = config.sampling.gcmc.model_dump(mode="json")
     return data
 
 
@@ -243,6 +252,7 @@ def _write_files(name: str, protocol: str, tier: str, out_dir: Path, settings_fi
             "again, move that directory away")
     data = set_configuration(name, protocol, tier, out_dir, given)
     data, compounds, how = compound_configurations(protocol, data, log)
+    entry = benchmark_entry(name, protocol)
     folder.mkdir(parents=True, exist_ok=True)
     publish_text(folder / SET_FILE, _dump(data))
     for compound, values in compounds:
@@ -251,6 +261,10 @@ def _write_files(name: str, protocol: str, tier: str, out_dir: Path, settings_fi
              "settings_file": None if settings_file is None else str(settings_file), "settings": given,
              "compounds_from": how, "set": SET_FILE,
              "compounds": [{"name": compound, "file": f"{compound}.yaml"} for compound, _values in compounds]}
+    if "states" in entry:
+        from cufep.benchmarks.published import fingerprints
+
+        index["input_sha256"] = fingerprints(entry)
     publish_text(folder / INDEX, _dump(index))
     return folder
 
@@ -285,6 +299,7 @@ def load_files(out_dir, index: dict, *, selected=None) -> tuple[object, list[tup
     index are not those of the set (missing, extra, twice); a file sets anything but which compound it is otherwise
     than the file of the set (another force field, production, number of repeats, directory ...), or names another
     compound than its own. A file that cannot be read is that compound's failure alone."""
+    from cufep.benchmarks.published import validate_selection
     from cufep.rbfe.prep import edge_name
 
     out_dir = Path(out_dir).resolve()
@@ -292,6 +307,7 @@ def load_files(out_dir, index: dict, *, selected=None) -> tuple[object, list[tup
     protocol = index["protocol"]
     load = _loader(protocol)
     whole = load(folder / index["set"])
+    validate_selection(index, whole)
     if Path(whole.output.dir).resolve() != out_dir:
         raise BenchmarkFilesError(f"{folder / index['set']}: output.dir is {whole.output.dir}, not the directory of "
                                   f"the set {out_dir}; nothing was run")
@@ -348,15 +364,22 @@ def _loader(protocol: str):
 
 
 # ------------------------------------------------------------------------------------------- preparing ahead
+def _membrane_charges(cfg, ligands) -> str:
+    """Cache the ligand charges while the GPU is still running the preceding compound."""
+    from cufep.prep.ligand import assign_partial_charges
+
+    cache = Path(cfg.output.dir) / "cache"
+    for lig in ligands:
+        assign_partial_charges(lig, cfg.forcefield.ligand_charges, cache_dir=cache)
+    return "charges"
+
+
 def prefetch(protocol: str, data: dict, log) -> str:
     """Prepare a compound on the processor, in the worker process of the set, while the compound before it runs:
     ``data`` is its configuration with the ``auto`` settings resolved by the process of the set (no GPU is looked at
     here). A compound in water is prepared completely, as its run prepares it (its run then finds it prepared); of a
     compound in a bilayer only the charges are made, since building the bilayer relaxes it with ``Modeller.addMembrane``
-    on the GPU, which its run does at its turn. Returns what was done."""
-    from pathlib import Path as _Path
-
-    from cufep.prep.ligand import assign_partial_charges
+    on the GPU, which its run does at its turn. Returns "prepared" or "charges"."""
 
     if protocol == "abfe":
         from cufep.config.schema import Config
@@ -366,9 +389,7 @@ def prefetch(protocol: str, data: dict, log) -> str:
         cfg = Config.model_validate(data)                 # the configuration its run gets, resolved
         _same, _report, protein, ligands = plan(cfg, log)  # the protein (and nothing else) is made here
         if cfg.membrane.enabled:
-            for lig in ligands:
-                assign_partial_charges(lig, cfg.forcefield.ligand_charges, cache_dir=_Path(cfg.output.dir) / "cache")
-            return "charges"
+            return _membrane_charges(cfg, ligands)
         dirs = ligand_directories(cfg.output.dir, [lig.name for lig in ligands])
         for lig in ligands:
             prepare_ligand(cfg, lig, protein, dirs[lig.name], False, cfg.solvation.box_shape, log)
@@ -381,11 +402,9 @@ def prefetch(protocol: str, data: dict, log) -> str:
     rcfg = RbfeConfig.model_validate(data)
     ligands = ligands_of(rcfg)
     by_name = {lig.name: lig for lig in ligands}
-    out_dir = _Path(rcfg.output.dir)
+    out_dir = Path(rcfg.output.dir)
     if rcfg.membrane.enabled:
-        for lig in ligands:
-            assign_partial_charges(lig, rcfg.forcefield.ligand_charges, cache_dir=out_dir / "cache")
-        return "charges"
+        return _membrane_charges(rcfg, ligands)
     _same, _report, protein = prepare_protein_and_settings(rcfg, rcfg.system.protein, log)   # the protein only
     for a, b in rcfg.network.edges:
         prepare_edge(rcfg, by_name[a], by_name[b], protein, out_dir / "edges" / edge_name(a, b),

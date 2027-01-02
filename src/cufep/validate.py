@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 
 
-def validation_system(cfg, system, prep: dict, box_nm, leg: str):
+def validation_system(cfg, system, prep: dict, box_nm, leg: str, gcmc=None):
     """The alchemical System and the test schedule of the validation of one leg: the System a run
     samples (without its restraint), and evenly spaced discharge and vanish windows with the REST2
     scale of the run along them."""
@@ -31,7 +31,7 @@ def validation_system(cfg, system, prep: dict, box_nm, leg: str):
     from cufep.sampling.states import STAGES_SOLVENT
     from cufep.workflow import alchemical_leg
 
-    built = alchemical_leg(cfg, system, prep, np.asarray(box_nm, dtype=float), None, leg == "complex")
+    built = alchemical_leg(cfg, system, prep, np.asarray(box_nm, dtype=float), None, leg == "complex", gcmc)
     scale = cfg.sampling.rest2.scale if built.rest2_on else 1.0
     schedule = fixed_schedule(list(STAGES_SOLVENT), {"discharge": 4, "vanish": 6}, scale)
     # The windows are those two stages without a restraint, as this diagnostic always compared them; what a leg
@@ -119,7 +119,7 @@ def verdict(results: dict[str, bool | None]) -> bool:
 def validate(cfg, ligand_name: str | None = None, device: int = 0, echo=print) -> bool:
     from cufep import run as driver
     from cufep.backends.cupotential import CuPotentialBackend
-    from cufep.workflow import ligand_directories, ligands_of_run, select_ligands
+    from cufep.workflow import check_ligand, ligand_directories, ligands_of_run, select_ligands
 
     ok_plugin, why = CuPotentialBackend.available()
     if not ok_plugin:
@@ -127,8 +127,9 @@ def validate(cfg, ligand_name: str | None = None, device: int = 0, echo=print) -
         return False
     # the first ligand only when none is named; a name that is not there is an error, before anything is prepared
     ligands = ligands_of_run(cfg, [ligand_name] if ligand_name else [])
-    resolved, _report, protein, ligands = driver.plan(cfg, echo, ligands)
     ligand = select_ligands(ligands, [ligand_name], "--ligand")[0] if ligand_name else ligands[0]
+    check_ligand(ligand, cfg)
+    resolved, _report, protein, _ = driver.plan(cfg, echo, ligands)
     out_dir = Path(resolved.output.dir)
     lig_dir = ligand_directories(out_dir, [ligand.name])[ligand.name]
     # the prepared systems are those of `cufep run` in the same directory: the lock of the directory
@@ -163,7 +164,7 @@ def _compare(resolved, ligand, protein, lig_dir, device: int, echo) -> bool:
         prep = load_prepared(lig_dir / "prep", leg)
         # the System of the leg as a run makes its MD and its alchemical System of it (with
         # sampling.gcmc: the ghost waters of the start switched off)
-        system, _moves = leg_system(resolved, prep, leg)
+        system, moves = leg_system(resolved, prep, leg)
         stock = get_backend("openmm")
         barostat = info["complex_barostat"] if leg == "complex" else "isotropic"
         try:
@@ -197,7 +198,7 @@ def _compare(resolved, ligand, protein, lig_dir, device: int, echo) -> bool:
         pos0, box0 = st.getPositions(asNumpy=True), st.getPeriodicBoxVectors()
         del ctx
         box_nm = np.array([[float(v) for v in vec.value_in_unit(u.nanometer)] for vec in box0])
-        built, schedule = validation_system(resolved, system, prep, box_nm, leg)
+        built, schedule = validation_system(resolved, system, prep, box_nm, leg, moves)
         alch = built.alch
         try:
             CuPotentialBackend.check_system(alch.system, device_index=device)

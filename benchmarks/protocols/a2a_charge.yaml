@@ -1,0 +1,11 @@
+system:
+  protein: ../a2a/inputs/a2a_hip278_protein.pdb
+  ligands: ../a2a_charge/4o/ligands.sdf
+membrane:
+  enabled: true
+alchemy:
+  charge_change: water_to_ion
+sampling:
+  gcmc: {enabled: false}
+lambda_schedule:
+  adaptive: {initial_windows: 24}

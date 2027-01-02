@@ -32,6 +32,7 @@ from cufep.workflow import (
     check_given_schedule,
     check_interaction_inputs,
     check_leg_reuse,
+    check_ligand,
     check_missing_equilibration,
     check_partner_legs,
     check_prepared,
@@ -73,6 +74,8 @@ def plan(cfg: Config, log=print, ligands=None) -> tuple[Config, AutoReport, obje
     if ligands is None:
         # the ligands first: what they are called decides where anything is written
         ligands = ligands_of_run(cfg)
+        for ligand in ligands:
+            check_ligand(ligand, cfg)
         # what restraints.selection: interactions needs, before any MD: a plan is of every complex leg.
         # A run gives its ligands and has checked those whose complex leg it runs (:func:`run`)
         check_interaction_inputs(cfg, ligands)
@@ -91,8 +94,15 @@ def prepare_protein_and_settings(cfg: CommonConfig, protein_pdb, log=print):
     from cufep.prep.forcefield import ForceFieldSpec, make_forcefield
     from cufep.prep.protein import prepare_protein
 
-    ff = make_forcefield(ForceFieldSpec(protein=cfg.forcefield.protein, water=cfg.forcefield.water), [])
-    protein = prepare_protein(protein_pdb, forcefield=ff, ph=cfg.thermodynamics.ph)
+    ff = make_forcefield(ForceFieldSpec.from_config(cfg.forcefield))
+    chains = cfg.forcefield.cofactor_chains
+    if len(set(chains)) != len(chains):
+        raise ValueError("forcefield.cofactor_chains repeats a chain")
+    protein = prepare_protein(protein_pdb, forcefield=ff, ph=cfg.thermodynamics.ph, cofactor_chains=chains)
+    if chains:
+        from cufep.prep.cofactors import add_cofactors, chain_molecule
+
+        add_cofactors(protein, [chain_molecule(Path(protein_pdb), c) for c in chains], cfg, ff)
     for line in protein.report.lines():
         log(f"protein: {line}")
     resolved, report = resolve(cfg, protein)
@@ -175,6 +185,9 @@ def run(cfg: Config, reschedule: bool = False, log=None, only_ligands=None, only
     """
     check_configuration(cfg)                     # before the output directory is made
     ligands = ligands_of_run(cfg, only_ligands)  # so are the names of the ligands
+    for ligand in ligands:
+        if not only_ligands or ligand.name in only_ligands:
+            check_ligand(ligand, cfg)
     # and what restraints.selection: interactions needs, of the ligands whose complex leg this run runs:
     # a ligand that is left out (--ligand), or of which only the solvent leg is run (--leg), needs no restraint
     with_complex_leg = {name for name, _repeat, leg in select_jobs([lig.name for lig in ligands], 1, only_ligands,
@@ -250,6 +263,7 @@ def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, res
         for lig in ligands:
             if lig.name not in to_run:
                 continue
+            check_ligand(lig, resolved)
             mine = {(r, leg) for name, r, leg in selected if name == lig.name}
             info = check_prepared(resolved, lig, lig_dirs[lig.name], membrane, resolved.solvation.box_shape,
                                   lambda message: None)
@@ -268,8 +282,11 @@ def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, res
                 if info is not None:
                     check_leg_reuse(resolved, lig_dirs[lig.name], leg, r, info, resolved.sampling.production(leg),
                                     reschedule, log)
-                elif resolved.backend.name == "cupotential":
+                elif resolved.backend.name == "cupotential" or getattr(lig, "formal_charge", 0):
                     leg_dir = lig_dirs[lig.name] / f"repeat_{r}" / leg
+                    if getattr(lig, "formal_charge", 0) and any(
+                            (leg_dir / path).exists() for path in ("hrex", "schedule.yaml", "start_configs.npz")):
+                        raise WorkflowError(f"{leg_dir}: cannot verify the counterions without prep/prep.json")
                     if (leg_dir / "equil.npz").exists() or (leg == "complex" and (leg_dir / RESTRAINT_EQUIL).exists()):
                         raise WorkflowError(f"Cannot verify the pre-equilibration of {leg_dir}. Restore "
                                             f"{lig_dirs[lig.name]}/prep/prep.json or use a new output.dir.")
@@ -300,7 +317,7 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
     ``timing/<compound>.json`` and nothing of the set. ``planned``: (``cfg`` with its ``auto`` settings resolved, the
     report of them, the prepared protein, the ligands) as the process of the set made them once for all its compounds
     (:func:`plan`), so that a compound does not prepare the protein again between its preparation and its jobs."""
-    log = never_raising(log or _Log(out_dir / "cufep.log"))   # (no decision depends on a line of the log)
+    log = never_raising(log or _Log(out_dir / "cufep.log"))
     t_run = time.time()
     # the ligands left out before this run: those of the record of the units not run as the set found it, for a
     # compound of a set (which writes the compound there ahead of its run), else as this run finds it, read by the
@@ -339,7 +356,11 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
     apo_sizes: dict[str, object] = {}
     for lig in ligands:
         if lig.name in to_run:
-            prepare_ligand(resolved, lig, protein, lig_dirs[lig.name], membrane, resolved.solvation.box_shape, log)
+            try:
+                prepare_ligand(resolved, lig, protein, lig_dirs[lig.name], membrane, resolved.solvation.box_shape, log)
+            except Exception as exc:
+                log(f"{lig.name}: preparation failed: {exc}")
+                raise
             if confine:
                 # the receptor without the ligand, for the leg that confines it there (cufep.receptor_cycle); its size,
                 # as prepared, gives the jobs that confine it their share of the GPUs (review of 14d4095)

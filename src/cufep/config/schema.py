@@ -104,6 +104,9 @@ class MembraneConfig(_Section):
 
 
 class ForceFieldConfig(_Section):
+    phosphorylated: bool = Field(default=False, exclude_if=lambda v: not v)
+    cofactor_chains: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
+    cofactor_charges: Literal["am1bcc", "am1bcc-nagl"] | None = Field(default=None, exclude_if=lambda v: v is None)
     protein: str = "amber14/protein.ff14SB.xml"
     water: str = "amber14/tip3p.xml"
     lipid: str = "amber19/lipid21.xml"
@@ -237,6 +240,8 @@ class RestraintConfig(_Section):
 
 
 class AlchemyConfig(_Section):
+    #: Explicit co-discharge of one oppositely charged ion per unit of ligand charge in both legs.
+    charge_change: Literal["none", "counterion"] = "none"
     #: the soft-core of the Lennard-Jones interactions of the ligand with its environment, in the
     #: names of openmmtools (Pham and Shirts 2011, eq. 13, with a = 1 and c = 6):
     #: U = lambda 4 eps x (x - 1), x = 1 / (alpha (1 - lambda)^b + (r / sigma)^6)

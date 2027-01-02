@@ -115,7 +115,7 @@ ROW_DATASETS = ("u", "states", "volume")
 #: The rows of a part of the samples that lacks one of these (a part written before it was recorded) are read
 #: with the value that says so; samples of which no part has it are read without it.
 RECORD_ROWS = {"box": ("f4", np.nan), "workers": ("i4", -1), "states_after": ("i4", -1),
-               "active_waters": ("i4", -1),
+               "active_waters": ("i4", -1), "ion_distances": ("f8", np.nan),
                "restraint": ("f8", np.nan), "gamd_boost": ("f8", np.nan), "ncmc": ("f8", np.nan)}
 OPTIONAL_ROW_DATASETS = ("swaps", "relocations", "gcmc", "flips", "site", *RECORD_ROWS)
 TAIL_DATASETS = ("lrc_iter", "lrc_du")
@@ -180,6 +180,10 @@ def conditions_differences(stored: dict, current: dict) -> list[str]:
     """
     differing = []
     stored = dict(stored)
+    if (current.get("settings") or {}).get("charge"):
+        for key in ("charge_totals_e", "settings", "system_sha256", "states"):
+            if key not in stored:
+                differing.append(f"missing {key} in charged samples")
     # Water-Swap changes only proposals. Neither the NPT box nor the System checksum
     # distinguishes old MD-only samples from an active swap run.
     if "settings" not in stored and "water_swap" in (current.get("settings") or {}):
@@ -429,8 +433,9 @@ def stored_conditions(directory: str | Path) -> tuple[int, dict | None]:
 
 
 #: the record of the samples of a leg, read once within :func:`one_read_of_the_records` (by directory): None
-#: where it is not read once, else what each read gave, a read that failed (None) among them
-_RECORDED: ContextVar[dict[str, dict | None] | None] = ContextVar("recorded_conditions_read", default=None)
+#: where it is not read once, else what each read gave. Absence differs from an unreadable record.
+_RECORDED: ContextVar[dict[str, dict | StorageError | None] | None] = ContextVar(
+    "recorded_conditions_read", default=None)
 
 
 @contextmanager
@@ -451,36 +456,46 @@ def one_read_of_the_records():
         _RECORDED.reset(token)
 
 
-def recorded_conditions(directory: str | Path) -> dict | None:
+def recorded_conditions(directory: str | Path, *, require_if_present: bool = False) -> dict | None:
     """The conditions recorded with the samples in ``directory``, from their record alone (the manifest; the
     file of samples of an earlier version): also where parts of the samples were set aside, which every reader
     of the samples refuses (:func:`stored_layout`), and for a leg that has no samples yet. None if nothing
     records them or the record cannot be read. For what is said of a leg from its record (the rule of the mover
     of a result, the time step of a start checkpoint), never to read or continue samples. Fourth review of PR
     #21: `cufep rbfe analyze` stopped for a whole directory when the HDF5 parts of one leg were moved away.
-    Within :func:`one_read_of_the_records` the record of a leg is read once."""
+    Within :func:`one_read_of_the_records` the record of a leg is read once.
+
+    A charged result can be archived on its own. With ``require_if_present``, a retained
+    manifest or legacy samples file must still give its conditions, even for zero rows."""
     d = Path(directory)
     read = _RECORDED.get()
-    if read is not None:
-        if str(d) not in read:
-            read[str(d)] = _recorded_conditions(d)
-        return read[str(d)]
-    return _recorded_conditions(d)
+    if read is None or str(d) not in read:
+        result = _recorded_conditions(d)
+        if read is not None:
+            read[str(d)] = result
+    else:
+        result = read[str(d)]
+    if isinstance(result, StorageError):
+        if require_if_present:
+            raise StorageError(str(result))
+        return None
+    return result
 
 
-def _recorded_conditions(d: Path) -> dict | None:
+def _recorded_conditions(d: Path) -> dict | StorageError | None:
     try:
         manifest = read_manifest(d)
         if manifest is not None:
-            conditions = (manifest.get("attrs") or {}).get("conditions")
+            attrs = manifest.get("attrs")
         elif (d / "samples.h5").exists():
             with open_samples(d / "samples.h5") as h5:
-                conditions = decoded_attributes(h5).get("conditions")
+                attrs = decoded_attributes(h5)
         else:
             return None
-    except (StorageError, OSError):
-        return None
-    return conditions if isinstance(conditions, dict) else None
+    except (StorageError, OSError, ValueError) as exc:
+        return StorageError(f"{d}: cannot read the sampling conditions ({exc})")
+    conditions = attrs.get("conditions") if isinstance(attrs, dict) else None
+    return conditions if isinstance(conditions, dict) else StorageError(f"{d}: missing sampling conditions")
 
 
 def stored_backend(directory: str | Path) -> str | None:
@@ -517,6 +532,7 @@ def read_samples(directory: str | Path) -> dict:
 #: the rows whose second axis is the state (one entry per lambda window), and the one whose second axis is the pair
 #: of neighbouring states. The other records (``box``, ``workers``, ``states_after``, ``active_waters``) are by the
 #: replicas of the whole exchange and are given as they are stored, as ``replica_states`` is.
+# Charged-site diagnostics use every sampled state, including the boosted replicas.
 STATE_ROWS = ("relocations", "gcmc", "flips", "site", "restraint", "gamd_boost", "ncmc")
 
 
@@ -856,10 +872,11 @@ class LegStorage:
                workers: np.ndarray | None = None, states_after: np.ndarray | None = None,
                restraint: np.ndarray | None = None, gamd_boost: np.ndarray | None = None,
                ncmc: np.ndarray | None = None, trajectory: tuple | None = None,
-               active_waters: np.ndarray | None = None) -> int:
+               active_waters: np.ndarray | None = None, ion_distances: np.ndarray | None = None) -> int:
         """Add the row of one iteration, including optional :data:`RECORD_ROWS`, and return its number."""
         records = {"box": box, "workers": workers, "states_after": states_after, "restraint": restraint,
-                   "gamd_boost": gamd_boost, "ncmc": ncmc, "active_waters": active_waters}
+                   "gamd_boost": gamd_boost, "ncmc": ncmc, "active_waters": active_waters,
+                   "ion_distances": ion_distances}
         n = self.n_iterations
         self._mem.rows.append((np.array(u, dtype="f8"), np.array(states, dtype="i4"), np.array(volume, dtype="f8"),
                                None if swaps is None else np.array(swaps, dtype="i8"),
@@ -1029,9 +1046,15 @@ class LegStorage:
         tmp = self.ckpt_path.with_suffix(".tmp.npz")
         try:
             more = {} if water_on is None else {"water_on": np.asarray(water_on, dtype=bool)}
-            np.savez(tmp, positions=positions, velocities=velocities, boxes=boxes,
-                     state_of_replica=np.asarray(state_of_replica), iteration=int(iteration),
-                     extra=json.dumps(extra or {}), **more)
+            arrays = dict(positions=positions, velocities=velocities, boxes=boxes,
+                          state_of_replica=np.asarray(state_of_replica), iteration=int(iteration), **more)
+            conditions = self.attributes().get("conditions") or {}
+            extra = dict(extra or {})
+            if (conditions.get("settings") or {}).get("charge"):
+                from cufep.alchemy.charge import checkpoint_identity
+
+                extra["charge_sha256"] = checkpoint_identity(conditions, arrays, extra)
+            np.savez(tmp, **arrays, extra=json.dumps(extra))
             _fsync_path(tmp)
         except Exception as exc:  # noqa: BLE001  the checkpoint before it stays
             try:

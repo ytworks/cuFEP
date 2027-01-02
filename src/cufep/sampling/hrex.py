@@ -1006,6 +1006,10 @@ class ReplicaExchangeSampler:
         if self.unrecorded:
             self.storage.refuse_unrecorded()
         self._refuse_with_workers("restore")
+        if self.spec.settings.get("charge"):
+            from cufep.alchemy.charge import check_charge_checkpoint
+
+            check_charge_checkpoint(self.storage.dir, self.spec.conditions())
         ckpt = self.storage.read_checkpoint()
         if ckpt is None:
             return False
@@ -1326,9 +1330,18 @@ class ReplicaExchangeSampler:
                 # result: a worker restarted in this iteration has its new number), and its state after the
                 # exchange; its state before it is ``sampled_states``
                 followed = {}
+                if self.spec.charge_solute:
+                    count = len(self.spec.settings["charge"]["atoms"])
+                    ions = np.full((len(sampled_states), count, 2), np.nan)
+                    for res in results:
+                        for state_index, values in (res or {}).get("ion_distances", ()):
+                            ions[state_index] = values
+                    if not np.isfinite(ions).all():
+                        raise ValueError("missing or non-finite charged-site distances")
+                    followed["ion_distances"] = ions
                 if self._records_what_replicas_sample():
-                    followed = {"box": self.arrays.box[self.cur].copy(), "workers": self._workers_of_replicas(),
-                                "states_after": new}
+                    followed.update(box=self.arrays.box[self.cur].copy(), workers=self._workers_of_replicas(),
+                                    states_after=new)
                 if grandfep:
                     # Several exchanges can separate samples. Use each replica's mask at the
                     # sample, since summing state-wise acceptances would mix different replicas.

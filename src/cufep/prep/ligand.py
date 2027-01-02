@@ -96,6 +96,36 @@ def load_ligands(sdf_path: str | Path) -> list[Ligand]:
     return ligands
 
 
+def _cache_file_exists(path: Path) -> bool:
+    """Refuse links or unexpected file types both before lookup and after charge assignment."""
+    from cufep.workflow import WorkflowError, _kind_of
+
+    for entry, expected in ((path.parent, "directory"), (path, "file")):
+        kind = _kind_of(entry)
+        if kind in ("link", "unknown"):
+            raise WorkflowError(f"the cache of the charges is a link, or cannot be looked at: {entry} ({kind})")
+        if kind not in ("absent", expected):
+            raise WorkflowError(f"{entry}: expected a charge cache {expected}, found a {kind}")
+    return kind == "file"
+
+
+def _cached_charges(path: Path, ligand: Ligand, method: str, digest: str) -> np.ndarray | None:
+    """Even a vector of the right size and total needs the matching molecule and method."""
+    if not _cache_file_exists(path):
+        return None
+    try:
+        data = json.loads(path.read_text())
+        q = np.asarray(data["charges"], dtype=float)
+        if (data.get("method") == method and data.get("digest") == digest
+                and data.get("n_atoms", ligand.n_atoms) == ligand.n_atoms
+                and q.shape == (ligand.n_atoms,) and np.all(np.isfinite(q))
+                and abs(float(q.sum()) - ligand.formal_charge) < 1e-3):
+            return q
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        pass
+    return None
+
+
 def assign_partial_charges(ligand: Ligand, method: str = "am1bcc", cache_dir: str | Path | None = None) -> None:
     """Assign partial charges in place.
 
@@ -105,37 +135,17 @@ def assign_partial_charges(ligand: Ligand, method: str = "am1bcc", cache_dir: st
     from openff.units import unit as off_unit
 
     cache_file = None
-    digest = None
     if cache_dir is not None:
-        from cufep.workflow import WorkflowError, _kind_of
-
-        cache_dir = Path(cache_dir)
         digest = ligand.digest()
-        cache_file = cache_dir / f"charges_{method}_{digest}.json"
-        # the cache is read and written in its own directory alone: a link on the way (the directory, the file) is
-        # refused, and a file of it is used only where it records that it holds the charges of this molecule by this
-        # method (its method and digest, both required), its number of atoms and its net charge; else they are
-        # computed again and written with both (review of 97b74b9: the cache of one ligand, a link to that of another
-        # of as many atoms, gave it the charges of the other; review of 098f16a: a file of an earlier version records
-        # neither, and one of another molecule put in its place could not be told apart)
-        kinds = {path: _kind_of(path) for path in (cache_dir, cache_file)}
-        bad = [f"{path} ({kind})" for path, kind in kinds.items() if kind in ("link", "unknown")]
-        if bad:
-            raise WorkflowError(f"the cache of the charges is a link, or cannot be looked at: {'; '.join(bad)}; the "
-                                f"charges of {ligand.name} are neither read nor written through it")
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        if kinds[cache_file] == "file":
-            try:
-                data = json.loads(cache_file.read_text())
-                q = np.asarray(data["charges"], dtype=float)
-                usable = (data.get("method") == method and data.get("digest") == digest
-                          and q.shape == (ligand.n_atoms,) and bool(np.all(np.isfinite(q)))
-                          and abs(float(q.sum()) - float(ligand.formal_charge)) < 1e-3)
-            except (OSError, ValueError, KeyError, TypeError):
-                usable = False
-            if usable:
-                ligand.offmol.partial_charges = q * off_unit.elementary_charge
-                return
+        cache_file = Path(cache_dir) / f"charges_{method}_{digest}.json"
+        q = _cached_charges(cache_file, ligand, method, digest)
+        if q is not None:
+            # Older caches were accepted up to 1e-3 e. Retain the bits of an already
+            # normalized vector, including when it belongs to a neutral endpoint.
+            if abs(float(q.sum()) - ligand.formal_charge) >= 1e-10:
+                q += (ligand.formal_charge - q.sum()) / len(q)
+            ligand.offmol.partial_charges = q * off_unit.elementary_charge
+            return
 
     mol = ligand.offmol
     if method == "am1bcc":
@@ -155,7 +165,8 @@ def assign_partial_charges(ligand: Ligand, method: str = "am1bcc", cache_dir: st
     if cache_file is not None:
         from cufep.files import publish_text
 
-        # used again whenever it exists, so it is never seen half written; with what it is of (the digest of the
-        # molecule), so that it is used for that molecule alone
-        publish_text(cache_file, json.dumps({"ligand": ligand.name, "method": method, "digest": digest,
-                                             "n_atoms": int(ligand.n_atoms), "charges": q.tolist()}))
+        _cache_file_exists(cache_file)
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        data = {"ligand": ligand.name, "method": method, "digest": digest,
+                "n_atoms": int(ligand.n_atoms), "charges": q.tolist()}
+        publish_text(cache_file, json.dumps(data, allow_nan=False))
