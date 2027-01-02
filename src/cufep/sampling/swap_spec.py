@@ -36,17 +36,21 @@ def grandfep_centre(prep, ligand, *, core, ligand_atom=None) -> int:
 
 def water_swap_spec(config, prep, *, ligand, core) -> WaterSwapSpec:
     """Use the pose of A for the hybrid, excluding dummy atoms of B."""
+    from cufep.sampling.relocation_mc import RelocationError, exchangeable_waters
     from cufep.workflow import WorkflowError
 
     topology = prep["topology"]
     centre = grandfep_centre(prep, ligand, core=core, ligand_atom=config.ligand_atom)
     waters = []
-    for r in topology.residues():
-        if r.name == "HOH":
-            sites = sorted(r.atoms(), key=lambda a: a.element.atomic_number if a.element else 0)
-            if [a.element.symbol if a.element else None for a in sites] != ["H", "H", "O"]:
-                raise WorkflowError("sampling.water_swap requires rigid three-site waters")
-            waters.append([sites[2].index, sites[0].index, sites[1].index])
+    try:
+        residues = exchangeable_waters(topology, prep.get("alchemical_waters", ()))
+    except RelocationError as exc:
+        raise WorkflowError(str(exc)) from exc
+    for r in residues:
+        sites = sorted(r.atoms(), key=lambda a: a.element.atomic_number if a.element else 0)
+        if [a.element.symbol if a.element else None for a in sites] != ["H", "H", "O"]:
+            raise WorkflowError("sampling.water_swap requires rigid three-site waters")
+        waters.append([sites[2].index, sites[0].index, sites[1].index])
     if not waters:
         raise WorkflowError("sampling.water_swap needs waters in the complex")
     volume = float(np.linalg.det(prep["box"]))

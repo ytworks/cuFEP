@@ -45,8 +45,8 @@ What happens to the protein (all of it is reported in `auto_report.md`):
   caps and hydrogens run on OpenMM's Reference platform with a fixed seed (before revision
   15 the caps of one input landed up to 1.9 A apart from one preparation to the next).
 
-cuFEP stops, with the reason, on what it cannot treat: unknown or modified residues, a
-ligand without explicit hydrogens, and a ligand with a net charge. Where the ligand sits is
+cuFEP stops on an unsupported residue, missing explicit ligand hydrogens or a charged
+ABFE ligand without an explicit charge protocol. Where the ligand sits is
 not judged: earlier versions also stopped on a ligand outside the protein, a clash, a
 covalent contact or a metal ion within 3 A of the ligand, and warned of a metal ion within
 6 A, levels of cuFEP's own that are gone (owner, 2026-11-20).
@@ -61,6 +61,32 @@ covalent contact or a metal ion within 3 A of the ligand, and warned of a metal 
 | dynamics | Langevin middle integrator, 4 fs, hydrogen mass 3 amu, bonds to hydrogen constrained |
 | ensemble | 298.15 K, 1 bar (isotropic; semi-isotropic with zero surface tension for bilayers) |
 | solvent | 0.15 M NaCl; complex in a rhombic dodecahedron with 1.0 nm padding |
+
+### Charged systems
+
+For ABFE use [counterion discharge](configuration.md#charged-ligands-in-abfe) explicitly. For RBFE
+see [constant-charge paths](rbfe.md#charge-conservation). In both methods the physical
+system at the start is neutral. Each global parameter of the PME force has zero net
+charge coefficient, including the independent parameters used for REST2 energy evaluation.
+The sum at every window must also have magnitude below 1e-8 e. An ion remains mobile.
+Its distances to the solute and its wrapped z coordinate describe its motion without
+classifying a trajectory as valid or invalid.
+
+On these paths, when environment Lennard-Jones parameters vary, a volume-dependent
+energy replaces the native environment dispersion correction. Its coefficients count
+unordered pairs and self terms as in OpenMM 8.6.1. Hot–cold pairs scale with the square
+root of the REST2 energy scale and hot–hot pairs with the scale itself. Changes in the
+number of active waters enter as a quadratic in that count. The transforming waters'
+endpoint contributions interpolate with the core steric coordinate. The hybrid LJ
+interaction groups own their distinct pairs when their long-range correction is on.
+The same volume term enters sampling, barostat proposals and reevaluation.
+
+Charge conservation removes the net-charge contribution of a changing uniform
+background. It does not establish cancellation of ion association, hydration or
+finite-size effects between two different cells. The charged protocols await GPU and
+physical accuracy validation. No continuum finite-size correction is applied.
+
+### Backends
 
 The default backend supplies `nv.NonbondedForce`, `nv.LangevinMiddleIntegrator`
 and, in isotropic NPT, `nv.MonteCarloBarostat`. Membrane NPT uses OpenMM's
@@ -1072,7 +1098,7 @@ Where cuFEP follows the paper and where it differs:
 | the probabilities of the two directions | g_f and g_r, not given | 1/2 each |
 | the cell | orthorhombic (a limit of the kernel) | any cell |
 | when a move is attempted | every 1000 MD steps (4 ps), in the protein-ligand leg | in the complex leg, one for every `interval_ps` (4 ps) of the MD of a replica: after the MD of the iteration in which a multiple of the interval was passed (an iteration is 2.5 ps), in the equilibration and the production of the replica exchange, and in the windows of the precalculation of adaptive lambda scheduling |
-| which waters | all relocatable waters have "identical, lambda-invariant nonbonded parameters" and no interaction within themselves; for a charged ligand the alchemical waters are left out | every water (residue HOH); the same two conditions are checked, and a system that does not meet them is refused. cuFEP has no charged ligands |
+| which waters | all relocatable waters have "identical, lambda-invariant nonbonded parameters" and no interaction within themselves; for a charged ligand the alchemical waters are left out | Every ordinary HOH must meet both conditions. The waters that become ions are excluded from proposals and ghost masks. |
 | a water with a virtual site (a 4-site model such as OPC) | the protocol of the paper uses TIP3P, three sites | all sites of the water are turned and shifted as one body, so the virtual site is where the System puts it for the new places of the three atoms; it has no mass, so it does not count in the centre of mass and gets no velocity |
 
 What is recorded: the samples of the leg hold, per iteration and lambda window, the moves

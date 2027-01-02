@@ -1,0 +1,280 @@
+"""Charged relative transformations with stock OpenMM."""
+from __future__ import annotations
+
+import numpy as np
+import openmm as mm
+import openmm.unit as u
+import pytest
+from conftest import potential, reference_context
+from test_rbfe_run import _config, _protein
+
+pytestmark = pytest.mark.needs("openff.toolkit", "rdkit", "openmmforcefields", "kartograf", "lomap")
+
+
+def _charged_pair(tmp_path, monkeypatch, second):
+    from rdkit import Chem
+    from rdkit.Chem import AllChem, rdMolAlign
+
+    from cufep.prep.ligand import load_ligands
+
+    mols = [Chem.AddHs(Chem.MolFromSmiles(s)) for s in ("[O-]c1ccccc1", second)]
+    with Chem.SDWriter(str(tmp_path / "ligands.sdf")) as writer:
+        for name, mol in zip(("A", "B"), mols):
+            mol.SetProp("_Name", name)
+            AllChem.EmbedMolecule(mol, randomSeed=11)
+            if name == "A":
+                for i, p in enumerate(mol.GetConformer().GetPositions() + [16, 14, 16]):
+                    mol.GetConformer().SetAtomPosition(i, p.tolist())
+            else:
+                rdMolAlign.AlignMol(mol, mols[0], atomMap=[(i, i) for i in range(7)])
+            writer.write(mol)
+    monkeypatch.setattr("cufep.prep.ligand.assign_partial_charges",
+                        lambda lig, *args, **kwargs: lig.offmol.assign_partial_charges("gasteiger"))
+    return load_ligands(tmp_path / "ligands.sdf")
+
+
+@pytest.mark.parametrize("second,reverse", [("[O-]c1ccccc1F", False), ("Oc1ccccc1", False), ("Oc1ccccc1", True),
+                                             ("[NH3+]c1ccccc1", False), ("[NH3+]c1ccccc1", True)])
+def test_both_legs_of_an_anion_have_neutral_endpoints(tmp_path, monkeypatch, second, reverse):
+    from cufep.alchemy.charge import total_charges
+    from cufep.rbfe.leg import build_leg
+    from cufep.rbfe.prep import prepare_edge, prepared_edge
+    from cufep.rbfe.states import HybridEnergyEvaluator, HybridState
+    from cufep.sampling.states import set_state
+    from cufep.workflow import WorkflowError
+
+    cfg = _config(tmp_path, tmp_path / "out", "fixed")
+    cfg.solvation.padding_solvent_nm = 1.0
+    a, b = _charged_pair(tmp_path, monkeypatch, second)
+    if reverse:
+        a, b = b, a
+        cfg.sampling.rest2.region = "ligand"
+    delta = b.formal_charge - a.formal_charge
+    cfg.sampling.gcmc.enabled = False
+    if delta:
+        cfg.alchemy.charge_change = "water_to_ion"
+    if abs(delta) == 2:
+        cfg.alchemy.dummy_bonded_terms = "all"
+    edge = tmp_path / "edge"
+    info = prepare_edge(cfg, a, b, _protein(), edge, "cube")
+    assert info == prepared_edge(cfg, a, b, edge, "cube")
+    for leg in ("complex", "solvent"):
+        waters = info["legs"][leg]["charge"].get("alchemical_waters", [])
+        assert len(waters) == abs(delta)
+        built = build_leg(cfg, edge, leg)
+        ctx = reference_context(built.hybrid.system, built.prep["positions"], built.prep["box"])
+        nb, = [f for f in built.hybrid.system.getForces() if isinstance(f, mm.NonbondedForce)]
+        base = np.array([nb.getParticleParameters(i)[0].value_in_unit(u.elementary_charge)
+                         for i in range(nb.getNumParticles())])
+        states = [HybridState(0), HybridState(0.17, 1.2), HybridState(0.5, 1.5), HybridState(0.79, 1.25),
+                  HybridState(1)]
+        records = total_charges(built.hybrid.system, states)
+        evaluator = HybridEnergyEvaluator(ctx, states, 298.15, None)
+        fast, _ = evaluator.reduced_potentials()
+        for state, row, value in zip(states, records, fast):
+            x = state.lambda_hybrid
+            set_state(ctx, state)
+            q = base.copy()
+            for i in range(nb.getNumParticleParameterOffsets()):
+                param, atom, dq, _, _ = nb.getParticleParameterOffset(i)
+                q[atom] += dq * ctx.getParameter(param)
+            assert np.isfinite(value)
+            assert value == pytest.approx(evaluator.beta * potential(ctx), abs=2e-5)
+            assert row == pytest.approx(q.sum(), abs=1e-8)
+            assert q.sum() == pytest.approx(0.0, abs=1e-8)
+            if x in (0, 1):
+                assert q[built.prep["ligand"]].sum() == pytest.approx(a.formal_charge + x * delta)
+                if x:
+                    for water in waters:
+                        assert q[water] == pytest.approx([-np.sign(delta), 0.0, 0.0], abs=1e-8)
+        del evaluator, ctx
+    endpoint = edge / "prep" / "complex_b_system.xml"
+    endpoint.write_bytes(endpoint.read_bytes() + b" ")
+    with pytest.raises(WorkflowError, match="compensating sites"):
+        prepared_edge(cfg, a, b, edge, "cube")
+
+
+def test_charged_gcmc_samples_restart_and_tamper(tmp_path, monkeypatch):
+    from cufep.rbfe import leg
+    from cufep.rbfe.prep import prepare_edge
+    from cufep.rbfe.run import _check_charge_result
+    from cufep.sampling.storage import ConditionsError
+    from cufep.workflow import WorkflowError
+
+    monkeypatch.setattr(leg, "MINIMIZE_STEPS", 100)
+    monkeypatch.setattr(leg, "START_MD_PS", 0.1)
+    cfg = _config(tmp_path, tmp_path / "out", "fixed")
+    cfg.alchemy.charge_change = "water_to_ion"
+    cfg.sampling.production_ns = 0.002
+    cfg.sampling.equilibration_ns = 0.001
+    a, b = _charged_pair(tmp_path, monkeypatch, "Oc1ccccc1")
+    edge = tmp_path / "edges" / "A~B"
+    info = prepare_edge(cfg, a, b, _protein(), edge, "cube")
+    job = leg.EdgeLegJob(edge=edge.name, leg="complex", repeat=0, edge_dir=str(edge), devices=[None],
+                         config=cfg.model_dump(mode="json"), production_ns=cfg.sampling.production_ns, inline=True)
+    result = leg.run_hybrid_leg_safe(job)
+    assert "error" not in result, result
+    record = result["charge"]
+    assert record["sites"] == info["legs"]["complex"]["charge"]
+    assert len(record["distances"]) == len(record["windows"]) == 3
+    for window, sites in zip(record["windows"], record["distances"], strict=True):
+        assert abs(window["total_charge_e"]) < 1e-8
+        assert sites[0]["separation_nm"]["min"] > 0.
+    leg.check_leg_reuse(cfg, edge, "complex", 0)
+    checkpoint = edge / "repeat_0/complex/hrex/checkpoint.npz"
+    _check_charge_result(info, checkpoint.parents[1], result)
+    record["windows"][1]["total_charge_e"] = 0.5
+    with pytest.raises(WorkflowError, match="charged windows"):
+        _check_charge_result(info, checkpoint.parents[1], result)
+    with np.load(checkpoint) as ckpt:
+        arrays = dict(ckpt)
+    arrays["positions"][0, 0, 0] += 0.1
+    np.savez(checkpoint, **arrays)
+    before = checkpoint.read_bytes()
+    with pytest.raises(ConditionsError, match="charged checkpoint"):
+        leg.check_leg_reuse(cfg, edge, "complex", 0)
+    assert before == checkpoint.read_bytes()
+
+
+def test_reject_before_output(tmp_path, monkeypatch):
+    from cufep.rbfe.prep import prepare_edge
+    from cufep.rbfe.run import run_rbfe
+    from cufep.workflow import WorkflowError
+
+    cfg = _config(tmp_path, tmp_path / "out", "fixed")
+    a, b = _charged_pair(tmp_path, monkeypatch, "Oc1ccccc1")
+    cfg.network.edges = [("A", "B")]
+    with pytest.raises(WorkflowError, match="water_to_ion"):
+        run_rbfe(cfg)
+    cfg.alchemy.charge_change = "water_to_ion"
+    cfg.alchemy.ion_min_distance_nm = 10.
+    with pytest.raises(WorkflowError, match="eligible bulk"):
+        prepare_edge(cfg, a, b, _protein(), cfg.output.dir / "edge", "cube")
+    _charged_pair(tmp_path, monkeypatch, "[NH3+]c1ccc([NH3+])cc1")
+    with pytest.raises(WorkflowError, match="±1 or ±2"):
+        run_rbfe(cfg)
+    assert not cfg.output.dir.exists()
+
+
+def test_cached_nonintegral_residue_is_normalized(tmp_path, monkeypatch):
+    import json
+
+    from openff.units import unit
+
+    from cufep.prep.ligand import assign_partial_charges
+
+    a, b = _charged_pair(tmp_path, monkeypatch, "[NH3+]c1ccccc1")
+    for ligand in (a, b):
+        digest = ligand.digest()
+        cache = tmp_path / f"charges_am1bcc_{digest}.json"
+        q = [ligand.formal_charge + 1e-4] + [0.] * (ligand.n_atoms - 1)
+        cache.write_text(json.dumps({"digest": digest, "method": "am1bcc", "charges": q}))
+        assign_partial_charges(ligand, "am1bcc", tmp_path)
+        charges = ligand.offmol.partial_charges.m_as(unit.elementary_charge)
+        assert sum(charges) == pytest.approx(ligand.formal_charge, abs=1e-12)
+        assert charges[1] == pytest.approx(-1e-4 / ligand.n_atoms)
+
+
+def test_membrane_selects_only_added_bulk_waters_in_both_poses_and_all_images():
+    import openmm.app as app
+
+    from cufep.rbfe.charge import select_sites
+    from cufep.workflow import WorkflowError
+
+    topology = app.Topology()
+    chain = topology.addChain()
+    xyz = []
+
+    def atom(name, res, pos):
+        a = topology.addAtom(name, app.element.get_by_symbol(name), res)
+        xyz.append(list(pos))
+        return a.index
+
+    def water(x, z):
+        res = topology.addResidue("HOH", chain)
+        return [atom("O", res, [x, 0., z]), atom("H", res, [x - .06, .08, z]),
+                atom("H", res, [x + .06, .08, z])]
+
+    water(4., -4.)                 # crystal water before LIG
+    i = atom("C", topology.addResidue("LIG", chain), [.1, 0., 3.])
+    water(4., 0.)                  # in the bilayer
+    water(9.9, 3.)                 # close to A in its next image
+    water(1.5, -3.)                # close to B
+    water(3., -3.)                 # too close to the next eligible site at z = -3
+    kept = [water(2., 3.), water(3.1, -3.)]
+    topology.setPeriodicBoxVectors(10. * np.eye(3) * u.nanometer)
+    a = app.Modeller(topology, np.array(xyz) * u.nanometer)
+    xyz[i] = [1.5, 0., -3.]
+    b = app.Modeller(topology, np.array(xyz) * u.nanometer)
+    options = dict(water=True, membrane_info={"phosphate_plane_nm": 2.})
+    sites, distances = select_sites(a, [i], b, [i], 2, .8, **options)
+    # The two neighbouring candidates cannot both be selected.
+    assert sites == kept
+    assert min(distances) >= .8
+    with pytest.raises(WorkflowError, match="eligible bulk"):
+        select_sites(a, [i], b, [i], 3, .8, **options)
+
+
+def test_charge_reversal_and_closed_cycle_against_a_symmetric_electrostatic_reference():
+    """One fixed configuration per leg. A dipole in the complex is antisymmetric about
+    the plane of all spectator waters and ions. Only the off-plane ligand couples to it.
+    Thus the exact free energy change is proportional to the ligand charge change,
+    even though the number of compensating waters differs from one edge to another.
+    """
+    from itertools import combinations
+
+    from cufep.rbfe.hybrid import make_hybrid_system
+    from cufep.rbfe.states import HybridState
+    from cufep.sampling.states import set_state
+
+    box = np.eye(3)*3.
+
+    def end(qa, qb, bound, final):
+        system = mm.System()
+        system.setDefaultPeriodicBoxVectors(*box)
+        nb = mm.NonbondedForce()
+        nb.setNonbondedMethod(nb.PME)
+        nb.setUseDispersionCorrection(False)
+        nb.setCutoffDistance(1.)
+        system.addForce(nb)
+        xyz, sites = [], []
+
+        def add(pos, charge, eps=.2):
+            xyz.append(pos)
+            nb.addParticle(float(charge), .2, eps)
+            return system.addParticle(16.)
+
+        add([.6, .8, 1.], qb if final else qa)
+        add([0., .5, .5], -qa)
+        add([.2, .8, 1.], .5 if bound else 0.)
+        add([-.2, .8, 1.], -.5 if bound else 0.)
+        for z in (.9, 1.4)[:abs(qb-qa)]:
+            o = add([0., 1.4, z], -np.sign(qb-qa) if final else -.8)
+            h = [add([0., 1.46, z+d], 0. if final else .4, 0.) for d in (.08, -.08)]
+            sites.append([o, *h])
+            for i, j in combinations(sites[-1], 2):
+                nb.addException(i, j, 0., 1., 0.)
+        return (system, np.array(xyz), [0]), sites
+
+    def leg(qa, qb, bound, direct=False):
+        a, sites = end(qa, qb, bound, False)
+        b, _ = end(qa, qb, bound, True)
+        if direct:
+            return potential(reference_context(b[0], b[1], box)) - potential(reference_context(a[0], a[1], box))
+        hy = make_hybrid_system(*a, *b, {0: 0}, alchemical_waters=sites)
+        ctx = reference_context(hy.system, hy.positions, box)
+        set_state(ctx, HybridState(0.))
+        e0 = potential(ctx)
+        set_state(ctx, HybridState(1.))
+        return potential(ctx) - e0
+
+    reference = leg(0, 1, True, True) - leg(0, 1, False, True)
+    assert reference > 0
+    cycle = []
+    for a, b in [(0, 1), (1, -1), (-1, 0)]:
+        forward = leg(a, b, True) - leg(a, b, False)
+        backward = leg(b, a, True) - leg(b, a, False)
+        assert forward == pytest.approx((b-a)*reference, abs=2e-5)
+        assert backward == pytest.approx(-forward, abs=2e-5)
+        cycle.append(forward)
+    assert sum(cycle) == pytest.approx(0., abs=2e-5)

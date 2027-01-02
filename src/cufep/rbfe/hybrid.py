@@ -88,6 +88,14 @@ under a lambda that does not carry sqrt(s); the Lennard-Jones pairs inside the l
 the core proper torsions that are not all hot join the improper ones in group 4. Group 0 is then, in each
 interval, an exact quadratic in lambda for each power of sqrt(s) up to the second. If the rule finds every
 atom of the ligand, the System is that of the whole-ligand region.
+
+On a charged path, the sum of each independent charge offset is cancelled, including those of
+REST2 and of the separate insertion and deletion stages. On equal-charge edges, the compensating
+charge goes on cold salt ions or mapped heavy atoms and vanishes at both physical ends. On a
+charge-changing edge it goes on the oxygens of selected cold waters. Their neutral water charge
+distribution fades linearly with x. Each O becomes an ion at B, retaining its water's masses,
+constraints, internal exclusions and any virtual site. All changing Lennard-Jones pairs remain
+in group 1. Compensating individual offsets and supporting two waters are cuFEP's choices.
 """
 from __future__ import annotations
 
@@ -118,8 +126,7 @@ LAMBDA_BONDS = "lambda_bonds"
 LAMBDA_ANGLES = "lambda_angles"
 LAMBDA_TORSIONS = "lambda_torsions"
 ELECTROSTATIC_LAMBDAS = (LAMBDA_ELECTROSTATICS_CORE, LAMBDA_ELECTROSTATICS_DELETE, LAMBDA_ELECTROSTATICS_INSERT)
-#: the lambda of the charges of core atoms outside the hot region of REST2 (``rest2_region="perturbed"``): that of
-#: the core without sqrt(s)
+#: the core lambda without sqrt(s), for cold core charges and co-alchemical waters
 LAMBDA_ELECTROSTATICS_CORE_COLD = "lambda_electrostatics_core_cold"
 STERIC_LAMBDAS = (LAMBDA_STERICS_CORE, LAMBDA_STERICS_INSERT, LAMBDA_STERICS_DELETE)
 BONDED_LAMBDAS = (LAMBDA_BONDS, LAMBDA_ANGLES, LAMBDA_TORSIONS)
@@ -181,32 +188,37 @@ _CHARGE = "q{k}0{dq} + q{k}c*" + LAMBDA_ELECTROSTATICS_CORE + " + q{k}d*" + LAMB
     + " + q{k}i*" + LAMBDA_ELECTROSTATICS_INSERT
 
 
-def ligand_coulomb_energy(rest2: bool, partial: bool = False) -> str:
+def ligand_coulomb_energy(rest2: bool, partial: bool = False, balance: dict[str, float] | None = None) -> str:
     """Coulomb energy of a pair inside the ligand: ``product`` 1 for the product of the two charges, 0
     for the charge product of an exception, both as offsets under the electrostatic lambdas.
 
     ``partial``: REST2 with cold atoms in the ligand, a pair with the flags ``hot1`` and ``hot2``. The charge of a
     hot atom carries sqrt(s) as in the whole-ligand region (the lambdas carry it, the base charge has rest2_dq);
     that of a cold atom, a core atom, is under ``lambda_electrostatics_core_cold``. The charge product of an
-    exception carries sqrt(s) once for each hot atom."""
+    exception carries sqrt(s) once for each hot atom.
+
+    When a mapped atom balances the PME charge, its direct pair energy must use that same
+    corrected charge. Exceptions retain their own interpolation between force-field products."""
+    charge = _CHARGE
+    dq = "*(1+rest2_dq)" if rest2 else ""
     if partial:
         core = ("({hot}*" + LAMBDA_ELECTROSTATICS_CORE + " + (1-{hot})*" + LAMBDA_ELECTROSTATICS_CORE_COLD + ")")
         charge = ("q{k}0*(1+hot{k}*rest2_dq) + q{k}c*" + core.format(hot="hot{k}") + " + q{k}d*"
                   + LAMBDA_ELECTROSTATICS_DELETE + " + q{k}i*" + LAMBDA_ELECTROSTATICS_INSERT)
         qq = ("(qq0*(1+one_hot*rest2_dq) + qqc*" + core.format(hot="one_hot") + " + qqd*"
               + LAMBDA_ELECTROSTATICS_DELETE + " + qqi*" + LAMBDA_ELECTROSTATICS_INSERT + ")*(1+hot1*hot2*rest2_dq)")
-        return (f"{ONE_4PI_EPS0!r}*(product*q1*q2 + (1-product)*qq)/r;"
-                f"qq = {qq};"
-                "one_hot = max(hot1, hot2);"
-                f"q1 = {charge.format(k=1)};"
-                f"q2 = {charge.format(k=2)}")
-    dq = "*(1+rest2_dq)" if rest2 else ""
-    qq = ("(qq0" + dq + " + qqc*" + LAMBDA_ELECTROSTATICS_CORE + " + qqd*" + LAMBDA_ELECTROSTATICS_DELETE
-          + " + qqi*" + LAMBDA_ELECTROSTATICS_INSERT + ")" + dq)
+        qq += ";one_hot = max(hot1, hot2)"
+    else:
+        qq = ("(qq0" + dq + " + qqc*" + LAMBDA_ELECTROSTATICS_CORE + " + qqd*" + LAMBDA_ELECTROSTATICS_DELETE
+              + " + qqi*" + LAMBDA_ELECTROSTATICS_INSERT + ")" + dq)
+    correction = ""
+    if balance:
+        charge += " + balance{k}*shift"
+        correction = ";shift = " + " + ".join(f"({value!r})*{name}" for name, value in balance.items())
     return (f"{ONE_4PI_EPS0!r}*(product*q1*q2 + (1-product)*qq)/r;"
             f"qq = {qq};"
-            f"q1 = {_CHARGE.format(k=1, dq=dq)};"
-            f"q2 = {_CHARGE.format(k=2, dq=dq)}")
+            f"q1 = {charge.format(k=1, dq=dq)};"
+            f"q2 = {charge.format(k=2, dq=dq)}" + correction)
 
 
 CORE_BOND_ENERGY = ("(K/2)*(r-length)^2; K = (1-lambda_bonds)*K1 + lambda_bonds*K2;"
@@ -253,6 +265,8 @@ class HybridSystem:
     rest2_region: str = "ligand"
     rest2_ligand_atoms: tuple[int, ...] = ()
     rest2_cold_charge_change: float = 0.0
+    alchemical_waters: tuple[tuple[int, ...], ...] = ()
+    balance_atoms: tuple[int, ...] = ()
 
     @property
     def ligand_atoms(self) -> tuple[int, ...]:
@@ -335,10 +349,77 @@ def perturbed_atoms(core: set[int], unique: set[int], terms_with_unique, core_te
     return hot
 
 
+def _check_charge_sites(waters, balance, env, hot_env, core, h_to_b, particles_a, particles_b,
+                        exceptions_a, exceptions_b, difference) -> None:
+    """Only the named alchemical waters may have changed parameters in the environment."""
+    from cufep.alchemy.charge import require_charge
+
+    if balance:
+        require_charge(difference, what="difference of the balanced ligands")
+        if waters or len(set(balance)) != len(balance):
+            raise AlchemyError("charge balancing requires distinct atoms on an equal-charge edge")
+        if set(balance) <= core:
+            return
+        if (not set(balance) <= set(env) - set(hot_env)
+                or any(abs(particles_a[i][0]) != 1.0 for i in balance)
+                or any(i in balance or j in balance for i, j in exceptions_a)):
+            raise AlchemyError("balance_atoms must be mapped atoms or independent cold monovalent ions")
+        return
+    sites = {i for w in waters for i in w}
+    require_charge(abs(difference), len(waters), "absolute difference of the ligands")
+    if (len(waters) not in (1, 2)
+            or len(sites) != sum(map(len, waters)) or not sites <= set(env) - set(hot_env)
+            or any(len(w) not in (3, 4) for w in waters)):
+        raise AlchemyError("water_to_ion requires one distinct cold water per unit change in charge (±1 or ±2)")
+    for oxygen, *others in waters:
+        water = [oxygen, *others]
+        require_charge(math.fsum(particles_a[i][0] for i in water), what="alchemical water")
+        if (particles_a[oxygen][2] <= 0 or particles_b[h_to_b[oxygen]][2] <= 0
+                or particles_b[h_to_b[oxygen]][0] != math.copysign(1, difference)
+                or any(particles_a[i][2] or particles_b[h_to_b[i]][2] or particles_b[h_to_b[i]][0] for i in others)):
+            raise AlchemyError("each neutral water must become one opposite ion with noninteracting extra sites")
+        for k, i in enumerate(water):
+            for j in water[k + 1:]:
+                for exc, key in ((exceptions_a, _pair(i, j)), (exceptions_b, _pair(h_to_b[i], h_to_b[j]))):
+                    if key not in exc or exc[key][0] or exc[key][2]:
+                        raise AlchemyError("the sites of an alchemical water must exclude each other")
+
+
+def _balance_charges(nb, waters, atoms, particles_a) -> dict[str, float]:
+    """Cancel the coefficient of every global in the total PME charge, including REST2."""
+    from cufep.alchemy.charge import charge_offsets
+
+    targets = [w[0] for w in waters] if waters else atoms
+    shifts = {name: -float(dq) / len(targets) for name, dq in charge_offsets(nb).items() if dq}
+    if waters:
+        # Remove the neutral charge distribution (including the 4th site) separately from
+        # adding the ion charge. The unscaled x for O may also occur in the ligand offsets.
+        for w in waters:
+            for i in w:
+                if particles_a[i][0]:
+                    nb.addParticleParameterOffset(LAMBDA_ELECTROSTATICS_CORE_COLD, i, -particles_a[i][0], 0.0, 0.0)
+    # A mapped atom may already have an offset for this parameter. Keep one per particle and
+    # parameter, also for water oxygen in a transformation of a partially heated ligand.
+    prior = {}
+    for k in range(nb.getNumParticleParameterOffsets()):
+        name, h, dq, _, _ = nb.getParticleParameterOffset(k)
+        if h in targets:
+            prior[h, name] = k, dq
+    for h in targets:
+        for name, delta in shifts.items():
+            if (h, name) in prior:
+                k, dq = prior[h, name]
+                nb.setParticleParameterOffset(k, name, h, dq + delta, 0.0, 0.0)
+            else:
+                nb.addParticleParameterOffset(name, h, delta, 0.0, 0.0)
+    return shifts
+
+
 def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.System, positions_b, ligand_b,
                        core_map: dict[int, int], softcore_alpha: float = SOFTCORE_ALPHA, rest2: bool = False,
                        rest2_atoms=(), dummy_bonded_terms: str = "all", rest2_region: str = "ligand",
-                       boundary_torsions: bool = False, ligand_lj_lrc: bool = False) -> HybridSystem:
+                       boundary_torsions: bool = False, ligand_lj_lrc: bool = False,
+                       alchemical_waters=(), balance_atoms=()) -> HybridSystem:
     """The hybrid System of two end states.
 
     ``system_a`` and ``system_b`` hold the same environment, atom for atom in the same order, and the
@@ -347,6 +428,7 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     of A and, for the unique new atoms, those of B. ``rest2_atoms`` are environment atoms (indices of A,
     which are those of the hybrid) of the hot region; with ``rest2_region`` "ligand" the whole ligand is in it,
     with "perturbed" the atoms of :func:`perturbed_atoms` and no atom of the environment.
+    ``alchemical_waters`` (O, H, H[, M]) or ``balance_atoms`` are also indices of A.
     """
     if rest2_region not in ("ligand", "perturbed"):
         raise AlchemyError(f"rest2_region is ligand or perturbed, not {rest2_region!r}")
@@ -390,8 +472,15 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     core_set, old_set, new_set = set(core), set(unique_old), set(unique_new)
     ligand = sorted(core_set | old_set | new_set)
     ligand_set = set(ligand)
+    waters = tuple(tuple(w) for w in alchemical_waters)
+    balance = tuple(balance_atoms)
+    sites = {i for w in waters for i in w}
+    if waters or balance:
+        difference = math.fsum(particles_a[i][0] for i in lig_a) - math.fsum(particles_b[i][0] for i in lig_b)
+        _check_charge_sites(waters, balance, env, rest2_atoms, core_set, h_to_b, particles_a, particles_b,
+                            exceptions_a, exceptions_b, difference)
     for i, j in zip(env_a, env_b):
-        if particles_a[i] != particles_b[j]:
+        if i not in sites and particles_a[i] != particles_b[j]:
             raise AlchemyError(f"environment atom {i} of A and {j} of B have other parameters")
 
     out = mm.System()
@@ -730,6 +819,9 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
             charge[h] = (0.0, 0.0, 0.0, qb)
             params_b[h] = (qb, sb, eb)
             nb.addParticle(0.0, sb, 0.0)
+        elif h in sites:
+            q, sigma, _ = particles_a[h]
+            nb.addParticle(q, sigma, 0.0)  # group 1 holds all LJ pairs of the transforming oxygen
         else:
             nb.addParticle(*particles_a[h])
     # ---- REST2: the hot atoms of the ligand ----------------------------------------------------
@@ -744,7 +836,7 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     #: cold atoms in the ligand: only then the System differs from that of the whole-ligand region
     partial = hot_ligand != ligand_set
     cold_charge_change = max((abs(charge[h][1]) for h in ligand_set - hot_ligand), default=0.0)
-    if partial:
+    if partial or waters:
         nb.addGlobalParameter(LAMBDA_ELECTROSTATICS_CORE_COLD, 0.0)
     for h in ligand:
         _q0, dc, dd, di = charge[h]
@@ -766,11 +858,44 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
         for j in ligand[a + 1:]:
             nb.addException(i, j, 0.0, 0.3, 0.0)
 
+    # ---- REST2: hot environment atoms and environment exceptions --------------------------------
+    hot_env = tuple(sorted({int(i) for i in rest2_atoms}))
+    if hot_env and not rest2:
+        raise AlchemyError("rest2_atoms given without rest2")
+    if any(i in ligand_set or i < 0 or i >= n_a for i in hot_env):
+        raise AlchemyError("rest2_atoms must be environment atoms")
+    region = hot_ligand | set(hot_env)
+    if rest2:
+        nb.addGlobalParameter(REST2_DQ, 0.0)
+        nb.addGlobalParameter(REST2_DS, 0.0)
+        for h in ligand:
+            q0 = charge[h][0]
+            if q0 != 0.0 and h in hot_ligand:
+                nb.addParticleParameterOffset(REST2_DQ, h, q0, 0.0, 0.0)
+        for h in hot_env:
+            q, _s, e = particles_a[h]
+            if q != 0.0:
+                nb.addParticleParameterOffset(REST2_DQ, h, q, 0.0, 0.0)
+            if e != 0.0:
+                nb.addParticleParameterOffset(REST2_DS, h, 0.0, 0.0, e)
+        for k in range(nb.getNumExceptions()):
+            i, j, qq, _s, e = nb.getExceptionParameters(k)
+            n_hot = (i in region) + (j in region)
+            qq, e = qq.value_in_unit(_E * _E), e.value_in_unit(_KJ)
+            if n_hot and (qq != 0.0 or e != 0.0):
+                nb.addExceptionParameterOffset(REST2_DS if n_hot == 2 else REST2_DQ, k, qq, 0.0, e)
+
+    core_shifts = {}
+    if waters or balance:
+        shifts = _balance_charges(nb, waters, balance, particles_a)
+        if core_set.intersection(balance):
+            core_shifts = shifts
+
     # ---- pairs inside the ligand -------------------------------------------------------------
-    coulomb = mm.CustomBondForce(ligand_coulomb_energy(rest2, partial))
+    coulomb = mm.CustomBondForce(ligand_coulomb_energy(rest2, partial, core_shifts))
     coulomb.setName(LIGAND_COULOMB_FORCE_NAME)
     for name in ("product", "q10", "q1c", "q1d", "q1i", "q20", "q2c", "q2d", "q2i", "qq0", "qqc", "qqd", "qqi",
-                 *(("hot1", "hot2") if partial else ())):
+                 *(("hot1", "hot2") if partial else ()), *(("balance1", "balance2") if core_shifts else ())):
         coulomb.addPerBondParameter(name)
     for name in ELECTROSTATIC_LAMBDAS + ((LAMBDA_ELECTROSTATICS_CORE_COLD,) if partial else ()):
         coulomb.addGlobalParameter(name, 0.0)
@@ -856,41 +981,19 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
                     sig_b, eps_b = 0.5 * (sbi + sbj), math.sqrt(ebi * ebj)
                 flags = (1.0, 0.0) if old else (0.0, 1.0)
             hot_i, hot_j = i in hot_ligand, j in hot_ligand
-            if any(v != 0.0 for v in coulomb_terms[1:]):
-                coulomb.addBond(i, j, coulomb_terms + ([float(hot_i), float(hot_j)] if partial else []))
+            shifted_pair = core_shifts and not exception and i in balance and j in balance
+            if shifted_pair or any(v != 0.0 for v in coulomb_terms[1:]):
+                if partial:
+                    coulomb_terms.extend((float(hot_i), float(hot_j)))
+                if core_shifts:
+                    coulomb_terms.extend((float(i in balance), float(j in balance)))
+                coulomb.addBond(i, j, coulomb_terms)
             if eps_a != 0.0 or eps_b != 0.0:
                 lj_of_hot_atoms[hot_i + hot_j].addBond(i, j, [sig_a, eps_a, sig_b, eps_b, *flags])
     periodic = nb_a.getExceptionsUsePeriodicBoundaryConditions()
     coulomb.setUsesPeriodicBoundaryConditions(periodic)
     for force in lj_of_hot_atoms.values():
         force.setUsesPeriodicBoundaryConditions(periodic)
-
-    # ---- REST2: hot environment atoms and environment exceptions --------------------------------
-    hot_env = tuple(sorted({int(i) for i in rest2_atoms}))
-    if hot_env and not rest2:
-        raise AlchemyError("rest2_atoms given without rest2")
-    if any(i in ligand_set or i < 0 or i >= n_a for i in hot_env):
-        raise AlchemyError("rest2_atoms must be environment atoms")
-    region = hot_ligand | set(hot_env)
-    if rest2:
-        nb.addGlobalParameter(REST2_DQ, 0.0)
-        nb.addGlobalParameter(REST2_DS, 0.0)
-        for h in ligand:
-            q0 = charge[h][0]
-            if q0 != 0.0 and h in hot_ligand:
-                nb.addParticleParameterOffset(REST2_DQ, h, q0, 0.0, 0.0)
-        for h in hot_env:
-            q, _s, e = particles_a[h]
-            if q != 0.0:
-                nb.addParticleParameterOffset(REST2_DQ, h, q, 0.0, 0.0)
-            if e != 0.0:
-                nb.addParticleParameterOffset(REST2_DS, h, 0.0, 0.0, e)
-        for k in range(nb.getNumExceptions()):
-            i, j, qq, _s, e = nb.getExceptionParameters(k)
-            n_hot = (i in region) + (j in region)
-            qq, e = qq.value_in_unit(_E * _E), e.value_in_unit(_KJ)
-            if n_hot and (qq != 0.0 or e != 0.0):
-                nb.addExceptionParameterOffset(REST2_DS if n_hot == 2 else REST2_DQ, k, qq, 0.0, e)
 
     # ---- Lennard-Jones of the ligand with the environment ------------------------------------
     sc = mm.CustomNonbondedForce(HYBRID_LJ_ENERGY_REST2 if rest2 else HYBRID_LJ_ENERGY)
@@ -910,6 +1013,8 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
             row = [params_a[h][1], params_a[h][2], params_a[h][1], 0.0, 1.0, 0.0]
         elif h in new_set:
             row = [params_b[h][1], 0.0, params_b[h][1], params_b[h][2], 0.0, 1.0]
+        elif h in sites:
+            row = [*particles_a[h][1:], *particles_b[h_to_b[h]][1:], 0.0, 0.0]
         else:
             _q, s, e = particles_a[h]
             row = [s, e, s, e, 0.0, 0.0]
@@ -917,12 +1022,20 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
     sc.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic)
     sc.setCutoffDistance(nb.getCutoffDistance())
     sc.setUseSwitchingFunction(False)
-    # Only ligand-environment interaction groups. The environment's own correction is unchanged.
+    # With co-alchemical waters, every changing LJ pair belongs to this force exactly once.
     sc.setUseLongRangeCorrection(ligand_lj_lrc)
     environment = set(env)
     for group in (core_set, old_set, new_set):
         if group:
             sc.addInteractionGroup(group, environment)
+    if waters:
+        # Include all ordinary waters in the environment of each group for water moves.
+        # Add each O-O pair once, in the interaction group of the earlier oxygen.
+        others = environment - sites
+        for w in reversed(waters):
+            if others:
+                sc.addInteractionGroup({w[0]}, others)
+            others.add(w[0])
     for k in range(nb.getNumExceptions()):
         i, j, *_ = nb.getExceptionParameters(k)
         sc.addExclusion(i, j)
@@ -1015,6 +1128,12 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
         # without REST2 the core proper torsions are a part of the hybrid group like the impropers
         propers.setForceGroup(HYBRID_GROUP)
 
+    if waters or balance:
+        from cufep.alchemy.charge import check_charge, install_dispersion
+
+        check_charge(out)
+        install_dispersion(out, alchemical_waters=waters)
+
     pos_a = np.asarray(positions_a, dtype=float)
     pos_b = np.asarray(positions_b, dtype=float)
     positions = np.vstack([pos_a, pos_b[unique_b]]) if unique_b else pos_a.copy()
@@ -1031,7 +1150,8 @@ def make_hybrid_system(system_a: mm.System, positions_a, ligand_a, system_b: mm.
                         torsions_added_at_an_end=len(torsions_added["old"]) + len(torsions_added["new"]),
                         rest2_region=rest2_region if rest2 else "ligand",
                         rest2_ligand_atoms=tuple(sorted(hot_ligand)) if rest2 else (),
-                        rest2_cold_charge_change=float(cold_charge_change))
+                        rest2_cold_charge_change=float(cold_charge_change),
+                        alchemical_waters=waters, balance_atoms=balance)
 
 
 def _copy_virtual_site(site):

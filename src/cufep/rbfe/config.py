@@ -93,6 +93,9 @@ class MappingConfig(_Section):
 
 
 class HybridAlchemyConfig(_Section):
+    charge_change: Literal["none", "water_to_ion"] = "none"
+    ion_min_distance_nm: float = Field(default=0.8, gt=0, allow_inf_nan=False)
+    same_charge_balance: Literal["solvent_ions", "mapped_core"] = "solvent_ions"
     lambda_path: Literal["openfe", "grandfep"] = "openfe"
     #: Apply the homogeneous ligand-environment correction in the Hamiltonian, including MC and NPT.
     ligand_lj_lrc: bool = False

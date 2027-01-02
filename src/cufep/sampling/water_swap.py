@@ -111,7 +111,7 @@ def _check_waters(system, nb, waters, centre):
             raise ValueError("water swap does not support water exception offsets")
     # Any additional term on a water could distinguish the molecule from its replacement.
     for force in system.getForces():
-        if isinstance(force, (mm.NonbondedForce, mm.CustomNonbondedForce,
+        if isinstance(force, (mm.NonbondedForce, mm.CustomNonbondedForce, mm.CustomVolumeForce,
                               mm.MonteCarloBarostat, mm.MonteCarloMembraneBarostat)):
             continue
         if isinstance(force, (mm.HarmonicBondForce, mm.CustomBondForce)):

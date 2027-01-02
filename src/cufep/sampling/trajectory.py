@@ -208,6 +208,12 @@ def export_trajectory(leg, output):
     if not windows or any(not isinstance(w, dict) or w.get("lambda_hybrid") is None for w in windows):
         raise StorageError(f"{leg}: the stored windows must record lambda_hybrid for an RBFE trajectory")
     metadata = [_window_metadata(w) for w in windows]
+    charge = (conditions.get("settings") or {}).get("charge") or {}
+    transforming = charge.get("alchemical_waters")
+    if transforming:
+        # The common topology has the HOH labels of A throughout the path.
+        for frame in metadata:
+            frame.update(alchemical_water_atoms=transforming, alchemical_ion=charge["ion"])
     timestep_fs = conditions.get("timestep_fs")
     steps = conditions.get("steps_per_iteration")
     time_ps = attrs.get("iteration_ps")
@@ -221,6 +227,8 @@ def export_trajectory(leg, output):
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         with ExitStack() as files:
             for row, top, waters, states, xyz, boxes, on in _snapshots(parts, info):
+                if not frames and transforming and np.isin(waters, transforming).any():
+                    raise StorageError(f"{leg}: a water-to-ion site is listed as exchangeable")
                 if len(states) != len(windows):
                     raise StorageError(f"{leg}: trajectory state count differs from the stored windows at row {row}")
                 for state, replica in enumerate(np.argsort(states)):

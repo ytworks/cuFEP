@@ -199,6 +199,10 @@ def bar_windows(run, built, backend, start, timestep_fs, *, has_ghosts, als_sche
     def sample(iteration, windows, current):
         schedule = _schedule(windows, scale, p)
         this_round = replace(spec, bar_precalculation=True, states=[s.to_dict() for s in schedule.states])
+        if this_round.charge_totals:
+            from cufep.alchemy.charge import total_charges
+
+            this_round.charge_totals = total_charges(wet.hybrid.system, schedule.states)
         run.log(f"BAR round {iteration + 1}/{p['bar_iterations']}: NPT, {samples} exchanges "
                 f"every {steps * dt / 1000:g} ps, lambda {windows}")
         return sample_bar_round(run, this_round, current, iteration, samples, steps)

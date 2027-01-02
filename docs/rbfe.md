@@ -66,8 +66,8 @@ directory, its record of the configuration and the results of its legs then stay
 - Experimental values (optional): `system.experiment` (a CSV with the columns `ligand` and `dg`, kcal/mol)
   or the SDF tags `r_exp_dg` or `exp_dg`. They set the one constant of the dG that the edges leave, and are
   given next to the results.
-- Neutral ligands; an edge that changes the net charge is refused before anything is written (this version
-  has no treatment of a charge change).
+- Equal formal charges are supported by default. For a change of ±1 or ±2 e, explicitly set
+  `alchemy.charge_change: water_to_ion`. The same choice applies to both legs.
 
 ## The calculation of an edge
 
@@ -78,6 +78,45 @@ conditions (temperature, pressure, prepared systems, correction of the dispersio
 and each must have its standard error; otherwise the edge has no ddG, says why, and the network is made from the
 other edges. The end states A and B are each built in a force field that holds its own ligand alone (two ligands
 of one bonded graph in one force field would share the template of one, with its charges).
+
+### Charge conservation
+
+Solvation neutralizes state A. On an equal nonzero charge edge, the unique atoms
+change charge on different parts of the path. REST2 may also scale a charged hot
+region. By default `alchemy.same_charge_balance: solvent_ions` distributes the
+opposite of this residual over one added counterion per unit of absolute ligand
+charge, chosen successively farthest from both solutes and from one another.
+If the salt concentration and box do not supply enough ions, preparation stops.
+The alternative `mapped_core` distributes it over mapped heavy ligand atoms and
+updates their intramolecular electrostatics. The compensation vanishes at both
+physical endpoints. Neutral edges retain their existing path.
+
+For a change in formal charge use `alchemy.charge_change: water_to_ion`. One or two
+added bulk waters become Cl− for an increase, Na+ for a decrease. The oxygen carries
+the ion parameters at B. The other sites lose all nonbonded interactions while the
+water masses, constraints and any virtual site stay in place. The chosen water remains
+cold. Its original charge distribution fades with the unscaled core coordinate and
+its oxygen balances every PME charge coefficient. This compensates even the unique
+atoms and hot environment on intermediate windows. Its changing LJ interactions
+are in the hybrid soft-core force. The force field of the chosen water supplies
+the ion parameters.
+
+All sites must initially be at least `alchemy.ion_min_distance_nm` (default 0.8 nm)
+from protein heavy atoms, both ligand poses and previous selections under periodic
+boundaries. The maximum of the minimum distances determines each choice. Crystal
+waters are ineligible. In POPC every site has to be beyond the builder's bulk
+boundary on the same side of the membrane. No restraint holds it there. GCMC,
+relocation and Water-Swap leave these waters out of both the ghost and move pools.
+The two legs choose their sites independently. The site indices belong to A.
+
+The fixed 24-window schedule uses `lambda_schedule: {mode: fixed, windows: 24}`.
+Adaptive overlap, BAR and ALS followed by BAR use the same Hamiltonian. The
+preparation, window starts, sample conditions and checkpoints bind the calculation
+to its charge protocol. Each leg's `result.json` stores `charge.sites`, the total
+PME charge at every window and, for mobile sites, the minimum, mean, maximum and
+count of the periodic distance to the nearest solute heavy atom and wrapped z in nm.
+The mapped-core method has no separate ion to track. These paths still need physical
+validation. See [the charged benchmark protocols](../benchmarks/README.md).
 
 ### Atom mapping
 
@@ -552,7 +591,7 @@ the Hamiltonian included the correction.
 
 ## Not in this version
 
-- An edge that changes the net charge (refused before anything is written).
+- Changes exceeding two elementary charges or changes without an explicit water-to-ion protocol.
 - Water relocation moves (`sampling.relocation_mc`) and `membrane.complex_leg: water`, which are of the ABFE.
 
 ## All settings and their defaults
@@ -573,6 +612,9 @@ mapping:
   allow_partial_fused_rings: true
   allow_bond_breaks: false
 alchemy:
+  charge_change: none
+  ion_min_distance_nm: 0.8
+  same_charge_balance: solvent_ions
   lambda_path: openfe
   softcore_alpha: 0.85
   dummy_bonded_terms: separated   # separated (the terms of Fleck, Wieder and Boresch 2021) | all (every term kept)

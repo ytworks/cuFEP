@@ -110,6 +110,11 @@ def edges_of(rcfg: RbfeConfig, ligands, log=print) -> tuple[list[tuple[str, str]
     if not nx.is_connected(graph):
         raise WorkflowError("the edges do not connect all ligands of the run: "
                             + "; ".join(", ".join(sorted(c)) for c in nx.connected_components(graph)))
+    from cufep.rbfe.charge import edge_charge
+
+    by_name = {lig.name: lig for lig in ligands}
+    for a, b in edges:
+        edge_charge(rcfg, by_name[a], by_name[b])
     log(f"{len(edges)} edge(s) ({how}): " + ", ".join(f"{a} -> {b}" for a, b in edges))
     return edges, how
 
@@ -552,6 +557,24 @@ def leg_being_run(leg_dir: Path) -> bool:
                                            *failure_records(leg_dir)))
 
 
+def _check_charge_result(prepared, leg_dir, result):
+    """Check each leg against its own prepared sites and retained sampling record."""
+    from cufep.sampling.storage import recorded_conditions
+
+    expected = ((prepared or {}).get("legs", {}).get(leg_dir.name, {}) or {}).get("charge")
+    recorded = (result.get("charge") or {}).get("sites")
+    if recorded != expected:
+        raise WorkflowError(f"{leg_dir}: charge treatment does not match the preparation")
+    conditions = recorded_conditions(leg_dir / "hrex")
+    if conditions is not None and (conditions.get("settings") or {}).get("charge") != expected:
+        raise WorkflowError(f"{leg_dir}: charge treatment does not match the samples")
+    if expected and conditions is not None:
+        from cufep.rbfe.charge import charge_windows
+
+        if charge_windows(conditions) != result["charge"].get("windows"):
+            raise WorkflowError(f"{leg_dir}: charged windows do not match the samples")
+
+
 def check_results_combined(out_dir: Path, edges, selected, only_legs, repeats: int,
                            left_out: dict[str, str] | None = None) -> None:
     """Before a run writes anything: the results it will combine at its end without sampling them must still be
@@ -644,6 +667,7 @@ def check_results_combined(out_dir: Path, edges, selected, only_legs, repeats: i
                 if problem:
                     files.append(f"repeat_{repeat}/{leg}/result.json (it is not the result of a leg: {problem})")
                     continue
+                _check_charge_result(prep_record(edge_dir), leg_dir, result)
                 if leg == "complex" and entry is not None:
                     read = water_moves_of_leg(result, leg_dir)
                     if water_moves_lost(water.get(repeat), read):
@@ -669,6 +693,9 @@ def run_rbfe(rcfg: RbfeConfig, reschedule: bool = False, log=None, only_edges=No
     the place of ``system.experiment`` and the tags of the SDF: a benchmark gives the values of its table."""
     from cufep.run import lock_output_directory
 
+    ligands = ligands_of(rcfg)
+    if any(getattr(lig, "formal_charge", 0) for lig in ligands):
+        edges_of(rcfg, ligands, lambda _: None)
     out_dir = Path(rcfg.output.dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     lock = lock_output_directory(out_dir)
@@ -763,6 +790,12 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
 
     t_run = time.time()
     ligands = ligands_of(rcfg)
+    pending_log = []
+    emit = log
+    charged = {lig.name for lig in ligands if getattr(lig, "formal_charge", 0)}
+    if charged:
+        # Keep the previous log intact on a preparation or restart mismatch.
+        log = pending_log.append
     if len(ligands) < 2:
         raise WorkflowError("a relative calculation needs at least two ligands")
     # the edges left out before this run (the record of the units not run as the set found it for an edge of a set,
@@ -798,12 +831,22 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
                          left_legs=base.legs)
     experiment = (experiment_of(rcfg, ligands) if experiment is None
                   else {lig.name: float(experiment[lig.name]) for lig in ligands if lig.name in experiment})
+    infos = {}
+    for a, b in selected:
+        if a in charged or b in charged:
+            name = edge_name(a, b)
+            infos[name] = prepare_edge(rcfg, by_name[a], by_name[b], protein, out_dir / "edges" / name,
+                                       box_shape, log)
+    log = emit
+    for message in pending_log:
+        log(message)
     if part_of_set is None:
         write_run_files(out_dir, rcfg, [lig.name for lig in ligands], edges, how, experiment)
         publish_text(out_dir / "auto_report.md", report.to_markdown())
         protein.write_pdb(out_dir / "protein_prepared.pdb")
-    infos = {}
     for a, b in selected:
+        if edge_name(a, b) in infos:
+            continue
         infos[edge_name(a, b)] = prepare_edge(rcfg, by_name[a], by_name[b], protein,
                                               out_dir / "edges" / edge_name(a, b), box_shape, log)
     cfg_dict = rcfg.model_dump(mode="json")
@@ -1033,7 +1076,7 @@ def _sampling_diagnostics(result: dict) -> dict:
     """Keep the per-window numbers with the edge even when the run's large leg directories are removed."""
     analysis = result.get("analysis") or {}
     values = {key: analysis[key] for key in ("round_trips", "swap_acceptance_neighbour") if key in analysis}
-    fields = ("md_ps", "gcmc", "gcmc_site", "water_swap", "water_swap_site", "ncmc", "grandfep_npt")
+    fields = ("md_ps", "gcmc", "gcmc_site", "water_swap", "water_swap_site", "ncmc", "grandfep_npt", "charge")
     values.update({key: result[key] for key in fields if result.get(key) is not None})
     return values
 
@@ -1081,6 +1124,8 @@ def edge_result(edge_dir: Path, a: str, b: str, repeats: int, failed_now: dict |
             out["repeats"].append({"repeat": r, "missing": [leg for leg in legs if not legs[leg]
                                                              or legs[leg].get("delta_g") is None]})
             continue
+        for leg, result in legs.items():
+            _check_charge_result(prepared, edge_dir / f"repeat_{r}" / leg, result)
         no_error = [leg for leg in legs if legs[leg].get("delta_g_error") is None]
         if no_error:
             out["repeats"].append({"repeat": r, "no_standard_error": no_error})
