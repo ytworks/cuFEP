@@ -60,6 +60,9 @@ edge for RBFE, 10 ns and three repeats per ligand for ABFE. They disable GCMC an
 REST2. Charge-changing maps start with 24 adaptive windows. Benchmark configurations
 record the input hashes in `configs/benchmark.yaml`. Resume with the same set, protocol,
 inputs and settings. Use separate directories for the different Thrombin sources.
+After a restart, the absolute report keeps outstanding ligands in the denominator
+and leaves their estimates blank until their results are current again. Failed or
+unfinished calculations prevent a full-set accuracy comparison.
 
 ### GPU validation recipe
 

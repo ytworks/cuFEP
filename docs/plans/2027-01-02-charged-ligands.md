@@ -1,6 +1,6 @@
 # 荷電リガンドと電荷変化
 Status: In progress
-Refs: [#103](https://github.com/ytworks/cuFEP/issues/103), [#47](https://github.com/ytworks/cuFEP/pull/47), main 7409bf8
+Refs: [#103](https://github.com/ytworks/cuFEP/issues/103), [Draft PR #108](https://github.com/ytworks/cuFEP/pull/108), [#47](https://github.com/ytworks/cuFEP/pull/47), main 7409bf8
 
 ## Context
 同非ゼロ電荷 RBFE、電荷変化 RBFE、荷電 ABFE を水溶液と POPC で扱う。
@@ -47,11 +47,17 @@ ABFE 10 ns × 3。Ross Thrombin 14辺と11分子、GrandFEP 21辺、Chen holo
   Ross と Chen の 6a の ABFE 準備で、どちらも両脚の Cl− を 1 個ずつ選んだ。
 - 実入力から両脚を作り 24 窓で系総電荷を検査した。絶対値の最大は
   JNK1 19b_charg → 19a_charg で 1.60×10⁻¹⁴ e、Ross Thrombin 6a → 1d で
-  1.18×10⁻¹⁴ e、CDK2 39neu → 39charg で 2.60×10⁻¹⁴ e。
+  1.18×10⁻¹⁴ e、GrandFEP Thrombin 5 → 2d pose 2 で 1.12×10⁻¹⁴ e、
+  CDK2 39neu → 39charg で 2.60×10⁻¹⁴ e。
 - 既知の静電場を持つ合成系の逆変換と 3 状態の閉路、PME 端点の独立計算、
   REST2 の直接評価、電荷・距離の保存、ゴーストと再開、改変時の拒否を検査した。
   解析 v10 の固定値は変更していない。GPU 比較用の 5 件を収集し、RBFE の
   3 系の 5 点を Reference で直接計算した。
+- ABFE の片脚の 2 原子の電荷を +0.1 e と −0.1 e だけずらした場合と、
+  サンプルの移動後に一つの窓の総電荷を 0.5 e に変更した場合の誤った再利用を再現した。
+  両脚の端点ファイル、順序付きリガンドパラメータと全窓の記録を照合する。
+  初回保存前の中断、初期配置や水マスクの変更も検査した。
+  Thrombin の 6a だけが再開待ちなら 10/11 と報告し、以前の精度を表示しない。
 
 CUDA と cuPotential の照合、膜の実系を含むパイロットと精度検証が残る。
 上記の準備・成分テストから精度や収束の結論は出せない。

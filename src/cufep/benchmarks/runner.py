@@ -270,6 +270,17 @@ def report(name: str, run_dir: str | Path, write: bool = True) -> str:
     from cufep.benchmarks.relative import check_run_is_of_the_set
 
     check_run_is_of_the_set(name, [s["ligand"] for s in summary], run_dir, every=False)
+    if "states" in entry:
+        from cufep.benchmarks.map_report import absolute_exclusions
+        from cufep.workflow import WorkflowError
+
+        try:
+            exclusions = absolute_exclusions(run_dir, summary)
+        except WorkflowError as exc:
+            exclusions = {ligand: str(exc) for ligand in reference}
+        # Exclude stale values from the CSV and the coverage count as well as the comparison.
+        summary = [{"ligand": s["ligand"], "n_repeats": 0, "failed_legs": [exclusions[s["ligand"]]]}
+                   if s.get("dg_bind") is not None and s["ligand"] in exclusions else s for s in summary]
     rows, without = [], []
     unreliable: set[str] = set()                       # ligands whose result is NOT RELIABLE (overlap)
     unchecked: set[str] = set()                        # ligands whose checks this version did not make
@@ -336,7 +347,7 @@ def report(name: str, run_dir: str | Path, write: bool = True) -> str:
             withheld = "incomplete set of compounds or repeats"
         else:
             try:
-                counted = check_absolute(name, run_dir, summary)
+                counted = check_absolute(name, run_dir, summary, exclusions=exclusions)
             except RECORD_ERRORS as exc:
                 withheld = str(exc) or "missing or inconsistent absolute run records"
             else:

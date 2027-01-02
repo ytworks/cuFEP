@@ -129,12 +129,29 @@ def check_duration(result: dict, cfg, leg: str, i: int) -> None:
         raise ValueError(f"repeat {i}, {leg}: production differs from the full run")
 
 
-def check_absolute(name: str, root: Path, summary: list[dict]) -> dict:
+def absolute_exclusions(root: Path, summary: list[dict]) -> dict[str, str]:
+    """A restart records outstanding ligands before replacing the previous summary or legs."""
+    # The legacy summary fallback is RBFE-only. The absolute summary is a list.
+    units, legs = read_not_run_record(root, {})
+    for ligand in legs:
+        units.setdefault(ligand, "unsettled legs after a restart")
+    for row in summary:
+        if (row.get("failed_in_this_run") or row.get("not_combined") or row.get("not_run_reason")
+                or row.get("failed_legs") or row.get("inconsistent_legs") or row.get("not_part_of_this_run")):
+            units.setdefault(row["ligand"], "failed, inconsistent or outstanding work in this run")
+    return units
+
+
+def check_absolute(name: str, root: Path, summary: list[dict], *, exclusions: dict[str, str] | None = None) -> dict:
     """Check the 11-by-3 calculation against both leg files of every repeat."""
     from cufep.benchmarks.configs import load_files, read_index
     from cufep.benchmarks.runner import benchmark_config
     from cufep.config.schema import Config
 
+    if exclusions is None:
+        exclusions = absolute_exclusions(root, summary)
+    if exclusions:
+        raise ValueError(f"outstanding absolute benchmark calculations for {', '.join(sorted(exclusions))}")
     index = read_index(root)
     if (index["benchmark"], index["protocol"], index["tier"]) != (name, "abfe", "full"):
         raise ValueError("accuracy requires a recorded full absolute benchmark")

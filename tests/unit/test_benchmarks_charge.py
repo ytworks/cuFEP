@@ -217,3 +217,37 @@ def test_map_report_aggregates_exact_network_and_withholds_incomplete(tmp_path):
         retained = list(csv.DictReader(fh))
     assert len(retained) == 8 and retained[-1]["missing"]
     assert not json.loads((tmp_path / "rbfe_report.json").read_text())["complete"]
+
+
+def test_absolute_report_excludes_stale_results_after_restart(tmp_path, monkeypatch):
+    from cufep.benchmarks import map_report
+
+    name = "thrombin_core"
+    folder = configs.write_files(name, "abfe", "full", tmp_path)
+    shutil.copy(folder / "set.yaml", tmp_path / "resolved_config.yaml")
+    summary = [{"ligand": lig, "n_repeats": 3, "dg_bind": ref["exp"] + 0.75}
+               for lig, ref in runner.read_reference(name).items()]
+    (tmp_path / "summary.json").write_text(json.dumps(summary))
+    # The previously finished legs and preparation still agree with the previous summary.
+    counts = {row["ligand"]: 75 for row in summary}
+    monkeypatch.setattr(map_report, "check_absolute_results", lambda root, summary, cfg: counts)
+    assert map_report.check_absolute(name, tmp_path, summary) == counts
+    (tmp_path / "benchmark_report.png").write_bytes(b"previous plot")
+    record = tmp_path / "not_run.json"
+    record.write_text(json.dumps({"units": {"6a": "its run began and did not end"}}))
+    with pytest.raises(ValueError, match="6a"):
+        map_report.check_absolute(name, tmp_path, summary)
+    text = runner.report(name, tmp_path)
+    assert "Accuracy comparison withheld" in text and "10/11" in text and "did not end" in text
+    assert "Agreement with experiment" not in text and not (tmp_path / "benchmark_report.png").exists()
+    with (tmp_path / "benchmark_report.csv").open() as fh:
+        rows = {row["ligand"]: row for row in csv.DictReader(fh)}
+    assert not rows["6a"]["cufep"] and rows["6b"]["cufep"]
+    record.write_text(json.dumps({"units": []}))
+    text = runner.report(name, tmp_path, write=False)
+    assert "Accuracy comparison withheld" in text and "0/11" in text and "not_run.json" in text
+    record.write_text(json.dumps({"units": {}}))
+    assert map_report.check_absolute(name, tmp_path, summary) == counts
+    summary[0]["failed_in_this_run"] = ["leg failed"]
+    (tmp_path / "summary.json").write_text(json.dumps(summary))
+    assert "Accuracy comparison withheld" in runner.report(name, tmp_path, write=False)
