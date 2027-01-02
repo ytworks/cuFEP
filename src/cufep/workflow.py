@@ -3790,7 +3790,7 @@ def receptor_in_its_environment(cfg: Config, protein, ligand, bilayer: bool, mem
 def prepare_ligand(cfg: Config, ligand, protein, lig_dir: Path, membrane: bool, box_shape: str, log=print) -> dict:
     """Build and save the solvated complex and the solvated ligand for one ligand."""
     from cufep.prep.forcefield import ForceFieldSpec, SystemSpec, create_system, make_forcefield
-    from cufep.prep.ligand import assign_partial_charges
+    from cufep.prep.ligand import DeferredChargeCache, assign_partial_charges
     from cufep.prep.solvate import SolvationSpec, combine, ligand_atom_indices, min_box_height_nm, solvate
 
     prep_dir = lig_dir / "prep"
@@ -3804,8 +3804,10 @@ def prepare_ligand(cfg: Config, ligand, protein, lig_dir: Path, membrane: bool, 
     warnings: list[str] = []
     t0 = time.perf_counter()
     # The two charged boxes must be checked before any preparation (including the cache) is published.
-    assign_partial_charges(ligand, cfg.forcefield.ligand_charges,
-                           cache_dir=None if ligand.formal_charge else cfg.output.dir / "cache")
+    cache = cfg.output.dir / "cache"
+    if ligand.formal_charge:
+        cache = DeferredChargeCache.for_unit(cache)
+    assign_partial_charges(ligand, cfg.forcefield.ligand_charges, cache_dir=cache)
     log(f"{ligand.name}: partial charges ({cfg.forcefield.ligand_charges}) in {time.perf_counter() - t0:.0f} s")
     ffspec = ForceFieldSpec.from_config(cfg.forcefield)
     forcefield = make_forcefield(ffspec, [ligand, *getattr(protein, "cofactors", ())], include_lipid=membrane)
@@ -3890,6 +3892,7 @@ def prepare_ligand(cfg: Config, ligand, protein, lig_dir: Path, membrane: bool, 
     if charge:
         info["charge"] = charge
         info["charge_sha256"] = prep_digest(prep_dir, info)
+        cache.publish()
     publish_text(done, json.dumps(info, indent=1))       # last: the mark that the preparation is complete
     log(f"{ligand.name}: complex {n_complex} atoms, solvent leg {system.getNumParticles()} atoms"
         + (f"; complex in the bilayer, for the MD of the restraint, {restraint_record['n_atoms']} atoms"

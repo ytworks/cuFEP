@@ -94,6 +94,13 @@ reports the failure. Retry the unfinished units with `--ligand` or `--edge`.
 A single requested unit with no suitable sites fails before publishing its
 preparation. Conflicting settings or corrupt preparations still stop the run.
 
+Charged preparations can reuse partial charges from `cache/`. A cache hit must
+match the charge method and molecule digest and contain one finite value per atom
+with the expected total charge. New values stay in memory until both legs of the
+ligand or edge have passed their checks. For a membrane benchmark, the worker
+passes the computed charges to the process that builds the bilayer. Only entries
+used by a successful preparation are saved.
+
 On these paths, when environment Lennard-Jones parameters vary, a volume-dependent
 energy replaces the native environment dispersion correction. Its coefficients count
 unordered pairs and self terms as in OpenMM 8.6.1. Hot–cold pairs scale with the square

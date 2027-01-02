@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -96,7 +98,90 @@ def load_ligands(sdf_path: str | Path) -> list[Ligand]:
     return ligands
 
 
-def assign_partial_charges(ligand: Ligand, method: str = "am1bcc", cache_dir: str | Path | None = None) -> None:
+@dataclass
+class DeferredChargeCache:
+    """Hold only computed misses for one ligand or edge until its two boxes are valid."""
+
+    directory: Path
+    _pending: dict[str, str] = field(default_factory=dict, init=False)
+    _used: set[str] = field(default_factory=set, init=False)
+
+    def __post_init__(self):
+        self.directory = Path(self.directory).absolute()
+
+    @classmethod
+    def for_unit(cls, directory):
+        cache = _PREFETCHED.get()
+        if cache is not None and cache.directory == Path(directory).absolute():
+            # A unit that failed to prepare does not donate its pending writes to the next.
+            cache._used.clear()
+            return cache
+        return cls(directory)
+
+    def _checked_kind(self, filename):
+        from cufep.workflow import WorkflowError, _kind_of
+
+        # Check both paths on lookup and again at publication, possibly in another process.
+        for path, expected in ((self.directory, "directory"), (self.directory / filename, "file")):
+            kind = _kind_of(path)
+            if kind in ("link", "unknown"):
+                raise WorkflowError(f"the cache of the charges is a link, or cannot be looked at: {path} ({kind})")
+            if kind not in ("absent", expected):
+                raise WorkflowError(f"{path}: expected a charge cache {expected}, found a {kind}")
+        return kind
+
+    def lookup(self, ligand, method, digest, filename):
+        kind = self._checked_kind(filename)
+        self._used.add(filename)
+        # A verified on-disk result may already have been published by another unit.
+        for disk in (True, False):
+            if (disk and kind != "file") or (not disk and filename not in self._pending):
+                continue
+            try:
+                raw = (self.directory / filename).read_text() if disk else self._pending[filename]
+                data = json.loads(raw)
+                q = np.asarray(data["charges"], dtype=float)
+                usable = (data.get("method") == method and data.get("digest") == digest
+                          and data.get("n_atoms", ligand.n_atoms) == ligand.n_atoms
+                          and q.shape == (ligand.n_atoms,) and bool(np.all(np.isfinite(q)))
+                          and abs(float(q.sum()) - float(ligand.formal_charge)) < 1e-3)
+            except (OSError, ValueError, KeyError, TypeError, OverflowError):
+                usable = False
+            if usable:
+                if disk:
+                    self._pending.pop(filename, None)
+                return q
+        return None
+
+    def publish(self):
+        from cufep.files import publish_text
+
+        names = sorted(self._used.intersection(self._pending))
+        if not names:
+            return
+        for name in names:
+            self._checked_kind(name)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            publish_text(self.directory / name, self._pending[name])
+            del self._pending[name]
+
+
+_PREFETCHED: ContextVar[DeferredChargeCache | None] = ContextVar("prefetched_charges", default=None)
+
+
+@contextmanager
+def prefetched(cache: DeferredChargeCache | None):
+    """Offer prefetch results only to this unit. Its own lookups decide what may be published."""
+    token = _PREFETCHED.set(cache)
+    try:
+        yield cache
+    finally:
+        _PREFETCHED.reset(token)
+
+
+def assign_partial_charges(ligand: Ligand, method: str = "am1bcc",
+                           cache_dir: str | Path | DeferredChargeCache | None = None) -> None:
     """Assign partial charges in place.
 
     ``am1bcc``       AM1-BCC with AmberTools sqm on the input conformer (OpenFE's default).
@@ -104,42 +189,19 @@ def assign_partial_charges(ligand: Ligand, method: str = "am1bcc", cache_dir: st
     """
     from openff.units import unit as off_unit
 
-    cache_file = None
-    digest = None
+    cache = None
     if cache_dir is not None:
-        from cufep.workflow import WorkflowError, _kind_of
-
-        cache_dir = Path(cache_dir)
+        cache = cache_dir if isinstance(cache_dir, DeferredChargeCache) else DeferredChargeCache(Path(cache_dir))
         digest = ligand.digest()
-        cache_file = cache_dir / f"charges_{method}_{digest}.json"
-        # the cache is read and written in its own directory alone: a link on the way (the directory, the file) is
-        # refused, and a file of it is used only where it records that it holds the charges of this molecule by this
-        # method (its method and digest, both required), its number of atoms and its net charge; else they are
-        # computed again and written with both (review of 97b74b9: the cache of one ligand, a link to that of another
-        # of as many atoms, gave it the charges of the other; review of 098f16a: a file of an earlier version records
-        # neither, and one of another molecule put in its place could not be told apart)
-        kinds = {path: _kind_of(path) for path in (cache_dir, cache_file)}
-        bad = [f"{path} ({kind})" for path, kind in kinds.items() if kind in ("link", "unknown")]
-        if bad:
-            raise WorkflowError(f"the cache of the charges is a link, or cannot be looked at: {'; '.join(bad)}; the "
-                                f"charges of {ligand.name} are neither read nor written through it")
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        if kinds[cache_file] == "file":
-            try:
-                data = json.loads(cache_file.read_text())
-                q = np.asarray(data["charges"], dtype=float)
-                usable = (data.get("method") == method and data.get("digest") == digest
-                          and q.shape == (ligand.n_atoms,) and bool(np.all(np.isfinite(q)))
-                          and abs(float(q.sum()) - float(ligand.formal_charge)) < 1e-3)
-            except (OSError, ValueError, KeyError, TypeError):
-                usable = False
-            if usable:
-                # Older caches were accepted up to 1e-3 e. Retain the bits of an already
-                # normalized vector, including when it belongs to a neutral endpoint.
-                if abs(float(q.sum()) - ligand.formal_charge) >= 1e-10:
-                    q += (ligand.formal_charge - q.sum()) / len(q)
-                ligand.offmol.partial_charges = q * off_unit.elementary_charge
-                return
+        filename = f"charges_{method}_{digest}.json"
+        q = cache.lookup(ligand, method, digest, filename)
+        if q is not None:
+            # Older caches were accepted up to 1e-3 e. Retain the bits of an already
+            # normalized vector, including when it belongs to a neutral endpoint.
+            if abs(float(q.sum()) - ligand.formal_charge) >= 1e-10:
+                q += (ligand.formal_charge - q.sum()) / len(q)
+            ligand.offmol.partial_charges = q * off_unit.elementary_charge
+            return
 
     mol = ligand.offmol
     if method == "am1bcc":
@@ -156,10 +218,8 @@ def assign_partial_charges(ligand: Ligand, method: str = "am1bcc", cache_dir: st
     # Remove the rounding residue so the molecule carries exactly its formal charge.
     q += (ligand.formal_charge - q.sum()) / len(q)
     mol.partial_charges = q * off_unit.elementary_charge
-    if cache_file is not None:
-        from cufep.files import publish_text
-
-        # used again whenever it exists, so it is never seen half written; with what it is of (the digest of the
-        # molecule), so that it is used for that molecule alone
-        publish_text(cache_file, json.dumps({"ligand": ligand.name, "method": method, "digest": digest,
-                                             "n_atoms": int(ligand.n_atoms), "charges": q.tolist()}))
+    if cache is not None:
+        cache._pending[filename] = json.dumps({"ligand": ligand.name, "method": method, "digest": digest,
+                                                "n_atoms": int(ligand.n_atoms), "charges": q.tolist()}, allow_nan=False)
+        if not isinstance(cache_dir, DeferredChargeCache):
+            cache.publish()
