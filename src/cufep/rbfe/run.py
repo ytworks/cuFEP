@@ -568,6 +568,10 @@ def _check_charge_result(prepared, leg_dir, result):
     conditions = recorded_conditions(leg_dir / "hrex")
     if conditions is not None and (conditions.get("settings") or {}).get("charge") != expected:
         raise WorkflowError(f"{leg_dir}: charge treatment does not match the samples")
+    if expected:
+        from cufep.workflow import check_charged_windows
+
+        check_charged_windows(leg_dir, result)
     if expected and conditions is not None:
         from cufep.rbfe.charge import charge_windows
 

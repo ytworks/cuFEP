@@ -1,6 +1,9 @@
 """ABFE with mobile salt ions discharged on the ligand's PME path."""
 from __future__ import annotations
 
+import hashlib
+import json
+
 import numpy as np
 import openmm as mm
 import openmm.unit as u
@@ -22,6 +25,25 @@ from cufep.engine.protocol import state_from_dict
 def _nonbonded(system):
     nb, = [f for f in system.getForces() if isinstance(f, mm.NonbondedForce)]
     return nb
+
+
+def prep_digest(directory, info: dict) -> str:
+    """Check the files a charged leg is built from, even before it has a sampling record."""
+    from cufep.workflow import BILAYER_COMPLEX, WorkflowError
+
+    names = ["complex", "solvent"]
+    if info.get("restraint_system"):
+        names.append(BILAYER_COMPLEX)
+    files = ["ligand.json", *(name + suffix for name in names for suffix in
+                              ("_system.xml", "_topology.json", ".npz"))]
+    digest = hashlib.sha256(json.dumps(info["charge"], sort_keys=True, allow_nan=False).encode())
+    for name in files:
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            raise WorkflowError(f"{path}: missing or linked charged endpoint")
+        with path.open("rb") as stream:
+            digest.update(hashlib.file_digest(stream, "sha256").digest())
+    return digest.hexdigest()
 
 
 def select_ions(system, topology, positions, box, ligand, formal: int, water: str) -> dict:
@@ -53,7 +75,13 @@ def select_ions(system, topology, positions, box, ligand, formal: int, water: st
         _, sigma, epsilon = nb.getParticleParameters(chosen[-1])
         lj.append([sigma.value_in_unit(u.nanometer), epsilon.value_in_unit(u.kilojoule_per_mole)])
     require_charge(base_charge(nb, [*ligand, *chosen]), what="ligand plus counterions")
+    # Same ligand in both boxes, independent of its absolute atom numbers. A redistribution
+    # of its partial charges must also invalidate saved window starts and replica exchange.
+    units = (u.elementary_charge, u.nanometer, u.kilojoule_per_mole)
+    parameters = [[p.value_in_unit(unit) for p, unit in zip(nb.getParticleParameters(i), units, strict=True)]
+                  for i in ligand]
     return {"method": "counterion", "formal_charge_e": formal, "water": water,
+            "ligand_parameters_sha256": hashlib.sha256(json.dumps(parameters, allow_nan=False).encode()).hexdigest(),
             "ion": "Cl-" if formal > 0 else "Na+", "atoms": chosen,
             "initial_separation_nm": separation, "sigma_nm_epsilon_kj_mol": lj}
 
@@ -68,7 +96,10 @@ def cycle_identity(record: dict | None):
             or record["ion"] != ("Cl-" if formal > 0 else "Na+")
             or len(set(atoms)) != abs(formal) or len(atoms) != abs(formal) or len(lj) != abs(formal)):
         raise AlchemyError("invalid counterion identity")
-    return {k: record[k] for k in ("method", "formal_charge_e", "water", "ion", "sigma_nm_epsilon_kj_mol")}
+    identity = {k: record[k] for k in ("method", "formal_charge_e", "water", "ion", "sigma_nm_epsilon_kj_mol")}
+    # A standalone archive can contain records from before ligand parameters were fingerprinted.
+    identity["ligand_parameters_sha256"] = record.get("ligand_parameters_sha256")
+    return identity
 
 
 def install(alch, record: dict, gcmc=None) -> None:

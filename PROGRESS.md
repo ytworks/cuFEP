@@ -31,7 +31,7 @@ Older Change Log entries: `docs/progress/archive/change-log.md`.
 ## Current Status
 
 Snapshot date: 2027-01-02. OpenMM 8.6.1, staged v2 restraint, opt-in GaMD. Only in-run LRC for RBFE.
-Issue #103, draft PR #108. Charged starts and zero-sample restarts checked on CPU. CUDA, dual-backend and physical validation pending GPU access.
+Issue #103, draft PR #108. CPU checks cover charged endpoints, starts, zero-sample restarts and archived results. CUDA, dual-backend and physical validation pending GPU access.
 PR #102 plans in docs/plans/: 2026-12-30-rbfe-grandfep-revision.md and 2026-12-30-rbfe-review-8217466921.md done.
 Default ABFE and RBFE matched d2fe912 in 30 synthetic checks of systems, windows, states, records and analysis v10. No Context or MD ran in these checks.
 2026-12-30-cupotential-lfmiddle.md and 2026-12-30-lfmiddle-review.md implemented. cuPotential from warming by default. NCMC trials use stock OpenMM on the replica device (blocks v2). Stage 2 must distinguish 0b0cbec stock warming and NPT.

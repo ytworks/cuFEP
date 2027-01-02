@@ -1457,7 +1457,7 @@ def hybrid_leg_result(leg_dir: Path, analysis, run_record: dict, built: HybridLe
     free energy along the path (``delta_g``) is that of transforming A into B in the leg, and what the hybrid
     topology is made of."""
     from cufep.engine.leg import path_result
-    from cufep.workflow import gcmc_numbers, water_moves_of
+    from cufep.workflow import check_charged_windows, gcmc_numbers, water_moves_of
 
     result, of = path_result(leg_dir, analysis, run_record, {"edge": run_record.get("edge")}, samples=samples,
                              schedule=schedule, command=RBFE_COMMAND, n_equilibration=n_equilibration)
@@ -1478,11 +1478,8 @@ def hybrid_leg_result(leg_dir: Path, analysis, run_record: dict, built: HybridLe
 
         windows = charge_windows(conditions)
         distances = distance_statistics(of["samples"], of["first"])
-        if charge["method"] != "mapped_core" and (
-                not distances or len(distances) != len(windows)
-                or any(len(row) != len(charge["atoms"]) for row in distances)):
-            raise WorkflowError("missing or inconsistent hybrid ion distances")
         result["charge"] = {"sites": charge, "windows": windows, "distances": distances}
+        check_charged_windows(leg_dir, result)
     # the grand canonical moves of water of the production that is analysed, by lambda window (None: none)
     result["gcmc"] = gcmc_numbers(of["samples"], of["first"])
     if "gcmc_site" in (of["conditions"] or {}):

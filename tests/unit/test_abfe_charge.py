@@ -397,6 +397,11 @@ def test_reanalysis_reads_production_ion_distances_and_reuse_checks_checkpoint(t
     check_partner_legs(tmp_path, ligand.name, {(0, "complex")}, 1, cfg, info)
     with pytest.raises(WorkflowError, match="counterion"):
         with_cycle_conditions(directory, {k: v for k, v in repeated.items() if k != "charge"})
+    archive = tmp_path / "archive"
+    assert with_cycle_conditions(archive, repeated)["charge"] == result["charge"]
+    repeated["charge"]["windows"][1]["total_charge_e"] = 0.5
+    with pytest.raises(WorkflowError, match="charged windows"):
+        with_cycle_conditions(archive, repeated)
     info["charge"]["solvent"]["atoms"][0] += 1
     with pytest.raises(WorkflowError, match="counterion"):
         check_partner_legs(tmp_path, ligand.name, {(0, "complex")}, 1, cfg, info)
@@ -408,3 +413,28 @@ def test_reanalysis_reads_production_ion_distances_and_reuse_checks_checkpoint(t
     np.savez(checkpoint, **data)
     with pytest.raises(ConditionsError, match="charged checkpoint"):
         check_leg_reuse(cfg, tmp_path, "solvent", 0, info, 10.)
+
+
+def test_redistributed_ligand_charge_is_refused_before_reusing_either_leg(tmp_path, monkeypatch):
+    """The formal charge and the selected salt ion survive a change to two partial charges."""
+    from test_rbfe_run import _protein
+
+    cfg, ligand = _case(tmp_path, monkeypatch, "C[NH3+]")
+    info = prepare_ligand(cfg, ligand, _protein(), tmp_path, False, "cube")
+    directory = tmp_path / "prep"
+    prep = load_prepared(directory, "complex")
+    system = mm.XmlSerializer.deserialize(prep["system_xml"])
+    nb = _nonbonded(system)
+    for i, dq in zip(prep["ligand"][:2], (+.1, -.1), strict=True):
+        q, sigma, eps = nb.getParticleParameters(i)
+        nb.setParticleParameters(i, q + dq * u.elementary_charge, sigma, eps)
+    changed = select_ions(system, prep["topology"], prep["positions"], prep["box"], prep["ligand"],
+                          ligand.formal_charge, cfg.forcefield.water)
+    assert changed["atoms"] == prep["charge"]["atoms"]
+    assert cycle_differences([("complex", {"charge": {"sites": changed}}),
+                              ("solvent", {"charge": {"sites": info["charge"]["solvent"]}})])[0]
+    (directory / "complex_system.xml").write_text(mm.XmlSerializer.serialize(system))
+    before = {p: p.read_bytes() for p in directory.iterdir()}
+    with pytest.raises(WorkflowError, match="charged endpoint"):
+        prepare_ligand(cfg, ligand, None, tmp_path, False, "cube")
+    assert {p: p.read_bytes() for p in directory.iterdir()} == before

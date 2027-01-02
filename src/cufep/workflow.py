@@ -2143,7 +2143,7 @@ def check_prepared(cfg: Config, ligand, lig_dir: Path, membrane: bool, box_shape
     if getattr(ligand, "formal_charge", 0) or "charge" in info:
         import openmm as mm
 
-        from cufep.alchemy.counterion import cycle_identity, select_ions
+        from cufep.alchemy.counterion import cycle_identity, prep_digest, select_ions
 
         records = info.get("charge") or {}
         if (not info.get("made_from") or not getattr(ligand, "formal_charge", 0)
@@ -2154,6 +2154,8 @@ def check_prepared(cfg: Config, ligand, lig_dir: Path, membrane: bool, box_shape
                 raise WorkflowError(f"{ligand.name}: incompatible counterions in the two prepared systems")
         except (KeyError, TypeError, ValueError) as exc:
             raise WorkflowError(f"{ligand.name}: invalid counterion preparation ({exc})") from exc
+        if info.get("charge_sha256") != prep_digest(done.parent, info):
+            raise WorkflowError(f"{ligand.name}: charged endpoint or counterion preparation changed")
         for leg, record in records.items():
             prepared = load_prepared(done.parent, leg)
             actual = select_ions(mm.XmlSerializer.deserialize(prepared["system_xml"]), prepared["topology"],
@@ -3855,7 +3857,7 @@ def prepare_ligand(cfg: Config, ligand, protein, lig_dir: Path, membrane: bool, 
     if ligand.formal_charge:
         import openmm.unit as unit
 
-        from cufep.alchemy.counterion import cycle_identity, select_ions
+        from cufep.alchemy.counterion import cycle_identity, prep_digest, select_ions
 
         def selection(m, physical, atoms, water):
             return select_ions(physical, m.topology, np.asarray(m.positions.value_in_unit(unit.nanometer)),
@@ -3866,7 +3868,7 @@ def prepare_ligand(cfg: Config, ligand, protein, lig_dir: Path, membrane: bool, 
                                        cfg.bilayer_water if in_leg else cfg.forcefield.water),
                   "solvent": selection(modeller, system, solvent_ligand, cfg.forcefield.water)}
         if cycle_identity(charge["complex"]) != cycle_identity(charge["solvent"]):
-            raise WorkflowError("the two legs require the same water model and matching counterions")
+            raise WorkflowError("the two legs require the same ligand parameters, water model and matching counterions")
         prep_dir.mkdir(parents=True, exist_ok=True)
 
     if for_restraint is not None:
@@ -3887,6 +3889,7 @@ def prepare_ligand(cfg: Config, ligand, protein, lig_dir: Path, membrane: bool, 
         info["restraint_system"] = restraint_record
     if charge:
         info["charge"] = charge
+        info["charge_sha256"] = prep_digest(prep_dir, info)
     publish_text(done, json.dumps(info, indent=1))       # last: the mark that the preparation is complete
     log(f"{ligand.name}: complex {n_complex} atoms, solvent leg {system.getNumParticles()} atoms"
         + (f"; complex in the bilayer, for the MD of the restraint, {restraint_record['n_atoms']} atoms"
@@ -6952,10 +6955,10 @@ def leg_result_from_samples(leg_dir: Path, analysis, run: dict, samples: dict | 
         from cufep.alchemy.charge import distance_statistics
 
         distances = distance_statistics(of["samples"], of["first"])
-        if (not charge or not distances or len(distances) != len(charge["windows"])
-                or any(len(d) != len(charge["sites"]["atoms"]) for d in distances)):
-            raise WorkflowError(f"{leg_dir}: missing or inconsistent counterion records")
+        if not charge:
+            raise WorkflowError(f"{leg_dir}: missing counterion records")
         result["charge"] = dict(charge, distances=distances)
+        check_charged_windows(leg_dir, result)
     confined = receptor_restraint_of_samples(leg_dir, of["conditions"])
     if confined is not None:
         # a complex leg whose samples were made with the receptor confined: the restraint it was confined by.
@@ -7298,6 +7301,38 @@ def samples_analysis_problems(leg_dir: Path, analysis) -> list[str]:
     return [f"the tail correction of their production cannot be estimated: {why}"] if why else []
 
 
+def check_charged_windows(leg_dir: Path, result: dict) -> None:
+    """Even without the sample files, a charged result must cover all sampled states and sites."""
+    from cufep.alchemy.charge import require_charge
+
+    try:
+        record = result["charge"]
+        sites, windows = record["sites"], record["windows"]
+        counterion = sites["method"] == "counterion"
+        boosted = record.get("boosted_states", 0) if counterion else 0
+        if not windows or len(windows) != result["n_states"] + boosted:
+            raise ValueError("inconsistent window count")
+        for window in windows:
+            require_charge(window["total_charge_e"])
+            fields = ("lambda_electrostatics", "ligand_charge_e") if counterion else ("lambda",)
+            if not all(math.isfinite(window[k]) for k in (*fields, "rest2_scale")):
+                raise ValueError("invalid state")
+        if sites["method"] == "mapped_core":
+            return
+        distances = record["distances"]
+        if (not sites["atoms"] or len(distances) != len(windows)
+                or any(len(row) != len(sites["atoms"]) for row in distances)):
+            raise ValueError("inconsistent ion distance records")
+        for row in distances:
+            for site in row:
+                for measurement in (site["separation_nm"], site["z_nm"]):
+                    if measurement["count"] != result["analysis"]["n_iterations_used"] or not all(
+                            math.isfinite(measurement[k]) for k in ("min", "mean", "max")):
+                        raise ValueError("invalid ion distance statistics")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise WorkflowError(f"{leg_dir}: missing or inconsistent charged windows ({exc})") from exc
+
+
 def _check_prepared_counterions(leg_dir: Path, charge: dict | None) -> None:
     """In a run directory each repeat must refer to the same prepared ions. Archives stand alone."""
     leg_dir = Path(leg_dir)
@@ -7317,6 +7352,8 @@ def _counterions_of_samples(leg_dir: Path, conditions: dict) -> dict | None:
 
         try:
             charge = from_conditions(conditions)
+            if charge and conditions.get("boosted_states"):
+                charge["boosted_states"] = conditions["boosted_states"]
         except (KeyError, ValueError, TypeError) as exc:
             raise WorkflowError(f"{leg_dir}: invalid counterion samples ({exc})") from exc
     _check_prepared_counterions(leg_dir, charge)
@@ -7336,6 +7373,8 @@ def with_cycle_conditions(leg_dir: Path, data: dict) -> dict:
     from cufep.sampling.storage import StorageError, stored_conditions
 
     _check_prepared_counterions(leg_dir, data.get("charge"))
+    if "charge" in data:
+        check_charged_windows(leg_dir, data)
     if (data.get("annihilate_electrostatics") is not None and data.get("torsion_softening") is not None
             and "charge" not in data):
         return data

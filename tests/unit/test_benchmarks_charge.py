@@ -18,7 +18,7 @@ from cufep.benchmarks.runner import benchmark_entry
 from cufep.rbfe.charge import prep_digest
 from cufep.rbfe.prep import edge_made_from, edge_name
 from cufep.rbfe.run import edge_result, experiment_of, ligands_of
-from cufep.workflow import analysis_record, planned_iterations, record_digest
+from cufep.workflow import WorkflowError, analysis_record, planned_iterations, record_digest
 
 NAME = "jnk1_charge"
 pytestmark = pytest.mark.needs("openff.toolkit", "rdkit")
@@ -141,7 +141,9 @@ def _results(tmp_path, **settings):
                 for end in ("a", "b"):
                     for suffix in ("_system.xml", "_topology.json", ".npz"):
                         (edge / "prep" / f"{leg}_{end}{suffix}").write_bytes(b"synthetic")
-                item = {"charge": made["charge"], "mapping": {}}
+                qa, qb = made["charge"]["formal_charges_e"]
+                atoms = list(range(abs(qb - qa) if qa != qb else abs(qa)))
+                item = {"charge": dict(made["charge"], atoms=atoms), "mapping": {}}
                 item["charge_sha256"] = prep_digest(edge / "prep", leg, item)
                 prepared["legs"][leg] = item
         (edge / "prep/prep.json").write_text(json.dumps(prepared))
@@ -166,12 +168,33 @@ def _results(tmp_path, **settings):
                           "dummy_bonded_terms": "separated", "water_moves": {"enabled": False},
                           "delta_g": dg * KCAL, "delta_g_error": 0.1 * KCAL}
                 if "charge" in made:
-                    result["charge"] = {"sites": made["charge"]}
+                    sites = prepared["legs"][leg]["charge"]
+                    metric = {"min": 1., "mean": 1., "max": 1., "count": used}
+                    row = [{"separation_nm": metric, "z_nm": metric} for _ in sites["atoms"]]
+                    windows = [{"lambda": i / 11, "rest2_scale": 1., "total_charge_e": 0.} for i in range(12)]
+                    result["charge"] = {"sites": sites, "windows": windows, "distances": [row] * 12}
                 (component / "result.json").write_text(json.dumps(result))
         rows.append(edge_result(edge, a, b, samples.repeats))
     summary = {"ligands": list(table), "edges": rows}
     (tmp_path / "summary.json").write_text(json.dumps(summary))
     return summary
+
+
+def test_no_combination_of_damaged_charged_results_without_samples(tmp_path):
+    summary = _results(tmp_path)
+    row = next(r for r in summary["edges"] if "charge" in r["repeats"][0]["sampling_diagnostics"]["complex"])
+    edge = tmp_path / "edges" / row["edge"]
+    file = edge / "repeat_0/complex/result.json"
+    original = file.read_text()
+    for field, value in (("total_charge_e", .5), ("total_charge_e", None), ("distances", []), ("windows", [])):
+        result = json.loads(original)
+        if field == "total_charge_e":
+            result["charge"]["windows"][4][field] = value
+        else:
+            result["charge"][field] = value
+        file.write_text(json.dumps(result))
+        with pytest.raises(WorkflowError, match="charged"):
+            edge_result(edge, row["ligand_a"], row["ligand_b"], len(row["repeats"]))
 
 
 def test_map_report_aggregates_exact_network_and_withholds_incomplete(tmp_path):
