@@ -358,7 +358,9 @@ the engine of a leg (`src/cufep/engine/`), which `cufep rbfe` shares (`docs/rbfe
 and the correction for releasing it are the ABFE's.
 
 The [relative protocol](rbfe.md) defaults to instantaneous GCMC in the
-complex and NPT in solvent. Its independent options include the
+complex and NPT in solvent. A network using `water_to_ion` defaults to NPT
+in both legs. GCMC and switching moves require explicit selection on these
+networks. Its independent options include the
 [three-stage λ path and window-index REST2 ladders](rbfe.md#independent-lambda-paths-and-rest2-schedules),
 [Water-Swap in NPT or GCNCMC in a common fixed cell](rbfe-water.md),
 [continuous BAR placement and all-window trajectories](rbfe-windows.md),

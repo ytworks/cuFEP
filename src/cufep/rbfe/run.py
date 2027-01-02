@@ -278,8 +278,8 @@ def check_pre_equilibrations(rcfg: RbfeConfig, out_dir: Path, edges, infos: dict
                             expected = equil_made_with(rcfg, leg, in_membrane, seed)
                             if "gcmc" in expected and stored == {k: v for k, v in expected.items() if k != "gcmc"}:
                                 raise WorkflowError(
-                                    f"{exc} This leg was made without grand canonical moves of water, which a relative "
-                                    "calculation makes in its complex leg by default: with sampling.gcmc.enabled: "
+                                    f"{exc} This leg was made without grand canonical moves of water, "
+                                    "so with sampling.gcmc.enabled: "
                                     "false the calculation is continued as it was made.") from exc
                             raise
                         if "timestep_fs" in eq.files:
@@ -697,6 +697,9 @@ def run_rbfe(rcfg: RbfeConfig, reschedule: bool = False, log=None, only_edges=No
     the place of ``system.experiment`` and the tags of the SDF: a benchmark gives the values of its table."""
     from cufep.run import lock_output_directory
 
+    # A Python caller may have edited the charge protocol since loading the
+    # model. Resolve omitted water settings before serializing it for workers.
+    rcfg = RbfeConfig.model_validate(rcfg)
     out_dir = Path(rcfg.output.dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     lock = lock_output_directory(out_dir)

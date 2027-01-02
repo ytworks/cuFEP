@@ -64,6 +64,9 @@ def benchmark_rbfe_data(name: str, tier: str, out_dir: str | Path | None) -> dic
     entry, root = _entry(name), data_root()
     example = load_rbfe_config(example_path(name))
     data = example.model_dump(mode="json")
+    # A charge protocol override can change the default for the entire network.
+    if "enabled" not in example.sampling.gcmc.model_fields_set:
+        del data["sampling"]["gcmc"]["enabled"]
     # A settings file may change the grid or cap. Only a start specified by the example
     # should survive that change, even when it equals the default.
     if "initial_windows" not in example.lambda_schedule.adaptive.model_fields_set:

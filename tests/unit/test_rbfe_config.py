@@ -66,6 +66,51 @@ def test_settings_a_relative_run_cannot_take_are_refused_when_read(more, message
         RbfeConfig.model_validate(_minimal(**more))
 
 
+@pytest.mark.parametrize("sampling,enabled,mover", [
+    ({}, False, None),
+    ({"gcmc": {}}, False, None),
+    ({"gcmc": {"attempts": 5000}}, False, None),
+    ({"gcmc": {"ncmc": {"enabled": False}}}, False, None),
+    ({"gcmc": {"enabled": True}}, True, None),
+    ({"gcmc": {"enabled": True, "ncmc": {"enabled": False}}}, True, None),
+    ({"gcmc": {"ncmc": {}}}, True, "ncmc"),
+    ({"gcmc": {"ncmc": {"enabled": True}}}, True, "ncmc"),
+    ({"water_swap": {"enabled": True}}, False, "swap"),
+])
+def test_water_to_ion_moves_require_opt_in_and_round_trip(sampling, enabled, mover):
+    from cufep.workflow import gcmc_in
+
+    cfg = RbfeConfig.model_validate(_minimal(alchemy={"charge_change": "water_to_ion"}, sampling=sampling))
+    assert gcmc_in(cfg, "complex") is enabled and not gcmc_in(cfg, "solvent")
+    assert (cfg.sampling.gcmc.ncmc is not None) == (mover == "ncmc")
+    assert cfg.sampling.water_swap.enabled == (mover == "swap")
+    saved = cfg.model_dump(mode="json")
+    assert saved["sampling"]["gcmc"]["enabled"] is enabled
+    assert RbfeConfig.model_validate(saved) == cfg
+
+
+def test_water_to_ion_defaults_are_resolved_before_checks():
+    data = _minimal(alchemy={"charge_change": "water_to_ion"}, thermodynamics={"temperature_K": 310.})
+    assert not RbfeConfig.model_validate(data).sampling.gcmc.enabled
+    with pytest.raises(ValueError, match="temperature_K"):
+        RbfeConfig.model_validate({**data, "sampling": {"gcmc": {"enabled": True}}})
+    with pytest.raises(ValueError, match="requires enabled"):
+        RbfeConfig.model_validate({**data, "sampling": {"gcmc": {"enabled": False, "ncmc": {}}}})
+    # Revalidating an edited model retains the distinction between omitted and explicit flags.
+    cfg = RbfeConfig.model_validate(_minimal())
+    cfg.alchemy.charge_change = "water_to_ion"
+    assert not RbfeConfig.model_validate(cfg).sampling.gcmc.enabled
+    cfg.sampling.gcmc.enabled = True
+    assert RbfeConfig.model_validate(cfg).sampling.gcmc.enabled
+
+
+def test_water_to_ion_does_not_change_shared_neutral_sampling():
+    neutral = RbfeConfig.model_validate(_minimal())
+    charged = RbfeConfig.model_validate(_minimal(alchemy={"charge_change": "water_to_ion"}, sampling=neutral.sampling))
+    assert not charged.sampling.gcmc.enabled
+    assert neutral.sampling.gcmc.enabled
+
+
 def test_disabled_ncmc_keeps_instantaneous_settings():
     def sampling(**gcmc):
         return RbfeConfig.model_validate(_minimal(sampling={"gcmc": gcmc})).sampling

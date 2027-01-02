@@ -131,9 +131,13 @@ periodic boundary. No restraint holds it there. Site indices belong to A.
 A lack of suitable waters fails that edge. There is no change of method for
 `water_to_ion`.
 
-RBFE keeps GCMC enabled by default with `water_to_ion`. The charged benchmark
-protocols explicitly turn it off. GCMC, GCNCMC, relocation and Water-Swap exclude
-the transforming waters from their ghost and move pools. The screening potential
+When `alchemy.charge_change: water_to_ion` is set, GCMC defaults to **off**
+for the entire network, including neutral edges and `--edge` runs. To opt in,
+set `sampling.gcmc.enabled: true` for instantaneous moves or supply an active
+`sampling.gcmc.ncmc` section for GCNCMC. Water-Swap remains a separate opt-in.
+To continue an earlier run that used GCMC, set the flag explicitly. A change
+of ensemble requires a new run. GCMC, GCNCMC and Water-Swap exclude transforming
+waters from their ghost and move pools. The screening potential
 uses the starting water charges and omits the soft-core oxygen LJ interaction.
 The full-energy Metropolis correction accounts for the difference. Efficiency
 near a mobile ion and GPU stability still need measurement.
@@ -410,8 +414,9 @@ atoms here. The two ends have zero boost. Each leg therefore needs at least thre
 the initial placement of an adaptive schedule. Even if the complex takes the solvent leg's windows,
 the two legs calibrate the boost separately. The default water and terminal flip moves remain enabled.
 
-Grand canonical moves of water (`sampling.gcmc`, on by default in the complex leg; the owner's decision of
-2026-11-28): the moves of the ABFE (`docs/protocol.md`, `src/cufep/sampling/gcmc.py`), water inserted into and
+The complex leg uses grand canonical moves of water (`sampling.gcmc`) by default
+except in `water_to_ion` networks. As in the ABFE (`docs/protocol.md`,
+`src/cufep/sampling/gcmc.py`), water is inserted into and
 deleted from a sphere around the heavy atoms of the hybrid ligand (those of A and of B, so that the sphere is one
 whichever way the edge is run), in equilibrium with bulk water. The waters farthest from the ligand are ghosts from
 the start; the pre-equilibration, with its barostat, settles the cell without them, and the windows and the replica
@@ -764,7 +769,7 @@ the path, schedule, placement and water method independently.
 | `lambda_schedule.start_configurations` | pre_equilibration | windows a leg does not choose start from the end of its pre-equilibration, minimised in their own state, as OpenFE minimises every replica; `precalculation` (the start of the windows of the first iteration of adaptive lambda scheduling, Midgley et al. 2025, for given windows) is cuFEP's own, for comparisons of given windows with chosen ones |
 | `sampling.production_ns`, `equilibration_ns` | 5 ns, 1 ns per window | OpenFE's relative protocol |
 | `sampling.repeats` | 1 | the owner's decision of 2026-12-05: the absolute calculation runs three by default, a relative one one calculation per edge |
-| `sampling.gcmc.enabled` | true (the complex leg) | the owner's decision of 2026-11-28; the moves and their other settings are those of the ABFE, with their basis (`docs/configuration.md`), where they are off by default |
+| `sampling.gcmc.enabled` | true in the complex leg, false for `water_to_ion` | The original RBFE default follows the owner's decision of 2026-11-28. The charged protocols use explicit opt-in pending GPU validation of transforming waters with moves (PR #108). Other settings follow the ABFE water model in `docs/configuration.md`. |
 | `sampling.terminal_flip.enabled`, `interval_ps` | true; 2.5 ps | the owner's decision of 2026-11-30 (plan of 2026-11-28, issue #27): over the 21 A2A edges, 13 of which have a group the moves turn, the root mean square difference from experiment was 1.66 kcal/mol without the moves and 1.56 with them, one calculation each (two calculations with the moves on an edge that ends in an asymmetric ring differed by 0.5 to 0.6); one attempt per replica and iteration of the default length, as SOMD2 attempts one move per cycle of its replica exchange |
 | `sampling.terminal_flip.opposite_substituent_stays` | true | the owner's decision of 2026-11-30; cuFEP's own second move ("Sampling" above), for rings whose substituent opposite the pivot has a hydrogen off the axis: with it the complex leg of 4o -> 4e accepted 31 moves where it had accepted none, and moved by +0.42 kcal/mol (kT ln 2 is 0.41) |
 | `sampling.rest2` | 1.5 at λ = 0.5 (1.45 on the default initial grid), region `perturbed` | REST2 (Wang, Friesner and Berne 2011) for relative binding free energies: Wang, Berne and Friesner, PNAS 2012, 109, 1937; the scale is that of the ABFE (`docs/configuration.md`). The region `perturbed` (the atoms of the ligand that the transformation changes; the rule is cuFEP's own, "Sampling" above, with what was measured) is the owner's decision of 2026-11-30; `pocket`, the default of the ABFE, was that of a relative run until then, and the benchmark records of commit 957a9cf (in the tree of commit 773cb0f) are of it; those in `benchmarks/results/` are of `perturbed` |

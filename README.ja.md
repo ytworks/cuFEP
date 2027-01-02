@@ -386,7 +386,8 @@ TYK2 は 16 リガンドすべて、A2A は 17 化合物すべてに結果があ
 バージョン 0.1:
 
 - `alchemy.charge_change` の既定値は `none` です。正味の電荷が等しいリガンド間の RBFE は既定値のまま
-  計算できます。電荷が ±1 または ±2 e 変わる RBFE には `water_to_ion`、荷電リガンドの ABFE には
+  計算できます。同じ非ゼロ電荷の RBFE は `alchemy.same_charge_balance` の既定値 `none` で
+  中間窓の総電荷を記録します。電荷が ±1 または ±2 e 変わる RBFE には `water_to_ion`、荷電リガンドの ABFE には
   `counterion` を指定します。荷電ベンチマークでは `sampling.gcmc.enabled` を `false` にしています。
   上記の精度は従来の中性リガンドのベンチマークで得たものです。
 - 特殊な残基として CDK2 のリン酸化スレオニン (`forcefield.phosphorylated: true`) と、Ross と Chen の
@@ -394,7 +395,8 @@ TYK2 は 16 リガンドすべて、A2A は 17 化合物すべてに結果があ
 - 対称性の補正はしない。リガンドのグラフの対称数は報告する。ポケットの中で裏返る小さな対称な
   リガンドでは、restraint のない window の overlap がなくなり、そのことが結果に出る。
 - 対称な POPC 型の二重膜のみ。grand canonical による水のサンプリングは複合体レグのみ
-  (`sampling.gcmc`: `cufep run` では既定で off、`cufep rbfe` では on)。
+  (`sampling.gcmc` は `cufep run` と `water_to_ion` のネットワークで既定 off、
+  その他の `cufep rbfe` では既定 on)。
 - REST2 はリガンドとそこから 0.4 nm 以内の残基にかかる (`cufep rbfe` では変換で変わる原子)。それより遠い
   遅い再配置は、その残基を指定したときだけ速くサンプリングされる (`sampling.rest2.residues`)。
 

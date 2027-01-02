@@ -108,7 +108,7 @@ def merged(base: dict, top: dict, *, _path=()) -> dict:
         if disabled_ncmc(top["ncmc"]):
             top = {**top, "ncmc": None}
         elif base.get("ncmc") is None:
-            for key in ("attempts", "batch_size", "interval_ps"):
+            for key in ("enabled", "attempts", "batch_size", "interval_ps"):
                 out.pop(key, None)
     if (_path == ("sampling",) and isinstance(top.get("water_swap"), dict)
             and top["water_swap"].get("enabled") and "gcmc" not in top):
@@ -162,6 +162,8 @@ def set_configuration(name: str, protocol: str, tier: str, out_dir, settings: di
         raise BenchmarkFilesError(f"{name}: network.edges is fixed by the published benchmark map")
     data["lambda_schedule"]["adaptive"].setdefault("initial_windows", config.lambda_schedule.adaptive.initial_windows)
     data["lambda_schedule"]["adaptive"].setdefault("bar_window_ps", config.lambda_schedule.adaptive.bar_window_ps)
+    # Freeze the resolved water protocol in the set and every independently runnable edge.
+    data["sampling"]["gcmc"] = config.sampling.gcmc.model_dump(mode="json")
     return data
 
 

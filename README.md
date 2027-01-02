@@ -399,7 +399,9 @@ accuracy pages of the wiki
 Version 0.1:
 
 - `alchemy.charge_change` defaults to `none`. RBFE between ligands of equal net charge works
-  with this default. For a change of ±1 or ±2 e use `water_to_ion` in RBFE. For a charged
+  with this default. For equal nonzero charges, `alchemy.same_charge_balance` defaults
+  to `none` and records any intermediate charge. For a change of ±1 or ±2 e use
+  `water_to_ion` in RBFE. For a charged
   ligand in ABFE use `counterion`. The charged benchmarks set `sampling.gcmc.enabled` to
   `false`. The accuracy results above cover the original neutral benchmarks only.
 - Special residue support includes CDK2 phosphothreonine (`forcefield.phosphorylated: true`)
@@ -409,7 +411,8 @@ Version 0.1:
   symmetric ligand that turns over in its pocket leaves the unrestrained window without overlap,
   which the result reports;
 - symmetric POPC-type bilayers only; grand canonical water sampling only in the complex leg
-  (`sampling.gcmc`: off by default in `cufep run`, on in `cufep rbfe`);
+  (`sampling.gcmc` defaults to off for `cufep run` and for `water_to_ion` networks,
+  and to on for other `cufep rbfe` runs);
 - REST2 covers the ligand and the residues within 0.4 nm of it (in `cufep rbfe` the atoms the
   transformation changes); a slow rearrangement further away is sampled faster only if its residues
   are named (`sampling.rest2.residues`).

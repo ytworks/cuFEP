@@ -190,7 +190,8 @@ def _moving_leg(peptides, method, backend):
     hybrid, prep = built.hybrid, built.prep
     wet = mm.XmlSerializer.clone(hybrid.system)
     charge = built.info["legs"]["complex"]["charge"]
-    sampling = {"gcmc": {"gcmc": {"interval_ps": .4, "attempts": 20, "batch_size": 10, "ghost_waters": 24}},
+    sampling = {"gcmc": {"gcmc": {"enabled": True, "interval_ps": .4, "attempts": 20, "batch_size": 10,
+                                  "ghost_waters": 24}},
                 "gcncmc": {"gcmc": {"ncmc": {}}}, "swap": {"water_swap": {"enabled": True}}}[method]
     cfg = RbfeConfig.model_validate({"system": {"protein": "p", "ligands": "l"}, "sampling": sampling,
                                     "alchemy": {"charge_change": "water_to_ion"},
