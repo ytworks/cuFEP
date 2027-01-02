@@ -111,6 +111,14 @@ Open items:
 
 ## Change Log
 
+### 2027-01-02 — [amendment] Review of charged paths in PR #108
+- What: Keep successful units when another lacks compensation sites. Count structural ions in the distance reference.
+  Require the same balancing method in both legs. Prefer distant counterions and use mapped heavy atoms if either
+  box lacks suitable ions. Retain the GCMC defaults. Verify charge records and reuse validated partial charges.
+- Why: A site failure previously stopped independent jobs. A structural metal was omitted from the reference,
+  a wrapped bulk water was rejected, and a leg could lose its charge record on combination.
+- Refs: #108 review of ba3b2d3, docs/plans/2027-01-02-charged-ligands.md
+
 ### 2027-01-02 — progress on charged ligands and changes of formal charge
 - What: Added ABFE counterion discharge, RBFE water-to-ion transformations and two equal-charge balancing choices.
   Recorded charges, site distances and restart identity. Added charged maps, TYS/TPO inputs and state aggregation.

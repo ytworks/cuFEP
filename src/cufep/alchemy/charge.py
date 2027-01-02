@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -14,10 +15,34 @@ import openmm.unit as u
 
 from cufep.alchemy.factory import REST2_DQ, REST2_DS, AlchemyError
 from cufep.alchemy.lrc import nearest_image
+from cufep.workflow import WorkflowError
 
 CHARGE_TOLERANCE = 1e-8
 VOLUME_FORCE = "cufep_charge_dispersion"
 WATER_COUNT = "cufep_charge_active_waters"
+
+
+class ChargeSiteError(AlchemyError, WorkflowError):
+    """A unit lacks suitable compensating sites in its solvated box."""
+
+
+@contextmanager
+def preparing_sites(name, count, out_dir, record, failed, log):
+    """Keep a failure local in a multi-unit run. A set already handles its units separately."""
+    from cufep.workflow import record_units_not_run
+
+    try:
+        yield
+    except ChargeSiteError as exc:
+        if count == 1:
+            raise
+        reason = f"charge preparation failed: {exc}"
+        # Persist immediately, even if another preparation or the start of sampling is interrupted.
+        record_units_not_run(out_dir, [], {name: reason}, log, record=record)
+        failed[name] = reason
+        log(f"{name}: {reason}")
+        if len(failed) == count:
+            raise ChargeSiteError("; ".join(f"{key}: {why}" for key, why in failed.items())) from exc
 
 
 def checkpoint_identity(conditions, arrays, extra):
@@ -107,6 +132,18 @@ def total_charges(system, states) -> list[float]:
 def heavy_solute(topology, indices):
     selected = set(indices)
     return [a.index for a in topology.atoms() if a.index in selected and a.element and a.element.atomic_number > 1]
+
+
+def charge_reference(topology, ligand):
+    """Heavy atoms of the input receptor, including structural ions, before the ligand."""
+    first = min(ligand)
+    return [a.index for a in topology.atoms() if a.index < first and a.residue.name != "HOH"
+            and a.element and a.element.atomic_number > 1]
+
+
+def charge_solute(topology, ligand):
+    """Reference for each measured distance, also including the ligand's heavy atoms."""
+    return charge_reference(topology, ligand) + heavy_solute(topology, ligand)
 
 
 def ion_distances(positions, box, solute, sites):

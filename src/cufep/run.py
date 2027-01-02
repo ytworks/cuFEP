@@ -358,9 +358,16 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
     # A new charged preparation can fail for lack of matching ions in either box.
     # Do that check before replacing the record of the run or preparing neutral compounds.
     charged = {lig.name for lig in ligands if lig.name in to_run and getattr(lig, "formal_charge", 0)}
+    site_failures = {}
     for lig in ligands:
         if lig.name in charged:
-            prepare_ligand(resolved, lig, protein, lig_dirs[lig.name], membrane, resolved.solvation.box_shape, log)
+            from cufep.alchemy.charge import preparing_sites
+
+            with preparing_sites(lig.name, len(to_run), out_dir, base, site_failures, log):
+                prepare_ligand(resolved, lig, protein, lig_dirs[lig.name], membrane, resolved.solvation.box_shape, log)
+    if site_failures:
+        selected = [job for job in selected if job[0] not in site_failures]
+        to_run -= site_failures.keys()
     if delayed is not None:
         log = never_raising(_Log(out_dir / "cufep.log"))
         for message in delayed:
@@ -570,11 +577,16 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
                    else not_of_this_run(lig.name) for lig in ligands]
         for s in summary:
             # legs that this run was to do and that failed; the command ends with an error because of them
+            if s["ligand"] in site_failures:
+                s["not_part_of_this_run"] = False
+                s["preparation_error"] = site_failures[s["ligand"]]
+                failed_now[s["ligand"]] = [s["preparation_error"]]
             s["failed_in_this_run"] = failed_now.get(s["ligand"], [])
             # the legs this command ran, which decide how it ends (failed_legs)
             s["selected_legs"] = sorted([r, leg] for name, r, leg in ran if name == s["ligand"])
             # a ligand that is not part of this run keeps the repeats of the run that combined it
-            s["n_repeats_planned"] = repeats if s["ligand"] in to_run else int(s.get("repeats_planned") or 0)
+            s["n_repeats_planned"] = (repeats if s["ligand"] in to_run or s["ligand"] in site_failures
+                                     else int(s.get("repeats_planned") or 0))
         if part_of_set is None:
             write_summary(out_dir, summary, ligands)
         for lig in ligands:
@@ -815,6 +827,8 @@ def failed_legs(summary: list[dict]) -> list[str]:
     out = []
     for s in summary:
         ran = {(int(r), leg) for r, leg in s.get("selected_legs", [])}
+        if s.get("preparation_error"):
+            out.append(f"{s['ligand']}: {s['preparation_error']}")
         if not ran:
             continue
         failed = [(int(r), leg) for r, leg in s.get("failed_leg_ids", [])]

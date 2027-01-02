@@ -835,12 +835,17 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
                          left_legs=base.legs)
     experiment = (experiment_of(rcfg, ligands) if experiment is None
                   else {lig.name: float(experiment[lig.name]) for lig in ligands if lig.name in experiment})
-    infos = {}
+    infos, site_failures = {}, {}
     for a, b in selected:
         if a in charged or b in charged:
+            from cufep.alchemy.charge import preparing_sites
+
             name = edge_name(a, b)
-            infos[name] = prepare_edge(rcfg, by_name[a], by_name[b], protein, out_dir / "edges" / name,
-                                       box_shape, log)
+            with preparing_sites(name, len(selected), out_dir, base, site_failures, log):
+                infos[name] = prepare_edge(rcfg, by_name[a], by_name[b], protein, out_dir / "edges" / name,
+                                           box_shape, log)
+    if site_failures:
+        selected = [(a, b) for a, b in selected if edge_name(a, b) not in site_failures]
     log = emit
     for message in pending_log:
         log(message)
@@ -909,7 +914,7 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
             raise
         batches.append((jobs, results))
         current = []
-        failed_now = failed_jobs(results)
+        failed_now = [f"{name}: {why}" for name, why in site_failures.items()] + failed_jobs(results)
         # the failures that no record under their edge could hold go to the root of the directory, and the legs that
         # ended well in this run leave it (review of 14d4095)
         record_exclusions_at_root(out_dir, without_records(batches), ended_well(batches), log)

@@ -1646,7 +1646,7 @@ def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: 
     charge = prep.get("charge")
     charge_solute = []
     if charge is not None:
-        from cufep.alchemy.charge import heavy_solute
+        from cufep.alchemy.charge import charge_solute as distance_reference
         from cufep.alchemy.counterion import install, select_ions
 
         if cfg.alchemy.charge_change != "counterion":
@@ -1655,7 +1655,7 @@ def alchemical_leg(cfg: Config, system, prep: dict, box, restraint, is_complex: 
                              charge["formal_charge_e"], cfg.forcefield.water)
         if actual != charge:
             raise WorkflowError("the prepared counterions differ from the solvated system")
-        charge_solute = heavy_solute(prep["topology"], prep["solute"])
+        charge_solute = distance_reference(prep["topology"], prep["ligand"])
         install(alch, charge, gcmc)
     elif cfg.alchemy.charge_change == "counterion":
         from cufep.alchemy.charge import require_charge

@@ -80,6 +80,15 @@ the ordered ligand charges and Lennard-Jones parameters. When the samples are no
 longer retained, combination still requires a neutral total for every state and
 distance statistics for each mobile compensating site over the analysed iterations.
 ABFE includes the extra states at boosted ends in these diagnostics.
+Distances use receptor and ligand heavy atoms including structural metals and
+ions from the input. Only ions added by solvation can serve as counterions.
+
+A multi-ligand or multi-edge run keeps each successful preparation. If a unit
+cannot find compensation sites it is recorded in `not_run.json` and contributes
+no estimate, including from previous runs. Other units can finish. The command
+reports the failure. Retry the unfinished units with `--ligand` or `--edge`.
+A single requested unit with no suitable sites fails before publishing its
+preparation. Conflicting settings or corrupt preparations still stop the run.
 
 On these paths, when environment Lennard-Jones parameters vary, a volume-dependent
 energy replaces the native environment dispersion correction. Its coefficients count

@@ -498,12 +498,12 @@ def hybrid_leg_spec(rcfg, built: HybridLeg, gcmc, leg: str, name: str, states: l
         more["grandfep_equilibration_steps"] = plan.n_equilibration * plan.steps_per_iteration
     settings = hybrid_settings(rcfg, leg, built.edge_dir)
     if "charge" in settings:
-        from cufep.alchemy.charge import heavy_solute, total_charges
+        from cufep.alchemy.charge import charge_solute, total_charges
         from cufep.rbfe.states import PROTOCOL
 
         more["charge_totals"] = total_charges(built.hybrid.system, [PROTOCOL.state_from_dict(s) for s in states])
         if settings["charge"]["method"] != "mapped_core":
-            more["charge_solute"] = heavy_solute(built.prep["topology"], built.prep["solute"])
+            more["charge_solute"] = charge_solute(built.prep["topology"], built.prep["ligand"])
     return LegSpec(name=name, system_xml=built.xml, states=states, n_atoms=built.hybrid.system.getNumParticles(),
                    protocol=HYBRID, backend=backend, precision=_precision(rcfg, backend),
                    platform=rcfg.backend.platform, temperature_K=rcfg.thermodynamics.temperature_K,

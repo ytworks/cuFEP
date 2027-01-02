@@ -10,10 +10,11 @@ import openmm.unit as u
 
 from cufep.alchemy.charge import (
     CHARGE_TOLERANCE,
+    ChargeSiteError,
     base_charge,
     charge_offsets,
+    charge_solute,
     check_charge,
-    heavy_solute,
     install_dispersion,
     ion_distances,
     require_charge,
@@ -52,8 +53,6 @@ def select_ions(system, topology, positions, box, ligand, formal: int, water: st
     Solvation appends ions after the ligand, also when building a bilayer. Ions present
     in the receptor input precede the ligand and are never candidates. Atom order breaks ties.
     """
-    from cufep.workflow import _solute_of
-
     nb = _nonbonded(system)
     require_charge(base_charge(nb, ligand), formal, "ligand")
     require_charge(base_charge(nb))
@@ -63,9 +62,9 @@ def select_ions(system, topology, positions, box, ligand, formal: int, water: st
                   and a.element.symbol == symbol and len(list(a.residue.atoms())) == 1
                   and abs(base_charge(nb, [a.index]) - sign) < CHARGE_TOLERANCE]
     if not formal or len(candidates) < abs(formal):
-        raise AlchemyError(f"need {abs(formal)} {symbol} counterion(s) added by solvation, found {len(candidates)}. "
-                           "Check the box size and thermodynamics.ionic_strength_M")
-    solute = heavy_solute(topology, _solute_of(topology, ligand)["solute"])
+        raise ChargeSiteError(f"need {abs(formal)} {symbol} counterion(s) added by solvation, found {len(candidates)}. "
+                              "Check the box size and thermodynamics.ionic_strength_M")
+    solute = charge_solute(topology, ligand)
     chosen, separation, lj = [], [], []
     for _ in range(abs(formal)):
         distances = ion_distances(positions, box, solute + chosen, candidates)
