@@ -68,7 +68,7 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
     """Build and write the end states of both legs of the edge A -> B and its mapping. ``cfg`` is the
     configuration of the run (:class:`cufep.rbfe.config.RbfeConfig`)."""
     from cufep.prep.forcefield import ForceFieldSpec, SystemSpec, create_system, make_forcefield
-    from cufep.prep.ligand import DeferredChargeCache, assign_partial_charges
+    from cufep.prep.ligand import assign_partial_charges
     from cufep.prep.solvate import SolvationSpec, combine, ligand_atom_indices, min_box_height_nm, solvate
     from cufep.rbfe.charge import prep_digest, prepare_charges
     from cufep.rbfe.mapping import constrained_bond_rule, kartograf_mapping, lomap_score
@@ -80,11 +80,8 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
     info = prepared_edge(cfg, ligand_a, ligand_b, edge_dir, box_shape)
     if info is not None:
         return info
-    cache = Path(cfg.output.dir) / "cache"
-    if "charge" in made_from:
-        cache = DeferredChargeCache.for_unit(cache)
     for lig in (ligand_a, ligand_b):
-        assign_partial_charges(lig, cfg.forcefield.ligand_charges, cache_dir=cache)
+        assign_partial_charges(lig, cfg.forcefield.ligand_charges, cache_dir=Path(cfg.output.dir) / "cache")
     mapping = kartograf_mapping(ligand_a, ligand_b, cfg.mapping.settings())
     score = lomap_score(ligand_a, ligand_b, mapping)
     ffspec = ForceFieldSpec.from_config(cfg.forcefield)
@@ -180,8 +177,6 @@ def prepare_edge(cfg, ligand_a, ligand_b, protein, edge_dir: Path, box_shape: st
     info["notes"] = notes
     publish_text(prep_dir / "ligand_a.json", ligand_a.offmol.to_json())
     publish_text(prep_dir / "ligand_b.json", ligand_b.offmol.to_json())
-    if "charge" in made_from:
-        cache.publish()
     publish_text(done, json.dumps(info, indent=1))       # last: the mark that the preparation is complete
     log(f"{ligand_a.name} -> {ligand_b.name}: {len(mapping)} atoms mapped (LOMAP score {score:.2f}); complex "
         f"{legs['complex']['n_atoms_a']} atoms, solvent {legs['solvent']['n_atoms_a']}"

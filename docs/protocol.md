@@ -94,12 +94,11 @@ for reuse and leaves prior results and `not_run.json` intact. Retry with
 compounds and can continue with the others. Preparation messages go to the
 live log. Refused ABFE preflight settings go to `resolved_config.refused.yaml`.
 
-Charged preparations can reuse partial charges from `cache/`. A cache hit must
-match the charge method and molecule digest and contain one finite value per atom
-with the expected total charge. New values stay in memory until both legs of the
-ligand or edge have passed their checks. For a membrane benchmark, the worker
-passes the computed charges to the process that builds the bilayer. Only entries
-used by a successful preparation are saved.
+The molecular charge cache is shared by ordinary preparation and benchmark
+prefetch. Each assignment is saved atomically as soon as it succeeds, including
+when a later solvation or site selection fails. Retrying with a different salt
+concentration or box can reuse it. A cache hit must match the charge method and
+molecule digest and contain one finite value per atom with the expected total.
 
 On these paths, when environment Lennard-Jones parameters vary, a volume-dependent
 energy replaces the native environment dispersion correction. Its coefficients count

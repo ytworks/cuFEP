@@ -1,8 +1,7 @@
-"""Shared charge calculations are published only after every leg of a charged unit is prepared."""
+"""A computed charge vector is reusable even when solvent preparation fails later."""
 from __future__ import annotations
 
 import json
-import pickle
 
 import pytest
 
@@ -24,7 +23,7 @@ def _count_assignments(monkeypatch):
     return assigned
 
 
-def test_counterion_cache_skips_recomputation_only_after_both_legs_pass(tmp_path, monkeypatch):
+def test_counterion_cache_survives_a_missing_solvent_ion(tmp_path, monkeypatch):
     from test_abfe_charge import _case
     from test_rbfe_run import _protein
 
@@ -47,11 +46,11 @@ def test_counterion_cache_skips_recomputation_only_after_both_legs_pass(tmp_path
         fail.setattr(counterion, "select_ions", fail_second)
         with pytest.raises(ValueError, match="missing solvent"):
             prepare_ligand(cfg, ligand, _protein(), tmp_path / "bad", False, "cube")
-    assert not cache.exists()
-    for unit in ("one", "two"):
-        prepare_ligand(cfg, load_ligands(cfg.system.ligand)[0], _protein(), tmp_path / unit, False, "cube")
-        assert len(list(cache.glob("charges_*.json"))) == 1
-    assert assigned == ["charged", "charged"]
+    assert not (tmp_path / "bad/prep/prep.json").exists()
+    file, = cache.glob("charges_*.json")
+    assert json.loads(file.read_text())["digest"] == ligand.digest()
+    prepare_ligand(cfg, load_ligands(cfg.system.ligand)[0], _protein(), tmp_path / "bad", False, "cube")
+    assert assigned == ["charged"]
 
 
 @pytest.mark.needs("kartograf", "lomap")
@@ -79,91 +78,70 @@ def test_charged_edge_shares_the_cache_with_another_edge(tmp_path, monkeypatch):
         fail.setattr(charge, "prepare_charge", refuse)
         with pytest.raises(ValueError, match="no sites"):
             prepare_edge(cfg, a, b, _protein(), tmp_path / "bad", "cube")
-    assert not cache.exists()
-    for unit in ("forward", "reverse"):
-        a, b = load_ligands(tmp_path / "ligands.sdf")
-        if unit == "reverse":
-            a, b = b, a
-        prepare_edge(cfg, a, b, _protein(), tmp_path / unit, "cube")
-        assert len(list(cache.glob("charges_*.json"))) == 2
-    assert assigned == ["A", "B", "A", "B"]
+    assert not (tmp_path / "bad/prep/prep.json").exists()
+    assert len(list(cache.glob("charges_*.json"))) == 2
+    a, b = load_ligands(tmp_path / "ligands.sdf")
+    prepare_edge(cfg, b, a, _protein(), tmp_path / "reverse", "cube")
+    assert assigned == ["A", "B"]
 
 
-def test_prefetched_charges_never_follow_links_or_publish_unused_molecules(tmp_path, monkeypatch):
+def test_cache_link_appearing_during_charge_calculation_is_refused(tmp_path, monkeypatch):
+    from openff.toolkit import Molecule
     from test_abfe_charge import _case
 
-    from cufep.prep.ligand import DeferredChargeCache, assign_partial_charges, prefetched
+    from cufep.prep.ligand import assign_partial_charges
     from cufep.workflow import WorkflowError
 
     with monkeypatch.context() as inputs:
         _, a = _case(tmp_path, inputs, "C[NH3+]")
-        _, b = _case(tmp_path, inputs, "[O-]C=O")
-    hits = _count_assignments(monkeypatch)
-    path = tmp_path / "cache"
-    cache = DeferredChargeCache(path)
-    for ligand in (a, b):
-        assign_partial_charges(ligand, cache_dir=cache)
-    assert not path.exists()
-    with prefetched(pickle.loads(pickle.dumps(cache))) as received:
-        # The first unit fails before publication. Only the second one succeeds.
-        assign_partial_charges(b, cache_dir=DeferredChargeCache.for_unit(path))
-        local = DeferredChargeCache.for_unit(path)
-        assert local is received
-        assert DeferredChargeCache.for_unit(tmp_path / "elsewhere") is not local
-        assign_partial_charges(a, cache_dir=local)
-        assert len(hits) == 2
-        other = tmp_path / "untouched"
-        other.mkdir()
+    path, other = tmp_path / "cache", tmp_path / "untouched"
+    other.mkdir()
+    real = Molecule.assign_partial_charges
+
+    def assign(mol, method, *args, **kwargs):
+        real(mol, "gasteiger")
+        if path.exists():
+            path.rmdir()
         path.symlink_to(other, target_is_directory=True)
-        with pytest.raises(WorkflowError, match="link"):
-            local.publish()
-        assert not list(other.iterdir())
-        path.unlink()
-        local.publish()
-    assert DeferredChargeCache.for_unit(path) is not local
-    file, = path.glob("charges_*.json")
-    assert json.loads(file.read_text())["digest"] == a.digest()
+
+    monkeypatch.setattr(Molecule, "assign_partial_charges", assign)
+    with pytest.raises(WorkflowError, match="link"):
+        assign_partial_charges(a, cache_dir=path)
+    assert not list(other.iterdir())
 
 
 def test_invalid_cache_path_and_corrupt_charges_are_checked_before_publication(tmp_path, monkeypatch):
     from test_abfe_charge import _case
 
-    from cufep.prep.ligand import DeferredChargeCache, assign_partial_charges
+    from cufep.prep.ligand import assign_partial_charges
     from cufep.workflow import WorkflowError
 
     with monkeypatch.context() as inputs:
         _, ligand = _case(tmp_path, inputs, "C[NH3+]")
     hits = _count_assignments(monkeypatch)
     filename = tmp_path / f"charges_am1bcc_{ligand.digest()}.json"
-    cache = DeferredChargeCache(tmp_path)
     filename.mkdir()
     with pytest.raises(WorkflowError, match="charge cache file"):
-        assign_partial_charges(ligand, cache_dir=cache)
+        assign_partial_charges(ligand, cache_dir=tmp_path)
     assert not hits
     filename.rmdir()
     bad = json.dumps({"method": "am1bcc", "digest": ligand.digest(), "charges": [10**400] * ligand.n_atoms})
     filename.write_text(bad)
-    assign_partial_charges(ligand, cache_dir=cache)
-    assert hits == [ligand.name] and filename.read_text() == bad
-    cache.publish()
+    assign_partial_charges(ligand, cache_dir=tmp_path)
+    assert hits == [ligand.name]
     assert sum(json.loads(filename.read_text())["charges"]) == pytest.approx(ligand.formal_charge)
 
 
-def test_membrane_prefetch_transfers_charges_before_publication(tmp_path, monkeypatch):
+def test_membrane_prefetch_populates_the_same_cache_as_the_run(tmp_path, monkeypatch):
     from cufep.benchmarks import configs, relative
-    from cufep.prep.ligand import DeferredChargeCache, assign_partial_charges, prefetched
+    from cufep.prep.ligand import assign_partial_charges
     from cufep.rbfe.run import ligands_of
 
     cfg = relative.benchmark_rbfe_config("a2a_charge_4o", "full")
     cfg.output.dir = tmp_path
     assigned = _count_assignments(monkeypatch)
-    pending = configs.prefetch("rbfe", cfg.model_dump(mode="json"), lambda _: None)
-    assert not (tmp_path / "cache").exists()
-    with prefetched(pickle.loads(pickle.dumps(pending))):
-        current = DeferredChargeCache.for_unit(tmp_path / "cache")
-        for lig in ligands_of(cfg):
-            assign_partial_charges(lig, cfg.forcefield.ligand_charges, cache_dir=current)
-        assert len(assigned) == 2
-        assert not (tmp_path / "cache").exists()
-        current.publish()
+    assert configs.prefetch("rbfe", cfg.model_dump(mode="json"), lambda _: None) == "charges"
     assert len(list((tmp_path / "cache").glob("charges_*.json"))) == 2
+    for lig in ligands_of(cfg):
+        assign_partial_charges(lig, cfg.forcefield.ligand_charges, cache_dir=tmp_path / "cache")
+    assert len(assigned) == 2

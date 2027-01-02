@@ -362,25 +362,22 @@ def _loader(protocol: str):
 
 
 # ------------------------------------------------------------------------------------------- preparing ahead
-def _membrane_charges(cfg, ligands):
-    """The worker cannot validate a membrane's sites. Pass pending charges to its run."""
-    from cufep.prep.ligand import DeferredChargeCache, assign_partial_charges
+def _membrane_charges(cfg, ligands) -> str:
+    """Cache the ligand charges while the GPU is still running the preceding compound."""
+    from cufep.prep.ligand import assign_partial_charges
 
     cache = Path(cfg.output.dir) / "cache"
-    charged = any(lig.formal_charge for lig in ligands)
-    if charged:
-        cache = DeferredChargeCache(cache)
     for lig in ligands:
         assign_partial_charges(lig, cfg.forcefield.ligand_charges, cache_dir=cache)
-    return cache if charged else "charges"
+    return "charges"
 
 
-def prefetch(protocol: str, data: dict, log):
+def prefetch(protocol: str, data: dict, log) -> str:
     """Prepare a compound on the processor, in the worker process of the set, while the compound before it runs:
     ``data`` is its configuration with the ``auto`` settings resolved by the process of the set (no GPU is looked at
     here). A compound in water is prepared completely, as its run prepares it (its run then finds it prepared); of a
     compound in a bilayer only the charges are made, since building the bilayer relaxes it with ``Modeller.addMembrane``
-    on the GPU, which its run does at its turn. Returns the status or the pending charge cache."""
+    on the GPU, which its run does at its turn. Returns "prepared" or "charges"."""
 
     if protocol == "abfe":
         from cufep.config.schema import Config
@@ -428,11 +425,8 @@ def _prefetch_entry(function, protocol: str, data: dict, log_path: str, conn, pa
     log = _Log(Path(log_path), prefix="[preparing ahead] ")
     t0 = time.time()
     try:
-        from cufep.prep.ligand import DeferredChargeCache
-
         done = function(protocol, data, log)
-        payload = {"charge_cache": done, "done": "charges"} if isinstance(done, DeferredChargeCache) else {"done": done}
-        conn.send({**payload, "seconds": time.time() - t0})
+        conn.send({"done": done, "seconds": time.time() - t0})
     except BaseException as exc:  # noqa: BLE001  the reason goes to the process of the set
         conn.send({"error": f"{type(exc).__name__}: {exc}", "seconds": time.time() - t0})
     finally:
@@ -807,11 +801,7 @@ def _run_files(out_dir: Path, index: dict, only, log, *, parallel_edges=False) -
 
             returned = False
             try:
-                from cufep.prep.ligand import prefetched
-
-                with prefetched(message.get("charge_cache")):
-                    failed += RUN_COMPOUND(protocol, name, config[name], out_dir, experiment_values, log,
-                                           planned=planned)
+                failed += RUN_COMPOUND(protocol, name, config[name], out_dir, experiment_values, log, planned=planned)
                 returned = True
             except RootRecordError:
                 # the record at the root of the directory stops the set: no other compound runs and nothing of the set
