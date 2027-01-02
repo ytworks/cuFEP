@@ -792,12 +792,6 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
 
     t_run = time.time()
     ligands = ligands_of(rcfg)
-    pending_log = []
-    emit = log
-    charged = {lig.name for lig in ligands if getattr(lig, "formal_charge", 0)}
-    if charged:
-        # Keep the previous log intact on a preparation or restart mismatch.
-        log = pending_log.append
     if len(ligands) < 2:
         raise WorkflowError("a relative calculation needs at least two ligands")
     from cufep.rbfe.charge import edge_charge
@@ -838,29 +832,18 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
                          left_legs=base.legs)
     experiment = (experiment_of(rcfg, ligands) if experiment is None
                   else {lig.name: float(experiment[lig.name]) for lig in ligands if lig.name in experiment})
-    infos, site_failures = {}, {}
-    for a, b in selected:
-        if a in charged or b in charged:
-            from cufep.alchemy.charge import preparing_sites
-
-            name = edge_name(a, b)
-            with preparing_sites(name, len(selected), out_dir, base, site_failures, log):
-                infos[name] = prepare_edge(rcfg, by_name[a], by_name[b], protein, out_dir / "edges" / name,
-                                           box_shape, log)
-    if site_failures:
-        selected = [(a, b) for a, b in selected if edge_name(a, b) not in site_failures]
-    log = emit
-    for message in pending_log:
-        log(message)
     if part_of_set is None:
         write_run_files(out_dir, rcfg, [lig.name for lig in ligands], edges, how, experiment)
         publish_text(out_dir / "auto_report.md", report.to_markdown())
         protein.write_pdb(out_dir / "protein_prepared.pdb")
+    infos = {}
     for a, b in selected:
-        if edge_name(a, b) in infos:
-            continue
-        infos[edge_name(a, b)] = prepare_edge(rcfg, by_name[a], by_name[b], protein,
-                                              out_dir / "edges" / edge_name(a, b), box_shape, log)
+        name = edge_name(a, b)
+        try:
+            infos[name] = prepare_edge(rcfg, by_name[a], by_name[b], protein, out_dir / "edges" / name, box_shape, log)
+        except Exception as exc:
+            log(f"{name}: preparation failed: {exc}")
+            raise
     cfg_dict = rcfg.model_dump(mode="json")
     repeats = rcfg.sampling.repeats
     jobs = [EdgeLegJob(edge=edge_name(a, b), leg=leg, repeat=r, edge_dir=str(out_dir / "edges" / edge_name(a, b)),
@@ -917,7 +900,7 @@ def _run_inside(rcfg: RbfeConfig, out_dir: Path, reschedule: bool, log, only_edg
             raise
         batches.append((jobs, results))
         current = []
-        failed_now = [f"{name}: {why}" for name, why in site_failures.items()] + failed_jobs(results)
+        failed_now = failed_jobs(results)
         # the failures that no record under their edge could hold go to the root of the directory, and the legs that
         # ended well in this run leave it (review of 14d4095)
         record_exclusions_at_root(out_dir, without_records(batches), ended_well(batches), log)

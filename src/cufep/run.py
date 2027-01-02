@@ -292,8 +292,6 @@ def check_before_writing(resolved: Config, ligands, selected, out_dir: Path, res
                                             f"{lig_dirs[lig.name]}/prep/prep.json or use a new output.dir.")
                     check_missing_equilibration(resolved, leg_dir, reschedule=reschedule)
     except Exception as exc:
-        if any(getattr(lig, "formal_charge", 0) for lig in ligands if lig.name in to_run):
-            raise
         dump_config(resolved, out_dir / "resolved_config.refused.yaml")
         log(f"refused: {exc}")
         log("the configuration of this attempt is in resolved_config.refused.yaml; resolved_config.yaml and the "
@@ -319,9 +317,7 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
     ``timing/<compound>.json`` and nothing of the set. ``planned``: (``cfg`` with its ``auto`` settings resolved, the
     report of them, the prepared protein, the ligands) as the process of the set made them once for all its compounds
     (:func:`plan`), so that a compound does not prepare the protein again between its preparation and its jobs."""
-    # A charge-path mismatch on restart leaves even the previous log intact.
-    delayed = [] if log is None and cfg.alchemy.charge_change == "counterion" else None
-    log = never_raising(delayed.append if delayed is not None else log or _Log(out_dir / "cufep.log"))
+    log = never_raising(log or _Log(out_dir / "cufep.log"))
     t_run = time.time()
     # the ligands left out before this run: those of the record of the units not run as the set found it, for a
     # compound of a set (which writes the compound there ahead of its run), else as this run finds it, read by the
@@ -355,30 +351,16 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
         base = NotRunRecord(left_out)
     check_before_writing(resolved, ligands, selected, out_dir, reschedule, log, left_out=left_out,
                          left_legs=base.legs)
-    # A new charged preparation can fail for lack of matching ions in either box.
-    # Do that check before replacing the record of the run or preparing neutral compounds.
-    charged = {lig.name for lig in ligands if lig.name in to_run and getattr(lig, "formal_charge", 0)}
-    site_failures = {}
-    for lig in ligands:
-        if lig.name in charged:
-            from cufep.alchemy.charge import preparing_sites
-
-            with preparing_sites(lig.name, len(to_run), out_dir, base, site_failures, log):
-                prepare_ligand(resolved, lig, protein, lig_dirs[lig.name], membrane, resolved.solvation.box_shape, log)
-    if site_failures:
-        selected = [job for job in selected if job[0] not in site_failures]
-        to_run -= site_failures.keys()
-    if delayed is not None:
-        log = never_raising(_Log(out_dir / "cufep.log"))
-        for message in delayed:
-            log(message)
     if part_of_set is None:
         write_run_record(out_dir, resolved, report, protein, log)
     apo_sizes: dict[str, object] = {}
     for lig in ligands:
         if lig.name in to_run:
-            if lig.name not in charged:
+            try:
                 prepare_ligand(resolved, lig, protein, lig_dirs[lig.name], membrane, resolved.solvation.box_shape, log)
+            except Exception as exc:
+                log(f"{lig.name}: preparation failed: {exc}")
+                raise
             if confine:
                 # the receptor without the ligand, for the leg that confines it there (cufep.receptor_cycle); its size,
                 # as prepared, gives the jobs that confine it their share of the GPUs (review of 14d4095)
@@ -577,16 +559,11 @@ def _run_inside(cfg: Config, out_dir: Path, reschedule: bool, log, only_ligands=
                    else not_of_this_run(lig.name) for lig in ligands]
         for s in summary:
             # legs that this run was to do and that failed; the command ends with an error because of them
-            if s["ligand"] in site_failures:
-                s["not_part_of_this_run"] = False
-                s["preparation_error"] = site_failures[s["ligand"]]
-                failed_now[s["ligand"]] = [s["preparation_error"]]
             s["failed_in_this_run"] = failed_now.get(s["ligand"], [])
             # the legs this command ran, which decide how it ends (failed_legs)
             s["selected_legs"] = sorted([r, leg] for name, r, leg in ran if name == s["ligand"])
             # a ligand that is not part of this run keeps the repeats of the run that combined it
-            s["n_repeats_planned"] = (repeats if s["ligand"] in to_run or s["ligand"] in site_failures
-                                     else int(s.get("repeats_planned") or 0))
+            s["n_repeats_planned"] = repeats if s["ligand"] in to_run else int(s.get("repeats_planned") or 0)
         if part_of_set is None:
             write_summary(out_dir, summary, ligands)
         for lig in ligands:
@@ -827,8 +804,6 @@ def failed_legs(summary: list[dict]) -> list[str]:
     out = []
     for s in summary:
         ran = {(int(r), leg) for r, leg in s.get("selected_legs", [])}
-        if s.get("preparation_error"):
-            out.append(f"{s['ligand']}: {s['preparation_error']}")
         if not ran:
             continue
         failed = [(int(r), leg) for r, leg in s.get("failed_leg_ids", [])]

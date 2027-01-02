@@ -1,4 +1,4 @@
-"""A failure to find charge compensation sites concerns one unit of a larger selection."""
+"""Charge preparation uses the ordinary direct-run errors, records and live logging."""
 from types import SimpleNamespace
 
 import numpy as np
@@ -28,7 +28,7 @@ def test_counterion_selection_respects_structural_metal_in_input():
 
 
 @pytest.mark.parametrize("bad", ["a~b", "b~c"])
-def test_rbfe_accumulates_despite_unavailable_site(tmp_path, monkeypatch, bad):
+def test_site_error_stops_a_direct_run_before_any_jobs_or_exclusions(tmp_path, monkeypatch, bad):
     from test_recovery_review_5c7d93b import _two_edges
 
     from cufep.rbfe import prep
@@ -36,55 +36,71 @@ def test_rbfe_accumulates_despite_unavailable_site(tmp_path, monkeypatch, bad):
     driver, cfg, done = _two_edges(tmp_path, monkeypatch)
     for lig in driver.ligands_of(cfg):
         lig.formal_charge = 1
+    record = tmp_path / "not_run.json"
+    before = record.read_bytes()
+    previous = {p: p.read_bytes() for p in tmp_path.rglob("result.json")}
     real = prep.prepare_edge
-    good = "a~b" if bad == "b~c" else "b~c"
+    attempted = []
 
     def prepare(cfg, a, b, *args):
-        if prep.edge_name(a.name, b.name) == bad:
-            raise ChargeSiteError("no suitable bulk water")
+        name = prep.edge_name(a.name, b.name)
+        attempted.append(name)
+        if name == bad:
+            raise ChargeSiteError("no suitable counterion")
         return real(cfg, a, b, *args)
 
     with monkeypatch.context() as m:
         m.setattr(prep, "prepare_edge", prepare)
-        summary = driver.run_rbfe(cfg, log=lambda _: None, experiment={})
-    assert {name for name, _ in done} == {good}
-    assert summary["failed_in_this_run"] and "bulk water" in summary["not_run"][bad]
-    for report in (summary, driver.analyse_directory(tmp_path)):
-        assert [row["edge"] for row in report["edges"] if "ddg" in row] == [good]
-    done.clear()
-    retry = driver.run_rbfe(cfg, only_edges=[bad], log=lambda _: None, experiment={})
+        with pytest.raises(ChargeSiteError, match="no suitable counterion"):
+            driver.run_rbfe(cfg, experiment={})
+    assert attempted == (["a~b"] if bad == "a~b" else ["a~b", "b~c"])
+    assert not done
+    assert record.read_bytes() == before
+    assert previous and all(p.read_bytes() == data for p, data in previous.items())
+    assert "no suitable counterion" in (tmp_path / "cufep.log").read_text()
+    driver.run_rbfe(cfg, only_edges=[bad], experiment={})
     assert {name for name, _ in done} == {bad}
-    assert all("ddg" in row for row in retry["edges"])
-    assert not workflow.units_not_run(tmp_path)
 
 
-def test_abfe_accumulates_despite_missing_counterion(tmp_path, monkeypatch):
-    from test_workflow import _a_run_of_some_legs, _write_ligand_legs
+def test_charged_ligand_failure_keeps_live_log_and_previous_exclusions(tmp_path, monkeypatch):
+    from test_workflow import _a_run_of_some_legs
 
-    ligands = [SimpleNamespace(name=name, formal_charge=1, properties={}) for name in ("a", "b", "c")]
+    ligands = [SimpleNamespace(name=name, formal_charge=1, properties={}) for name in ("a", "b")]
     driver, cfg, out, _ = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1)
     cfg.alchemy.charge_change = "counterion"
-    _write_ligand_legs(out / "b", [-2.])
-    for name in ("b", "c"):
-        (out / name / "prep").mkdir(parents=True, exist_ok=True)
-        (out / name / "prep/prep.json").write_bytes((out / "a/prep/prep.json").read_bytes())
     monkeypatch.setattr(driver, "check_before_writing", lambda *a, **kw: None)
     monkeypatch.setattr(driver, "check_before_jobs", lambda *a: None)
     resolved, report, protein, _ = driver.plan(cfg, print)
-    planned = (resolved, report, protein, ligands)
-    real = driver.prepare_ligand
+    log = out / "cufep.log"
+    seen = []
 
-    def prepare(cfg, lig, *args):
-        if lig.name == "b":
-            raise ChargeSiteError("need 1 Cl")
-        return real(cfg, lig, *args)
+    def prepare(cfg, lig, protein, directory, membrane, box, emit):
+        emit(f"preparing {lig.name}")
+        seen.append(log.exists() and f"preparing {lig.name}" in log.read_text())
+        raise ChargeSiteError("need 1 Cl")
 
-    with monkeypatch.context() as m:
-        m.setattr(driver, "prepare_ligand", prepare)
-        summary = driver._run(cfg, out, False, lambda _: None, planned=planned)
-    assert [r["ligand"] for r in summary if r.get("dg_bind") is not None] == ["a", "c"]
-    assert "need 1 Cl" in workflow.units_not_run(out)["b"]
-    assert any("need 1 Cl" in line for line in driver.failed_legs(summary))
-    retry = driver._run(cfg, out, False, lambda _: None, only_ligands=["b"], planned=planned)
-    assert retry[1].get("dg_bind") is not None
-    assert not workflow.units_not_run(out)
+    monkeypatch.setattr(driver, "prepare_ligand", prepare)
+    with pytest.raises(ChargeSiteError, match="need 1 Cl"):
+        driver._run(cfg, out, False, None, planned=(resolved, report, protein, ligands))
+    assert not (out / "not_run.json").exists()
+    assert seen == [True] and "need 1 Cl" in log.read_text()
+
+
+def test_charged_refusal_records_the_attempt_without_replacing_the_run(tmp_path, monkeypatch):
+    from test_workflow import _a_run_of_some_legs
+
+    ligands = [SimpleNamespace(name="a", formal_charge=1, properties={})]
+    driver, cfg, out, _ = _a_run_of_some_legs(tmp_path, monkeypatch, ligands, 1)
+    cfg.alchemy.charge_change = "counterion"
+    original = out / "resolved_config.yaml"
+    original.write_text("previous run")
+
+    def refuse(*args):
+        raise workflow.WorkflowError("incompatible preparation")
+
+    monkeypatch.setattr(driver, "check_ligand", refuse)
+    with pytest.raises(workflow.WorkflowError, match="incompatible preparation"):
+        driver._run(cfg, out, False, None)
+    assert original.read_text() == "previous run"
+    assert "counterion" in (out / "resolved_config.refused.yaml").read_text()
+    assert "incompatible preparation" in (out / "cufep.log").read_text()

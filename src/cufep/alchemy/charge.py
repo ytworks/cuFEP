@@ -5,7 +5,6 @@ import hashlib
 import json
 import math
 from collections import Counter, defaultdict
-from contextlib import contextmanager
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -24,25 +23,6 @@ WATER_COUNT = "cufep_charge_active_waters"
 
 class ChargeSiteError(AlchemyError, WorkflowError):
     """A unit lacks suitable compensating sites in its solvated box."""
-
-
-@contextmanager
-def preparing_sites(name, count, out_dir, record, failed, log):
-    """Keep a failure local in a multi-unit run. A set already handles its units separately."""
-    from cufep.workflow import record_units_not_run
-
-    try:
-        yield
-    except ChargeSiteError as exc:
-        if count == 1:
-            raise
-        reason = f"charge preparation failed: {exc}"
-        # Persist immediately, even if another preparation or the start of sampling is interrupted.
-        record_units_not_run(out_dir, [], {name: reason}, log, record=record)
-        failed[name] = reason
-        log(f"{name}: {reason}")
-        if len(failed) == count:
-            raise ChargeSiteError("; ".join(f"{key}: {why}" for key, why in failed.items())) from exc
 
 
 def checkpoint_identity(conditions, arrays, extra):

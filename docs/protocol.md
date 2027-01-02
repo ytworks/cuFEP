@@ -87,12 +87,12 @@ ABFE includes the extra states at boosted ends in these diagnostics.
 Distances use receptor and ligand heavy atoms including structural metals and
 ions from the input. Only ions added by solvation can serve as counterions.
 
-A multi-ligand or multi-edge run keeps each successful preparation. If a unit
-cannot find compensation sites it is recorded in `not_run.json` and contributes
-no estimate, including from previous runs. Other units can finish. The command
-reports the failure. Retry the unfinished units with `--ligand` or `--edge`.
-A single requested unit with no suitable sites fails before publishing its
-preparation. Conflicting settings or corrupt preparations still stop the run.
+Each ligand or edge is prepared in order. A direct run stops at the first
+preparation error before launching any jobs. It retains earlier preparations
+for reuse and leaves prior results and `not_run.json` intact. Retry with
+`--ligand` or `--edge`. The benchmark runner manages failures of individual
+compounds and can continue with the others. Preparation messages go to the
+live log. Refused ABFE preflight settings go to `resolved_config.refused.yaml`.
 
 Charged preparations can reuse partial charges from `cache/`. A cache hit must
 match the charge method and molecule digest and contain one finite value per atom
